@@ -1,0 +1,50 @@
+// PA Cross-Platform Two-Step ApprovalGuard State Machine
+// Compiles via LLVM to one verified native staticlib consumed identically by Rust, Swift (iOS), and Kotlin (Android).
+
+unit pa.guard v1
+uses pa.approval
+
+type GuardState  = Idle | Confirming | Submitted
+type GuardAction = Begin | Confirm | Cancel | Reset
+
+op step(
+  guard: GuardState,
+  action: GuardAction,
+  req_state: ApprovalState,
+  same_id: bool,
+  blank_id: bool
+) -> GuardState
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when action == Reset => out == Idle
+  rule   when action == Cancel && guard == Confirming => out == Idle
+  rule   when action == Cancel && guard != Confirming => out == guard
+  rule   when action == Confirm && guard == Confirming && same_id == true => out == Submitted
+  rule   when action == Confirm && (guard != Confirming || same_id == false) => out == guard
+  rule   when action == Begin && (blank_id == true || req_state != Pending) => out == guard
+  rule   when action == Begin && blank_id == false && req_state == Pending && guard == Submitted && same_id == true => out == Submitted
+  rule   when action == Begin && blank_id == false && req_state == Pending && !(guard == Submitted && same_id == true) => out == Confirming
+{
+  if action == Reset {
+    return Idle;
+  }
+  if action == Cancel {
+    if guard == Confirming {
+      return Idle;
+    }
+    return guard;
+  }
+  if action == Confirm {
+    if guard == Confirming && same_id {
+      return Submitted;
+    }
+    return guard;
+  }
+  if blank_id || req_state != Pending {
+    return guard;
+  }
+  if guard == Submitted && same_id {
+    return Submitted;
+  }
+  return Confirming;
+}

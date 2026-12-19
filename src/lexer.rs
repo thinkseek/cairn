@@ -1,0 +1,182 @@
+//! Lexer for Cairn (`.ca`) source files.
+
+use crate::ast::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    Ident(String),
+    Int(i64),
+    Str(String),
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Colon,
+    Comma,
+    Semi,
+    Pipe,
+    Eq,
+    EqEq,
+    Bang,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+    Arrow,
+    FatArrow,
+    Plus,
+    Minus,
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+pub fn lex(src: &str) -> Result<Vec<Token>, String> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut out = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if b == b'\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let span = Span { line, col };
+        let two = if i + 1 < bytes.len() {
+            Some((b, bytes[i + 1]))
+        } else {
+            None
+        };
+        if let Some(kind) = match two {
+            Some((b'=', b'=')) => Some(TokenKind::EqEq),
+            Some((b'!', b'=')) => Some(TokenKind::BangEq),
+            Some((b'<', b'=')) => Some(TokenKind::Le),
+            Some((b'>', b'=')) => Some(TokenKind::Ge),
+            Some((b'&', b'&')) => Some(TokenKind::AndAnd),
+            Some((b'|', b'|')) => Some(TokenKind::OrOr),
+            Some((b'-', b'>')) => Some(TokenKind::Arrow),
+            Some((b'=', b'>')) => Some(TokenKind::FatArrow),
+            _ => None,
+        } {
+            out.push(Token { kind, span });
+            i += 2;
+            col += 2;
+            continue;
+        }
+        if let Some(kind) = match b {
+            b'(' => Some(TokenKind::LParen),
+            b')' => Some(TokenKind::RParen),
+            b'{' => Some(TokenKind::LBrace),
+            b'}' => Some(TokenKind::RBrace),
+            b':' => Some(TokenKind::Colon),
+            b',' => Some(TokenKind::Comma),
+            b';' => Some(TokenKind::Semi),
+            b'|' => Some(TokenKind::Pipe),
+            b'=' => Some(TokenKind::Eq),
+            b'!' => Some(TokenKind::Bang),
+            b'<' => Some(TokenKind::Lt),
+            b'>' => Some(TokenKind::Gt),
+            b'+' => Some(TokenKind::Plus),
+            b'-' => Some(TokenKind::Minus),
+            _ => None,
+        } {
+            out.push(Token { kind, span });
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            col += 1;
+            let mut s = String::new();
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\n' {
+                    return Err(format!("{line}:{col}: unterminated string literal"));
+                }
+                s.push(bytes[i] as char);
+                i += 1;
+                col += 1;
+            }
+            if i >= bytes.len() {
+                return Err(format!("{line}:{col}: unterminated string literal"));
+            }
+            i += 1;
+            col += 1;
+            out.push(Token {
+                kind: TokenKind::Str(s),
+                span,
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+                col += 1;
+            }
+            let raw = &src[start..i];
+            let val: i64 = raw
+                .parse()
+                .map_err(|_| format!("{}:{}: invalid integer `{raw}`", span.line, span.col))?;
+            out.push(Token {
+                kind: TokenKind::Int(val),
+                span,
+            });
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+                col += 1;
+            }
+            let ident = src[start..i].to_string();
+            if ident.ends_with('.') || ident.contains("..") {
+                return Err(format!(
+                    "{}:{}: malformed path `{ident}`",
+                    span.line, span.col
+                ));
+            }
+            out.push(Token {
+                kind: TokenKind::Ident(ident),
+                span,
+            });
+            continue;
+        }
+        return Err(format!(
+            "{}:{}: unexpected character `{}`",
+            span.line, span.col, b as char
+        ));
+    }
+
+    out.push(Token {
+        kind: TokenKind::Eof,
+        span: Span { line, col },
+    });
+    Ok(out)
+}

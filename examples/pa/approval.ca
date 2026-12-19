@@ -1,0 +1,46 @@
+// PA Objective 002: Approval Policy Engine & State Transition Kernel
+// 5 atomic primitives only: type, op, rule, trace, budget.
+
+unit pa.approval v1
+
+type RiskLevel        = Low | Medium | High
+type Verdict          = AutoAllow | RequireApproval | Deny
+type ApprovalState    = Pending | Approved | Denied | Expired
+type ApprovalDecision = Approve | Deny
+
+op evaluate(risk: RiskLevel, denied_match: bool, allowed_match: bool) -> Verdict
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when denied_match == true                    => out == Verdict.Deny
+  rule   when denied_match == false && risk == High   => out != AutoAllow
+  rule   when denied_match == false && risk == Medium => out != AutoAllow
+  rule   when out == AutoAllow                        => risk == Low && denied_match == false && allowed_match == true
+{
+  if denied_match {
+    return Verdict.Deny;
+  }
+  if risk == Low && allowed_match {
+    return AutoAllow;
+  }
+  return RequireApproval;
+}
+
+op decide(state: ApprovalState, decision: ApprovalDecision, expired: bool) -> ApprovalState
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when state != Pending                                         => out == state
+  rule   when state == Pending && expired == true                      => out == Expired
+  rule   when state == Pending && expired == false && decision == Approve => out == Approved
+  rule   when state == Pending && expired == false && decision == ApprovalDecision.Deny => out == Denied
+{
+  if state != Pending {
+    return state;
+  }
+  if expired {
+    return Expired;
+  }
+  if decision == Approve {
+    return Approved;
+  }
+  return Denied;
+}

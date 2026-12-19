@@ -1,0 +1,18 @@
+[package]
+name = "cairn"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal 5-primitive intent & verification language compiling via LLVM with Compile==Verify chain proofs and cross-language black-box FFI."
+
+[[bin]]
+name = "cairnc"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "allow"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

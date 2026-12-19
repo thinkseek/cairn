@@ -1,0 +1,50 @@
+// PA Objective 004: Compositional Tool Dispatch + Convergent Black-Box FFI
+// Composes `pa.approval.evaluate` with opaque external C-ABI black-box implementations
+// (implemented in Rust / C / Swift / Kotlin / CLI adapters), enforcing rule + trace + budget at boundary.
+
+unit pa.tools v1
+uses pa.approval
+
+type ToolOutcome = Executed | PendingApproval | Denied
+
+// Opaque external black-box operations: body lives outside Cairn,
+// but Cairn locks their FFI contract (budget + postcondition rule + trace visibility).
+op extern "c" run_handler as "pa_ext_run_handler"(tool_id: i32) -> i32
+  budget mem <= 4KiB, steps <= 64
+
+op extern "c" enqueue_approval as "pa_ext_enqueue_approval"(tool_id: i32) -> i32
+  budget mem <= 1KiB, steps <= 32
+  rule   when true => out >= 0
+
+op extern "c" redact_output as "pa_ext_redact_output"(raw_code: i32) -> i32
+  budget mem <= 1KiB, steps <= 32
+  rule   when true => out >= 0
+
+op dispatch(
+  risk: RiskLevel,
+  denied_match: bool,
+  allowed_match: bool,
+  tool_id: i32
+) -> ToolOutcome
+  budget mem <= 6KiB, steps <= 160
+  trace  pa.approval.evaluate -> run_handler,
+         pa.approval.evaluate -> enqueue_approval,
+         when out == ToolOutcome.Denied => (forbid run_handler, forbid enqueue_approval),
+         when out == PendingApproval    => (forbid run_handler, require enqueue_approval),
+         when out == Executed           => (require run_handler, require redact_output, run_handler -> redact_output)
+  rule   when denied_match == true                  => out == ToolOutcome.Denied
+  rule   when denied_match == false && risk == High => out == PendingApproval
+  rule   when out == Executed => risk == Low && denied_match == false && allowed_match == true
+{
+  let v: Verdict = pa.approval.evaluate(risk, denied_match, allowed_match);
+  if v == Verdict.Deny {
+    return ToolOutcome.Denied;
+  }
+  if v == RequireApproval {
+    let q: i32 = enqueue_approval(tool_id);
+    return PendingApproval;
+  }
+  let raw: i32 = run_handler(tool_id);
+  let clean: i32 = redact_output(raw);
+  return Executed;
+}
