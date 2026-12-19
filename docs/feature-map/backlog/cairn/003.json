@@ -1,7 +1,7 @@
 {
   "id": 3,
   "title": "Add content-addressed build cache (`cairn.lock.json`) and zero-drift `cairnc verify --lock`",
-  "feature": "cap-cairn-llvm-verify",
+  "feature": "cap-cairn-compiler",
   "after": [],
   "adt_contract": {
     "summary": "Add deterministic content-addressed proof locking (`cairn.lock.json`) so unchanged `.ca` units skip redundant verification while tampered artifacts fail closed.",

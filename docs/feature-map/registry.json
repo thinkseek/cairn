@@ -72,11 +72,7 @@
         },
         {
           "kind": "contains",
-          "target": "cap-cairn-frontend-check"
-        },
-        {
-          "kind": "contains",
-          "target": "cap-cairn-llvm-verify"
+          "target": "cap-cairn-compiler"
         },
         {
           "kind": "contains",
@@ -141,62 +137,27 @@
       }
     },
     {
-      "id": "cap-cairn-frontend-check",
-      "title": "5-Primitive AST, Parser, Static Checker & Canonical IR",
+      "id": "cap-cairn-compiler",
+      "title": "Cairn Compiler Frontend, Checker, Canonical IR, LLVM Codegen & Verifier",
       "kind": "capability",
-      "summary": "Lexer, recursive-descent parser, uses DAG acyclicity, closed-ADT checking, pure/effect containment, monotonic budget conservation, and SHA-256 canonical IR.",
+      "summary": "Lexer, parser, AST, uses DAG/type/effect/budget checker, SHA-256 canonical IR, textual LLVM IR emitter, Compile==Verify engine, cairnc CLI, and E2E tests.",
       "files": [
         "src/ast.rs",
         "src/check.rs",
         "src/ir.rs",
         "src/lexer.rs",
         "src/lib.rs",
-        "src/parser.rs",
-        "src/sha256.rs"
-      ],
-      "relations": [
-        {
-          "kind": "depends_on",
-          "target": "cap-cairn-docs-and-gates"
-        }
-      ],
-      "provenance": {
-        "objectives": [],
-        "tasks": [],
-        "agents": [],
-        "commits": [],
-        "tests": [
-          "tests/end_to_end.rs"
-        ],
-        "deploys": [],
-        "artifacts": [],
-        "discussions": []
-      },
-      "verification": {
-        "check": {
-          "kind": "scenario",
-          "name": "check-cairn"
-        },
-        "invariants": [
-          "leases_respected"
-        ]
-      }
-    },
-    {
-      "id": "cap-cairn-llvm-verify",
-      "title": "LLVM IR Codegen, Compile==Verify Engine & CLI",
-      "kind": "capability",
-      "summary": "Textual LLVM IR emitter (verify + release -O2), C ABI header generator, exhaustive machine-code rule/trace/budget/extern verifier, proof chain, and cairnc CLI.",
-      "files": [
         "src/llvm.rs",
         "src/main.rs",
+        "src/parser.rs",
+        "src/sha256.rs",
         "src/verify.rs",
         "tests/end_to_end.rs"
       ],
       "relations": [
         {
           "kind": "depends_on",
-          "target": "cap-cairn-frontend-check"
+          "target": "cap-cairn-docs-and-gates"
         }
       ],
       "provenance": {
@@ -236,7 +197,7 @@
       "relations": [
         {
           "kind": "depends_on",
-          "target": "cap-cairn-llvm-verify"
+          "target": "cap-cairn-compiler"
         }
       ],
       "provenance": {

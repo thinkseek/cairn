@@ -1,7 +1,7 @@
 {
   "id": 4,
   "title": "Add process black-box FFI (`op extern \"exec\"`) with exit-code boundary verification",
-  "feature": "cap-cairn-llvm-verify",
+  "feature": "cap-cairn-compiler",
   "after": [],
   "adt_contract": {
     "summary": "Extend `op extern` with `extern \"exec\"` binding an external executable command as a black-box op returning its integer exit code, wrapped by Cairn `rule`, `trace`, and `budget`.",

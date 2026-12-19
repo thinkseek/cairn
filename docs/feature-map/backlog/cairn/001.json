@@ -1,7 +1,7 @@
 {
   "id": 1,
   "title": "Add product (struct) types and field access under the `type` primitive",
-  "feature": "cap-cairn-frontend-check",
+  "feature": "cap-cairn-compiler",
   "after": [],
   "adt_contract": {
     "summary": "Extend the existing `type` primitive to support product structs `type Name = { f1: T1, f2: T2 }` with field construction, `x.field` access, C header struct typedefs, and LLVM IR struct lowering.",

@@ -1,7 +1,7 @@
 {
   "id": 2,
   "title": "Add statically bounded loops with budget step conservation in checker and LLVM",
-  "feature": "cap-cairn-llvm-verify",
+  "feature": "cap-cairn-compiler",
   "after": [],
   "adt_contract": {
     "summary": "Add `repeat N { ... }` statically bounded iteration (constant non-negative bound N) with compile-time worst-case step multiplication against `budget` and LLVM loop lowering.",
