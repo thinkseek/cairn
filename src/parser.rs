@@ -201,10 +201,10 @@ impl Parser {
         let is_extern = self.eat_kw("extern");
         let extern_abi = if is_extern {
             match self.next().kind {
-                TokenKind::Str(s) if s == "c" => Some(s),
+                TokenKind::Str(s) if s == "c" || s == "exec" => Some(s),
                 other => {
                     return Err(self.err(&format!(
-                        "only `extern \"c\"` ABI is supported in v0.1, found `{other:?}`"
+                        "only `extern \"c\"` and `extern \"exec\"` ABIs are supported, found `{other:?}`"
                     )));
                 }
             }
@@ -213,11 +213,16 @@ impl Parser {
         };
 
         let (name, span) = self.expect_ident()?;
-        let extern_symbol = if extern_abi.is_some() && self.eat_kw("as") {
+        let extern_target = if extern_abi.is_some() && self.eat_kw("as") {
             match self.next().kind {
                 TokenKind::Str(s) => Some(s),
                 other => {
-                    return Err(self.err(&format!("expected C symbol string, found `{other:?}`")));
+                    let expected = if extern_abi.as_deref() == Some("exec") {
+                        "expected executable command string"
+                    } else {
+                        "expected C symbol string"
+                    };
+                    return Err(self.err(&format!("{expected}, found `{other:?}`")));
                 }
             }
         } else {
@@ -272,16 +277,31 @@ impl Parser {
             )
         })?;
 
-        let body = if extern_abi.is_some() {
-            if self.peek_kind() == &TokenKind::Semi {
-                self.next();
+        let body = match extern_abi.as_deref() {
+            Some("c") => {
+                if self.peek_kind() == &TokenKind::Semi {
+                    self.next();
+                }
+                OpBody::ExternC {
+                    symbol: extern_target.unwrap_or_else(|| name.clone()),
+                }
             }
-            OpBody::ExternC {
-                symbol: extern_symbol.unwrap_or_else(|| name.clone()),
+            Some("exec") => {
+                if self.peek_kind() == &TokenKind::Semi {
+                    self.next();
+                }
+                let command = extern_target.ok_or_else(|| {
+                    format!(
+                        "{}:{}: `op extern \"exec\" {name}` requires `as \"<command>\"`",
+                        span.line, span.col
+                    )
+                })?;
+                OpBody::ExternExec { command }
             }
-        } else {
-            let stmts = self.parse_block()?;
-            OpBody::Native(stmts)
+            _ => {
+                let stmts = self.parse_block()?;
+                OpBody::Native(stmts)
+            }
         };
 
         Ok(OpDecl {

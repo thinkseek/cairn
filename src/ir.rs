@@ -59,11 +59,15 @@ pub fn emit_canonical_ir(prog: &ResolvedProgram) -> (String, String) {
             let kind = match &op.body {
                 OpBody::Native(_) => "native",
                 OpBody::ExternC { .. } => "extern_c",
+                OpBody::ExternExec { .. } => "extern_exec",
             };
             out.push_str("        {\n");
             out.push_str(&format!("          \"name\": \"{}\",\n", esc(&op.name)));
             out.push_str(&format!("          \"kind\": \"{kind}\",\n"));
             out.push_str(&format!("          \"c_symbol\": \"{}\",\n", esc(c_sym)));
+            if let OpBody::ExternExec { command } = &op.body {
+                out.push_str(&format!("          \"command\": \"{}\",\n", esc(command)));
+            }
             out.push_str(&format!(
                 "          \"budget\": {{\"mem_bytes\": {}, \"steps\": {}}},\n",
                 op.budget.mem_bytes, op.budget.steps

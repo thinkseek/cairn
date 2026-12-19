@@ -140,7 +140,9 @@ impl ResolvedProgram {
 pub fn c_symbol_for(unit_name: &str, op: &OpDecl) -> String {
     match &op.body {
         OpBody::ExternC { symbol } => symbol.clone(),
-        OpBody::Native(_) => format!("cairn_{}__{}", unit_name.replace('.', "_"), op.name),
+        OpBody::Native(_) | OpBody::ExternExec { .. } => {
+            format!("cairn_{}__{}", unit_name.replace('.', "_"), op.name)
+        }
     }
 }
 
@@ -323,10 +325,22 @@ fn validate_type_ref(
     Ok(())
 }
 
+fn trace_clause_forbids_io(tr: &TraceClause) -> bool {
+    match tr {
+        TraceClause::Forbid { target, .. } => target == "io",
+        TraceClause::When { clauses, .. } => clauses.iter().any(trace_clause_forbids_io),
+        TraceClause::Require { .. } | TraceClause::Order { .. } => false,
+    }
+}
+
 fn op_forbids_io(op: &OpDecl) -> bool {
     op.traces
         .iter()
         .any(|t| matches!(t, TraceClause::Forbid { target, .. } if target == "io"))
+}
+
+fn op_has_any_forbid_io(op: &OpDecl) -> bool {
+    op.traces.iter().any(trace_clause_forbids_io)
 }
 
 fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), String> {
@@ -370,8 +384,42 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
         check_trace_clause(prog, unit, &rule_env, tr)?;
     }
 
-    // Body + compositional checks (for native ops).
-    if let OpBody::Native(stmts) = &op.body {
+    // Body + compositional checks.
+    if let OpBody::ExternExec { command } = &op.body {
+        if !op.params.is_empty() {
+            return Err(format!(
+                "{}:{}: extern \"exec\" op `{}` takes no parameters, got {}",
+                op.span.line,
+                op.span.col,
+                op.name,
+                op.params.len()
+            ));
+        }
+        if op.ret != TypeRef::I32 {
+            return Err(format!(
+                "{}:{}: extern \"exec\" op `{}` must return `i32`, got `{:?}`",
+                op.span.line, op.span.col, op.name, op.ret
+            ));
+        }
+        if command.contains('\0') {
+            return Err(format!(
+                "{}:{}: extern \"exec\" op `{}` command must not contain NUL bytes",
+                op.span.line, op.span.col, op.name
+            ));
+        }
+        if split_exec_command(command).is_empty() {
+            return Err(format!(
+                "{}:{}: extern \"exec\" op `{}` command must not be empty",
+                op.span.line, op.span.col, op.name
+            ));
+        }
+        if op_has_any_forbid_io(op) {
+            return Err(format!(
+                "{}:{}: extern \"exec\" op `{}` is effectful and cannot declare `trace forbid io`",
+                op.span.line, op.span.col, op.name
+            ));
+        }
+    } else if let OpBody::Native(stmts) = &op.body {
         let mut local_env = env;
         let mut callees = Vec::new();
         let always_returns = check_stmts(prog, unit, op, &mut local_env, stmts, &mut callees)?;
@@ -382,11 +430,12 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
             ));
         }
 
-        // Effect containment: if `forbid io`, every callee must also `forbid io`.
+        // Effect containment: if `forbid io`, every callee must also `forbid io`
+        // and cannot be an effectful `extern "exec"` op.
         if op_forbids_io(op) {
             for q in &callees {
                 let callee = prog.find_op(q).unwrap();
-                if !op_forbids_io(callee) {
+                if !op_forbids_io(callee) || matches!(callee.body, OpBody::ExternExec { .. }) {
                     return Err(format!(
                         "{}:{}: pure op `{}` (`trace forbid io`) cannot call effectful op `{q}`",
                         op.span.line, op.span.col, op.name

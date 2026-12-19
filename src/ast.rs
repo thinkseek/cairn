@@ -1,5 +1,5 @@
 //! Five-primitive closed AST for Cairn (`.ca`):
-//! `type`, `op` (native or `extern "c"`), `rule`, `trace`, `budget`.
+//! `type`, `op` (native, `extern "c"`, or `extern "exec"`), `rule`, `trace`, `budget`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
@@ -116,6 +116,8 @@ pub enum OpBody {
     Native(Vec<Stmt>),
     /// Convergent cross-language black-box binding (C ABI, verified at boundary).
     ExternC { symbol: String },
+    /// Process black-box binding (shell-free POSIX exec returning child i32 exit code).
+    ExternExec { command: String },
 }
 
 /// Primitive 2: Bounded local computation unit (native or extern black-box).
@@ -221,6 +223,12 @@ pub enum Expr {
         base: Box<Expr>,
         field: String,
     },
+}
+
+/// Split an `extern "exec"` command string into `[program, arg1, ...]` on
+/// ASCII whitespace without invoking any shell.
+pub fn split_exec_command(command: &str) -> Vec<&str> {
+    command.split_ascii_whitespace().collect()
 }
 
 /// Deterministic source spelling of a [`TypeRef`] for the canonical IR.

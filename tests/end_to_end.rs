@@ -1244,3 +1244,461 @@ op loop_too_cheap() -> i32
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ===================== Objective 4: `op extern "exec"` =====================
+
+#[test]
+fn extern_exec_passing_command_succeeds_compile_verify_and_links_native() {
+    let src = r#"
+unit exec_ok v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> i32
+  budget mem <= 0B, steps <= 8
+  rule when true => out == 0
+op run() -> i32
+  budget mem <= 0B, steps <= 16
+  trace require check_cmd
+  rule when true => out == 0
+{
+  return check_cmd();
+}
+"#;
+    let dir = fresh_tmp("exec_ok");
+    let out = dir.join("out");
+    let unit = parse_unit(src).expect("parse extern exec unit");
+    let prog = check_program(vec![unit]).expect("check extern exec unit");
+
+    let report = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: out.clone(),
+            extern_inputs: Vec::new(),
+            source_digests: vec![("exec_ok.ca".to_string(), sha256_hex(src.as_bytes()))],
+        },
+    )
+    .expect("passing /usr/bin/true extern exec must pass Compile==Verify");
+
+    assert_eq!(report.verified_cases, 2);
+    assert!(report.archive_path.is_file());
+    assert!(report.header_path.is_file());
+    assert!(report.proof_path.is_file());
+
+    let proof = fs::read_to_string(&report.proof_path).unwrap();
+    assert!(proof.contains("\"extern_bindings\": ["), "proof:\n{proof}");
+    assert!(proof.contains("\"/usr/bin/true\""), "proof:\n{proof}");
+
+    let ir = fs::read_to_string(out.join("cairn.ir.json")).unwrap();
+    assert!(ir.contains("\"kind\": \"extern_exec\""), "ir:\n{ir}");
+    assert!(ir.contains("\"command\": \"/usr/bin/true\""), "ir:\n{ir}");
+
+    let verify_ll = fs::read_to_string(out.join("verify.ll")).unwrap();
+    assert!(
+        verify_ll.contains("declare i32 @cairn_rt_exec(ptr, ptr)"),
+        "verify.ll:\n{verify_ll}"
+    );
+    assert!(verify_ll.contains("c\"/usr/bin/true\\00\""), "verify.ll:\n{verify_ll}");
+    assert!(verify_ll.contains("call i32 @cairn_rt_exec"), "verify.ll:\n{verify_ll}");
+    assert!(!verify_ll.contains("/bin/sh"), "verify.ll must not invoke shell");
+    assert!(!verify_ll.contains("system"), "verify.ll must not invoke system");
+
+    let release_ll = fs::read_to_string(out.join("release.ll")).unwrap();
+    assert!(
+        release_ll.contains("declare i32 @cairn_rt_exec(ptr, ptr)"),
+        "release.ll:\n{release_ll}"
+    );
+    assert!(release_ll.contains("c\"/usr/bin/true\\00\""), "release.ll:\n{release_ll}");
+    assert!(release_ll.contains("call i32 @cairn_rt_exec"), "release.ll:\n{release_ll}");
+    assert!(release_ll.contains("@llvm.trap"), "release.ll:\n{release_ll}");
+    assert!(!release_ll.contains("cairn_rt_step"), "release.ll:\n{release_ll}");
+    assert!(!release_ll.contains("cairn_rt_trace"), "release.ll:\n{release_ll}");
+    assert!(!release_ll.contains("/bin/sh"), "release.ll must not invoke shell");
+    assert!(!release_ll.contains("system"), "release.ll must not invoke system");
+
+    let rt_c = fs::read_to_string(out.join("cairn_exec_rt.c")).unwrap();
+    assert!(rt_c.contains("fork(") && rt_c.contains("execv(") && rt_c.contains("waitpid("));
+    assert!(!rt_c.contains("/bin/sh"));
+    assert!(!rt_c.contains("system("));
+    assert!(!rt_c.contains("popen("));
+    assert!(!rt_c.contains("execvp("));
+
+    let header = fs::read_to_string(&report.header_path).unwrap();
+    assert!(header.contains("extern exec black-box contract"), "header:\n{header}");
+    assert!(
+        header.contains("int32_t cairn_exec_ok__check_cmd(void);"),
+        "header:\n{header}"
+    );
+
+    if let Some((driver, prefix)) = struct_c_driver() {
+        let harness_c = dir.join("exec_harness.c");
+        fs::write(
+            &harness_c,
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include "cairn.h"
+int main(void) {
+    int32_t a = cairn_exec_ok__check_cmd();
+    int32_t b = cairn_exec_ok__run();
+    if (a != 0 || b != 0) {
+        printf("EXEC_BAD a=%d b=%d\n", a, b);
+        return 1;
+    }
+    printf("EXEC_C_HARNESS_OK\n");
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let harness_bin = dir.join("exec_harness");
+        let mut compile = Command::new(&driver);
+        compile.args(&prefix);
+        compile.args([
+            "-O2",
+            "-I",
+            out.to_str().unwrap(),
+            harness_c.to_str().unwrap(),
+            report.archive_path.to_str().unwrap(),
+            "-o",
+            harness_bin.to_str().unwrap(),
+        ]);
+        let compiled = compile.output().expect("spawn C driver for exec harness");
+        assert!(
+            compiled.status.success(),
+            "exec C harness failed to link:\n{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let run = Command::new(&harness_bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "exec C harness exited nonzero:\nSTDOUT:{}\nSTDERR:{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run.stdout).contains("EXEC_C_HARNESS_OK"),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extern_exec_failing_command_caught_at_ffi_boundary_with_no_proof() {
+    let standalone_src = r#"
+unit exec_fail_standalone v1
+op extern "exec" check_cmd as "/usr/bin/false"() -> i32
+  budget mem <= 0B, steps <= 8
+  rule when true => out == 0
+"#;
+    let called_src = r#"
+unit exec_fail_called v1
+op extern "exec" check_cmd as "/usr/bin/false"() -> i32
+  budget mem <= 0B, steps <= 8
+  rule when true => out == 0
+op run() -> i32
+  budget mem <= 0B, steps <= 16
+{
+  return check_cmd();
+}
+"#;
+    for (tag, src) in [("standalone", standalone_src), ("called", called_src)] {
+        let dir = fresh_tmp(&format!("exec_fail_{tag}"));
+        let out = dir.join("out");
+        let prog = check_program(vec![parse_unit(src).unwrap()]).unwrap();
+        let err = verify_and_build(
+            &prog,
+            &BuildOptions {
+                out_dir: out.clone(),
+                extern_inputs: Vec::new(),
+                source_digests: Vec::new(),
+            },
+        )
+        .expect_err("failing /usr/bin/false must be caught at boundary");
+        assert!(
+            err.contains("extern black-box") && err.contains("violated rule #0"),
+            "[{tag}] unexpected err: {err}"
+        );
+        assert!(!out.join("cairn.proof.json").exists(), "[{tag}] proof leaked");
+        assert!(!out.join("libcairn.a").exists(), "[{tag}] archive leaked");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn extern_exec_rejects_pure_caller_and_self_forbid_io() {
+    let pure_caller = r#"
+unit exec_pure_caller v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> i32
+  budget mem <= 0B, steps <= 8
+op pure_fn() -> i32
+  budget mem <= 0B, steps <= 16
+  trace forbid io
+{
+  return check_cmd();
+}
+"#;
+    let err = check_program(vec![parse_unit(pure_caller).unwrap()]).unwrap_err();
+    assert!(err.contains("cannot call effectful op"), "got: {err}");
+
+    let self_forbid = r#"
+unit exec_self_forbid v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> i32
+  budget mem <= 0B, steps <= 8
+  trace forbid io
+"#;
+    let err = check_program(vec![parse_unit(self_forbid).unwrap()]).unwrap_err();
+    assert!(
+        err.contains("is effectful and cannot declare `trace forbid io`"),
+        "got: {err}"
+    );
+
+    let nested_forbid = r#"
+unit exec_nested_forbid v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> i32
+  budget mem <= 0B, steps <= 8
+  trace when true => forbid io
+"#;
+    let err = check_program(vec![parse_unit(nested_forbid).unwrap()]).unwrap_err();
+    assert!(
+        err.contains("is effectful and cannot declare `trace forbid io`"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn extern_exec_blocks_shell_injection_and_supports_argv() {
+    for (tag, cmd) in [
+        ("or_inject", "/usr/bin/false || /usr/bin/true"),
+        ("semi_inject", "/usr/bin/true; /usr/bin/true"),
+    ] {
+        let src = format!(
+            r#"
+unit exec_inj_{tag} v1
+op extern "exec" check_cmd as "{cmd}"() -> i32
+  budget mem <= 0B, steps <= 8
+  rule when true => out == 0
+"#
+        );
+        let dir = fresh_tmp(&format!("exec_inj_{tag}"));
+        let out = dir.join("out");
+        let prog = check_program(vec![parse_unit(&src).unwrap()]).unwrap();
+        let err = verify_and_build(
+            &prog,
+            &BuildOptions {
+                out_dir: out.clone(),
+                extern_inputs: Vec::new(),
+                source_digests: Vec::new(),
+            },
+        )
+        .expect_err("shell metacharacters must not be interpreted by a shell");
+        assert!(err.contains("violated rule #0"), "[{tag}] got: {err}");
+        assert!(!out.join("cairn.proof.json").exists(), "[{tag}] proof leaked");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    if Path::new("/usr/bin/test").is_file() {
+        let ok_src = r#"
+unit exec_argv_ok v1
+op extern "exec" exists_true as "/usr/bin/test -f /usr/bin/true"() -> i32
+  budget mem <= 0B, steps <= 8
+  rule when true => out == 0
+"#;
+        let dir_ok = fresh_tmp("exec_argv_ok");
+        let prog_ok = check_program(vec![parse_unit(ok_src).unwrap()]).unwrap();
+        let rep = verify_and_build(
+            &prog_ok,
+            &BuildOptions {
+                out_dir: dir_ok.join("out"),
+                extern_inputs: Vec::new(),
+                source_digests: Vec::new(),
+            },
+        )
+        .expect("multi-arg execv should succeed");
+        assert!(rep.proof_path.is_file());
+        let _ = fs::remove_dir_all(&dir_ok);
+
+        let bad_src = r#"
+unit exec_argv_bad v1
+op extern "exec" exists_missing as "/usr/bin/test -f /cairn_definitely_missing_path"() -> i32
+  budget mem <= 0B, steps <= 8
+  rule when true => out == 0
+"#;
+        let dir_bad = fresh_tmp("exec_argv_bad");
+        let out_bad = dir_bad.join("out");
+        let prog_bad = check_program(vec![parse_unit(bad_src).unwrap()]).unwrap();
+        let err = verify_and_build(
+            &prog_bad,
+            &BuildOptions {
+                out_dir: out_bad.clone(),
+                extern_inputs: Vec::new(),
+                source_digests: Vec::new(),
+            },
+        )
+        .expect_err("missing path test should exit non-zero");
+        assert!(err.contains("violated rule #0"), "got: {err}");
+        assert!(!out_bad.join("cairn.proof.json").exists());
+        let _ = fs::remove_dir_all(&dir_bad);
+    }
+}
+
+#[test]
+fn extern_exec_parser_checker_and_trace_budget_validation() {
+    let parsed = parse_unit(
+        r#"
+unit exec_ast v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> i32
+  budget mem <= 0B, steps <= 8
+"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        &parsed.ops[0].body,
+        cairn::ast::OpBody::ExternExec { command } if command == "/usr/bin/true"
+    ));
+
+    let missing_as = parse_unit(
+        r#"
+unit exec_no_as v1
+op extern "exec" check_cmd() -> i32
+  budget mem <= 0B, steps <= 8
+"#,
+    )
+    .unwrap_err();
+    assert!(missing_as.contains("requires `as \"<command>\"`"), "got: {missing_as}");
+
+    let with_param = check_program(vec![
+        parse_unit(
+            r#"
+unit exec_param v1
+op extern "exec" check_cmd as "/usr/bin/true"(x: i32) -> i32
+  budget mem <= 0B, steps <= 8
+"#,
+        )
+        .unwrap(),
+    ])
+    .unwrap_err();
+    assert!(with_param.contains("takes no parameters"), "got: {with_param}");
+
+    let bad_ret = check_program(vec![
+        parse_unit(
+            r#"
+unit exec_ret v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> bool
+  budget mem <= 0B, steps <= 8
+"#,
+        )
+        .unwrap(),
+    ])
+    .unwrap_err();
+    assert!(bad_ret.contains("must return `i32`"), "got: {bad_ret}");
+
+    let empty_cmd = check_program(vec![
+        parse_unit(
+            r#"
+unit exec_empty v1
+op extern "exec" check_cmd as "   "() -> i32
+  budget mem <= 0B, steps <= 8
+"#,
+        )
+        .unwrap(),
+    ])
+    .unwrap_err();
+    assert!(empty_cmd.contains("must not be empty"), "got: {empty_cmd}");
+
+    let under_budget = check_program(vec![
+        parse_unit(
+            r#"
+unit exec_budget v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> i32
+  budget mem <= 64B, steps <= 8
+op caller() -> i32
+  budget mem <= 32B, steps <= 16
+{
+  return check_cmd();
+}
+"#,
+        )
+        .unwrap(),
+    ])
+    .unwrap_err();
+    assert!(under_budget.contains("budget violation"), "got: {under_budget}");
+
+    let bad_trace = check_program(vec![
+        parse_unit(
+            r#"
+unit exec_trace_bad v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> i32
+  budget mem <= 0B, steps <= 8
+op caller() -> i32
+  budget mem <= 0B, steps <= 16
+  trace forbid check_cmd
+{
+  return check_cmd();
+}
+"#,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let dir = fresh_tmp("exec_trace_bad");
+    let out = dir.join("out");
+    let err = verify_and_build(
+        &bad_trace,
+        &BuildOptions {
+            out_dir: out.clone(),
+            extern_inputs: Vec::new(),
+            source_digests: Vec::new(),
+        },
+    )
+    .expect_err("trace forbid check_cmd must fail verification");
+    assert!(err.contains("forbid check_cmd"), "got: {err}");
+    assert!(!out.join("cairn.proof.json").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extern_exec_cli_cairnc_build_pass_and_fail() {
+    let dir = fresh_tmp("exec_cli");
+    fs::write(
+        dir.join("pass.ca"),
+        r#"
+unit exec_cli_ok v1
+op extern "exec" check_cmd as "/usr/bin/true"() -> i32
+  budget mem <= 0B, steps <= 8
+  rule when true => out == 0
+"#,
+    )
+    .unwrap();
+    let pass = run_cairnc(&dir, &["build", "pass.ca", "--out", "out_pass"], None, None);
+    assert!(
+        pass.status.success(),
+        "cairnc build should pass:\nSTDOUT:{}\nSTDERR:{}",
+        stdout_lossy(&pass),
+        stderr_lossy(&pass)
+    );
+    assert!(dir.join("out_pass/cairn.proof.json").is_file());
+    assert!(dir.join("out_pass/libcairn.a").is_file());
+
+    fs::write(
+        dir.join("fail.ca"),
+        r#"
+unit exec_cli_fail v1
+op extern "exec" check_cmd as "/usr/bin/false"() -> i32
+  budget mem <= 0B, steps <= 8
+  rule when true => out == 0
+"#,
+    )
+    .unwrap();
+    let fail = run_cairnc(&dir, &["build", "fail.ca", "--out", "out_fail"], None, None);
+    assert!(!fail.status.success(), "cairnc build must fail on /usr/bin/false");
+    assert!(
+        stderr_lossy(&fail).contains("violated rule #0"),
+        "unexpected stderr: {}",
+        stderr_lossy(&fail)
+    );
+    assert!(!dir.join("out_fail/cairn.proof.json").exists());
+    assert!(!dir.join("out_fail/libcairn.a").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
