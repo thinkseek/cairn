@@ -1045,3 +1045,202 @@ op build_low(n: i32) -> Box
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ===================== Objective 2: bounded `repeat` loops =====================
+
+/// Exact-step bounded accumulation source.
+///
+/// Static / runtime step accounting (identical convention):
+/// `let acc` 1 + `repeat` header 1 + 10 * `acc = acc + 1` (1 each) + `return` 1
+/// = 13. The declared `steps <= 13` is therefore the exact worst-case budget and
+/// the exhaustive verifier must accept equality (no over-declaration slack).
+const REPEAT_ACCUMULATE_SRC: &str = r#"
+unit repeat_e2e v1
+op accumulate(start: i32) -> i32
+  budget mem <= 64B, steps <= 13
+  trace forbid io
+  rule when true => out == start + 10
+{
+  let acc: i32 = start;
+  repeat 10 {
+    acc = acc + 1;
+  }
+  return acc;
+}
+"#;
+
+#[test]
+fn bounded_repeat_accumulation_passes_compile_verify_at_exact_step_budget() {
+    let dir = fresh_tmp("repeat_ok");
+    let out = dir.join("out");
+
+    let unit = parse_unit(REPEAT_ACCUMULATE_SRC).expect("parse repeat fixture");
+    let prog = check_program(vec![unit]).expect("exact-budget repeat must type-check and pass");
+
+    let report = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: out.clone(),
+            extern_inputs: Vec::new(),
+            source_digests: vec![(
+                "repeat_e2e.ca".to_string(),
+                sha256_hex(REPEAT_ACCUMULATE_SRC.as_bytes()),
+            )],
+        },
+    )
+    .expect("bounded repeat must pass Compile==Verify at the exact step budget");
+
+    // Five scalar probe starts {-1,0,1,42,1024}, one exhaustive case each.
+    assert_eq!(report.verified_cases, 5);
+    assert!(report.archive_path.is_file());
+    assert!(report.header_path.is_file());
+    assert!(report.proof_path.is_file());
+
+    // Release LLVM: a structured counted loop with no runtime step instrumentation.
+    let release_ll = fs::read_to_string(out.join("release.ll")).unwrap();
+    assert!(release_ll.contains("rep_cond_"), "release cond:\n{release_ll}");
+    assert!(release_ll.contains("rep_body_"), "release body:\n{release_ll}");
+    assert!(release_ll.contains("rep_exit_"), "release exit:\n{release_ll}");
+    assert!(release_ll.contains("icmp sge i64"), "release bound compare:\n{release_ll}");
+    assert!(!release_ll.contains("cairn_rt_step"), "release must be step-free:\n{release_ll}");
+
+    // Verify LLVM keeps the per-statement step call, including the one inside
+    // the loop body that executes once per iteration.
+    let verify_ll = fs::read_to_string(out.join("verify.ll")).unwrap();
+    assert!(verify_ll.contains("rep_cond_"), "verify cond:\n{verify_ll}");
+    assert!(verify_ll.contains("call void @cairn_rt_step(i64 1)"));
+
+    let proof = fs::read_to_string(&report.proof_path).unwrap();
+    assert!(proof.contains("\"verified_cases\": 5"));
+
+    // Strong native check: link the release archive into a real C driver and
+    // confirm the loop returns start + 10 for every probe value.
+    if let Some((driver, prefix)) = struct_c_driver() {
+        let harness_c = dir.join("repeat_harness.c");
+        fs::write(
+            &harness_c,
+            r#"
+#include <stdint.h>
+#include <stdio.h>
+#include "cairn.h"
+int main(void) {
+    int32_t starts[5] = { -1, 0, 1, 42, 1024 };
+    for (int i = 0; i < 5; i++) {
+        int32_t got = cairn_repeat_e2e__accumulate(starts[i]);
+        int32_t want = starts[i] + 10;
+        if (got != want) {
+            printf("REPEAT_BAD start=%d got=%d want=%d\n", starts[i], got, want);
+            return 1;
+        }
+    }
+    printf("REPEAT_C_HARNESS_OK\n");
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let harness_bin = dir.join("repeat_harness");
+        let mut compile = Command::new(&driver);
+        compile.args(&prefix);
+        compile.args([
+            "-O2",
+            "-I",
+            out.to_str().unwrap(),
+            harness_c.to_str().unwrap(),
+            report.archive_path.to_str().unwrap(),
+            "-o",
+            harness_bin.to_str().unwrap(),
+        ]);
+        let compiled = compile.output().expect("spawn C driver for repeat harness");
+        assert!(
+            compiled.status.success(),
+            "repeat C harness failed to link:\n{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let run = Command::new(&harness_bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "repeat C harness exited nonzero:\nSTDOUT:{}\nSTDERR:{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run.stdout).contains("REPEAT_C_HARNESS_OK"),
+            "harness did not report success: {}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn under_budgeted_repeat_is_rejected_statically() {
+    // Worst case = let 1 + repeat header 1 + 10 * assign 1 + return 1 = 13.
+    // Declaring only 2 steps must be rejected by the static checker BEFORE any
+    // compilation or verification, with the multiplied path cost named.
+    let src = r#"
+unit repeat_bad v1
+op loop_too_cheap() -> i32
+  budget mem <= 64B, steps <= 2
+  trace forbid io
+{
+  let acc: i32 = 0;
+  repeat 10 {
+    acc = acc + 1;
+  }
+  return acc;
+}
+"#;
+    let unit = parse_unit(src).expect("parse under-budget repeat fixture");
+    let err = check_program(vec![unit]).expect_err("under-budgeted repeat must be rejected");
+    assert!(err.contains("budget violation"), "got: {err}");
+    assert!(
+        err.contains("declared steps <= 2") && err.contains("worst-case path steps 13"),
+        "expected multiplication to report 13, got: {err}"
+    );
+}
+
+#[test]
+fn cairnc_check_accepts_exact_repeat_budget_and_rejects_short_one() {
+    let dir = fresh_tmp("repeat_cli");
+
+    let ok_path = dir.join("repeat_ok.ca");
+    fs::write(&ok_path, REPEAT_ACCUMULATE_SRC).unwrap();
+    let ok = run_cairnc(&dir, &["check", "repeat_ok.ca"], None, None);
+    assert!(
+        ok.status.success(),
+        "exact budget should pass `cairnc check`:\n{}",
+        stderr_lossy(&ok)
+    );
+    assert!(stdout_lossy(&ok).contains("cairnc check: OK"));
+
+    let bad_path = dir.join("repeat_bad.ca");
+    fs::write(
+        &bad_path,
+        r#"
+unit repeat_cli_bad v1
+op loop_too_cheap() -> i32
+  budget mem <= 64B, steps <= 1
+{
+  let acc: i32 = 0;
+  repeat 100 {
+    acc = acc + 1;
+  }
+  return acc;
+}
+"#,
+    )
+    .unwrap();
+    let bad = run_cairnc(&dir, &["check", "repeat_bad.ca"], None, None);
+    assert!(
+        !bad.status.success(),
+        "under-budgeted repeat must fail `cairnc check`"
+    );
+    let err = stderr_lossy(&bad);
+    assert!(err.contains("budget violation"), "got: {err}");
+    // 1 + 1 + 100*1 + 1 = 103.
+    assert!(err.contains("worst-case path steps 103"), "got: {err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

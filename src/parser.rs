@@ -418,6 +418,11 @@ impl Parser {
                 span,
             });
         }
+        if self.eat_kw("repeat") {
+            let count = self.parse_repeat_count()?;
+            let body = self.parse_block()?;
+            return Ok(Stmt::Repeat { count, body, span });
+        }
         if self.eat_kw("if") {
             let cond = self.parse_expr()?;
             let then_body = self.parse_block()?;
@@ -442,10 +447,44 @@ impl Parser {
             self.expect(&TokenKind::Semi)?;
             return Ok(Stmt::Return { expr, span });
         }
+        // Reassignment: `name = expr;`. Distinguished from a comparison by the
+        // single `=` token immediately after the leading identifier.
+        if matches!(self.peek_kind(), TokenKind::Ident(_))
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Eq)
+            )
+        {
+            let (name, _) = self.expect_ident()?;
+            self.expect(&TokenKind::Eq)?;
+            let expr = self.parse_expr()?;
+            self.expect(&TokenKind::Semi)?;
+            return Ok(Stmt::Assign { name, expr, span });
+        }
         Err(self.err(&format!(
-            "expected statement (`let`, `if`, `return`), found `{:?}`",
+            "expected statement (`let`, `repeat`, `if`, `return`, assignment), found `{:?}`",
             self.peek_kind()
         )))
+    }
+
+    /// Parse the static upper bound of a `repeat` loop: a non-negative `u32`
+    /// literal. Negative literals arrive as `Minus Int` and are rejected by the
+    /// token match; values above `u32::MAX` are rejected explicitly.
+    fn parse_repeat_count(&mut self) -> Result<u32, String> {
+        let tok = self.next();
+        match tok.kind {
+            TokenKind::Int(v) if (0..=u32::MAX as i64).contains(&v) => Ok(v as u32),
+            TokenKind::Int(v) => Err(format!(
+                "{}:{}: `repeat` bound must fit in u32 (0..={}), found {v}",
+                tok.span.line,
+                tok.span.col,
+                u32::MAX
+            )),
+            other => Err(format!(
+                "{}:{}: expected constant non-negative `u32` repeat bound, found `{other:?}`",
+                tok.span.line, tok.span.col
+            )),
+        }
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {

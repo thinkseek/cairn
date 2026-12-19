@@ -796,6 +796,60 @@ impl<'a> FnCodegen<'a> {
                     let _ = writeln!(self.body, "  store {lty} {val}, ptr {slot}");
                     self.locals.insert(name.clone(), (slot, ty.clone()));
                 }
+                Stmt::Assign { name, expr, .. } => {
+                    // Reassignment stores into the existing alloca slot, so
+                    // loop-carried state (e.g. an accumulator) needs no PHI.
+                    let (val, _) = self.emit_expr(expr);
+                    let (slot, local_ty) = self
+                        .locals
+                        .get(name)
+                        .cloned()
+                        .expect("checked assignment target is a known local");
+                    let lty = llvm_value_ty(self.prog, self.unit, &local_ty);
+                    let _ = writeln!(self.body, "  store {lty} {val}, ptr {slot}");
+                }
+                Stmt::Repeat { count, body, .. } => {
+                    // Structured counted loop over an i64 induction slot. The
+                    // counter width covers the full u32 bound without signed
+                    // overflow; the memory slot keeps the lowering uniform with
+                    // the rest of the local model and -O2 turns it into a clean
+                    // induction variable / PHI loop.
+                    let counter = self.fresh();
+                    let cond_lbl = self.fresh_lbl("rep_cond");
+                    let body_lbl = self.fresh_lbl("rep_body");
+                    let exit_lbl = self.fresh_lbl("rep_exit");
+                    let _ = writeln!(self.body, "  {counter} = alloca i64");
+                    let _ = writeln!(self.body, "  store i64 0, ptr {counter}");
+                    let _ = writeln!(self.body, "  br label %{cond_lbl}");
+
+                    let _ = writeln!(self.body, "{cond_lbl}:");
+                    let cur = self.fresh();
+                    let done = self.fresh();
+                    let _ = writeln!(self.body, "  {cur} = load i64, ptr {counter}");
+                    let _ = writeln!(
+                        self.body,
+                        "  {done} = icmp sge i64 {cur}, {count}"
+                    );
+                    let _ = writeln!(
+                        self.body,
+                        "  br i1 {done}, label %{exit_lbl}, label %{body_lbl}"
+                    );
+
+                    let _ = writeln!(self.body, "{body_lbl}:");
+                    self.terminated = false;
+                    self.emit_stmts(body);
+                    if !self.terminated {
+                        let cur2 = self.fresh();
+                        let next = self.fresh();
+                        let _ = writeln!(self.body, "  {cur2} = load i64, ptr {counter}");
+                        let _ = writeln!(self.body, "  {next} = add i64 {cur2}, 1");
+                        let _ = writeln!(self.body, "  store i64 {next}, ptr {counter}");
+                        let _ = writeln!(self.body, "  br label %{cond_lbl}");
+                    }
+
+                    let _ = writeln!(self.body, "{exit_lbl}:");
+                    self.terminated = false;
+                }
                 Stmt::Return { expr, .. } => {
                     let (val, ty) = self.emit_expr(expr);
                     self.emit_return_value(&val, &ty);

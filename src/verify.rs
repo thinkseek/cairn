@@ -415,7 +415,7 @@ fn run_c(bin: &Path, args: &[String]) -> Result<(), String> {
 /// `EmitMode::Verify` LLVM output (trace/step/extern-boundary runtime calls);
 /// `Release` is a zero-runtime-dependency implementation for `libcairn.a`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CCodeMode {
+pub enum CCodeMode {
     Verify,
     Release,
 }
@@ -425,7 +425,7 @@ enum CCodeMode {
 /// exact `typedef struct` signatures from `cairn.h`, any C compiler's own SysV
 /// lowering is ABI-consistent with the exhaustive C driver and with C
 /// consumers — no hand-legalized integer chunking is required.
-fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
+pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -606,6 +606,28 @@ impl<'a> CGen<'a> {
                     let cname = self.fresh_local();
                     let _ = writeln!(out, "{pad}{cty} {cname} = {value};");
                     env.insert(name.clone(), cname);
+                }
+                Stmt::Assign { name, expr, .. } => {
+                    // Reassign the existing C binding (parameter or `let` slot).
+                    let value = self.expr_to_c(expr, env);
+                    let cname = env
+                        .get(name)
+                        .cloned()
+                        .expect("checked assignment target is a known local");
+                    let _ = writeln!(out, "{pad}{cname} = {value};");
+                }
+                Stmt::Repeat { count, body, .. } => {
+                    // Natural counted `for` loop; the static u32 bound makes
+                    // termination manifest. A cloned env keeps body-local
+                    // `let` C identifiers scoped to the loop body.
+                    let loop_var = self.fresh_local();
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (int64_t {loop_var} = 0; {loop_var} < {count}; {loop_var}++) {{"
+                    );
+                    let mut body_env = env.clone();
+                    self.emit_stmts(out, body, &mut body_env, indent + 1, mode);
+                    let _ = writeln!(out, "{pad}}}");
                 }
                 Stmt::Return { expr, .. } => {
                     let value = self.expr_to_c(expr, env);

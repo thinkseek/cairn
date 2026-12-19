@@ -503,6 +503,37 @@ fn check_stmts(
                 }
                 env.insert(name.clone(), ty.clone());
             }
+            Stmt::Assign { name, expr, span } => {
+                // Reassignment targets an already-declared local or parameter;
+                // its type is fixed by the original binding.
+                let expected = env.get(name).ok_or_else(|| {
+                    format!(
+                        "{}:{}: assignment to undeclared variable `{name}` in unit `{}`",
+                        span.line, span.col, unit.name
+                    )
+                })?;
+                let et = check_expr_collecting(prog, unit, env, expr, callees)?;
+                if &et != expected {
+                    return Err(format!(
+                        "{}:{}: assignment to `{name}` expects `{expected:?}`, got `{et:?}`",
+                        span.line, span.col
+                    ));
+                }
+            }
+            Stmt::Repeat { count, body, .. } => {
+                // The body is checked in a cloned scope so `let` bindings inside
+                // the loop do not leak to the surrounding block. Reassignment of
+                // outer locals is still visible through the clone.
+                let mut body_env = env.clone();
+                let body_always_returns =
+                    check_stmts(prog, unit, op, &mut body_env, body, callees)?;
+                // A positive bound executes the body at least once; if every body
+                // path returns, the loop itself always returns. `count == 0`
+                // never executes the body, so it cannot guarantee a return.
+                if *count > 0 && body_always_returns {
+                    returned = true;
+                }
+            }
             Stmt::If {
                 cond,
                 then_body,
@@ -761,6 +792,25 @@ fn worst_case_path_budget(prog: &ResolvedProgram, unit: &Unit, stmts: &[Stmt]) -
                 let (em, es) = expr_budget(prog, unit, expr);
                 mem = mem.saturating_add(em);
                 steps = steps.saturating_add(es).saturating_add(1);
+            }
+            Stmt::Assign { expr, .. } => {
+                // Reassignment is one statement step plus its expression cost.
+                let (em, es) = expr_budget(prog, unit, expr);
+                mem = mem.saturating_add(em);
+                steps = steps.saturating_add(es).saturating_add(1);
+            }
+            Stmt::Repeat { count, body, .. } => {
+                // Statically bounded iteration: the body's worst-case cost is
+                // multiplied by the constant bound. The `repeat` statement itself
+                // is instrumented once (the generic per-statement step), and the
+                // body is executed exactly `count` times. Saturating arithmetic
+                // keeps the checker total overflow-safe for huge bounds.
+                let (bm, bs) = worst_case_path_budget(prog, unit, body);
+                let iterations = u64::from(*count);
+                mem = mem.saturating_add(bm.saturating_mul(iterations));
+                steps = steps
+                    .saturating_add(1)
+                    .saturating_add(bs.saturating_mul(iterations));
             }
             Stmt::Return { expr, .. } => {
                 let (em, es) = expr_budget(prog, unit, expr);

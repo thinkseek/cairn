@@ -139,6 +139,23 @@ pub enum Stmt {
         expr: Expr,
         span: Span,
     },
+    /// Statically bounded iteration: `repeat <count> { body }`.
+    ///
+    /// `count` is a compile-time constant non-negative upper bound (`u32`), so
+    /// every loop has a statically known iteration count and termination is
+    /// guaranteed by construction. The checker multiplies the body's worst-case
+    /// step cost by `count` for budget conservation.
+    Repeat {
+        count: u32,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    /// Reassignment of an existing local/parameter: `name = expr;`.
+    Assign {
+        name: String,
+        expr: Expr,
+        span: Span,
+    },
     If {
         cond: Expr,
         then_body: Vec<Stmt>,
