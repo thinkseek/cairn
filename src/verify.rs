@@ -15,7 +15,7 @@ use std::process::Command;
 use crate::ast::*;
 use crate::check::ResolvedProgram;
 use crate::ir::{emit_canonical_ir, esc};
-use crate::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
+use crate::llvm::{EmitMode, c_type_name, emit_c_header, emit_llvm_ir, extern_wrapper_name};
 use crate::sha256::sha256_hex;
 
 /// Schema identifier for content-addressed proof lock files.
@@ -71,7 +71,10 @@ pub struct BuildReport {
     pub header_path: PathBuf,
 }
 
-pub fn verify_and_build(prog: &ResolvedProgram, opts: &BuildOptions) -> Result<BuildReport, String> {
+pub fn verify_and_build(
+    prog: &ResolvedProgram,
+    opts: &BuildOptions,
+) -> Result<BuildReport, String> {
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("failed to create out dir `{}`: {e}", opts.out_dir.display()))?;
 
@@ -87,23 +90,13 @@ pub fn verify_and_build(prog: &ResolvedProgram, opts: &BuildOptions) -> Result<B
     fs::write(opts.out_dir.join("cairn.ir.json"), &ir_json)
         .map_err(|e| format!("write cairn.ir.json: {e}"))?;
 
-    // Stage 2: Verify-instrumented LLVM IR -> verify.o.
+    // Stage 2: Emit the deterministic verify-instrumented LLVM IR artifact. It is
+    // always written (and its digest sealed into the proof) even when the host
+    // lacks an LLVM IR driver: such hosts use the portable C99 fallback below.
     let verify_ll = emit_llvm_ir(prog, EmitMode::Verify);
     let verify_ll_sha256 = sha256_hex(verify_ll.as_bytes());
     let verify_ll_path = opts.out_dir.join("verify.ll");
-    let verify_obj_path = opts.out_dir.join("verify.o");
     fs::write(&verify_ll_path, &verify_ll).map_err(|e| format!("write verify.ll: {e}"))?;
-
-    run_cc(&[
-        "-x",
-        "ir",
-        "-O1",
-        "-Wno-override-module",
-        "-c",
-        verify_ll_path.to_str().unwrap(),
-        "-o",
-        verify_obj_path.to_str().unwrap(),
-    ])?;
 
     // Stage 3: Generate & run exhaustive native machine-code verifier.
     let header = emit_c_header(prog);
@@ -114,18 +107,71 @@ pub fn verify_and_build(prog: &ResolvedProgram, opts: &BuildOptions) -> Result<B
     let driver_bin_path = opts.out_dir.join("verify_runner");
     fs::write(&driver_c_path, &driver_c).map_err(|e| format!("write verify_driver.c: {e}"))?;
 
-    let mut link_args: Vec<String> = vec![
-        "-O1".to_string(),
-        driver_c_path.to_string_lossy().into_owned(),
-        verify_obj_path.to_string_lossy().into_owned(),
-    ];
-    for ext in &opts.extern_inputs {
-        link_args.push(ext.to_string_lossy().into_owned());
+    // Backend selection. A present `clang` (even one that later fails) always
+    // takes the LLVM path so compiler shims and hard compile errors are never
+    // masked; only a host with neither clang nor zig uses the gcc/cc C99
+    // fallback, which lowers the same checked program through natural C ABI.
+    let c_fallback = find_on_path("clang").is_none() && find_zig().is_none();
+    let c_compiler = if c_fallback {
+        Some(find_c_compiler().ok_or_else(|| NO_LLVM_DRIVER_ERR.to_string())?)
+    } else {
+        None
+    };
+
+    if let Some(cc) = &c_compiler {
+        let native_c = emit_native_c(prog, CCodeMode::Verify);
+        let native_c_path = opts.out_dir.join("cairn_native_verify.c");
+        let native_obj_path = opts.out_dir.join("cairn_native_verify.o");
+        fs::write(&native_c_path, &native_c)
+            .map_err(|e| format!("write cairn_native_verify.c: {e}"))?;
+        run_c(
+            cc,
+            &[
+                "-O1".to_string(),
+                "-c".to_string(),
+                native_c_path.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                native_obj_path.to_string_lossy().into_owned(),
+            ],
+        )?;
+
+        let mut link_args: Vec<String> = vec![
+            "-O1".to_string(),
+            driver_c_path.to_string_lossy().into_owned(),
+            native_obj_path.to_string_lossy().into_owned(),
+        ];
+        for ext in &opts.extern_inputs {
+            link_args.push(ext.to_string_lossy().into_owned());
+        }
+        link_args.push("-o".to_string());
+        link_args.push(driver_bin_path.to_string_lossy().into_owned());
+        run_c(cc, &link_args)?;
+    } else {
+        let verify_obj_path = opts.out_dir.join("verify.o");
+        run_cc(&[
+            "-x",
+            "ir",
+            "-O1",
+            "-Wno-override-module",
+            "-c",
+            verify_ll_path.to_str().unwrap(),
+            "-o",
+            verify_obj_path.to_str().unwrap(),
+        ])?;
+
+        let mut link_args: Vec<String> = vec![
+            "-O1".to_string(),
+            driver_c_path.to_string_lossy().into_owned(),
+            verify_obj_path.to_string_lossy().into_owned(),
+        ];
+        for ext in &opts.extern_inputs {
+            link_args.push(ext.to_string_lossy().into_owned());
+        }
+        link_args.push("-o".to_string());
+        link_args.push(driver_bin_path.to_string_lossy().into_owned());
+        let link_refs: Vec<&str> = link_args.iter().map(|s| s.as_str()).collect();
+        run_cc(&link_refs)?;
     }
-    link_args.push("-o".to_string());
-    link_args.push(driver_bin_path.to_string_lossy().into_owned());
-    let link_refs: Vec<&str> = link_args.iter().map(|s| s.as_str()).collect();
-    run_cc(&link_refs)?;
 
     let run_out = Command::new(&driver_bin_path)
         .output()
@@ -157,16 +203,33 @@ pub fn verify_and_build(prog: &ResolvedProgram, opts: &BuildOptions) -> Result<B
     let release_obj_path = opts.out_dir.join("release.o");
     fs::write(&release_ll_path, &release_ll).map_err(|e| format!("write release.ll: {e}"))?;
 
-    run_cc(&[
-        "-x",
-        "ir",
-        "-O2",
-        "-Wno-override-module",
-        "-c",
-        release_ll_path.to_str().unwrap(),
-        "-o",
-        release_obj_path.to_str().unwrap(),
-    ])?;
+    if let Some(cc) = &c_compiler {
+        let release_c = emit_native_c(prog, CCodeMode::Release);
+        let release_c_path = opts.out_dir.join("cairn_native_release.c");
+        fs::write(&release_c_path, &release_c)
+            .map_err(|e| format!("write cairn_native_release.c: {e}"))?;
+        run_c(
+            cc,
+            &[
+                "-O2".to_string(),
+                "-c".to_string(),
+                release_c_path.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                release_obj_path.to_string_lossy().into_owned(),
+            ],
+        )?;
+    } else {
+        run_cc(&[
+            "-x",
+            "ir",
+            "-O2",
+            "-Wno-override-module",
+            "-c",
+            release_ll_path.to_str().unwrap(),
+            "-o",
+            release_obj_path.to_str().unwrap(),
+        ])?;
+    }
     run_cmd(
         "ar",
         &[
@@ -299,6 +362,373 @@ fn find_zig() -> Option<PathBuf> {
     None
 }
 
+/// Exact failure reported when no LLVM-capable driver exists. Kept stable so
+/// host tooling and the supervisor gate can classify the missing-toolchain
+/// condition.
+const NO_LLVM_DRIVER_ERR: &str =
+    "neither `clang` nor a clang-compatible `zig cc` driver is available on this host";
+
+/// Locate an executable named `name` on `PATH` (first regular-file hit). This
+/// mirrors the `Command::new(name)` resolution used by [`run_cc`] without
+/// spawning the candidate, so a failing `clang` shim is still selected and its
+/// hard failure preserved.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = env::var("PATH").ok()?;
+    for dir in env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Locate a plain C99 compiler for the portable fallback. `cc` is the POSIX
+/// canonical driver and is present on gcc-only sandbox images; `gcc` is the
+/// common fallback when `cc` is absent.
+fn find_c_compiler() -> Option<PathBuf> {
+    find_on_path("cc").or_else(|| find_on_path("gcc"))
+}
+
+/// Run a native C compiler (`cc`/`gcc`) with owned string arguments. Unlike
+/// [`run_cc`] this never speaks LLVM IR: every input is C source or an object.
+fn run_c(bin: &Path, args: &[String]) -> Result<(), String> {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to spawn `{}`: {e}", bin.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`{} {}` failed:\n{}{}",
+            bin.display(),
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+// ===================== Portable C99 fallback codegen =====================
+
+/// Instrumentation level for the C fallback. `Verify` mirrors the
+/// `EmitMode::Verify` LLVM output (trace/step/extern-boundary runtime calls);
+/// `Release` is a zero-runtime-dependency implementation for `libcairn.a`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CCodeMode {
+    Verify,
+    Release,
+}
+
+/// Emit deterministic, natural-ABI C99 implementations of every native op and
+/// every `extern "c"` boundary wrapper. Because the generated functions use the
+/// exact `typedef struct` signatures from `cairn.h`, any C compiler's own SysV
+/// lowering is ABI-consistent with the exhaustive C driver and with C
+/// consumers — no hand-legalized integer chunking is required.
+fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "/* Generated by cairnc C99 fallback codegen (mode: {mode:?}); do not edit. */"
+    );
+    let _ = writeln!(out, "#include <stdbool.h>");
+    let _ = writeln!(out, "#include <stdint.h>");
+    let _ = writeln!(out, "#include <stdlib.h>");
+    let _ = writeln!(out, "#include \"cairn.h\"\n");
+
+    if mode == CCodeMode::Verify {
+        let _ = writeln!(
+            out,
+            "/* Runtime accounting implemented by verify_driver.c. */"
+        );
+        let _ = writeln!(out, "void cairn_rt_step(uint64_t n);");
+        let _ = writeln!(out, "void cairn_rt_trace(int32_t id);");
+        let _ = writeln!(
+            out,
+            "void cairn_rt_extern_budget(uint64_t mem, uint64_t steps);"
+        );
+        let _ = writeln!(
+            out,
+            "void cairn_rt_extern_fail(int32_t sym_id, int32_t rule_idx);\n"
+        );
+    }
+
+    for u in &prog.units {
+        for op in &u.ops {
+            match &op.body {
+                OpBody::ExternC { symbol } => {
+                    emit_extern_wrapper_c(&mut out, prog, u, op, symbol, mode);
+                }
+                OpBody::Native(stmts) => {
+                    emit_native_op_c(&mut out, prog, u, op, stmts, mode);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn c_param_decls(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<String> {
+    op.params
+        .iter()
+        .map(|p| format!("{} {}", c_type_name(prog, unit, &p.ty), p.name))
+        .collect()
+}
+
+fn c_signature(params: &[String]) -> String {
+    if params.is_empty() {
+        "void".to_string()
+    } else {
+        params.join(", ")
+    }
+}
+
+fn emit_native_op_c(
+    out: &mut String,
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    stmts: &[Stmt],
+    mode: CCodeMode,
+) {
+    let q = format!("{}.{}", unit.name, op.name);
+    let sym = &prog.c_symbols[&q];
+    let ret_c = c_type_name(prog, unit, &op.ret);
+    let sig = c_signature(&c_param_decls(prog, unit, op));
+
+    let _ = writeln!(out, "{ret_c} {sym}({sig}) {{");
+    if mode == CCodeMode::Verify {
+        let _ = writeln!(out, "  cairn_rt_trace({});", prog.trace_ids[&q]);
+    }
+
+    let mut cg = CGen::new(prog, unit);
+    let mut env: std::collections::HashMap<String, String> = op
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.name.clone()))
+        .collect();
+    cg.emit_stmts(out, stmts, &mut env, 1, mode);
+
+    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_extern_wrapper_c(
+    out: &mut String,
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    symbol: &str,
+    mode: CCodeMode,
+) {
+    let q = format!("{}.{}", unit.name, op.name);
+    let trace_id = prog.trace_ids[&q];
+    let wrap = extern_wrapper_name(&unit.name, &op.name);
+    let ret_c = c_type_name(prog, unit, &op.ret);
+    let sig = c_signature(&c_param_decls(prog, unit, op));
+
+    let _ = writeln!(out, "{ret_c} {wrap}({sig}) {{");
+    if mode == CCodeMode::Verify {
+        let _ = writeln!(out, "  cairn_rt_trace({trace_id});");
+        let _ = writeln!(
+            out,
+            "  cairn_rt_extern_budget({}ULL, {}ULL);",
+            op.budget.mem_bytes, op.budget.steps
+        );
+    }
+
+    let call_args = op
+        .params
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(out, "  {ret_c} out = {symbol}({call_args});");
+
+    for (ridx, rule) in op.rules.iter().enumerate() {
+        let when = expr_to_c(prog, unit, &rule.when);
+        let assert = expr_to_c(prog, unit, &rule.assert);
+        if mode == CCodeMode::Verify {
+            let _ = writeln!(
+                out,
+                "  if (({when}) && !({assert})) cairn_rt_extern_fail({trace_id}, {ridx});"
+            );
+        } else {
+            let _ = writeln!(out, "  if (({when}) && !({assert})) abort();");
+        }
+    }
+
+    let _ = writeln!(out, "  return out;");
+    let _ = writeln!(out, "}}\n");
+}
+
+/// Recursive Cairn-AST -> C statement/expression lowering for the fallback.
+/// Local `let` bindings receive unique C identifiers so repeated names and
+/// nested shadowing never collide; the environment maps Cairn names to the
+/// currently visible C identifier.
+struct CGen<'a> {
+    prog: &'a ResolvedProgram,
+    unit: &'a Unit,
+    next_tmp: usize,
+}
+
+impl<'a> CGen<'a> {
+    fn new(prog: &'a ResolvedProgram, unit: &'a Unit) -> Self {
+        Self {
+            prog,
+            unit,
+            next_tmp: 0,
+        }
+    }
+
+    fn fresh_local(&mut self) -> String {
+        let id = self.next_tmp;
+        self.next_tmp += 1;
+        format!("_cairn_l{id}")
+    }
+
+    fn emit_stmts(
+        &mut self,
+        out: &mut String,
+        stmts: &[Stmt],
+        env: &mut std::collections::HashMap<String, String>,
+        indent: usize,
+        mode: CCodeMode,
+    ) {
+        let pad = "  ".repeat(indent);
+        for stmt in stmts {
+            if mode == CCodeMode::Verify {
+                let _ = writeln!(out, "{pad}cairn_rt_step(1);");
+            }
+            match stmt {
+                Stmt::Let { name, ty, expr, .. } => {
+                    let value = self.expr_to_c(expr, env);
+                    let cty = c_type_name(self.prog, self.unit, ty);
+                    let cname = self.fresh_local();
+                    let _ = writeln!(out, "{pad}{cty} {cname} = {value};");
+                    env.insert(name.clone(), cname);
+                }
+                Stmt::Return { expr, .. } => {
+                    let value = self.expr_to_c(expr, env);
+                    let _ = writeln!(out, "{pad}return {value};");
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let cond_c = self.expr_to_c(cond, env);
+                    let _ = writeln!(out, "{pad}if ({cond_c}) {{");
+                    let mut then_env = env.clone();
+                    self.emit_stmts(out, then_body, &mut then_env, indent + 1, mode);
+                    if else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}}");
+                    } else {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        let mut else_env = env.clone();
+                        self.emit_stmts(out, else_body, &mut else_env, indent + 1, mode);
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn expr_to_c(&self, expr: &Expr, env: &std::collections::HashMap<String, String>) -> String {
+        match expr {
+            Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Expr::Int(n) => format!("((int32_t){n})"),
+            Expr::Ident(name) => {
+                if let Some(cname) = env.get(name) {
+                    return cname.clone();
+                }
+                if name == "out" {
+                    return "out".to_string();
+                }
+                if let Some((_, disc)) = self.prog.resolve_variant(self.unit, name) {
+                    return format!("((int32_t){disc})");
+                }
+                name.clone()
+            }
+            Expr::Unary { op, expr } => {
+                let inner = self.expr_to_c(expr, env);
+                match op {
+                    UnOp::Not => format!("(!({inner}))"),
+                    UnOp::Neg => format!("(-({inner}))"),
+                }
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let l = self.expr_to_c(lhs, env);
+                let r = self.expr_to_c(rhs, env);
+                let sym = match op {
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::And => "&&",
+                    BinOp::Or => "||",
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                };
+                format!("(({l}) {sym} ({r}))")
+            }
+            Expr::Call { callee, args } => {
+                let q = self
+                    .prog
+                    .resolve_callee(self.unit, callee)
+                    .expect("checked callee");
+                let target = self.prog.find_op(&q).expect("checked target");
+                let (owner_name, _) = &self.prog.op_index[&q];
+                let sym = match &target.body {
+                    OpBody::Native(_) => self.prog.c_symbols[&q].clone(),
+                    OpBody::ExternC { .. } => extern_wrapper_name(owner_name, &target.name),
+                };
+                let mut rendered = Vec::with_capacity(args.len());
+                // Arity/types were checked; under the natural C ABI each argument
+                // (including product structs) is passed exactly as declared.
+                for a in args {
+                    rendered.push(self.expr_to_c(a, env));
+                }
+                format!("{sym}({})", rendered.join(", "))
+            }
+            Expr::Field { base, field } => {
+                if let Expr::Ident(tname) = base.as_ref()
+                    && let Some((_, disc)) = self
+                        .prog
+                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
+                {
+                    return format!("((int32_t){disc})");
+                }
+                let base_c = self.expr_to_c(base, env);
+                format!("({base_c}).{field}")
+            }
+            Expr::StructLit { name, fields } => {
+                let cty = c_type_name(self.prog, self.unit, &TypeRef::Named(name.clone()));
+                let decls = self
+                    .prog
+                    .struct_fields(self.unit, name)
+                    .expect("checked struct literal");
+                let mut inits = Vec::with_capacity(decls.len());
+                for fd in decls {
+                    let value_expr = fields
+                        .iter()
+                        .find(|(n, _)| n == &fd.name)
+                        .map(|(_, e)| e)
+                        .expect("checked struct field");
+                    inits.push(format!(
+                        ".{} = {}",
+                        fd.name,
+                        self.expr_to_c(value_expr, env)
+                    ));
+                }
+                format!("(({cty}){{ {} }})", inits.join(", "))
+            }
+        }
+    }
+}
+
 fn generate_verifier_driver(prog: &ResolvedProgram, synthesize_extern_stubs: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#include <stdbool.h>");
@@ -375,20 +805,11 @@ static void print_trace(void) {
         for u in &prog.units {
             for op in &u.ops {
                 if let OpBody::ExternC { symbol } = &op.body {
-                    let ret_c = match &op.ret {
-                        TypeRef::Bool => "bool",
-                        TypeRef::I32 | TypeRef::Named(_) => "int32_t",
-                    };
+                    let ret_c = c_type_name(prog, u, &op.ret);
                     let params_c: Vec<String> = op
                         .params
                         .iter()
-                        .map(|p| {
-                            let pt = match &p.ty {
-                                TypeRef::Bool => "bool",
-                                TypeRef::I32 | TypeRef::Named(_) => "int32_t",
-                            };
-                            format!("{pt} {}", p.name)
-                        })
+                        .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), p.name))
                         .collect();
                     let sig = if params_c.is_empty() {
                         "void".to_string()
@@ -396,8 +817,15 @@ static void print_trace(void) {
                         params_c.join(", ")
                     };
                     let default_val = match &op.ret {
-                        TypeRef::Bool => "false",
-                        TypeRef::I32 | TypeRef::Named(_) => "0",
+                        TypeRef::Bool => "false".to_string(),
+                        TypeRef::I32 => "0".to_string(),
+                        TypeRef::Named(n) => {
+                            if prog.struct_owner(u, n).is_some() {
+                                format!("({ret_c}){{0}}")
+                            } else {
+                                "0".to_string()
+                            }
+                        }
                     };
                     let _ = writeln!(out, "{ret_c} {symbol}({sig}) {{");
                     for p in &op.params {
@@ -433,69 +861,124 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
     let sym = &prog.c_symbols[&q];
     let _ = writeln!(out, "  {{ /* verify {q} */");
 
-    // Open nested loops over the exhaustive domain of every parameter.
+    // Open nested loops over the exhaustive domain of every parameter. Scalar
+    // parameters contribute one loop; a struct parameter contributes one loop
+    // per field domain (bool 0/1, closed enum 0..N, i32 the fixed value set),
+    // after which the C struct variable is assembled from the field bindings.
+    // `header_indents` records the indent-repeat count of every opened loop so
+    // braces close in reverse order at exactly the right indentation.
+    let mut header_indents: Vec<usize> = Vec::new();
+    let mut level: usize = 2;
+
     for (pi, p) in op.params.iter().enumerate() {
-        let indent = "  ".repeat(pi + 2);
         match &p.ty {
             TypeRef::Bool => {
-                let _ = writeln!(out, "{indent}for (int _b_{pi} = 0; _b_{pi} <= 1; _b_{pi}++) {{");
-                let _ = writeln!(out, "{indent}  bool {} = (_b_{pi} != 0);", p.name);
+                let ind = "  ".repeat(level);
+                let _ = writeln!(
+                    out,
+                    "{ind}for (int _b_{pi} = 0; _b_{pi} <= 1; _b_{pi}++) {{"
+                );
+                let _ = writeln!(out, "{ind}  bool {} = (_b_{pi} != 0);", p.name);
+                header_indents.push(level);
+                level += 1;
+            }
+            TypeRef::Named(tname) if prog.struct_owner(unit, tname).is_some() => {
+                let fields = prog.struct_fields(unit, tname).expect("checked struct");
+                let mut field_values: Vec<(String, String)> = Vec::with_capacity(fields.len());
+                for (fi, f) in fields.iter().enumerate() {
+                    let ind = "  ".repeat(level);
+                    let value = match &f.ty {
+                        TypeRef::Bool => {
+                            let _ = writeln!(
+                                out,
+                                "{ind}for (int _fb_{pi}_{fi} = 0; _fb_{pi}_{fi} <= 1; _fb_{pi}_{fi}++) {{"
+                            );
+                            let _ =
+                                writeln!(out, "{ind}  bool _fv_{pi}_{fi} = (_fb_{pi}_{fi} != 0);");
+                            header_indents.push(level);
+                            level += 1;
+                            format!("_fv_{pi}_{fi}")
+                        }
+                        TypeRef::I32 => {
+                            let _ = writeln!(
+                                out,
+                                "{ind}const int32_t _fvals_{pi}_{fi}[5] = {{-1, 0, 1, 42, 1024}};"
+                            );
+                            let _ = writeln!(
+                                out,
+                                "{ind}for (int _fvi_{pi}_{fi} = 0; _fvi_{pi}_{fi} < 5; _fvi_{pi}_{fi}++) {{"
+                            );
+                            let _ = writeln!(
+                                out,
+                                "{ind}  int32_t _fv_{pi}_{fi} = _fvals_{pi}_{fi}[_fvi_{pi}_{fi}];"
+                            );
+                            header_indents.push(level);
+                            level += 1;
+                            format!("_fv_{pi}_{fi}")
+                        }
+                        TypeRef::Named(enum_name) => {
+                            let vs = prog.enum_variants(unit, enum_name).expect("checked enum");
+                            let _ = writeln!(
+                                out,
+                                "{ind}for (int32_t _fe_{pi}_{fi} = 0; _fe_{pi}_{fi} < {}; _fe_{pi}_{fi}++) {{",
+                                vs.len()
+                            );
+                            header_indents.push(level);
+                            level += 1;
+                            format!("_fe_{pi}_{fi}")
+                        }
+                    };
+                    field_values.push((f.name.clone(), value));
+                }
+                // Assemble the struct at the innermost field-loop leaf.
+                let pad = "  ".repeat(level);
+                let cty = c_type_name(prog, unit, &p.ty);
+                let _ = writeln!(out, "{pad}{cty} {};", p.name);
+                for (fname, fval) in &field_values {
+                    let _ = writeln!(out, "{pad}{}.{fname} = {fval};", p.name);
+                }
             }
             TypeRef::Named(tname) => {
                 let vs = prog.enum_variants(unit, tname).expect("checked enum");
+                let ind = "  ".repeat(level);
                 let _ = writeln!(
                     out,
-                    "{indent}for (int32_t {} = 0; {} < {}; {}++) {{",
+                    "{ind}for (int32_t {} = 0; {} < {}; {}++) {{",
                     p.name,
                     p.name,
                     vs.len(),
                     p.name
                 );
+                header_indents.push(level);
+                level += 1;
             }
             TypeRef::I32 => {
+                let ind = "  ".repeat(level);
                 let _ = writeln!(
                     out,
-                    "{indent}const int32_t _vals_{pi}[5] = {{-1, 0, 1, 42, 1024}};"
+                    "{ind}const int32_t _vals_{pi}[5] = {{-1, 0, 1, 42, 1024}};"
                 );
                 let _ = writeln!(
                     out,
-                    "{indent}for (int _vi_{pi} = 0; _vi_{pi} < 5; _vi_{pi}++) {{"
+                    "{ind}for (int _vi_{pi} = 0; _vi_{pi} < 5; _vi_{pi}++) {{"
                 );
-                let _ = writeln!(out, "{indent}  int32_t {} = _vals_{pi}[_vi_{pi}];", p.name);
+                let _ = writeln!(out, "{ind}  int32_t {} = _vals_{pi}[_vi_{pi}];", p.name);
+                header_indents.push(level);
+                level += 1;
             }
         }
     }
 
-    let pad = "  ".repeat(op.params.len() + 2);
+    let pad = "  ".repeat(level);
     let _ = writeln!(out, "{pad}cairn_rt_reset();");
-    let ret_c = match &op.ret {
-        TypeRef::Bool => "bool",
-        TypeRef::I32 | TypeRef::Named(_) => "int32_t",
-    };
+    let ret_c = c_type_name(prog, unit, &op.ret);
     let call_args: Vec<&str> = op.params.iter().map(|p| p.name.as_str()).collect();
     let _ = writeln!(out, "{pad}{ret_c} out = {sym}({});", call_args.join(", "));
     let _ = writeln!(out, "{pad}total_cases++;");
 
-    // Helper to dump counterexample inputs.
+    // Helper to dump counterexample inputs (structs field-by-field).
     let dump_inputs = |out: &mut String, pad: &str| {
-        let _ = writeln!(out, "{pad}  fprintf(stderr, \"  op: {q}\\n\");");
-        for p in &op.params {
-            let _ = writeln!(
-                out,
-                "{pad}  fprintf(stderr, \"  param {} = %d\\n\", (int){});",
-                p.name, p.name
-            );
-        }
-        let _ = writeln!(
-            out,
-            "{pad}  fprintf(stderr, \"  out = %d\\n\", (int)out);"
-        );
-        let _ = writeln!(
-            out,
-            "{pad}  fprintf(stderr, \"  budget used: mem=%lluB (cap {}B), steps=%llu (cap {})\\n\", (unsigned long long)g_mem, (unsigned long long)g_steps);",
-            op.budget.mem_bytes, op.budget.steps
-        );
-        let _ = writeln!(out, "{pad}  print_trace();");
+        dump_counterexample_inputs(out, prog, unit, op, &q, pad);
     };
 
     // 1. Check extern black-box boundary failure.
@@ -539,11 +1022,78 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
         emit_trace_check(out, prog, unit, tr, &pad, &dump_inputs);
     }
 
-    for pi in (0..op.params.len()).rev() {
-        let indent = "  ".repeat(pi + 2);
+    for h in header_indents.iter().rev() {
+        let indent = "  ".repeat(*h);
         let _ = writeln!(out, "{indent}}}");
     }
     let _ = writeln!(out, "  }}");
+}
+
+/// Emit human-readable counterexample input/output diagnostics. Scalar
+/// parameters keep the historical `param <name> = %d` shape; product structs
+/// are printed field-by-field so a struct is never cast to `(int)`.
+fn dump_counterexample_inputs(
+    out: &mut String,
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    q: &str,
+    pad: &str,
+) {
+    let _ = writeln!(out, "{pad}  fprintf(stderr, \"  op: {q}\\n\");");
+    for p in &op.params {
+        if let TypeRef::Named(tname) = &p.ty
+            && let Some(fields) = prog.struct_fields(unit, tname)
+        {
+            let fmt = fields
+                .iter()
+                .map(|f| format!("{}=%d", f.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let args = fields
+                .iter()
+                .map(|f| format!("(int){}.{}", p.name, f.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "{pad}  fprintf(stderr, \"  param {} = {{{fmt}}}\\n\", {args});",
+                p.name
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}  fprintf(stderr, \"  param {} = %d\\n\", (int){});",
+                p.name, p.name
+            );
+        }
+    }
+    if let TypeRef::Named(tname) = &op.ret
+        && let Some(fields) = prog.struct_fields(unit, tname)
+    {
+        let fmt = fields
+            .iter()
+            .map(|f| format!("{}=%d", f.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let args = fields
+            .iter()
+            .map(|f| format!("(int)out.{}", f.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "{pad}  fprintf(stderr, \"  out = {{{fmt}}}\\n\", {args});"
+        );
+    } else {
+        let _ = writeln!(out, "{pad}  fprintf(stderr, \"  out = %d\\n\", (int)out);");
+    }
+    let _ = writeln!(
+        out,
+        "{pad}  fprintf(stderr, \"  budget used: mem=%lluB (cap {}B), steps=%llu (cap {})\\n\", (unsigned long long)g_mem, (unsigned long long)g_steps);",
+        op.budget.mem_bytes, op.budget.steps
+    );
+    let _ = writeln!(out, "{pad}  print_trace();");
 }
 
 fn emit_trace_check<F>(
@@ -655,6 +1205,33 @@ fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> String {
             format!("(({l}) {sym} ({r}))")
         }
         Expr::Call { .. } => unreachable!("calls disallowed in predicates"),
+        Expr::Field { base, field } => {
+            // Qualified closed-enum variant `TypeName.VariantName`.
+            if let Expr::Ident(tname) = base.as_ref()
+                && let Some((_, disc)) = prog.resolve_variant(unit, &format!("{tname}.{field}"))
+            {
+                return format!("((int32_t){disc})");
+            }
+            // Struct field projection; `out.field` / `param.field` are valid C.
+            let base_c = expr_to_c(prog, unit, base);
+            format!("({base_c}).{field}")
+        }
+        Expr::StructLit { name, fields } => {
+            let cty = c_type_name(prog, unit, &TypeRef::Named(name.clone()));
+            let decls = prog
+                .struct_fields(unit, name)
+                .expect("checked struct literal");
+            let mut inits = Vec::with_capacity(decls.len());
+            for fd in decls {
+                let expr = fields
+                    .iter()
+                    .find(|(n, _)| n == &fd.name)
+                    .map(|(_, e)| e)
+                    .expect("checked struct field");
+                inits.push(format!(".{} = {}", fd.name, expr_to_c(prog, unit, expr)));
+            }
+            format!("(({cty}){{ {} }})", inits.join(", "))
+        }
     }
 }
 
@@ -693,7 +1270,11 @@ fn build_proof_json(
     for u in &prog.units {
         for op in &u.ops {
             if let OpBody::ExternC { symbol } = &op.body {
-                externs.push((format!("{}.{}", u.name, op.name), symbol.clone(), op.rules.len()));
+                externs.push((
+                    format!("{}.{}", u.name, op.name),
+                    symbol.clone(),
+                    op.rules.len(),
+                ));
             }
         }
     }
@@ -718,11 +1299,11 @@ pub fn load_units_from_paths(paths: &[PathBuf]) -> Result<LoadedUnits, String> {
     let mut units = Vec::new();
     let mut digests = Vec::new();
     for p in paths {
-        let content = fs::read_to_string(p)
-            .map_err(|e| format!("failed to read `{}`: {e}", p.display()))?;
+        let content =
+            fs::read_to_string(p).map_err(|e| format!("failed to read `{}`: {e}", p.display()))?;
         let sha = sha256_hex(content.as_bytes());
-        let unit = crate::parser::parse_unit(&content)
-            .map_err(|e| format!("{}:{e}", p.display()))?;
+        let unit =
+            crate::parser::parse_unit(&content).map_err(|e| format!("{}:{e}", p.display()))?;
         units.push(unit);
         digests.push((
             Path::new(p)
@@ -748,7 +1329,8 @@ pub fn write_lock_file(
     if let Some(parent) = lock_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|e| format!("create lock dir `{}`: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create lock dir `{}`: {e}", parent.display()))?;
     }
     let mut ordered = sources.to_vec();
     ordered.sort_by(|a, b| a.0.cmp(&b.0));
@@ -779,14 +1361,18 @@ fn jstr<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
 pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
     let text = fs::read_to_string(lock_path)
         .map_err(|e| format!("read lock `{}`: {e}", lock_path.display()))?;
-    let root = Json::parse(&text).map_err(|e| format!("parse lock `{}`: {e}", lock_path.display()))?;
+    let root =
+        Json::parse(&text).map_err(|e| format!("parse lock `{}`: {e}", lock_path.display()))?;
     let obj = root
         .as_obj()
         .ok_or_else(|| format!("lock `{}` root must be a JSON object", lock_path.display()))?;
     let req = |key: &str| -> Result<String, String> {
-        jstr(obj, key)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("lock `{}` missing string field `{key}`", lock_path.display()))
+        jstr(obj, key).map(str::to_owned).ok_or_else(|| {
+            format!(
+                "lock `{}` missing string field `{key}`",
+                lock_path.display()
+            )
+        })
     };
     let schema = jstr(obj, "schema").unwrap_or("").to_owned();
     let canonical_ir_sha256 = req("canonical_ir_sha256")?;
@@ -819,7 +1405,9 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
 }
 
 fn cache_miss(reason: impl Into<String>) -> LockStatus {
-    LockStatus::CacheMiss { reason: reason.into() }
+    LockStatus::CacheMiss {
+        reason: reason.into(),
+    }
 }
 
 fn tampered(path: impl Into<String>) -> LockStatus {
@@ -864,7 +1452,12 @@ pub fn evaluate_lock(
     locked.sort_by(|a, b| a.path.cmp(&b.path));
     for entry in &locked {
         match current.get(entry.path.as_str()) {
-            None => return cache_miss(format!("locked source `{}` is no longer provided", entry.path)),
+            None => {
+                return cache_miss(format!(
+                    "locked source `{}` is no longer provided",
+                    entry.path
+                ));
+            }
             Some(h) if *h != entry.sha256 => return tampered(entry.path.clone()),
             _ => {}
         }
@@ -877,7 +1470,12 @@ pub fn evaluate_lock(
     }
     let bytes = match fs::read(archive_path) {
         Ok(bytes) => bytes,
-        Err(e) => return cache_miss(format!("cannot read archive `{}`: {e}", archive_path.display())),
+        Err(e) => {
+            return cache_miss(format!(
+                "cannot read archive `{}`: {e}",
+                archive_path.display()
+            ));
+        }
     };
     if sha256_hex(&bytes) != lock.archive_sha256 {
         return tampered("libcairn.a");
@@ -889,10 +1487,16 @@ pub fn evaluate_lock(
 pub fn lock_status_message(status: &LockStatus, lock_path: &Path) -> String {
     match status {
         LockStatus::CacheHit {} => {
-            format!("lock `{}` matches every source, IR, and archive digest", lock_path.display())
+            format!(
+                "lock `{}` matches every source, IR, and archive digest",
+                lock_path.display()
+            )
         }
         LockStatus::CacheMiss { reason } => {
-            format!("lock `{}` is not a cache hit: {reason}", lock_path.display())
+            format!(
+                "lock `{}` is not a cache hit: {reason}",
+                lock_path.display()
+            )
         }
         LockStatus::Tampered { path } => format!(
             "lock `{}` detected drift at `{path}`: digest differs from the locked value",
@@ -925,10 +1529,18 @@ impl Json {
         Ok(v)
     }
     fn as_str(&self) -> Option<&str> {
-        if let Json::Str(s) = self { Some(s) } else { None }
+        if let Json::Str(s) = self {
+            Some(s)
+        } else {
+            None
+        }
     }
     fn as_obj(&self) -> Option<&Vec<(String, Json)>> {
-        if let Json::Obj(o) = self { Some(o) } else { None }
+        if let Json::Obj(o) = self {
+            Some(o)
+        } else {
+            None
+        }
     }
 }
 
@@ -961,7 +1573,10 @@ impl<'a> Parser<'a> {
                     self.i += 1;
                 }
                 if self.i == start {
-                    return Err(format!("unexpected JSON char `{}` at byte {}", c as char, self.i));
+                    return Err(format!(
+                        "unexpected JSON char `{}` at byte {}",
+                        c as char, self.i
+                    ));
                 }
                 Ok(Json::Raw(self.t[start..self.i].to_string()))
             }
@@ -1025,7 +1640,10 @@ impl<'a> Parser<'a> {
         self.i += 1;
         let mut out = String::new();
         loop {
-            let ch = self.t[self.i..].chars().next().ok_or("unterminated JSON string")?;
+            let ch = self.t[self.i..]
+                .chars()
+                .next()
+                .ok_or("unterminated JSON string")?;
             match ch {
                 '"' => {
                     self.i += 1;
@@ -1033,7 +1651,10 @@ impl<'a> Parser<'a> {
                 }
                 '\\' => {
                     self.i += 1;
-                    let e = self.t[self.i..].chars().next().ok_or("unterminated escape")?;
+                    let e = self.t[self.i..]
+                        .chars()
+                        .next()
+                        .ok_or("unterminated escape")?;
                     self.i += e.len_utf8();
                     match e {
                         '"' | '\\' | '/' => out.push(e),
@@ -1070,3 +1691,87 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[cfg(test)]
+mod c_fallback_tests {
+    use super::*;
+    use crate::check::check_program;
+    use crate::parser::parse_unit;
+
+    fn resolved(src: &str) -> ResolvedProgram {
+        check_program(vec![parse_unit(src).expect("parse")]).expect("check")
+    }
+
+    #[test]
+    fn c_fallback_emits_natural_struct_abi_and_statement_instrumentation() {
+        let prog = resolved(
+            r#"
+unit cfbtest v1
+type Risk = Low | High
+type In = { risk: Risk, denied: bool, n: i32 }
+type Out = { ok: bool, code: i32 }
+op classify(in: In) -> Out
+  budget mem <= 64B, steps <= 64
+{
+  if in.denied {
+    return Out { ok: false, code: 0 };
+  }
+  return Out { ok: true, code: in.n };
+}
+"#,
+        );
+        let verify_c = emit_native_c(&prog, CCodeMode::Verify);
+        // Natural by-value struct signatures matching cairn.h.
+        assert!(
+            verify_c.contains("cairn_cfbtest_Out cairn_cfbtest__classify(cairn_cfbtest_In in) {")
+        );
+        // Entry trace plus one step before the `if` and each executed statement.
+        assert!(verify_c.contains("cairn_rt_trace(1);"));
+        assert!(verify_c.contains("cairn_rt_step(1);"));
+        // Field projection and struct literal lower to ordinary C.
+        assert!(verify_c.contains("(in).denied"));
+        assert!(verify_c.contains("(in).n"));
+        assert!(verify_c.contains("((cairn_cfbtest_Out){ .ok = false, .code = ((int32_t)0) })"));
+        // Verify build declares the runtime entry points it links against.
+        assert!(verify_c.contains("void cairn_rt_extern_fail(int32_t sym_id, int32_t rule_idx);"));
+
+        let release_c = emit_native_c(&prog, CCodeMode::Release);
+        assert!(release_c.contains("cairn_cfbtest__classify("));
+        assert!(!release_c.contains("cairn_rt_step"));
+        assert!(!release_c.contains("cairn_rt_trace"));
+    }
+
+    #[test]
+    fn c_fallback_lowers_cross_op_calls_to_c_symbols_and_extern_wrappers() {
+        let prog = resolved(
+            r#"
+unit cfbcalls v1
+op extern "c" ext(x: i32) -> i32
+  budget mem <= 64B, steps <= 8
+  rule when true => out >= 0
+op double(x: i32) -> i32
+  budget mem <= 64B, steps <= 16
+{
+  return x + x;
+}
+op run(x: i32) -> i32
+  budget mem <= 512B, steps <= 256
+{
+  return ext(double(x));
+}
+"#,
+        );
+        let c = emit_native_c(&prog, CCodeMode::Verify);
+        // The native-to-native call uses the cairn symbol.
+        assert!(c.contains("cairn_cfbcalls__double(x)"));
+        // The call into the foreign op goes through the boundary wrapper.
+        assert!(c.contains("cairn_extwrap_cfbcalls__ext("));
+        // The wrapper invokes the raw foreign symbol and reports rule failures.
+        assert!(c.contains("int32_t out = ext("));
+        assert!(c.contains("cairn_rt_extern_fail("));
+
+        let release = emit_native_c(&prog, CCodeMode::Release);
+        assert!(release.contains("cairn_extwrap_cfbcalls__ext("));
+        assert!(release.contains("abort();"));
+        assert!(!release.contains("cairn_rt_extern_fail"));
+    }
+}

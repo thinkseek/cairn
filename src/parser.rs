@@ -131,6 +131,40 @@ impl Parser {
     fn parse_type_decl(&mut self) -> Result<TypeDecl, String> {
         let (name, span) = self.expect_ident()?;
         self.expect(&TokenKind::Eq)?;
+        if self.peek_kind() == &TokenKind::LBrace {
+            // Product type: `Name { field: Type, ... }`.
+            self.next(); // consume `{`
+            let mut fields = Vec::new();
+            if self.peek_kind() != &TokenKind::RBrace {
+                loop {
+                    let (fname, _) = self.expect_ident()?;
+                    self.expect(&TokenKind::Colon)?;
+                    let fty = self.parse_type_ref()?;
+                    fields.push(FieldDecl {
+                        name: fname,
+                        ty: fty,
+                    });
+                    if self.peek_kind() == &TokenKind::Comma {
+                        self.next();
+                        if self.peek_kind() == &TokenKind::RBrace {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            return Ok(TypeDecl {
+                name,
+                kind: TypeKind::Struct {
+                    fields: fields.clone(),
+                },
+                // Compatibility mirror for the frozen backend.
+                variants: Vec::new(),
+                span,
+            });
+        }
         let mut variants = Vec::new();
         if self.peek_kind() == &TokenKind::Pipe {
             self.next();
@@ -146,6 +180,9 @@ impl Parser {
         }
         Ok(TypeDecl {
             name,
+            kind: TypeKind::Enum {
+                variants: variants.clone(),
+            },
             variants,
             span,
         })
@@ -179,7 +216,9 @@ impl Parser {
         let extern_symbol = if extern_abi.is_some() && self.eat_kw("as") {
             match self.next().kind {
                 TokenKind::Str(s) => Some(s),
-                other => return Err(self.err(&format!("expected C symbol string, found `{other:?}`"))),
+                other => {
+                    return Err(self.err(&format!("expected C symbol string, found `{other:?}`")));
+                }
             }
         } else {
             None
@@ -290,9 +329,7 @@ impl Parser {
     fn expect_u64(&mut self) -> Result<u64, String> {
         match self.next().kind {
             TokenKind::Int(v) if v >= 0 => Ok(v as u64),
-            other => Err(self.err(&format!(
-                "expected non-negative integer, found `{other:?}`"
-            ))),
+            other => Err(self.err(&format!("expected non-negative integer, found `{other:?}`"))),
         }
     }
 
@@ -503,6 +540,64 @@ impl Parser {
         self.parse_primary()
     }
 
+    /// True when the current token is `{` and the two tokens inside begin a
+    /// struct-literal field (`Ident :`). This distinguishes
+    /// `Name { field: expr }` from a block following a condition such as
+    /// `if cond { let ... }`, whose first two inner tokens are never
+    /// `Ident :` (blocks only contain `let`/`if`/`return` statements).
+    fn at_struct_literal_brace(&self) -> bool {
+        if self.peek_kind() != &TokenKind::LBrace {
+            return false;
+        }
+        let brace = self.pos;
+        matches!(
+            self.tokens.get(brace + 1).map(|t| &t.kind),
+            Some(TokenKind::Ident(_))
+        ) && matches!(
+            self.tokens.get(brace + 2).map(|t| &t.kind),
+            Some(TokenKind::Colon)
+        )
+    }
+
+    fn parse_struct_literal(&mut self, name: String) -> Result<Expr, String> {
+        self.expect(&TokenKind::LBrace)?;
+        let mut fields = Vec::new();
+        if self.peek_kind() != &TokenKind::RBrace {
+            loop {
+                let (fname, _) = self.expect_ident()?;
+                self.expect(&TokenKind::Colon)?;
+                let value = self.parse_expr()?;
+                fields.push((fname, value));
+                if self.peek_kind() == &TokenKind::Comma {
+                    self.next();
+                    if self.peek_kind() == &TokenKind::RBrace {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(Expr::StructLit { name, fields })
+    }
+
+    /// Split the lexer's folded `base.field[.field]` identifier into a chain
+    /// of [`Expr::Field`] nodes. Qualified closed-enum variants
+    /// (`Type.Variant`) share this shape and are resolved by the checker.
+    fn parse_dotted_path(s: &str) -> Expr {
+        let mut parts = s.split('.');
+        let first = parts.next().unwrap_or("");
+        let mut expr = Expr::Ident(first.to_string());
+        for segment in parts {
+            expr = Expr::Field {
+                base: Box::new(expr),
+                field: segment.to_string(),
+            };
+        }
+        expr
+    }
+
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let tok = self.next();
         match tok.kind {
@@ -537,8 +632,10 @@ impl Parser {
                         }
                         self.expect(&TokenKind::RParen)?;
                         Ok(Expr::Call { callee: s, args })
+                    } else if self.at_struct_literal_brace() {
+                        self.parse_struct_literal(s)
                     } else {
-                        Ok(Expr::Ident(s))
+                        Ok(Self::parse_dotted_path(&s))
                     }
                 }
             },
@@ -551,6 +648,169 @@ impl Parser {
                 "{}:{}: unexpected token `{other:?}` in expression",
                 tok.span.line, tok.span.col
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod struct_parser_tests {
+    use super::*;
+
+    #[test]
+    fn parses_struct_declaration_into_kind_and_variants_mirror() {
+        let unit = parse_unit(
+            r#"
+unit u v1
+type P = { b: bool, n: i32, e: E }
+type E = A | B
+"#,
+        )
+        .unwrap();
+        let p = &unit.types[0];
+        assert_eq!(p.name, "P");
+        assert!(p.is_struct());
+        assert_eq!(p.variants, Vec::<String>::new());
+        let fields = p.fields().expect("struct fields");
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].name, "b");
+        assert_eq!(fields[0].ty, TypeRef::Bool);
+        assert_eq!(fields[1].name, "n");
+        assert_eq!(fields[1].ty, TypeRef::I32);
+        assert_eq!(fields[2].ty, TypeRef::Named("E".into()));
+
+        let e = &unit.types[1];
+        assert!(!e.is_struct());
+        assert_eq!(e.variants, vec!["A", "B"]);
+        assert!(matches!(&e.kind, TypeKind::Enum { variants } if variants == &["A", "B"]));
+    }
+
+    #[test]
+    fn parses_struct_literal_into_struct_lit_with_written_field_order() {
+        let unit = parse_unit(
+            r#"
+unit u v1
+type P = { a: bool, b: i32 }
+op f() -> P
+  budget mem <= 64B, steps <= 64
+{
+  return P { b: 7, a: true };
+}
+"#,
+        )
+        .unwrap();
+        let body = match &unit.ops[0].body {
+            OpBody::Native(stmts) => stmts,
+            _ => panic!("native body"),
+        };
+        let ret = match &body[0] {
+            Stmt::Return { expr, .. } => expr,
+            _ => panic!("return stmt"),
+        };
+        match ret {
+            Expr::StructLit { name, fields } => {
+                assert_eq!(name, "P");
+                // Written order is preserved (order-independent checking).
+                assert_eq!(fields.len(), 2);
+                assert_eq!(fields[0].0, "b");
+                assert!(matches!(&fields[0].1, Expr::Int(7)));
+                assert_eq!(fields[1].0, "a");
+                assert!(matches!(&fields[1].1, Expr::Bool(true)));
+            }
+            other => panic!("expected StructLit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_if_condition_followed_by_block_is_not_struct_literal() {
+        // Regression: `if denied {` must parse `denied` as an identifier and the
+        // brace as the if-body block, not as a `denied { ... }` struct literal.
+        let unit = parse_unit(
+            r#"
+unit u v1
+op f(denied: bool) -> i32
+  budget mem <= 64B, steps <= 64
+{
+  if denied {
+    return 1;
+  }
+  return 0;
+}
+"#,
+        )
+        .unwrap();
+        let body = match &unit.ops[0].body {
+            OpBody::Native(stmts) => stmts,
+            _ => panic!("native body"),
+        };
+        match &body[0] {
+            Stmt::If { cond, .. } => match cond {
+                Expr::Ident(name) => assert_eq!(name, "denied"),
+                other => panic!("expected Ident condition, got {other:?}"),
+            },
+            other => panic!("expected if stmt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_dotted_projection_into_field_chain() {
+        let unit = parse_unit(
+            r#"
+unit u v1
+type P = { ok: bool }
+op f(p: P) -> i32
+  budget mem <= 64B, steps <= 64
+{
+  if p.ok {
+    return 1;
+  }
+  return 0;
+}
+"#,
+        )
+        .unwrap();
+        let body = match &unit.ops[0].body {
+            OpBody::Native(stmts) => stmts,
+            _ => panic!("native body"),
+        };
+        match &body[0] {
+            Stmt::If { cond, .. } => match cond {
+                Expr::Field { base, field } => {
+                    assert_eq!(field, "ok");
+                    assert!(matches!(base.as_ref(), Expr::Ident(name) if name == "p"));
+                }
+                other => panic!("expected Field projection, got {other:?}"),
+            },
+            _ => panic!("expected if stmt"),
+        }
+    }
+
+    #[test]
+    fn parses_qualified_enum_variant_as_field_path() {
+        let unit = parse_unit(
+            r#"
+unit u v1
+type E = A | B
+op f() -> E
+  budget mem <= 64B, steps <= 64
+{
+  return E.B;
+}
+"#,
+        )
+        .unwrap();
+        let body = match &unit.ops[0].body {
+            OpBody::Native(stmts) => stmts,
+            _ => panic!("native body"),
+        };
+        match &body[0] {
+            Stmt::Return { expr, .. } => match expr {
+                Expr::Field { base, field } => {
+                    assert_eq!(field, "B");
+                    assert!(matches!(base.as_ref(), Expr::Ident(n) if n == "E"));
+                }
+                other => panic!("expected Field path, got {other:?}"),
+            },
+            _ => panic!("expected return"),
         }
     }
 }

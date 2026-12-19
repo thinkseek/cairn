@@ -11,6 +11,8 @@ pub struct ResolvedProgram {
     pub units: Vec<Unit>,
     /// Map `(unit_name, type_name)` -> variant list.
     pub enums: BTreeMap<(String, String), Vec<String>>,
+    /// Map `(unit_name, type_name)` -> struct field declarations (declaration order).
+    pub structs: BTreeMap<(String, String), Vec<FieldDecl>>,
     /// Map `qualified_op_name` (`<unit>.<op>`) -> integer trace symbol id (`1..`).
     pub trace_ids: BTreeMap<String, i32>,
     /// Map `qualified_op_name` -> C ABI symbol name.
@@ -35,6 +37,44 @@ impl ResolvedProgram {
         for dep in &unit.uses {
             if let Some(vs) = self.enums.get(&(dep.clone(), ty_name.to_string())) {
                 return Some(vs);
+            }
+        }
+        None
+    }
+
+    /// Struct fields visible from `unit` (declared locally or in a `uses` unit).
+    pub fn struct_fields(&self, unit: &Unit, ty_name: &str) -> Option<&Vec<FieldDecl>> {
+        if let Some(fs) = self.structs.get(&(unit.name.clone(), ty_name.to_string())) {
+            return Some(fs);
+        }
+        for dep in &unit.uses {
+            if let Some(fs) = self.structs.get(&(dep.clone(), ty_name.to_string())) {
+                return Some(fs);
+            }
+        }
+        None
+    }
+
+    /// `true` when `ty` names a product struct visible from `unit`.
+    pub fn is_struct_type(&self, unit: &Unit, ty: &TypeRef) -> bool {
+        matches!(ty, TypeRef::Named(n) if self.struct_fields(unit, n).is_some())
+    }
+
+    /// Owning unit name of a visible struct type (`unit` itself or a `uses`
+    /// dependency), used for deterministic C/LLVM type naming across units.
+    pub fn struct_owner<'a>(&'a self, unit: &'a Unit, ty_name: &str) -> Option<&'a str> {
+        if self
+            .structs
+            .contains_key(&(unit.name.clone(), ty_name.to_string()))
+        {
+            return Some(unit.name.as_str());
+        }
+        for dep in &unit.uses {
+            if self
+                .structs
+                .contains_key(&(dep.clone(), ty_name.to_string()))
+            {
+                return Some(dep.as_str());
             }
         }
         None
@@ -122,13 +162,11 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         }
     }
     let ordered_names = topo_sort(&by_name)?;
-    let ordered: Vec<Unit> = ordered_names
-        .iter()
-        .map(|n| by_name[n].clone())
-        .collect();
+    let ordered: Vec<Unit> = ordered_names.iter().map(|n| by_name[n].clone()).collect();
 
-    // 2. Collect enums, op indices, trace ids, and C symbols.
+    // 2. Collect enums, structs, op indices, trace ids, and C symbols.
     let mut enums: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut structs: BTreeMap<(String, String), Vec<FieldDecl>> = BTreeMap::new();
     let mut trace_ids: BTreeMap<String, i32> = BTreeMap::new();
     let mut c_symbols: BTreeMap<String, String> = BTreeMap::new();
     let mut op_index: BTreeMap<String, (String, usize)> = BTreeMap::new();
@@ -136,28 +174,51 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
 
     for u in &ordered {
         for td in &u.types {
-            if enums.contains_key(&(u.name.clone(), td.name.clone())) {
+            let key = (u.name.clone(), td.name.clone());
+            if enums.contains_key(&key) || structs.contains_key(&key) {
                 return Err(format!(
                     "{}:{}: duplicate type `{}` in unit `{}`",
                     td.span.line, td.span.col, td.name, u.name
                 ));
             }
-            if td.variants.is_empty() {
-                return Err(format!(
-                    "{}:{}: type `{}` must have at least one variant",
-                    td.span.line, td.span.col, td.name
-                ));
-            }
-            let mut seen_variants = BTreeSet::new();
-            for v in &td.variants {
-                if !seen_variants.insert(v.clone()) {
-                    return Err(format!(
-                        "{}:{}: duplicate variant `{v}` in type `{}`",
-                        td.span.line, td.span.col, td.name
-                    ));
+            match &td.kind {
+                TypeKind::Enum { variants } => {
+                    if variants.is_empty() {
+                        return Err(format!(
+                            "{}:{}: type `{}` must have at least one variant",
+                            td.span.line, td.span.col, td.name
+                        ));
+                    }
+                    let mut seen_variants = BTreeSet::new();
+                    for v in variants {
+                        if !seen_variants.insert(v.clone()) {
+                            return Err(format!(
+                                "{}:{}: duplicate variant `{v}` in type `{}`",
+                                td.span.line, td.span.col, td.name
+                            ));
+                        }
+                    }
+                    enums.insert(key, variants.clone());
+                }
+                TypeKind::Struct { fields } => {
+                    if fields.is_empty() {
+                        return Err(format!(
+                            "{}:{}: struct `{}` must have at least one field",
+                            td.span.line, td.span.col, td.name
+                        ));
+                    }
+                    let mut seen_fields = BTreeSet::new();
+                    for f in fields {
+                        if !seen_fields.insert(f.name.clone()) {
+                            return Err(format!(
+                                "{}:{}: duplicate field `{}` in struct `{}`",
+                                td.span.line, td.span.col, f.name, td.name
+                            ));
+                        }
+                    }
+                    structs.insert(key, fields.clone());
                 }
             }
-            enums.insert((u.name.clone(), td.name.clone()), td.variants.clone());
         }
         for (idx, op) in u.ops.iter().enumerate() {
             let qname = format!("{}.{}", u.name, op.name);
@@ -177,10 +238,33 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
     let prog = ResolvedProgram {
         units: ordered,
         enums,
+        structs,
         trace_ids,
         c_symbols,
         op_index,
     };
+
+    // 2b. Validate struct field types now that every enum/struct is collected.
+    // Product fields may only be Bool, I32, or a closed Enum (deterministic C99
+    // layout / ABI); nested product types are deferred to the lowering slice.
+    for u in &prog.units {
+        for td in &u.types {
+            let Some(fields) = td.fields() else { continue };
+            for f in fields {
+                match &f.ty {
+                    TypeRef::Bool | TypeRef::I32 => {}
+                    TypeRef::Named(n) if prog.enum_variants(u, n).is_some() => {}
+                    TypeRef::Named(n) => {
+                        return Err(format!(
+                            "{}:{}: struct field `{}.{}` has unsupported type `{n}`; \
+                             fields may be `bool`, `i32`, or a closed enum",
+                            td.span.line, td.span.col, td.name, f.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     // 3. Validate types, bodies, rules, traces, effect containment, and budget conservation.
     for u in &prog.units {
@@ -220,14 +304,21 @@ fn topo_sort(by_name: &BTreeMap<String, Unit>) -> Result<Vec<String>, String> {
     Ok(order)
 }
 
-fn validate_type_ref(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef, span: Span) -> Result<(), String> {
-    if let TypeRef::Named(n) = ty
-        && prog.enum_variants(unit, n).is_none()
-    {
-        return Err(format!(
-            "{}:{}: unknown type `{n}` in unit `{}`",
-            span.line, span.col, unit.name
-        ));
+fn validate_type_ref(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    ty: &TypeRef,
+    span: Span,
+) -> Result<(), String> {
+    if let TypeRef::Named(n) = ty {
+        let known_enum = prog.enum_variants(unit, n).is_some();
+        let known_struct = prog.struct_fields(unit, n).is_some();
+        if !known_enum && !known_struct {
+            return Err(format!(
+                "{}:{}: unknown type `{n}` in unit `{}`",
+                span.line, span.col, unit.name
+            ));
+        }
     }
     Ok(())
 }
@@ -283,14 +374,7 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
     if let OpBody::Native(stmts) = &op.body {
         let mut local_env = env;
         let mut callees = Vec::new();
-        let always_returns = check_stmts(
-            prog,
-            unit,
-            op,
-            &mut local_env,
-            stmts,
-            &mut callees,
-        )?;
+        let always_returns = check_stmts(prog, unit, op, &mut local_env, stmts, &mut callees)?;
         if !always_returns {
             return Err(format!(
                 "{}:{}: op `{}` does not return on all control-flow paths",
@@ -487,6 +571,10 @@ fn check_expr_collecting(
             if let Some((tname, _)) = prog.resolve_variant(unit, name) {
                 return Ok(TypeRef::Named(tname));
             }
+            // The lexer folds `base.field[.field]` into one dotted identifier.
+            if name.contains('.') {
+                return resolve_field_projection(prog, unit, env, name);
+            }
             Err(format!(
                 "unknown identifier or variant `{name}` in unit `{}`",
                 unit.name
@@ -518,6 +606,36 @@ fn check_expr_collecting(
                 _ => Err(format!("invalid binary op `{op:?}` on `{lt:?}`")),
             }
         }
+        Expr::StructLit { name, fields } => {
+            check_struct_literal(prog, unit, env, name, fields, callees)
+        }
+        Expr::Field { base, field } => {
+            // Qualified closed-enum variant `TypeName.VariantName`.
+            if let Expr::Ident(tname) = base.as_ref()
+                && let Some((enum_name, _)) =
+                    prog.resolve_variant(unit, &format!("{tname}.{field}"))
+            {
+                return Ok(TypeRef::Named(enum_name));
+            }
+            let base_ty = check_expr_collecting(prog, unit, env, base, callees)?;
+            let TypeRef::Named(struct_name) = base_ty else {
+                return Err(format!(
+                    "field projection `.{field}` requires a struct, got `{base_ty:?}`"
+                ));
+            };
+            let Some(fields) = prog.struct_fields(unit, &struct_name) else {
+                return Err(format!(
+                    "field projection `.{field}` requires a struct, got `TypeRef::Named({struct_name})`"
+                ));
+            };
+            let decl = fields.iter().find(|f| &f.name == field).ok_or_else(|| {
+                format!(
+                    "unknown field `{field}` on struct `{struct_name}` in unit `{}`",
+                    unit.name
+                )
+            })?;
+            Ok(decl.ty.clone())
+        }
         Expr::Call { callee, args } => {
             let q = prog
                 .resolve_callee(unit, callee)
@@ -543,6 +661,95 @@ fn check_expr_collecting(
             Ok(target.ret.clone())
         }
     }
+}
+
+/// Resolve a dotted field projection `root.field[.field]` against the value
+/// environment. `root` must name a struct-typed local/parameter; each segment
+/// must name a declared field of the current struct.
+fn resolve_field_projection(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    env: &BTreeMap<String, TypeRef>,
+    dotted: &str,
+) -> Result<TypeRef, String> {
+    let mut segments = dotted.split('.');
+    let root = segments.next().unwrap_or("");
+    let root_ty = env.get(root).ok_or_else(|| {
+        format!(
+            "unknown identifier or variant `{root}` in unit `{}`",
+            unit.name
+        )
+    })?;
+    let mut current = root_ty.clone();
+    let mut field = segments.next().unwrap_or("").to_string();
+    loop {
+        let TypeRef::Named(struct_name) = &current else {
+            return Err(format!(
+                "field projection `.{field}` requires a struct, got `{current:?}`"
+            ));
+        };
+        let Some(fields) = prog.struct_fields(unit, struct_name) else {
+            return Err(format!(
+                "field projection `.{field}` requires a struct, got `{current:?}`"
+            ));
+        };
+        let Some(decl) = fields.iter().find(|f| f.name == field) else {
+            return Err(format!(
+                "unknown field `{field}` on struct `{struct_name}` in unit `{}`",
+                unit.name
+            ));
+        };
+        current = decl.ty.clone();
+        match segments.next() {
+            Some(next) => field = next.to_string(),
+            None => break,
+        }
+    }
+    Ok(current)
+}
+
+/// Type-check a struct literal `Name { field: expr, ... }`.
+/// Field names are order-independent; every declared field must be supplied
+/// exactly once and each value must match the declared field type.
+fn check_struct_literal(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    env: &BTreeMap<String, TypeRef>,
+    name: &str,
+    fields: &[(String, Expr)],
+    callees: &mut Vec<String>,
+) -> Result<TypeRef, String> {
+    let decls = prog
+        .struct_fields(unit, name)
+        .ok_or_else(|| format!("unknown struct type `{name}` in unit `{}`", unit.name))?;
+    let mut provided = BTreeSet::new();
+    for (fname, value) in fields {
+        if !provided.insert(fname.clone()) {
+            return Err(format!(
+                "duplicate field `{fname}` in struct literal `{name}`"
+            ));
+        }
+        let declared = decls
+            .iter()
+            .find(|f| &f.name == fname)
+            .ok_or_else(|| format!("unknown field `{fname}` in struct `{name}`"))?;
+        let value_ty = check_expr_collecting(prog, unit, env, value, callees)?;
+        if value_ty != declared.ty {
+            return Err(format!(
+                "struct literal `{name}` field `{fname}` expected `{:?}`, got `{value_ty:?}`",
+                declared.ty
+            ));
+        }
+    }
+    for decl in decls {
+        if !provided.contains(&decl.name) {
+            return Err(format!(
+                "struct literal `{name}` is missing field `{}`",
+                decl.name
+            ));
+        }
+    }
+    Ok(TypeRef::Named(name.to_string()))
 }
 
 fn worst_case_path_budget(prog: &ResolvedProgram, unit: &Unit, stmts: &[Stmt]) -> (u64, u64) {
@@ -584,6 +791,17 @@ fn worst_case_path_budget(prog: &ResolvedProgram, unit: &Unit, stmts: &[Stmt]) -
 fn expr_budget(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> (u64, u64) {
     match expr {
         Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => (0, 0),
+        Expr::Field { base, .. } => expr_budget(prog, unit, base),
+        Expr::StructLit { fields, .. } => {
+            let mut m = 0u64;
+            let mut s = 0u64;
+            for (_, value) in fields {
+                let (am, as_) = expr_budget(prog, unit, value);
+                m = m.saturating_add(am);
+                s = s.saturating_add(as_);
+            }
+            (m, s)
+        }
         Expr::Unary { expr, .. } => expr_budget(prog, unit, expr),
         Expr::Binary { lhs, rhs, .. } => {
             let (lm, ls) = expr_budget(prog, unit, lhs);
@@ -606,5 +824,225 @@ fn expr_budget(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> (u64, u64) {
             }
             (m, s)
         }
+    }
+}
+
+#[cfg(test)]
+mod struct_frontend_tests {
+    use super::*;
+    use crate::ir::emit_canonical_ir;
+    use crate::parser::parse_unit;
+
+    fn check(src: &str) -> Result<ResolvedProgram, String> {
+        let unit = parse_unit(src).expect("parse fixture");
+        check_program(vec![unit])
+    }
+
+    const POLICY_SRC: &str = r#"
+unit structpolicy v1
+type RiskLevel = Low | Medium | High
+type PolicyInput = { risk: RiskLevel, denied: bool, allowed: bool }
+type PolicyDecision = { allow: bool, code: i32 }
+op decide(in: PolicyInput) -> PolicyDecision
+  budget mem <= 64B, steps <= 256
+  trace  forbid io
+  rule   when in.denied == true => out.allow == false
+  rule   when in.denied == false && in.allowed == true && in.risk == Low => out.allow == true
+{
+  if in.denied {
+    return PolicyDecision { allow: false, code: 0 };
+  }
+  if in.allowed {
+    if in.risk == Low {
+      return PolicyDecision { allow: true, code: 1 };
+    }
+    return PolicyDecision { allow: false, code: 2 };
+  }
+  return PolicyDecision { allow: false, code: 3 };
+}
+op code_of(code: i32) -> PolicyDecision
+  budget mem <= 64B, steps <= 64
+  trace  forbid io
+  rule   when true => out.code == code
+{
+  return PolicyDecision { allow: true, code: code };
+}
+"#;
+
+    #[test]
+    fn struct_declaration_collects_fields_in_order() {
+        let prog = check(POLICY_SRC).expect("struct fixture must check");
+        let unit = &prog.units[0];
+        let fields = prog
+            .struct_fields(unit, "PolicyInput")
+            .expect("PolicyInput fields");
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].name, "risk");
+        assert_eq!(fields[0].ty, TypeRef::Named("RiskLevel".into()));
+        assert_eq!(fields[1].name, "denied");
+        assert_eq!(fields[1].ty, TypeRef::Bool);
+        assert_eq!(fields[2].name, "allowed");
+        assert_eq!(fields[2].ty, TypeRef::Bool);
+        assert!(prog.is_struct_type(unit, &TypeRef::Named("PolicyInput".into())));
+        // The enum is not mistaken for a struct.
+        assert!(!prog.is_struct_type(unit, &TypeRef::Named("RiskLevel".into())));
+        assert_eq!(prog.enum_variants(unit, "RiskLevel").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn struct_literal_and_projection_check_in_body_and_rules() {
+        check(POLICY_SRC).expect("body + rule projections and literals type-check");
+    }
+
+    #[test]
+    fn field_projection_allowed_in_trace_predicate() {
+        let src = r#"
+unit t v1
+type P = { ok: bool }
+op f(p: P) -> i32
+  budget mem <= 64B, steps <= 64
+  trace when p.ok == true => forbid io
+{
+  return 1;
+}
+"#;
+        check(src).expect("projection inside a trace predicate must check");
+    }
+
+    #[test]
+    fn unknown_struct_field_is_rejected() {
+        let src = r#"
+unit t v1
+type P = { a: bool }
+op f(p: P) -> bool
+  budget mem <= 64B, steps <= 64
+{
+  return p.missing;
+}
+"#;
+        let err = check(src).expect_err("unknown field must fail");
+        assert!(err.contains("unknown field `missing`"), "got: {err}");
+    }
+
+    #[test]
+    fn struct_field_type_mismatch_is_rejected_with_expected_shape() {
+        let src = r#"
+unit struct_bad v1
+type P = { denied: bool }
+op f() -> P
+  budget mem <= 64B, steps <= 64
+{
+  return P { denied: 1 };
+}
+"#;
+        let err = check(src).expect_err("bool field fed an int must fail");
+        assert!(err.contains("struct literal"), "got: {err}");
+        assert!(err.contains("`denied`"), "got: {err}");
+        assert!(err.contains("expected `Bool`"), "got: {err}");
+    }
+
+    #[test]
+    fn projection_on_scalar_is_rejected() {
+        let src = r#"
+unit struct_proj_bad v1
+op f(x: i32) -> i32
+  budget mem <= 64B, steps <= 64
+{
+  return x.field;
+}
+"#;
+        let err = check(src).expect_err("field projection on i32 must fail");
+        assert!(err.contains("requires a struct"), "got: {err}");
+    }
+
+    #[test]
+    fn missing_struct_literal_field_is_rejected() {
+        let src = r#"
+unit t v1
+type P = { a: bool, b: i32 }
+op f() -> P
+  budget mem <= 64B, steps <= 64
+{
+  return P { a: true };
+}
+"#;
+        let err = check(src).expect_err("missing field must fail");
+        assert!(err.contains("missing field `b`"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_struct_literal_field_is_rejected() {
+        let src = r#"
+unit t v1
+type P = { a: bool }
+op f() -> P
+  budget mem <= 64B, steps <= 64
+{
+  return P { a: true, ghost: 1 };
+}
+"#;
+        let err = check(src).expect_err("unknown literal field must fail");
+        assert!(err.contains("unknown field `ghost`"), "got: {err}");
+    }
+
+    #[test]
+    fn duplicate_struct_field_declaration_is_rejected() {
+        let src = r#"
+unit t v1
+type P = { a: bool, a: i32 }
+op f() -> i32
+  budget mem <= 64B, steps <= 64
+{
+  return 1;
+}
+"#;
+        let err = check(src).expect_err("duplicate field must fail");
+        assert!(err.contains("duplicate field `a`"), "got: {err}");
+    }
+
+    #[test]
+    fn nested_struct_field_is_unsupported() {
+        let src = r#"
+unit t v1
+type Inner = { x: i32 }
+type Outer = { inner: Inner }
+op f() -> i32
+  budget mem <= 64B, steps <= 64
+{
+  return 1;
+}
+"#;
+        let err = check(src).expect_err("struct-typed field must be rejected");
+        assert!(err.contains("unsupported type `Inner`"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_type_reference_is_rejected() {
+        let src = r#"
+unit t v1
+op f(x: Nope) -> i32
+  budget mem <= 64B, steps <= 64
+{
+  return x;
+}
+"#;
+        let err = check(src).expect_err("unknown named type must fail");
+        assert!(err.contains("unknown type `Nope`"), "got: {err}");
+    }
+
+    #[test]
+    fn canonical_ir_emits_ordered_struct_fields_and_keeps_enum_shape() {
+        let prog = check(POLICY_SRC).expect("check");
+        let (ir, digest) = emit_canonical_ir(&prog);
+        assert_eq!(digest.len(), 64, "sha-256 hex digest");
+        // Struct descriptor in declaration order.
+        assert!(ir.contains(
+            r#"{"name": "PolicyInput", "variants": [], "kind": "struct", "fields": [{"name": "risk", "type": "RiskLevel"}, {"name": "denied", "type": "bool"}, {"name": "allowed", "type": "bool"}]}"#
+        ), "IR: {ir}");
+        // Enum shape remains the legacy variants-only object.
+        assert!(
+            ir.contains(r#"{"name": "RiskLevel", "variants": ["Low", "Medium", "High"]}"#),
+            "IR: {ir}"
+        );
     }
 }

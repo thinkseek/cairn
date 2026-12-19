@@ -17,11 +17,47 @@ pub struct Unit {
 }
 
 /// Primitive 1: Closed Sum Type (enum) or Product Type (struct).
+///
+/// `variants` is the flat enum-variant list consumed by the frozen LLVM/verify
+/// stage. It is kept as a compatibility mirror: it equals `kind`'s variants for
+/// an [`TypeKind::Enum`] and is empty for a [`TypeKind::Struct`]. The richer
+/// `kind` carries product fields for the frontend and canonical IR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDecl {
     pub name: String,
+    pub kind: TypeKind,
     pub variants: Vec<String>,
     pub span: Span,
+}
+
+impl TypeDecl {
+    pub fn is_struct(&self) -> bool {
+        matches!(self.kind, TypeKind::Struct { .. })
+    }
+
+    /// Product fields in declaration order, or `None` for an enum.
+    pub fn fields(&self) -> Option<&[FieldDecl]> {
+        match &self.kind {
+            TypeKind::Struct { fields } => Some(fields),
+            TypeKind::Enum { .. } => None,
+        }
+    }
+}
+
+/// One named product field: `name: Type`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeRef,
+}
+
+/// The two closed shapes of the `type` primitive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeKind {
+    /// `type Name = A | B | C`.
+    Enum { variants: Vec<String> },
+    /// `type Name = { f1: T1, f2: T2 }`.
+    Struct { fields: Vec<FieldDecl> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,4 +189,28 @@ pub enum Expr {
         callee: String,
         args: Vec<Expr>,
     },
+    /// Product construction: `Name { field: expr, ... }`.
+    ///
+    /// Field pairs are retained in written order; the checker validates that
+    /// every declared field is supplied exactly once and in any order.
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    /// Field projection: `base.field`. Also the parsed shape of a qualified
+    /// closed-enum variant `TypeName.VariantName`; the checker and backend
+    /// resolve that shape to the enum discriminant before struct projection.
+    Field {
+        base: Box<Expr>,
+        field: String,
+    },
+}
+
+/// Deterministic source spelling of a [`TypeRef`] for the canonical IR.
+pub fn type_ref_name(ty: &TypeRef) -> String {
+    match ty {
+        TypeRef::Bool => "bool".to_string(),
+        TypeRef::I32 => "i32".to_string(),
+        TypeRef::Named(n) => n.clone(),
+    }
 }

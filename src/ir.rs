@@ -23,14 +23,34 @@ pub fn emit_canonical_ir(prog: &ResolvedProgram) -> (String, String) {
             if ti > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!("{{\"name\": \"{}\", \"variants\": [", esc(&td.name)));
+            out.push_str(&format!(
+                "{{\"name\": \"{}\", \"variants\": [",
+                esc(&td.name)
+            ));
             for (vi, v) in td.variants.iter().enumerate() {
                 if vi > 0 {
                     out.push_str(", ");
                 }
                 out.push_str(&format!("\"{}\"", esc(v)));
             }
-            out.push_str("]}");
+            out.push(']');
+            // Product types carry an ordered field descriptor. Enum output is
+            // kept byte-identical to the v1 shape above (no extra `kind` key).
+            if let Some(fields) = td.fields() {
+                out.push_str(", \"kind\": \"struct\", \"fields\": [");
+                for (fi, f) in fields.iter().enumerate() {
+                    if fi > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&format!(
+                        "{{\"name\": \"{}\", \"type\": \"{}\"}}",
+                        esc(&f.name),
+                        esc(&type_ref_name(&f.ty))
+                    ));
+                }
+                out.push(']');
+            }
+            out.push('}');
         }
         out.push_str("],\n      \"ops\": [\n");
         for (oi, op) in u.ops.iter().enumerate() {

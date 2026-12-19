@@ -5,7 +5,8 @@
 ```text
 thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零外部 Crate · Compile == Verify]
 ├── 0_Five_Atomic_Primitives (如无必要，勿增实体)
-│   ├── `type`   ──> 封闭和类型 (Sum) 与积类型 (Product)，消除无效态与 bool 笛卡尔积
+│   ├── `type`   ──> 封闭和类型 (Sum) `A | B | C` 与积类型 (Product) `N = { f: T, ... }`，消除无效态与 bool 笛卡尔积
+│   │             └── 积类型已全链路落地：`N { f: e }` 字面量、`a.f` 投影（op 体与 rule/trace 谓词）；字段仅 `bool`/`i32`/封闭 enum，规范 IR 输出有序 `fields`；`cairn.h` 发确定性 C99 `typedef struct`，`llvm.rs` 发命名 `%struct.*` + `insertvalue`/`extractvalue`，按 clang SysV 整数聚合约定做 ≤8B 单整数 / 9–16B chunk 元组 / >16B `sret`+`byval` 合法化，`verify.rs` 逐字段穷举并校验
 │   ├── `op`     ──> 有界局部计算单元：原生体下沉 LLVM IR，或 `extern "c"|"exec"` 收敛外部黑盒
 │   ├── `rule`   ──> 逻辑契约 `when <cond> => <assert>` (统一前置/后置/不变量)
 │   ├── `trace`  ──> 有序路径与效果约束 (`forbid` / `require` / `a -> b` / 条件路径)

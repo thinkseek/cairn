@@ -74,7 +74,11 @@ fn pa_specs_compile_verify_and_link_with_swift() {
             ])
             .output()
             .unwrap();
-        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        assert!(
+            cc.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
 
         let swift_bin = out_dir.join("swift_pa_consumer");
         let sc = Command::new("swiftc")
@@ -380,7 +384,11 @@ fn lock_source_edit_triggers_reverification_and_updates_lock() {
         None,
         None,
     );
-    assert!(first.status.success(), "initial build failed: {}", stderr_lossy(&first));
+    assert!(
+        first.status.success(),
+        "initial build failed: {}",
+        stderr_lossy(&first)
+    );
     let lock_v1 = fs::read_to_string(dir.join(lock)).unwrap();
 
     // Semantic source edit changes the source SHA-256 (and the lowered code).
@@ -420,7 +428,10 @@ fn lock_source_edit_triggers_reverification_and_updates_lock() {
         stderr_lossy(&rebuilt)
     );
     let lock_v2 = fs::read_to_string(dir.join(lock)).unwrap();
-    assert_ne!(lock_v1, lock_v2, "lock file must be updated after a source edit");
+    assert_ne!(
+        lock_v1, lock_v2,
+        "lock file must be updated after a source edit"
+    );
 
     let verified = run_cairnc(
         &dir,
@@ -450,7 +461,11 @@ fn lock_tampered_archive_fails_closed() {
         None,
         None,
     );
-    assert!(first.status.success(), "initial build failed: {}", stderr_lossy(&first));
+    assert!(
+        first.status.success(),
+        "initial build failed: {}",
+        stderr_lossy(&first)
+    );
     assert!(archive.is_file());
 
     // Tamper with the locked static archive (append bytes).
@@ -570,7 +585,9 @@ fn lock_api_edited_source_is_tampered_named_path() {
     let edited = vec![("mod.ca".to_string(), "new-src".to_string())];
     assert_eq!(
         evaluate_lock(&lock, &edited, "ir", &archive),
-        LockStatus::Tampered { path: "mod.ca".to_string() }
+        LockStatus::Tampered {
+            path: "mod.ca".to_string()
+        }
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -584,7 +601,9 @@ fn lock_api_tampered_archive_is_named_libcairn_a() {
     fs::write(&archive, b"tampered").unwrap();
     assert_eq!(
         evaluate_lock(&lock, &sources, "ir", &archive),
-        LockStatus::Tampered { path: "libcairn.a".to_string() }
+        LockStatus::Tampered {
+            path: "libcairn.a".to_string()
+        }
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -597,7 +616,9 @@ fn lock_api_ir_mismatch_is_named_canonical_ir() {
     write_lock_file(&lock, &sources, "locked-ir", &sha256_hex(b"arc")).unwrap();
     assert_eq!(
         evaluate_lock(&lock, &sources, "different-ir", &archive),
-        LockStatus::Tampered { path: "canonical_ir_sha256".to_string() }
+        LockStatus::Tampered {
+            path: "canonical_ir_sha256".to_string()
+        }
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -658,5 +679,369 @@ fn lock_api_json_escapes_round_trip_through_public_reader() {
     assert_eq!(parsed.sources.len(), 1);
     assert_eq!(parsed.sources[0].path, tricky);
     assert_eq!(parsed.sources[0].sha256, "sha");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Objective 1: product structs (`type P = { ... }`) — parse/type-check/LLVM/
+// deterministic C99 header/exhaustive verify, plus a real native C ABI link.
+// ---------------------------------------------------------------------------
+
+const STRUCT_POLICY_SRC: &str = r#"
+unit structpolicy v1
+type RiskLevel = Low | Medium | High
+type PolicyInput = { risk: RiskLevel, denied: bool, allowed: bool }
+type PolicyDecision = { allow: bool, code: i32 }
+op decide(in: PolicyInput) -> PolicyDecision
+  budget mem <= 64B, steps <= 256
+  trace  forbid io
+  rule   when in.denied == true => out.allow == false
+  rule   when in.denied == false && in.allowed == true && in.risk == Low => out.allow == true
+{
+  if in.denied {
+    return PolicyDecision { allow: false, code: 0 };
+  }
+  if in.allowed {
+    if in.risk == Low {
+      return PolicyDecision { allow: true, code: 1 };
+    }
+    return PolicyDecision { allow: false, code: 2 };
+  }
+  return PolicyDecision { allow: false, code: 3 };
+}
+op code_of(code: i32) -> PolicyDecision
+  budget mem <= 64B, steps <= 64
+  trace  forbid io
+  rule   when true => out.code == code
+{
+  return PolicyDecision { allow: true, code: code };
+}
+"#;
+
+/// C harness that drives the published C99 ABI through `libcairn.a`.
+const STRUCT_C_HARNESS: &str = r#"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "cairn.h"
+
+static int check_decision(cairn_structpolicy_PolicyDecision d, bool allow, int32_t code,
+                          const char *tag) {
+    if (d.allow != allow || d.code != code) {
+        printf("FAIL %s: allow=%d code=%d (want allow=%d code=%d)\n",
+               tag, (int)d.allow, (int)d.code, (int)allow, (int)code);
+        return 1;
+    }
+    return 0;
+}
+
+int main(void) {
+    cairn_structpolicy_PolicyInput in;
+
+    in.risk = CAIRN_STRUCTPOLICY_RISKLEVEL_HIGH;
+    in.denied = true;
+    in.allowed = true;
+    if (check_decision(cairn_structpolicy__decide(in), false, 0, "denied")) return 1;
+
+    in.risk = CAIRN_STRUCTPOLICY_RISKLEVEL_LOW;
+    in.denied = false;
+    in.allowed = true;
+    if (check_decision(cairn_structpolicy__decide(in), true, 1, "allowed-low")) return 2;
+
+    in.risk = CAIRN_STRUCTPOLICY_RISKLEVEL_MEDIUM;
+    in.denied = false;
+    in.allowed = true;
+    if (check_decision(cairn_structpolicy__decide(in), false, 2, "allowed-medium")) return 3;
+
+    in.risk = CAIRN_STRUCTPOLICY_RISKLEVEL_LOW;
+    in.denied = false;
+    in.allowed = false;
+    if (check_decision(cairn_structpolicy__decide(in), false, 3, "neither")) return 4;
+
+    if (check_decision(cairn_structpolicy__code_of(42), true, 42, "code_of")) return 5;
+
+    printf("STRUCT_C_HARNESS_OK\n");
+    return 0;
+}
+"#;
+
+/// Find a C driver for the optional native harness. Mirrors the discovery in
+/// `cairn::verify`: a working `clang` first, then `zig cc`, then a plain
+/// `cc`/`gcc` (the gate sandbox is gcc-only and the archive is produced by the
+/// portable C99 fallback, whose natural ABI is consumed identically).
+fn struct_c_driver() -> Option<(PathBuf, Vec<String>)> {
+    let clang_ok = Command::new("clang")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if clang_ok {
+        return Some((PathBuf::from("clang"), Vec::new()));
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join("zig"));
+        }
+    }
+    candidates.extend([
+        PathBuf::from("/data00/spawn-toolchain/bin/zig"),
+        PathBuf::from("/usr/local/bin/zig"),
+        PathBuf::from("/usr/bin/zig"),
+    ]);
+    for zig in candidates {
+        if zig.is_file() {
+            return Some((zig, vec!["cc".to_string()]));
+        }
+    }
+    // gcc/cc fallback: the generated C99 archive is a plain native static lib.
+    for name in ["cc", "gcc"] {
+        if let Some(path) = std::env::var_os("PATH").and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join(name))
+                .find(|c| c.is_file())
+        }) {
+            return Some((path, Vec::new()));
+        }
+    }
+    None
+}
+
+#[test]
+fn struct_taking_and_returning_ops_compile_verify_and_link_native() {
+    let dir = fresh_tmp("struct_e2e");
+    let out = dir.join("out");
+
+    let units = vec![parse_unit(STRUCT_POLICY_SRC).expect("parse struct fixture")];
+    let prog = check_program(units).expect("struct fixture must type-check");
+
+    let report = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: out.clone(),
+            extern_inputs: Vec::new(),
+            source_digests: vec![(
+                "structpolicy.ca".to_string(),
+                sha256_hex(STRUCT_POLICY_SRC.as_bytes()),
+            )],
+        },
+    )
+    .expect("struct-taking/returning ops must pass Compile==Verify");
+
+    // decide: 3 risk variants * 2 denied * 2 allowed = 12 leaves.
+    // code_of: 5 scalar probe values = 5 leaves. Total 17 exhaustive cases.
+    assert_eq!(report.verified_cases, 17);
+    assert!(report.archive_path.is_file());
+    assert!(report.header_path.is_file());
+    assert!(report.proof_path.is_file());
+
+    // Deterministic C99 typedef structs with declared field order + C types.
+    let header = fs::read_to_string(&report.header_path).unwrap();
+    assert!(
+        header.contains("typedef struct cairn_structpolicy_PolicyInput {"),
+        "header missing PolicyInput struct:\n{header}"
+    );
+    assert!(
+        header.contains("} cairn_structpolicy_PolicyInput;"),
+        "header missing PolicyInput tag close:\n{header}"
+    );
+    assert!(header.contains("    int32_t risk;"));
+    assert!(header.contains("    bool denied;"));
+    assert!(header.contains("    bool allowed;"));
+    assert!(
+        header.contains("typedef struct cairn_structpolicy_PolicyDecision {"),
+        "header missing PolicyDecision struct:\n{header}"
+    );
+    assert!(header.contains("    bool allow;"));
+    assert!(header.contains("    int32_t code;"));
+    assert!(
+        header.contains("cairn_structpolicy_PolicyDecision cairn_structpolicy__decide(cairn_structpolicy_PolicyInput in);"),
+        "header decide signature wrong:\n{header}"
+    );
+    assert!(
+        header.contains(
+            "cairn_structpolicy_PolicyDecision cairn_structpolicy__code_of(int32_t code);"
+        ),
+        "header code_of signature wrong:\n{header}"
+    );
+
+    // Clean named aggregate LLVM types with insert/extract projection and the
+    // clang-compatible 8-byte one-word legalized SysV signature (i64).
+    let release_ll = fs::read_to_string(out.join("release.ll")).unwrap();
+    assert!(release_ll.contains("%struct.cairn_structpolicy_PolicyInput = type { i32, i1, i1 }"));
+    assert!(release_ll.contains("%struct.cairn_structpolicy_PolicyDecision = type { i1, i32 }"));
+    assert!(release_ll.contains("define i64 @cairn_structpolicy__decide(i64"));
+    assert!(release_ll.contains("insertvalue %struct.cairn_structpolicy_PolicyDecision"));
+    assert!(release_ll.contains("extractvalue %struct.cairn_structpolicy_PolicyInput"));
+
+    let verify_ll = fs::read_to_string(out.join("verify.ll")).unwrap();
+    assert!(verify_ll.contains("%struct.cairn_structpolicy_PolicyInput = type { i32, i1, i1 }"));
+    assert!(verify_ll.contains("extractvalue %struct.cairn_structpolicy_PolicyInput"));
+
+    // The proof records the struct case count.
+    let proof = fs::read_to_string(&report.proof_path).unwrap();
+    assert!(proof.contains("\"verified_cases\": 17"));
+
+    // Strong ABI check: compile a real C consumer against libcairn.a and run it.
+    if let Some((driver, prefix)) = struct_c_driver() {
+        let harness_c = dir.join("struct_harness.c");
+        fs::write(&harness_c, STRUCT_C_HARNESS).unwrap();
+        let harness_bin = dir.join("struct_harness");
+
+        let mut compile = Command::new(&driver);
+        compile.args(&prefix);
+        compile.args([
+            "-O2",
+            "-I",
+            out.to_str().unwrap(),
+            harness_c.to_str().unwrap(),
+            report.archive_path.to_str().unwrap(),
+            "-o",
+            harness_bin.to_str().unwrap(),
+        ]);
+        let compiled = compile.output().expect("spawn C driver for struct harness");
+        assert!(
+            compiled.status.success(),
+            "C struct harness failed to link:\n{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
+        let run = Command::new(&harness_bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "C struct harness exited nonzero:\nSTDOUT:{}\nSTDERR:{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run.stdout).contains("STRUCT_C_HARNESS_OK"),
+            "harness did not report success: {}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn struct_field_type_mismatch_is_rejected_by_checker() {
+    let src = r#"
+unit struct_bad_e2e v1
+type P = { denied: bool }
+op f() -> P
+  budget mem <= 64B, steps <= 64
+{
+  return P { denied: 1 };
+}
+"#;
+    let units = vec![parse_unit(src).expect("parse mismatch fixture")];
+    let err = check_program(units).expect_err("bool struct field fed an int must be rejected");
+    assert!(err.contains("struct literal"), "got: {err}");
+    assert!(err.contains("`denied`"), "got: {err}");
+    assert!(err.contains("expected `Bool`"), "got: {err}");
+}
+
+#[test]
+fn cairnc_check_rejects_struct_type_mismatch() {
+    let dir = fresh_tmp("struct_cli_neg");
+    let src = dir.join("bad.ca");
+    fs::write(
+        &src,
+        r#"
+unit struct_bad_cli v1
+type P = { denied: bool }
+op f() -> P
+  budget mem <= 64B, steps <= 64
+{
+  return P { denied: 1 };
+}
+"#,
+    )
+    .unwrap();
+
+    let out = run_cairnc(&dir, &["check", "bad.ca"], None, None);
+    assert!(
+        !out.status.success(),
+        "mismatched struct must fail `cairnc check`"
+    );
+    let err = stderr_lossy(&out);
+    assert!(err.contains("expected `Bool`"), "unexpected stderr: {err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cross_unit_structs_resolve_owner_emit_shared_layout_and_verify() {
+    let dir = fresh_tmp("struct_cross_unit");
+    let out = dir.join("out");
+
+    let base = parse_unit(
+        r#"
+unit cstruct.base v1
+type Level = Low | High
+type Box = { level: Level, n: i32, flag: bool }
+op make_box(level: Level, n: i32, flag: bool) -> Box
+  budget mem <= 64B, steps <= 64
+{
+  return Box { level: level, n: n, flag: flag };
+}
+"#,
+    )
+    .unwrap();
+    let app = parse_unit(
+        r#"
+unit cstruct.app v1
+uses cstruct.base
+op inspect(b: Box) -> i32
+  budget mem <= 64B, steps <= 128
+{
+  if b.flag {
+    if b.level == Low {
+      return b.n + 1;
+    }
+    return b.n + 2;
+  }
+  return b.n;
+}
+op build_low(n: i32) -> Box
+  budget mem <= 128B, steps <= 128
+{
+  return cstruct.base.make_box(Low, n, true);
+}
+"#,
+    )
+    .unwrap();
+
+    let prog = check_program(vec![base, app]).expect("cross-unit structs must check");
+    let report = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: out.clone(),
+            extern_inputs: Vec::new(),
+            source_digests: Vec::new(),
+        },
+    )
+    .expect("cross-unit struct ops must pass Compile==Verify");
+
+    // make_box: 2 levels * 5 n * 2 flag = 20; inspect(Box): 2*5*2 = 20;
+    // build_low: 5 n = 5. Total 45 exhaustive leaves.
+    assert_eq!(report.verified_cases, 45);
+
+    let header = fs::read_to_string(&report.header_path).unwrap();
+    assert!(header.contains("typedef struct cairn_cstruct_base_Box {"));
+    assert!(header.contains("} cairn_cstruct_base_Box;"));
+    assert!(
+        header.contains("int32_t cairn_cstruct_app__inspect(cairn_cstruct_base_Box b);"),
+        "cross-unit struct param must use the owner's tag:\n{header}"
+    );
+    assert!(header.contains("cairn_cstruct_base_Box cairn_cstruct_app__build_low(int32_t n);"));
+
+    let ll = fs::read_to_string(out.join("release.ll")).unwrap();
+    assert!(ll.contains("%struct.cairn_cstruct_base_Box = type { i32, i32, i1 }"));
+    // 12-byte Box crosses as the { i64, i32 } two-chunk ABI on the parameter.
+    assert!(ll.contains("define i32 @cairn_cstruct_app__inspect(i64 %p_b_c0, i32 %p_b_c1)"));
+    // The cross-unit call uses the owner symbol and tuple return ABI.
+    assert!(ll.contains("call { i64, i32 } @cairn_cstruct_base__make_box("));
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -18,28 +18,304 @@ pub enum EmitMode {
     Release,
 }
 
-fn llvm_ty(ty: &TypeRef) -> &'static str {
+/// Deterministic C typedef / struct-tag base for a type owned by `owner_unit`.
+/// Enum typedefs and product struct typedefs share the `cairn_<unit>_<Name>`
+/// namespace so the generated `cairn.h` is unambiguous and stable.
+pub fn cairn_type_base(unit_name: &str, type_name: &str) -> String {
+    format!("cairn_{}_{}", unit_name.replace('.', "_"), type_name)
+}
+
+/// C99 type spelling for a [`TypeRef`] visible from `unit`. Product structs
+/// lower to their emitted `typedef struct` name; `bool`/`i32`/closed enums
+/// lower to the primitive C ABI spellings.
+pub fn c_type_name(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String {
     match ty {
-        TypeRef::Bool => "i1",
-        TypeRef::I32 | TypeRef::Named(_) => "i32",
+        TypeRef::Bool => "bool".to_string(),
+        TypeRef::I32 => "int32_t".to_string(),
+        TypeRef::Named(n) => match prog.struct_owner(unit, n) {
+            Some(owner) => cairn_type_base(owner, n),
+            // A closed enum is represented by its `int32_t` discriminant.
+            None => "int32_t".to_string(),
+        },
     }
 }
 
-fn llvm_abi_ret_ty(ty: &TypeRef) -> &'static str {
+/// LLVM IR aggregate type token for a product struct owned by `owner_unit`.
+pub fn llvm_struct_type(unit_name: &str, type_name: &str) -> String {
+    format!("%struct.{}", cairn_type_base(unit_name, type_name))
+}
+
+/// LLVM IR value type for a [`TypeRef`] visible from `unit`.
+/// Product structs are named LLVM aggregates; every other type is scalar
+/// (`i1` for `bool`, `i32` for `i32` and closed-enum discriminants).
+pub fn llvm_value_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String {
     match ty {
-        TypeRef::Bool => "zeroext i1",
-        TypeRef::I32 | TypeRef::Named(_) => "i32",
+        TypeRef::Bool => "i1".to_string(),
+        TypeRef::I32 => "i32".to_string(),
+        TypeRef::Named(n) => match prog.struct_owner(unit, n) {
+            Some(owner) => llvm_struct_type(owner, n),
+            None => "i32".to_string(),
+        },
     }
 }
 
-fn llvm_abi_param_ty(ty: &TypeRef) -> &'static str {
+/// Byte size/align of a scalar field type (`bool`/`i32`/closed enum). Product
+/// fields are restricted to these by the checker, so this never sees a struct.
+fn scalar_size_align(ty: &TypeRef) -> (usize, usize) {
     match ty {
-        TypeRef::Bool => "i1 zeroext",
-        TypeRef::I32 | TypeRef::Named(_) => "i32",
+        TypeRef::Bool => (1, 1),
+        TypeRef::I32 | TypeRef::Named(_) => (4, 4),
     }
 }
 
-fn extern_wrapper_name(unit_name: &str, op_name: &str) -> String {
+fn round_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
+}
+
+/// Computed C/LLVM byte layout of a product struct. The algorithm mirrors the
+/// C99 compiler and the textual LLVM aggregate declaration exactly.
+#[derive(Debug, Clone)]
+pub struct StructLayout {
+    pub size: usize,
+    pub align: usize,
+}
+
+pub fn struct_layout(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Option<StructLayout> {
+    let fields = prog.struct_fields(unit, type_name)?;
+    let mut offset = 0usize;
+    let mut align = 1usize;
+    for f in fields {
+        let (size, a) = scalar_size_align(&f.ty);
+        align = align.max(a);
+        offset = round_up(offset, a);
+        offset += size;
+    }
+    Some(StructLayout {
+        size: round_up(offset, align),
+        align,
+    })
+}
+
+/// One integer register chunk of the SysV integer-only coercion of a struct.
+#[derive(Debug, Clone)]
+pub struct ChunkAbi {
+    /// Byte offset of this chunk within the struct.
+    pub offset: usize,
+    /// Meaningful byte width (1, 2, 3, 4, 5..8).
+    pub bytes: usize,
+    /// LLVM scalar type, matching clang's coercion (`i8`, `i24`, `i64`, ...).
+    pub ll_ty: String,
+}
+
+/// Legalized ABI descriptor for a product struct.
+#[derive(Debug, Clone)]
+pub struct StructAbi {
+    /// Named LLVM aggregate token, e.g. `%struct.cairn_u_P`.
+    pub ll_ty: String,
+    pub layout: StructLayout,
+    /// `true` for structs larger than 16 bytes: passed via `byval` pointer and
+    /// returned via `sret` pointer (SysV memory convention).
+    pub indirect: bool,
+    /// Integer chunks for the direct (size <= 16) register convention.
+    pub chunks: Vec<ChunkAbi>,
+}
+
+pub fn struct_abi(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Option<StructAbi> {
+    let owner = prog.struct_owner(unit, type_name)?;
+    let layout = struct_layout(prog, unit, type_name)?;
+    let ll_ty = llvm_struct_type(owner, type_name);
+    let indirect = layout.size > 16;
+    let mut chunks = Vec::new();
+    if !indirect {
+        if layout.size <= 8 {
+            chunks.push(ChunkAbi {
+                offset: 0,
+                bytes: layout.size,
+                ll_ty: format!("i{}", layout.size * 8),
+            });
+        } else {
+            // Two eight-byte chunks; the tail keeps its exact (possibly narrow) width.
+            chunks.push(ChunkAbi {
+                offset: 0,
+                bytes: 8,
+                ll_ty: "i64".to_string(),
+            });
+            let tail = layout.size - 8;
+            chunks.push(ChunkAbi {
+                offset: 8,
+                bytes: tail,
+                ll_ty: format!("i{}", tail * 8),
+            });
+        }
+    }
+    Some(StructAbi {
+        ll_ty,
+        layout,
+        indirect,
+        chunks,
+    })
+}
+
+fn struct_abi_for_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Option<StructAbi> {
+    match ty {
+        TypeRef::Named(n) => struct_abi(prog, unit, n),
+        _ => None,
+    }
+}
+
+/// Return-position ABI for a Cairn type.
+enum RetAbi {
+    /// Direct LLVM return token (`zeroext i1`, `i32`, `i64`, `{ i64, i32 }`...).
+    Direct(String),
+    /// Indirect struct: `void` return plus a leading `sret` pointer parameter.
+    Sret(StructAbi),
+}
+
+fn ret_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> RetAbi {
+    if let Some(abi) = struct_abi_for_ty(prog, unit, ty) {
+        if abi.indirect {
+            return RetAbi::Sret(abi);
+        }
+        let token = if abi.chunks.len() == 1 {
+            abi.chunks[0].ll_ty.clone()
+        } else {
+            let parts: Vec<String> = abi.chunks.iter().map(|c| c.ll_ty.clone()).collect();
+            format!("{{ {} }}", parts.join(", "))
+        };
+        return RetAbi::Direct(token);
+    }
+    match ty {
+        TypeRef::Bool => RetAbi::Direct("zeroext i1".to_string()),
+        _ => RetAbi::Direct("i32".to_string()),
+    }
+}
+
+/// Parameter-position ABI for one Cairn parameter, before naming.
+enum ParamAbi {
+    /// Scalar token including attributes (`i1 zeroext`, `i32`).
+    Scalar(String),
+    /// Direct struct: one or two integer chunk parameters.
+    DirectStruct(StructAbi),
+    /// Indirect struct: one `byval` pointer parameter.
+    ByValStruct(StructAbi),
+}
+
+fn param_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> ParamAbi {
+    if let Some(abi) = struct_abi_for_ty(prog, unit, ty) {
+        return if abi.indirect {
+            ParamAbi::ByValStruct(abi)
+        } else {
+            ParamAbi::DirectStruct(abi)
+        };
+    }
+    match ty {
+        TypeRef::Bool => ParamAbi::Scalar("i1 zeroext".to_string()),
+        _ => ParamAbi::Scalar("i32".to_string()),
+    }
+}
+
+/// Type-only LLVM parameter tokens for an `declare` (no SSA names), including the
+/// leading `sret` token for an indirect-struct return.
+fn declare_abi(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    ret: &TypeRef,
+    params: &[Param],
+) -> (String, Vec<String>) {
+    let mut decls = Vec::new();
+    let ret_token = match ret_abi(prog, unit, ret) {
+        RetAbi::Direct(t) => t,
+        RetAbi::Sret(abi) => {
+            decls.push(format!(
+                "ptr sret({}) align {}",
+                abi.ll_ty, abi.layout.align
+            ));
+            "void".to_string()
+        }
+    };
+    for p in params {
+        match param_abi(prog, unit, &p.ty) {
+            ParamAbi::Scalar(t) => decls.push(t),
+            ParamAbi::DirectStruct(abi) => {
+                for c in &abi.chunks {
+                    decls.push(c.ll_ty.clone());
+                }
+            }
+            ParamAbi::ByValStruct(abi) => decls.push(format!(
+                "ptr byval({}) align {}",
+                abi.ll_ty, abi.layout.align
+            )),
+        }
+    }
+    (ret_token, decls)
+}
+
+/// A named function signature plan: declaration fragments (with names), the
+/// incoming SSA argument names per Cairn parameter, and an optional `sret`.
+struct SigPlan {
+    decls: Vec<String>,
+    /// Incoming argument SSA tokens (with `%`) for each Cairn parameter.
+    args: Vec<Vec<String>>,
+    sret: Option<String>,
+    /// Token used in the `define` return position (`void` for sret).
+    ret_token: String,
+}
+
+fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
+    let mut decls = Vec::new();
+    let mut args = Vec::new();
+    let mut sret = None;
+    let ret_token = match ret_abi(prog, unit, &op.ret) {
+        RetAbi::Direct(t) => t,
+        RetAbi::Sret(abi) => {
+            let name = "%__cairn_sret".to_string();
+            decls.push(format!(
+                "ptr sret({}) align {} {name}",
+                abi.ll_ty, abi.layout.align
+            ));
+            sret = Some(name);
+            "void".to_string()
+        }
+    };
+    for p in &op.params {
+        let base = format!("p_{}", p.name);
+        match param_abi(prog, unit, &p.ty) {
+            ParamAbi::Scalar(tok) => {
+                let name = format!("%{base}");
+                decls.push(format!("{tok} {name}"));
+                args.push(vec![name]);
+            }
+            ParamAbi::DirectStruct(abi) => {
+                let mut names = Vec::new();
+                for (k, c) in abi.chunks.iter().enumerate() {
+                    let name = format!("%{base}_c{k}");
+                    decls.push(format!("{} {name}", c.ll_ty));
+                    names.push(name);
+                }
+                args.push(names);
+            }
+            ParamAbi::ByValStruct(abi) => {
+                let name = format!("%{base}");
+                decls.push(format!(
+                    "ptr byval({}) align {} {name}",
+                    abi.ll_ty, abi.layout.align
+                ));
+                args.push(vec![name]);
+            }
+        }
+    }
+    SigPlan {
+        decls,
+        args,
+        sret,
+        ret_token,
+    }
+}
+
+/// C symbol of the verify/release wrapper emitted for an `extern "c"` op. The
+/// portable C fallback codegen in `verify.rs` must emit the identical name so
+/// native bodies calling a foreign op resolve to the boundary-checked wrapper.
+pub(crate) fn extern_wrapper_name(unit_name: &str, op_name: &str) -> String {
     format!("cairn_extwrap_{}__{}", unit_name.replace('.', "_"), op_name)
 }
 
@@ -56,6 +332,22 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
     }
     let _ = writeln!(out);
 
+    // 0. Named product-struct layout types, one deterministic definition per
+    //    struct in declaration order. Field types are bool/i32/closed-enum, so
+    //    every member is a scalar and the LLVM layout matches the C99 header.
+    for u in &prog.units {
+        for td in &u.types {
+            let Some(fields) = td.fields() else { continue };
+            let struct_ty = llvm_struct_type(&u.name, &td.name);
+            let field_tys: Vec<String> = fields
+                .iter()
+                .map(|f| llvm_value_ty(prog, u, &f.ty))
+                .collect();
+            let _ = writeln!(out, "{struct_ty} = type {{ {} }}", field_tys.join(", "));
+        }
+    }
+    let _ = writeln!(out);
+
     // 1. Declare all `extern "c"` foreign symbols first.
     let mut declared_externs = BTreeMap::new();
     for u in &prog.units {
@@ -63,17 +355,13 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
             if let OpBody::ExternC { symbol } = &op.body
                 && declared_externs.insert(symbol.clone(), ()).is_none()
             {
-                let params: Vec<String> = op
-                    .params
-                    .iter()
-                    .map(|p| llvm_abi_param_ty(&p.ty).to_string())
-                    .collect();
+                let (ret_token, param_decls) = declare_abi(prog, u, &op.ret, &op.params);
                 let _ = writeln!(
                     out,
                     "declare {} @{}({})",
-                    llvm_abi_ret_ty(&op.ret),
+                    ret_token,
                     symbol,
-                    params.join(", ")
+                    param_decls.join(", ")
                 );
             }
         }
@@ -112,29 +400,24 @@ fn emit_extern_wrapper(
     let qname = format!("{}.{}", unit.name, op.name);
     let trace_id = prog.trace_ids[&qname];
     let wrap_name = extern_wrapper_name(&unit.name, &op.name);
-    let params_sig: Vec<String> = op
-        .params
-        .iter()
-        .map(|p| format!("{} %p_{}", llvm_abi_param_ty(&p.ty), p.name))
-        .collect();
+    let sig = plan_signature(prog, unit, op);
+    let is_sret = matches!(ret_abi(prog, unit, &op.ret), RetAbi::Sret(_));
 
     let _ = writeln!(
         out,
         "define internal {} @{}({}) {{",
-        llvm_abi_ret_ty(&op.ret),
+        sig.ret_token,
         wrap_name,
-        params_sig.join(", ")
+        sig.decls.join(", ")
     );
     let _ = writeln!(out, "entry:");
 
     let mut cg = FnCodegen::new(prog, unit, mode);
-    // Spill parameters into allocas so rule expressions can read them uniformly.
-    for p in &op.params {
-        let lty = llvm_ty(&p.ty);
-        let slot = format!("%slot_{}", p.name);
-        let _ = writeln!(cg.body, "  {slot} = alloca {lty}");
-        let _ = writeln!(cg.body, "  store {lty} %p_{}, ptr {slot}", p.name);
-        cg.locals.insert(p.name.clone(), (slot, p.ty.clone()));
+    cg.sret = sig.sret.clone();
+    // Materialize every ABI parameter into its named slot so rule expressions
+    // can read `p.field` uniformly.
+    for (i, p) in op.params.iter().enumerate() {
+        cg.spill_param(p, &sig.args[i]);
     }
 
     if mode == EmitMode::Verify {
@@ -146,26 +429,59 @@ fn emit_extern_wrapper(
         );
     }
 
-    let call_args: Vec<String> = op
-        .params
-        .iter()
-        .map(|p| format!("{} %p_{}", llvm_abi_param_ty(&p.ty), p.name))
-        .collect();
-    let raw_ret = cg.fresh();
-    let _ = writeln!(
-        cg.body,
-        "  {raw_ret} = call {} @{}({})",
-        llvm_abi_ret_ty(&op.ret),
-        symbol,
-        call_args.join(", ")
-    );
+    // Pack the spilled parameters back into the foreign symbol's legalized ABI.
+    let mut call_args: Vec<String> = Vec::new();
+    for p in &op.params {
+        let (pv, _) = cg.emit_expr(&Expr::Ident(p.name.clone()));
+        cg.push_call_arg(unit, &p.ty, &pv, &mut call_args);
+    }
+
+    // Call the raw foreign symbol. Direct returns are unpacked to the named
+    // aggregate; indirect returns are written through the forwarded `sret`.
+    let mut out_value: Option<String> = None;
+    match ret_abi(prog, unit, &op.ret) {
+        RetAbi::Direct(token) => {
+            let raw_ret = cg.fresh();
+            let _ = writeln!(
+                cg.body,
+                "  {raw_ret} = call {token} @{}({})",
+                symbol,
+                call_args.join(", ")
+            );
+            let value = if struct_abi_for_ty(prog, unit, &op.ret).is_some() {
+                cg.unpack_direct_result(unit, &op.ret, &raw_ret)
+            } else {
+                raw_ret
+            };
+            out_value = Some(value);
+        }
+        RetAbi::Sret(abi) => {
+            let sret = sig.sret.clone().expect("sret name");
+            let mut all_args = vec![format!(
+                "ptr sret({}) align {} {sret}",
+                abi.ll_ty, abi.layout.align
+            )];
+            all_args.extend(call_args);
+            let _ = writeln!(cg.body, "  call void @{}({})", symbol, all_args.join(", "));
+        }
+    }
 
     if !op.rules.is_empty() {
-        let rty = llvm_ty(&op.ret);
-        let out_slot = "%slot_out".to_string();
-        let _ = writeln!(cg.body, "  {out_slot} = alloca {rty}");
-        let _ = writeln!(cg.body, "  store {rty} {raw_ret}, ptr {out_slot}");
-        cg.locals.insert("out".to_string(), (out_slot, op.ret.clone()));
+        let rty = llvm_value_ty(prog, unit, &op.ret);
+        if is_sret {
+            // The foreign call wrote directly into the forwarded sret slot.
+            cg.locals.insert(
+                "out".to_string(),
+                (sig.sret.clone().expect("sret name"), op.ret.clone()),
+            );
+        } else {
+            let out_slot = "%slot_out".to_string();
+            let out_val = out_value.clone().expect("direct out value");
+            let _ = writeln!(cg.body, "  {out_slot} = alloca {rty}");
+            let _ = writeln!(cg.body, "  store {rty} {out_val}, ptr {out_slot}");
+            cg.locals
+                .insert("out".to_string(), (out_slot, op.ret.clone()));
+        }
 
         for (ridx, rule) in op.rules.iter().enumerate() {
             let (wv, _) = cg.emit_expr(&rule.when);
@@ -192,7 +508,12 @@ fn emit_extern_wrapper(
         }
     }
 
-    let _ = writeln!(cg.body, "  ret {} {raw_ret}", llvm_ty(&op.ret));
+    if is_sret {
+        let _ = writeln!(cg.body, "  ret void");
+    } else {
+        let out_val = out_value.expect("direct out value");
+        cg.emit_return_value(&out_val, &op.ret);
+    }
     out.push_str(&cg.body);
     let _ = writeln!(out, "}}\n");
 }
@@ -209,11 +530,7 @@ fn emit_native_op(
     let c_sym = &prog.c_symbols[&qname];
     let trace_id = prog.trace_ids[&qname];
 
-    let params_sig: Vec<String> = op
-        .params
-        .iter()
-        .map(|p| format!("{} %p_{}", llvm_abi_param_ty(&p.ty), p.name))
-        .collect();
+    let sig = plan_signature(prog, unit, op);
     let pure_attr = if mode == EmitMode::Release
         && op
             .traces
@@ -228,19 +545,16 @@ fn emit_native_op(
     let _ = writeln!(
         out,
         "define {} @{}({}){pure_attr} {{",
-        llvm_abi_ret_ty(&op.ret),
+        sig.ret_token,
         c_sym,
-        params_sig.join(", ")
+        sig.decls.join(", ")
     );
     let _ = writeln!(out, "entry:");
 
     let mut cg = FnCodegen::new(prog, unit, mode);
-    for p in &op.params {
-        let lty = llvm_ty(&p.ty);
-        let slot = format!("%slot_{}", p.name);
-        let _ = writeln!(cg.body, "  {slot} = alloca {lty}");
-        let _ = writeln!(cg.body, "  store {lty} %p_{}, ptr {slot}", p.name);
-        cg.locals.insert(p.name.clone(), (slot, p.ty.clone()));
+    cg.sret = sig.sret;
+    for (i, p) in op.params.iter().enumerate() {
+        cg.spill_param(p, &sig.args[i]);
     }
 
     if mode == EmitMode::Verify {
@@ -265,6 +579,9 @@ struct FnCodegen<'a> {
     next_tmp: usize,
     next_lbl: usize,
     terminated: bool,
+    /// Incoming `sret` pointer name when this function returns an indirect
+    /// (>16 byte) struct.
+    sret: Option<String>,
 }
 
 impl<'a> FnCodegen<'a> {
@@ -278,6 +595,7 @@ impl<'a> FnCodegen<'a> {
             next_tmp: 0,
             next_lbl: 0,
             terminated: false,
+            sret: None,
         }
     }
 
@@ -293,6 +611,174 @@ impl<'a> FnCodegen<'a> {
         format!("{prefix}_{id}")
     }
 
+    /// Materialize one incoming ABI parameter into its named `%slot_<name>`
+    /// alloca. Scalars are stored directly; direct structs are rebuilt from
+    /// their integer chunks; indirect structs are copied from the `byval` ptr.
+    fn spill_param(&mut self, p: &Param, incoming: &[String]) {
+        let slot = format!("%slot_{}", p.name);
+        let lty = llvm_value_ty(self.prog, self.unit, &p.ty);
+        let _ = writeln!(self.body, "  {slot} = alloca {lty}");
+        if let Some(abi) = struct_abi_for_ty(self.prog, self.unit, &p.ty) {
+            if abi.indirect {
+                let tmp = self.fresh();
+                let ptr = &incoming[0];
+                let _ = writeln!(self.body, "  {tmp} = load {lty}, ptr {ptr}");
+                let _ = writeln!(self.body, "  store {lty} {tmp}, ptr {slot}");
+            } else {
+                for (k, ch) in abi.chunks.iter().enumerate() {
+                    let arg = &incoming[k];
+                    let bp = self.fresh();
+                    let _ = writeln!(
+                        self.body,
+                        "  {bp} = getelementptr i8, ptr {slot}, i64 {}",
+                        ch.offset
+                    );
+                    let _ = writeln!(self.body, "  store {} {arg}, ptr {bp}", ch.ll_ty);
+                }
+            }
+        } else {
+            let _ = writeln!(self.body, "  store {lty} {}, ptr {slot}", incoming[0]);
+        }
+        self.locals.insert(p.name.clone(), (slot, p.ty.clone()));
+    }
+
+    /// Emit the function `ret` for a computed value of Cairn type `ty`,
+    /// performing struct chunk packing or `sret` storage as required.
+    fn emit_return_value(&mut self, val: &str, ty: &TypeRef) {
+        if let Some(abi) = struct_abi_for_ty(self.prog, self.unit, ty) {
+            if abi.indirect {
+                let sret = self
+                    .sret
+                    .clone()
+                    .expect("sret slot required for indirect struct return");
+                let _ = writeln!(self.body, "  store {} {val}, ptr {sret}", abi.ll_ty);
+                let _ = writeln!(self.body, "  ret void");
+                return;
+            }
+            let pack = self.fresh();
+            let _ = writeln!(self.body, "  {pack} = alloca {}", abi.ll_ty);
+            let _ = writeln!(self.body, "  store {} {val}, ptr {pack}", abi.ll_ty);
+            let mut chunks: Vec<(String, String)> = Vec::new();
+            for ch in &abi.chunks {
+                let bp = self.fresh();
+                let cv = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {bp} = getelementptr i8, ptr {pack}, i64 {}",
+                    ch.offset
+                );
+                let _ = writeln!(self.body, "  {cv} = load {}, ptr {bp}", ch.ll_ty);
+                chunks.push((ch.ll_ty.clone(), cv));
+            }
+            if chunks.len() == 1 {
+                let (ct, cv) = &chunks[0];
+                let _ = writeln!(self.body, "  ret {ct} {cv}");
+            } else {
+                let rt = format!(
+                    "{{ {} }}",
+                    chunks
+                        .iter()
+                        .map(|(t, _)| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                let mut agg = "undef".to_string();
+                for (k, (ct, cv)) in chunks.iter().enumerate() {
+                    let tmp = self.fresh();
+                    let _ = writeln!(
+                        self.body,
+                        "  {tmp} = insertvalue {rt} {agg}, {ct} {cv}, {k}"
+                    );
+                    agg = tmp;
+                }
+                let _ = writeln!(self.body, "  ret {rt} {agg}");
+            }
+            return;
+        }
+        let rt = llvm_value_ty(self.prog, self.unit, ty);
+        let _ = writeln!(self.body, "  ret {rt} {val}");
+    }
+
+    /// Pack one Cairn argument value into the call-argument fragments required
+    /// by the callee's legalized ABI.
+    fn push_call_arg(
+        &mut self,
+        callee_unit: &Unit,
+        ty: &TypeRef,
+        val: &str,
+        args: &mut Vec<String>,
+    ) {
+        match param_abi(self.prog, callee_unit, ty) {
+            ParamAbi::Scalar(tok) => args.push(format!("{tok} {val}")),
+            ParamAbi::DirectStruct(abi) => {
+                let pack = self.fresh();
+                let _ = writeln!(self.body, "  {pack} = alloca {}", abi.ll_ty);
+                let _ = writeln!(self.body, "  store {} {val}, ptr {pack}", abi.ll_ty);
+                for ch in &abi.chunks {
+                    let bp = self.fresh();
+                    let cv = self.fresh();
+                    let _ = writeln!(
+                        self.body,
+                        "  {bp} = getelementptr i8, ptr {pack}, i64 {}",
+                        ch.offset
+                    );
+                    let _ = writeln!(self.body, "  {cv} = load {}, ptr {bp}", ch.ll_ty);
+                    args.push(format!("{} {cv}", ch.ll_ty));
+                }
+            }
+            ParamAbi::ByValStruct(abi) => {
+                let slot = self.fresh();
+                let _ = writeln!(self.body, "  {slot} = alloca {}", abi.ll_ty);
+                let _ = writeln!(self.body, "  store {} {val}, ptr {slot}", abi.ll_ty);
+                args.push(format!(
+                    "ptr byval({}) align {} {slot}",
+                    abi.ll_ty, abi.layout.align
+                ));
+            }
+        }
+    }
+
+    /// Unpack a direct-struct call result (scalar or chunk tuple) into a named
+    /// aggregate SSA value.
+    fn unpack_direct_result(&mut self, callee_unit: &Unit, ty: &TypeRef, raw: &str) -> String {
+        let abi = struct_abi_for_ty(self.prog, callee_unit, ty).expect("struct result");
+        let slot = self.fresh();
+        let _ = writeln!(self.body, "  {slot} = alloca {}", abi.ll_ty);
+        if abi.chunks.len() == 1 {
+            let ch = &abi.chunks[0];
+            let bp = self.fresh();
+            let _ = writeln!(
+                self.body,
+                "  {bp} = getelementptr i8, ptr {slot}, i64 {}",
+                ch.offset
+            );
+            let _ = writeln!(self.body, "  store {} {raw}, ptr {bp}", ch.ll_ty);
+        } else {
+            let rt = format!(
+                "{{ {} }}",
+                abi.chunks
+                    .iter()
+                    .map(|c| c.ll_ty.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            for (k, ch) in abi.chunks.iter().enumerate() {
+                let cv = self.fresh();
+                let _ = writeln!(self.body, "  {cv} = extractvalue {rt} {raw}, {k}");
+                let bp = self.fresh();
+                let _ = writeln!(
+                    self.body,
+                    "  {bp} = getelementptr i8, ptr {slot}, i64 {}",
+                    ch.offset
+                );
+                let _ = writeln!(self.body, "  store {} {cv}, ptr {bp}", ch.ll_ty);
+            }
+        }
+        let agg = self.fresh();
+        let _ = writeln!(self.body, "  {agg} = load {}, ptr {slot}", abi.ll_ty);
+        agg
+    }
+
     fn emit_stmts(&mut self, stmts: &[Stmt]) {
         for stmt in stmts {
             if self.terminated {
@@ -304,7 +790,7 @@ impl<'a> FnCodegen<'a> {
             match stmt {
                 Stmt::Let { name, ty, expr, .. } => {
                     let (val, _) = self.emit_expr(expr);
-                    let lty = llvm_ty(ty);
+                    let lty = llvm_value_ty(self.prog, self.unit, ty);
                     let slot = self.fresh();
                     let _ = writeln!(self.body, "  {slot} = alloca {lty}");
                     let _ = writeln!(self.body, "  store {lty} {val}, ptr {slot}");
@@ -312,7 +798,7 @@ impl<'a> FnCodegen<'a> {
                 }
                 Stmt::Return { expr, .. } => {
                     let (val, ty) = self.emit_expr(expr);
-                    let _ = writeln!(self.body, "  ret {} {val}", llvm_ty(&ty));
+                    self.emit_return_value(&val, &ty);
                     self.terminated = true;
                 }
                 Stmt::If {
@@ -378,7 +864,11 @@ impl<'a> FnCodegen<'a> {
             Expr::Ident(name) => {
                 if let Some((slot, ty)) = self.locals.get(name).cloned() {
                     let tmp = self.fresh();
-                    let _ = writeln!(self.body, "  {tmp} = load {}, ptr {slot}", llvm_ty(&ty));
+                    let _ = writeln!(
+                        self.body,
+                        "  {tmp} = load {}, ptr {slot}",
+                        llvm_value_ty(self.prog, self.unit, &ty)
+                    );
                     return (tmp, ty);
                 }
                 let (tname, disc) = self
@@ -405,7 +895,7 @@ impl<'a> FnCodegen<'a> {
                 let (lv, lty) = self.emit_expr(lhs);
                 let (rv, _) = self.emit_expr(rhs);
                 let tmp = self.fresh();
-                let lt = llvm_ty(&lty);
+                let lt = llvm_value_ty(self.prog, self.unit, &lty);
                 match op {
                     BinOp::Eq => {
                         let _ = writeln!(self.body, "  {tmp} = icmp eq {lt} {lv}, {rv}");
@@ -455,25 +945,124 @@ impl<'a> FnCodegen<'a> {
                     .resolve_callee(self.unit, callee)
                     .expect("checked callee");
                 let target_op = self.prog.find_op(&q).expect("checked target");
-                let (owner, _) = &self.prog.op_index[&q];
-                let mut eval_args = Vec::with_capacity(args.len());
+                let (owner_name, _) = &self.prog.op_index[&q];
+                let owner_unit = self
+                    .prog
+                    .units
+                    .iter()
+                    .find(|u| &u.name == owner_name)
+                    .expect("checked owner unit");
+
+                // Evaluate arguments and pack structs into the legalized ABI.
+                let mut eval_args: Vec<String> = Vec::with_capacity(args.len());
                 for (a, p) in args.iter().zip(&target_op.params) {
                     let (av, _) = self.emit_expr(a);
-                    eval_args.push(format!("{} {av}", llvm_abi_param_ty(&p.ty)));
+                    self.push_call_arg(owner_unit, &p.ty, &av, &mut eval_args);
                 }
                 let sym = match &target_op.body {
                     OpBody::Native(_) => self.prog.c_symbols[&q].clone(),
-                    OpBody::ExternC { .. } => extern_wrapper_name(owner, &target_op.name),
+                    OpBody::ExternC { .. } => extern_wrapper_name(owner_name, &target_op.name),
                 };
+
+                match ret_abi(self.prog, owner_unit, &target_op.ret) {
+                    RetAbi::Direct(token) => {
+                        let tmp = self.fresh();
+                        let _ = writeln!(
+                            self.body,
+                            "  {tmp} = call {token} @{}({})",
+                            sym,
+                            eval_args.join(", ")
+                        );
+                        if struct_abi_for_ty(self.prog, owner_unit, &target_op.ret).is_some() {
+                            let agg = self.unpack_direct_result(owner_unit, &target_op.ret, &tmp);
+                            (agg, target_op.ret.clone())
+                        } else {
+                            (tmp, target_op.ret.clone())
+                        }
+                    }
+                    RetAbi::Sret(abi) => {
+                        // Allocate the hidden return slot, pass it first, then
+                        // load the named aggregate the callee wrote.
+                        let ret_slot = self.fresh();
+                        let _ = writeln!(self.body, "  {ret_slot} = alloca {}", abi.ll_ty);
+                        let mut all_args = vec![format!(
+                            "ptr sret({}) align {} {ret_slot}",
+                            abi.ll_ty, abi.layout.align
+                        )];
+                        all_args.extend(eval_args);
+                        let _ =
+                            writeln!(self.body, "  call void @{}({})", sym, all_args.join(", "));
+                        let agg = self.fresh();
+                        let _ = writeln!(self.body, "  {agg} = load {}, ptr {ret_slot}", abi.ll_ty);
+                        (agg, target_op.ret.clone())
+                    }
+                }
+            }
+            Expr::StructLit { name, fields } => {
+                // Checker guarantees `name` is a visible struct with every field
+                // supplied exactly once; lower via an `insertvalue` chain in the
+                // declared field order so the aggregate layout is deterministic.
+                let owner = self
+                    .prog
+                    .struct_owner(self.unit, name)
+                    .expect("checked struct");
+                let field_decls = self
+                    .prog
+                    .struct_fields(self.unit, name)
+                    .expect("checked struct fields");
+                let struct_ty = llvm_struct_type(owner, name);
+                let mut emitted: Vec<(usize, String, String)> = Vec::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    let (fv, fty) = self.emit_expr(fexpr);
+                    let idx = field_decls
+                        .iter()
+                        .position(|f| &f.name == fname)
+                        .expect("checked struct field");
+                    emitted.push((idx, fv, llvm_value_ty(self.prog, self.unit, &fty)));
+                }
+                emitted.sort_by_key(|(idx, _, _)| *idx);
+                let mut agg = "undef".to_string();
+                for (idx, fv, fty) in emitted {
+                    let tmp = self.fresh();
+                    let _ = writeln!(
+                        self.body,
+                        "  {tmp} = insertvalue {struct_ty} {agg}, {fty} {fv}, {idx}"
+                    );
+                    agg = tmp;
+                }
+                (agg, TypeRef::Named(name.clone()))
+            }
+            Expr::Field { base, field } => {
+                // Qualified closed-enum variant `TypeName.VariantName`.
+                if let Expr::Ident(tname) = base.as_ref()
+                    && let Some((resolved_t, disc)) = self
+                        .prog
+                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
+                {
+                    return (disc.to_string(), TypeRef::Named(resolved_t));
+                }
+                // Struct field projection: load/derive the aggregate then extract.
+                let (bv, bty) = self.emit_expr(base);
+                let TypeRef::Named(struct_name) = bty else {
+                    panic!("checked field projection requires struct, got `{bty:?}`");
+                };
+                let field_decls = self
+                    .prog
+                    .struct_fields(self.unit, &struct_name)
+                    .expect("checked struct field");
+                let idx = field_decls
+                    .iter()
+                    .position(|f| &f.name == field)
+                    .expect("checked field");
+                let fty = field_decls[idx].ty.clone();
+                let owner = self
+                    .prog
+                    .struct_owner(self.unit, &struct_name)
+                    .expect("checked struct owner");
+                let struct_ty = llvm_struct_type(owner, &struct_name);
                 let tmp = self.fresh();
-                let _ = writeln!(
-                    self.body,
-                    "  {tmp} = call {} @{}({})",
-                    llvm_abi_ret_ty(&target_op.ret),
-                    sym,
-                    eval_args.join(", ")
-                );
-                (tmp, target_op.ret.clone())
+                let _ = writeln!(self.body, "  {tmp} = extractvalue {struct_ty} {bv}, {idx}");
+                (tmp, fty)
             }
         }
     }
@@ -492,8 +1081,22 @@ pub fn emit_c_header(prog: &ResolvedProgram) -> String {
     for u in &prog.units {
         let uprefix = u.name.replace('.', "_").to_uppercase();
         for td in &u.types {
-            let tname = format!("cairn_{}_{}", u.name.replace('.', "_"), td.name);
-            let _ = writeln!(out, "typedef int32_t {tname};");
+            let tbase = cairn_type_base(&u.name, &td.name);
+            if let Some(fields) = td.fields() {
+                // Deterministic C99 product layout. Every field is a scalar
+                // (bool / int32_t / closed-enum discriminant), matching the
+                // textual LLVM aggregate declaration field-for-field.
+                let _ = writeln!(out, "typedef struct {tbase} {{");
+                for f in fields {
+                    let fty = c_type_name(prog, u, &f.ty);
+                    let _ = writeln!(out, "    {fty} {name};", name = f.name);
+                }
+                let _ = writeln!(out, "}} {tbase};");
+                let _ = writeln!(out);
+                continue;
+            }
+            // Closed enum: represented by its int32_t discriminant ABI.
+            let _ = writeln!(out, "typedef int32_t {tbase};");
             for (idx, v) in td.variants.iter().enumerate() {
                 let _ = writeln!(
                     out,
@@ -507,20 +1110,11 @@ pub fn emit_c_header(prog: &ResolvedProgram) -> String {
         for op in &u.ops {
             let q = format!("{}.{}", u.name, op.name);
             let sym = &prog.c_symbols[&q];
-            let ret_c = match &op.ret {
-                TypeRef::Bool => "bool",
-                TypeRef::I32 | TypeRef::Named(_) => "int32_t",
-            };
+            let ret_c = c_type_name(prog, u, &op.ret);
             let params_c: Vec<String> = op
                 .params
                 .iter()
-                .map(|p| {
-                    let pt = match &p.ty {
-                        TypeRef::Bool => "bool",
-                        TypeRef::I32 | TypeRef::Named(_) => "int32_t",
-                    };
-                    format!("{pt} {}", p.name)
-                })
+                .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), p.name))
                 .collect();
             let sig = if params_c.is_empty() {
                 "void".to_string()
@@ -543,4 +1137,101 @@ pub fn emit_c_header(prog: &ResolvedProgram) -> String {
     let _ = writeln!(out, "#ifdef __cplusplus\n}}\n#endif");
     let _ = writeln!(out, "#endif /* CAIRN_GENERATED_H */");
     out
+}
+
+#[cfg(test)]
+mod struct_abi_tests {
+    use super::*;
+    use crate::check::check_program;
+    use crate::parser::parse_unit;
+
+    const SRC: &str = r#"
+unit abitest v1
+type Eight = { a: i32, b: bool, c: bool }
+type BoolPad = { a: bool, b: i32 }
+type Twelve = { a: i32, b: i32, c: i32 }
+type Sixteen = { a: i32, b: i32, c: i32, d: i32 }
+type Twenty = { a: i32, b: i32, c: i32, d: i32, e: i32 }
+op f(x: Eight) -> Eight
+  budget mem <= 64B, steps <= 64
+{
+  return x;
+}
+"#;
+
+    fn resolved() -> ResolvedProgram {
+        check_program(vec![parse_unit(SRC).unwrap()]).unwrap()
+    }
+
+    fn first_unit(prog: &ResolvedProgram) -> &Unit {
+        &prog.units[0]
+    }
+
+    #[test]
+    fn layout_and_chunks_match_clang_sysv_integer_coercion() {
+        let prog = resolved();
+        let u = first_unit(&prog);
+
+        // 4 + 1 + 1, padded to alignment 4 -> 8 bytes: one i64 register chunk.
+        let eight = struct_abi(&prog, u, "Eight").unwrap();
+        assert_eq!(eight.layout.size, 8);
+        assert_eq!(eight.layout.align, 4);
+        assert!(!eight.indirect);
+        assert_eq!(eight.chunks.len(), 1);
+        assert_eq!(eight.chunks[0].offset, 0);
+        assert_eq!(eight.chunks[0].bytes, 8);
+        assert_eq!(eight.chunks[0].ll_ty, "i64");
+
+        // bool at 0, implicit 3-byte pad, i32 at 4 -> still 8 bytes / i64.
+        let pad = struct_abi(&prog, u, "BoolPad").unwrap();
+        assert_eq!(pad.layout.size, 8);
+        assert_eq!(pad.layout.align, 4);
+        assert_eq!(pad.chunks.len(), 1);
+        assert_eq!(pad.chunks[0].ll_ty, "i64");
+
+        // 12 bytes -> { i64, i32 } two chunks, tail keeps exact width.
+        let twelve = struct_abi(&prog, u, "Twelve").unwrap();
+        assert_eq!(twelve.layout.size, 12);
+        assert!(!twelve.indirect);
+        assert_eq!(twelve.chunks.len(), 2);
+        assert_eq!(twelve.chunks[0].offset, 0);
+        assert_eq!(twelve.chunks[0].bytes, 8);
+        assert_eq!(twelve.chunks[0].ll_ty, "i64");
+        assert_eq!(twelve.chunks[1].offset, 8);
+        assert_eq!(twelve.chunks[1].bytes, 4);
+        assert_eq!(twelve.chunks[1].ll_ty, "i32");
+
+        // Exactly 16 bytes stays direct as two i64 chunks (tuple return).
+        let sixteen = struct_abi(&prog, u, "Sixteen").unwrap();
+        assert_eq!(sixteen.layout.size, 16);
+        assert!(!sixteen.indirect);
+        assert_eq!(sixteen.chunks.len(), 2);
+        assert_eq!(sixteen.chunks[0].ll_ty, "i64");
+        assert_eq!(sixteen.chunks[1].ll_ty, "i64");
+
+        // >16 bytes -> memory convention: sret return + byval parameter.
+        let twenty = struct_abi(&prog, u, "Twenty").unwrap();
+        assert_eq!(twenty.layout.size, 20);
+        assert!(twenty.indirect);
+        assert!(twenty.chunks.is_empty());
+    }
+
+    #[test]
+    fn header_and_ll_emit_ordered_named_structs() {
+        let prog = resolved();
+        let header = emit_c_header(&prog);
+        assert!(header.contains("typedef struct cairn_abitest_Eight {"));
+        assert!(header.contains("    int32_t a;"));
+        assert!(header.contains("    bool b;"));
+        assert!(header.contains("    bool c;"));
+        assert!(header.contains("} cairn_abitest_Eight;"));
+
+        let ll = emit_llvm_ir(&prog, EmitMode::Release);
+        assert!(ll.contains("%struct.cairn_abitest_Eight = type { i32, i1, i1 }"));
+        assert!(ll.contains("%struct.cairn_abitest_BoolPad = type { i1, i32 }"));
+        assert!(ll.contains("%struct.cairn_abitest_Twelve = type { i32, i32, i32 }"));
+        assert!(ll.contains("%struct.cairn_abitest_Twenty = type { i32, i32, i32, i32, i32 }"));
+        // The 8-byte struct op is legalized to a single i64 scalar boundary.
+        assert!(ll.contains("define i64 @cairn_abitest__f(i64 %p_x_c0)"));
+    }
 }
