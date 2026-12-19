@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "initiative_id": "cairn-v1",
+  "boundary": {
+    "project_name": "Cairn",
+    "description": "Minimal 5-primitive intent & verification language (.ca) compiling via LLVM with Compile==Verify chain proofs and cross-language black-box FFI.",
+    "included_categories": [
+      "tracked-source",
+      "tests",
+      "docs",
+      "config",
+      "scripts",
+      "backlogs",
+      "examples"
+    ],
+    "exclusions": [
+      {
+        "id": "vcs-metadata",
+        "pattern": ".git/**",
+        "category": "vcs",
+        "reason": "Git internals."
+      },
+      {
+        "id": "rust-build-output",
+        "pattern": "**/target/**",
+        "category": "build-cache",
+        "reason": "Cargo build outputs."
+      },
+      {
+        "id": "cargo-lock",
+        "pattern": "**/Cargo.lock",
+        "category": "build-cache",
+        "reason": "Generated lockfile."
+      },
+      {
+        "id": "cairn-out",
+        "pattern": "cairn-out/**",
+        "category": "build-cache",
+        "reason": "Ephemeral cairnc outputs."
+      },
+      {
+        "id": "spawn-state",
+        "pattern": ".spawn/**",
+        "category": "runtime-state",
+        "reason": "Ephemeral Spawn agent state."
+      },
+      {
+        "id": "claude-state",
+        "pattern": ".claude/**",
+        "category": "runtime-state",
+        "reason": "Ephemeral engine state."
+      },
+      {
+        "id": "python-cache",
+        "pattern": "**/__pycache__/**",
+        "category": "build-cache",
+        "reason": "Python bytecode cache."
+      }
+    ]
+  },
+  "features": [
+    {
+      "id": "domain-cairn-compiler",
+      "title": "Cairn 5-Primitive Intent Compiler & Verifier",
+      "kind": "domain",
+      "summary": "Pure zero-dependency Rust compiler lowering .ca intent specs to canonical IR, LLVM IR, native staticlibs, and Compile==Verify chain proofs.",
+      "files": [],
+      "relations": [
+        {
+          "kind": "contains",
+          "target": "cap-cairn-docs-and-gates"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-cairn-frontend-check"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-cairn-llvm-verify"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-cairn-pa-examples"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [
+          "docs/CAIRN-MANUAL.tree.md"
+        ],
+        "discussions": []
+      }
+    },
+    {
+      "id": "cap-cairn-docs-and-gates",
+      "title": "Cairn SSOT Manual, Backlog & Offline Gates",
+      "kind": "capability",
+      "summary": "SSOT manual, agent guardrails, declarative gate.toml, feature registry, backlog objectives, and offline check-cairn.py verifier.",
+      "files": [
+        ".gitignore",
+        "AGENTS.md",
+        "Cargo.toml",
+        "README.md",
+        "docs/CAIRN-MANUAL.tree.md",
+        "docs/feature-map/backlog/cairn/001.json",
+        "docs/feature-map/backlog/cairn/002.json",
+        "docs/feature-map/backlog/cairn/003.json",
+        "docs/feature-map/backlog/cairn/004.json",
+        "docs/feature-map/registry.json",
+        "gate.toml",
+        "scripts/check-cairn.py"
+      ],
+      "relations": [],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [
+          "scripts/check-cairn.py"
+        ],
+        "deploys": [],
+        "artifacts": [
+          "docs/CAIRN-MANUAL.tree.md"
+        ],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-cairn"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
+      }
+    },
+    {
+      "id": "cap-cairn-frontend-check",
+      "title": "5-Primitive AST, Parser, Static Checker & Canonical IR",
+      "kind": "capability",
+      "summary": "Lexer, recursive-descent parser, uses DAG acyclicity, closed-ADT checking, pure/effect containment, monotonic budget conservation, and SHA-256 canonical IR.",
+      "files": [
+        "src/ast.rs",
+        "src/check.rs",
+        "src/ir.rs",
+        "src/lexer.rs",
+        "src/lib.rs",
+        "src/parser.rs",
+        "src/sha256.rs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-cairn-docs-and-gates"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [
+          "tests/end_to_end.rs"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-cairn"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
+      }
+    },
+    {
+      "id": "cap-cairn-llvm-verify",
+      "title": "LLVM IR Codegen, Compile==Verify Engine & CLI",
+      "kind": "capability",
+      "summary": "Textual LLVM IR emitter (verify + release -O2), C ABI header generator, exhaustive machine-code rule/trace/budget/extern verifier, proof chain, and cairnc CLI.",
+      "files": [
+        "src/llvm.rs",
+        "src/main.rs",
+        "src/verify.rs",
+        "tests/end_to_end.rs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-cairn-frontend-check"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [
+          "tests/end_to_end.rs"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-cairn"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
+      }
+    },
+    {
+      "id": "cap-cairn-pa-examples",
+      "title": "PA Production Intent Specs & Cross-Language FFI Proof",
+      "kind": "capability",
+      "summary": "Real PA approval/tools/guard .ca specs, C black-box extern implementation, and Swift 6 FFI consumer verifying zero-drift LLVM staticlib reuse.",
+      "files": [
+        "examples/pa/approval.ca",
+        "examples/pa/extern_impl.c",
+        "examples/pa/guard.ca",
+        "examples/pa/swift_consumer.swift",
+        "examples/pa/tools.ca"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-cairn-llvm-verify"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [
+          "tests/end_to_end.rs"
+        ],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "scenario",
+          "name": "check-cairn"
+        },
+        "invariants": [
+          "leases_respected"
+        ]
+      }
+    }
+  ]
+}

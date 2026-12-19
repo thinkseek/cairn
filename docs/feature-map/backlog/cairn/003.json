@@ -1,0 +1,18 @@
+{
+  "id": 3,
+  "title": "Add content-addressed build cache (`cairn.lock.json`) and zero-drift `cairnc verify --lock`",
+  "feature": "cap-cairn-llvm-verify",
+  "after": [],
+  "adt_contract": {
+    "summary": "Add deterministic content-addressed proof locking (`cairn.lock.json`) so unchanged `.ca` units skip redundant verification while tampered artifacts fail closed.",
+    "types": [
+      "LockStatus = CacheHit {} | CacheMiss { reason: String } | Tampered { path: String }"
+    ],
+    "invariants": [
+      "`cairnc build --lock <file>` writes canonical source/IR/archive SHA-256 digests and skips re-verification on exact cache hit",
+      "Modifying `.ca` source or `libcairn.a` invalidates or fails closed on `cairnc verify --lock <file>`",
+      "Zero external crates; passes python3 -I scripts/check-cairn.py"
+    ]
+  },
+  "prompt": "Implement content-addressed proof locking (`cairn.lock.json`) in `src/verify.rs` and `src/main.rs` so large multi-unit Cairn workspaces scale linearly without re-verifying unchanged units and detect any artifact drift.\n\nRequirements:\n1. Add `--lock <path>` support to `cairnc build` and `cairnc verify` in `src/main.rs` and `src/verify.rs`.\n2. On `cairnc build --lock <path>`: if the lock file matches every source file SHA-256, `canonical_ir_sha256`, and existing `libcairn.a` SHA-256, report cache hit without invoking `clang` again; otherwise verify, build, and write the updated lock file.\n3. On `cairnc verify --lock <path>`: fail closed with non-zero exit if any source file, IR digest, or `libcairn.a` digest differs from the lock file.\n4. Add E2E tests in `tests/end_to_end.rs` proving cache hit skips rebuild, source edits trigger re-verification, and tampered `libcairn.a` fails closed.\n5. Keep zero external crates and pass `python3 -I scripts/check-cairn.py`."
+}

@@ -1,0 +1,39 @@
+# Declarative verification & A/B manifest for thinkseek/cairn (spawn-gate v0.3.0+).
+schema = "spawn.gate.v1"
+pipeline = "cairn"
+default_profile = "pr"
+
+[ab_policy]
+meta_paths = [
+  "gate.toml",
+  "scripts/check-cairn.py",
+]
+paired_paths = [
+  "src/**",
+]
+non_prod_globs = [
+  "docs/**",
+  "examples/**",
+  "tests/**",
+  "**/*.md",
+  "docs/feature-map/registry.json",
+  ".github/**",
+]
+max_prod_net_loc = 600
+check_commit_hygiene = true
+
+[[stage]]
+id = "cairn_verify"
+kind = "static_audit"
+profiles = ["pr", "gate-static", "ab-pr"]
+when_changed = [
+  "src/**",
+  "tests/**",
+  "examples/**",
+  "docs/**",
+  "scripts/**",
+  "Cargo.toml",
+  "gate.toml",
+]
+cmd = ["python3", "-I", "scripts/check-cairn.py"]
+timeout_s = 180

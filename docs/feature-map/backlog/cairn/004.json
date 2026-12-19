@@ -1,0 +1,18 @@
+{
+  "id": 4,
+  "title": "Add process black-box FFI (`op extern \"exec\"`) with exit-code boundary verification",
+  "feature": "cap-cairn-llvm-verify",
+  "after": [],
+  "adt_contract": {
+    "summary": "Extend `op extern` with `extern \"exec\"` binding an external executable command as a black-box op returning its integer exit code, wrapped by Cairn `rule`, `trace`, and `budget`.",
+    "types": [
+      "OpBody::ExternExec { command: String }"
+    ],
+    "invariants": [
+      "Reuses existing `op` primitive without adding new keywords; `extern \"exec\"` is effectful (rejected inside `trace forbid io` ops)",
+      "Compiles via LLVM to a tiny C ABI runtime helper invoking POSIX `posix_spawn`/`system`-free safe exec or fork/exec returning exit code i32",
+      "Boundary `rule` checks (e.g. `rule when true => out == 0`) catch non-zero external process exits fail-closed and pass python3 -I scripts/check-cairn.py"
+    ]
+  },
+  "prompt": "Extend `op extern` in Cairn to support `op extern \"exec\" check_cmd as \"/usr/bin/true\"() -> i32` so Cairn can converge arbitrary CLI/external programs as typed black-box operations and replace brittle shell verification scripts.\n\nRequirements:\n1. Add `OpBody::ExternExec { command: String }` in `src/ast.rs`, parse `op extern \"exec\" <name> as \"<cmd>\"() -> i32` in `src/parser.rs`, and treat it as effectful in `src/check.rs` (forbidden inside `trace forbid io` ops).\n2. Lower `ExternExec` in `src/llvm.rs` and `src/verify.rs` through a safe, shell-free POSIX `fork`/`execv`/`waitpid` (or `posix_spawn`) helper returning the child's `i32` exit code (no `/bin/sh -c` injection), while enforcing all declared `rule`, `trace`, and `budget` constraints.\n3. Add E2E tests in `tests/end_to_end.rs` verifying: (a) a passing command (`/usr/bin/true` with `rule when true => out == 0`) succeeds Compile==Verify, and (b) a failing command (`/usr/bin/false` with `rule when true => out == 0`) is caught at the FFI boundary with zero proof emitted.\n4. Keep zero external crates and pass `python3 -I scripts/check-cairn.py`."
+}

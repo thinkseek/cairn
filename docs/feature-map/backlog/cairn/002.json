@@ -1,0 +1,19 @@
+{
+  "id": 2,
+  "title": "Add statically bounded loops with budget step conservation in checker and LLVM",
+  "feature": "cap-cairn-llvm-verify",
+  "after": [],
+  "adt_contract": {
+    "summary": "Add `repeat N { ... }` statically bounded iteration (constant non-negative bound N) with compile-time worst-case step multiplication against `budget` and LLVM loop lowering.",
+    "types": [
+      "Stmt::Repeat { count: u32, body: Vec<Stmt>, span: Span }",
+      "Stmt::Assign { name: String, expr: Expr, span: Span }"
+    ],
+    "invariants": [
+      "Unbounded loops remain impossible by construction; every loop carries a static integer upper bound",
+      "Static budget checker multiplies loop body worst-case steps by `count` and rejects under-declared `budget steps`",
+      "LLVM IR lowers `repeat N` with proper verify step accounting and clean release `-O2` code; passes python3 -I scripts/check-cairn.py"
+    ]
+  },
+  "prompt": "Add statically bounded iteration (`repeat <const_u32> { ... }`) and local variable reassignment (`x = expr;`) to Cairn so iterative algorithms and bounded retries are expressible while preserving guaranteed termination and static step-budget conservation.\n\nRequirements:\n1. Extend `src/ast.rs`, `src/parser.rs`, and `src/check.rs` with `Stmt::Repeat { count, body, span }` and `Stmt::Assign { name, expr, span }`.\n2. Update `worst_case_path_budget` in `src/check.rs` so `repeat N { body }` accounts for `N * body_steps` and statically rejects ops whose `budget steps` is smaller than the worst-case bounded iteration cost.\n3. Lower `repeat N` and reassignment cleanly to LLVM IR in `src/llvm.rs` (both `EmitMode::Verify` and `EmitMode::Release`).\n4. Add E2E tests in `tests/end_to_end.rs` verifying: (a) a bounded accumulation op passes Compile==Verify with exact step budget, and (b) an under-budgeted `repeat` op is statically rejected.\n5. Keep zero external crates and pass `python3 -I scripts/check-cairn.py`."
+}

@@ -1,0 +1,18 @@
+{
+  "id": 1,
+  "title": "Add product (struct) types and field access under the `type` primitive",
+  "feature": "cap-cairn-frontend-check",
+  "after": [],
+  "adt_contract": {
+    "summary": "Extend the existing `type` primitive to support product structs `type Name = { f1: T1, f2: T2 }` with field construction, `x.field` access, C header struct typedefs, and LLVM IR struct lowering.",
+    "types": [
+      "TypeKind = Enum { variants: Vec<String> } | Struct { fields: Vec<FieldDecl> }"
+    ],
+    "invariants": [
+      "Zero new top-level keywords beyond the 5 atomic primitives (type, op, rule, trace, budget)",
+      "Struct fields support Bool, I32, and closed Enum types with deterministic C99 struct layout in cairn.h",
+      "Exhaustive machine-code verifier enumerates struct fields cleanly and passes python3 -I scripts/check-cairn.py"
+    ]
+  },
+  "prompt": "Extend Cairn's `type` primitive to support product structs (`type PolicyInput = { risk: RiskLevel, denied: bool, allowed: bool }`) without adding any new top-level keyword.\n\nRequirements:\n1. Update `src/ast.rs`, `src/parser.rs`, and `src/check.rs` to parse and type-check struct declarations (`type Name = { field: Type, ... }`), struct literals (`Name { field: expr, ... }`), and field projection (`expr.field`) in both op bodies and `rule`/`trace` predicates.\n2. Update `src/ir.rs`, `src/llvm.rs`, and `src/verify.rs` to emit deterministic C99 `typedef struct` definitions in `cairn.h`, lower structs cleanly in LLVM IR (`.ll`), and exhaustively verify ops accepting/returning structs.\n3. Add integration tests in `tests/end_to_end.rs` compiling and verifying a struct-taking and struct-returning `.ca` unit via LLVM, plus negative type-mismatch rejection.\n4. Keep zero external crates, `#![forbid(unsafe_code)]`, register any new files in `docs/feature-map/registry.json`, and pass `python3 -I scripts/check-cairn.py`."
+}
