@@ -5,8 +5,10 @@
 //! 3. Only on 100% pass: compiles release `-O2` LLVM IR -> `libcairn.a` + `cairn.h`
 //!    and seals the cryptographic chain proof `cairn.proof.json`.
 
+use std::env;
 use std::fmt::Write;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -15,6 +17,39 @@ use crate::check::ResolvedProgram;
 use crate::ir::{emit_canonical_ir, esc};
 use crate::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
 use crate::sha256::sha256_hex;
+
+/// Schema identifier for content-addressed proof lock files.
+pub const LOCK_SCHEMA: &str = "cairn.lock.v1";
+
+/// Result of comparing the current workspace against a [`LockFile`].
+///
+/// - `CacheHit`: every locked digest matches the current state; no rebuild is needed.
+/// - `CacheMiss`: no trustworthy lock exists (missing/malformed/wrong schema, source set
+///   changed, or the archive output is absent); a full verify+build is required.
+/// - `Tampered`: a well-formed lock names a concrete target whose current digest differs
+///   (`path` is the source name, `"canonical_ir_sha256"`, or `"libcairn.a"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockStatus {
+    CacheHit {},
+    CacheMiss { reason: String },
+    Tampered { path: String },
+}
+
+/// One locked source file `(path-as-recorded, sha256)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockSource {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// Parsed `cairn.lock.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockFile {
+    pub schema: String,
+    pub canonical_ir_sha256: String,
+    pub archive_sha256: String,
+    pub sources: Vec<LockSource>,
+}
 
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -59,19 +94,16 @@ pub fn verify_and_build(prog: &ResolvedProgram, opts: &BuildOptions) -> Result<B
     let verify_obj_path = opts.out_dir.join("verify.o");
     fs::write(&verify_ll_path, &verify_ll).map_err(|e| format!("write verify.ll: {e}"))?;
 
-    run_cmd(
-        "clang",
-        &[
-            "-x",
-            "ir",
-            "-O1",
-            "-Wno-override-module",
-            "-c",
-            verify_ll_path.to_str().unwrap(),
-            "-o",
-            verify_obj_path.to_str().unwrap(),
-        ],
-    )?;
+    run_cc(&[
+        "-x",
+        "ir",
+        "-O1",
+        "-Wno-override-module",
+        "-c",
+        verify_ll_path.to_str().unwrap(),
+        "-o",
+        verify_obj_path.to_str().unwrap(),
+    ])?;
 
     // Stage 3: Generate & run exhaustive native machine-code verifier.
     let header = emit_c_header(prog);
@@ -93,7 +125,7 @@ pub fn verify_and_build(prog: &ResolvedProgram, opts: &BuildOptions) -> Result<B
     link_args.push("-o".to_string());
     link_args.push(driver_bin_path.to_string_lossy().into_owned());
     let link_refs: Vec<&str> = link_args.iter().map(|s| s.as_str()).collect();
-    run_cmd("clang", &link_refs)?;
+    run_cc(&link_refs)?;
 
     let run_out = Command::new(&driver_bin_path)
         .output()
@@ -125,19 +157,16 @@ pub fn verify_and_build(prog: &ResolvedProgram, opts: &BuildOptions) -> Result<B
     let release_obj_path = opts.out_dir.join("release.o");
     fs::write(&release_ll_path, &release_ll).map_err(|e| format!("write release.ll: {e}"))?;
 
-    run_cmd(
-        "clang",
-        &[
-            "-x",
-            "ir",
-            "-O2",
-            "-Wno-override-module",
-            "-c",
-            release_ll_path.to_str().unwrap(),
-            "-o",
-            release_obj_path.to_str().unwrap(),
-        ],
-    )?;
+    run_cc(&[
+        "-x",
+        "ir",
+        "-O2",
+        "-Wno-override-module",
+        "-c",
+        release_ll_path.to_str().unwrap(),
+        "-o",
+        release_obj_path.to_str().unwrap(),
+    ])?;
     run_cmd(
         "ar",
         &[
@@ -187,6 +216,87 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Compile/link through a clang-compatible C/LLVM-IR driver.
+///
+/// Real `clang` is preferred. When no `clang` executable exists on `PATH`, fall back to
+/// `zig cc` (a clang-compatible driver) so offline hosts without a standalone LLVM toolchain
+/// still run the exact same Compile==Verify pipeline. A `clang` that spawns but exits
+/// non-zero is a genuine compile failure and is reported as such (never masked by a
+/// fallback).
+fn run_cc(args: &[&str]) -> Result<(), String> {
+    match Command::new("clang").args(args).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "`clang {}` failed:\n{}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => run_zig_cc(args),
+        Err(e) => Err(format!("failed to spawn `clang`: {e}")),
+    }
+}
+
+fn run_zig_cc(args: &[&str]) -> Result<(), String> {
+    let zig = find_zig().ok_or_else(|| {
+        "neither `clang` nor a clang-compatible `zig cc` driver is available on this host"
+            .to_string()
+    })?;
+    // `zig cc` infers LLVM IR from the `.ll` extension and does not accept `-x ir`.
+    let mut zargs: Vec<String> = vec!["cc".to_string()];
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if *a == "-x" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("-x") && a.len() > 2 {
+            continue;
+        }
+        zargs.push((*a).to_string());
+    }
+    let out = Command::new(&zig)
+        .args(&zargs)
+        .output()
+        .map_err(|e| format!("failed to spawn `{}`: {e}", zig.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`{} {}` failed:\n{}{}",
+            zig.display(),
+            zargs.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn find_zig() -> Option<PathBuf> {
+    if let Ok(path) = env::var("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join("zig");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for candidate in [
+        "/data00/spawn-toolchain/bin/zig",
+        "/usr/local/bin/zig",
+        "/usr/bin/zig",
+    ] {
+        let pb = PathBuf::from(candidate);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    None
 }
 
 fn generate_verifier_driver(prog: &ResolvedProgram, synthesize_extern_stubs: bool) -> String {
@@ -624,3 +734,339 @@ pub fn load_units_from_paths(paths: &[PathBuf]) -> Result<LoadedUnits, String> {
     }
     Ok((units, digests))
 }
+
+// ===================== Content-addressed proof lock =====================
+
+/// Write the deterministic `cairn.lock.json`; sources are sorted so output is
+/// byte-identical regardless of the order `.ca` files were passed.
+pub fn write_lock_file(
+    lock_path: &Path,
+    sources: &[(String, String)],
+    ir_sha256: &str,
+    archive_sha256: &str,
+) -> Result<(), String> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| format!("create lock dir `{}`: {e}", parent.display()))?;
+    }
+    let mut ordered = sources.to_vec();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = format!(
+        "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{ir_sha256}\",\n  \"archive_sha256\": \"{archive_sha256}\",\n  \"sources\": [\n"
+    );
+    for (i, (path, sha)) in ordered.iter().enumerate() {
+        let comma = if i + 1 < ordered.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"path\": \"{}\", \"sha256\": \"{sha}\"}}{comma}\n",
+            esc(path)
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    fs::write(lock_path, out).map_err(|e| format!("write lock `{}`: {e}", lock_path.display()))
+}
+
+fn jfield<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn jstr<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
+    jfield(obj, key).and_then(Json::as_str)
+}
+
+/// Read a lock file into [`LockFile`]; any parse/shape error is returned so the
+/// caller can classify it as a safe `CacheMiss`.
+pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
+    let text = fs::read_to_string(lock_path)
+        .map_err(|e| format!("read lock `{}`: {e}", lock_path.display()))?;
+    let root = Json::parse(&text).map_err(|e| format!("parse lock `{}`: {e}", lock_path.display()))?;
+    let obj = root
+        .as_obj()
+        .ok_or_else(|| format!("lock `{}` root must be a JSON object", lock_path.display()))?;
+    let req = |key: &str| -> Result<String, String> {
+        jstr(obj, key)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("lock `{}` missing string field `{key}`", lock_path.display()))
+    };
+    let schema = jstr(obj, "schema").unwrap_or("").to_owned();
+    let canonical_ir_sha256 = req("canonical_ir_sha256")?;
+    let archive_sha256 = req("archive_sha256")?;
+    let sources = match jfield(obj, "sources") {
+        Some(Json::Arr(items)) => {
+            let mut entries = Vec::with_capacity(items.len());
+            for item in items {
+                let entry = item
+                    .as_obj()
+                    .ok_or_else(|| "lock source entry must be an object".to_string())?;
+                let path = jstr(entry, "path").ok_or("source entry missing `path`")?;
+                let sha256 = jstr(entry, "sha256").ok_or("source entry missing `sha256`")?;
+                entries.push(LockSource {
+                    path: path.to_owned(),
+                    sha256: sha256.to_owned(),
+                });
+            }
+            entries
+        }
+        Some(_) => return Err("lock field `sources` must be an array".to_string()),
+        None => return Err(format!("lock `{}` missing `sources`", lock_path.display())),
+    };
+    Ok(LockFile {
+        schema,
+        canonical_ir_sha256,
+        archive_sha256,
+        sources,
+    })
+}
+
+fn cache_miss(reason: impl Into<String>) -> LockStatus {
+    LockStatus::CacheMiss { reason: reason.into() }
+}
+
+fn tampered(path: impl Into<String>) -> LockStatus {
+    LockStatus::Tampered { path: path.into() }
+}
+
+/// Compare current sources / canonical IR / archive against the lock without
+/// spawning a compiler. A structurally valid lock with a changed digest is
+/// [`LockStatus::Tampered`]; an untrustworthy or incomplete lock is a
+/// [`LockStatus::CacheMiss`].
+pub fn evaluate_lock(
+    lock_path: &Path,
+    current_sources: &[(String, String)],
+    ir_sha256: &str,
+    archive_path: &Path,
+) -> LockStatus {
+    let lock = match read_lock_file(lock_path) {
+        Ok(lock) => lock,
+        Err(reason) => return cache_miss(reason),
+    };
+    if lock.schema != LOCK_SCHEMA {
+        return cache_miss(format!(
+            "unsupported lock schema `{}` (expected `{LOCK_SCHEMA}`)",
+            lock.schema
+        ));
+    }
+    if lock.canonical_ir_sha256.is_empty() || lock.archive_sha256.is_empty() {
+        return cache_miss("lock is missing required digest fields");
+    }
+    let current: std::collections::HashMap<&str, &str> = current_sources
+        .iter()
+        .map(|(p, h)| (p.as_str(), h.as_str()))
+        .collect();
+    if lock.sources.len() != current_sources.len() {
+        return cache_miss(format!(
+            "source set changed: lock records {} file(s), workspace provides {}",
+            lock.sources.len(),
+            current_sources.len()
+        ));
+    }
+    let mut locked = lock.sources;
+    locked.sort_by(|a, b| a.path.cmp(&b.path));
+    for entry in &locked {
+        match current.get(entry.path.as_str()) {
+            None => return cache_miss(format!("locked source `{}` is no longer provided", entry.path)),
+            Some(h) if *h != entry.sha256 => return tampered(entry.path.clone()),
+            _ => {}
+        }
+    }
+    if lock.canonical_ir_sha256 != ir_sha256 {
+        return tampered("canonical_ir_sha256");
+    }
+    if !archive_path.is_file() {
+        return cache_miss(format!("archive `{}` is missing", archive_path.display()));
+    }
+    let bytes = match fs::read(archive_path) {
+        Ok(bytes) => bytes,
+        Err(e) => return cache_miss(format!("cannot read archive `{}`: {e}", archive_path.display())),
+    };
+    if sha256_hex(&bytes) != lock.archive_sha256 {
+        return tampered("libcairn.a");
+    }
+    LockStatus::CacheHit {}
+}
+
+/// One-line explanation of a [`LockStatus`] for the CLI.
+pub fn lock_status_message(status: &LockStatus, lock_path: &Path) -> String {
+    match status {
+        LockStatus::CacheHit {} => {
+            format!("lock `{}` matches every source, IR, and archive digest", lock_path.display())
+        }
+        LockStatus::CacheMiss { reason } => {
+            format!("lock `{}` is not a cache hit: {reason}", lock_path.display())
+        }
+        LockStatus::Tampered { path } => format!(
+            "lock `{}` detected drift at `{path}`: digest differs from the locked value",
+            lock_path.display()
+        ),
+    }
+}
+
+// ---- Minimal std-only JSON reader for the fixed `cairn.lock.v1` shape ----
+// Strings/objects/arrays are modelled precisely; other scalars are retained as
+// raw tokens and rejected by the typed field extraction above, so malformed or
+// foreign locks always classify as a safe `CacheMiss`.
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Raw(String),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn parse(text: &str) -> Result<Json, String> {
+        let mut p = Parser { t: text, i: 0 };
+        p.ws();
+        let v = p.value()?;
+        p.ws();
+        if p.i != text.len() {
+            return Err(format!("unexpected trailing JSON at byte {}", p.i));
+        }
+        Ok(v)
+    }
+    fn as_str(&self) -> Option<&str> {
+        if let Json::Str(s) = self { Some(s) } else { None }
+    }
+    fn as_obj(&self) -> Option<&Vec<(String, Json)>> {
+        if let Json::Obj(o) = self { Some(o) } else { None }
+    }
+}
+
+struct Parser<'a> {
+    t: &'a str,
+    i: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn byte(&self) -> Option<u8> {
+        self.t.as_bytes().get(self.i).copied()
+    }
+    fn ws(&mut self) {
+        while matches!(self.byte(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+    fn value(&mut self) -> Result<Json, String> {
+        self.ws();
+        match self.byte().ok_or("unexpected end of JSON")? {
+            b'{' => self.object(),
+            b'[' => self.array(),
+            b'"' => Ok(Json::Str(self.string()?)),
+            c => {
+                let start = self.i;
+                while let Some(b) = self.byte() {
+                    if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                        break;
+                    }
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("unexpected JSON char `{}` at byte {}", c as char, self.i));
+                }
+                Ok(Json::Raw(self.t[start..self.i].to_string()))
+            }
+        }
+    }
+    fn object(&mut self) -> Result<Json, String> {
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.byte() == Some(b'}') {
+            self.i += 1;
+            return Ok(Json::Obj(items));
+        }
+        loop {
+            self.ws();
+            let key = self.string()?;
+            self.ws();
+            if self.byte() != Some(b':') {
+                return Err("expected `:` in JSON object".into());
+            }
+            self.i += 1;
+            items.push((key, self.value()?));
+            self.ws();
+            match self.byte() {
+                Some(b',') => self.i += 1,
+                Some(b'}') => {
+                    self.i += 1;
+                    break;
+                }
+                _ => return Err("expected `,` or `}` in JSON object".into()),
+            }
+        }
+        Ok(Json::Obj(items))
+    }
+    fn array(&mut self) -> Result<Json, String> {
+        self.i += 1;
+        let mut items = Vec::new();
+        self.ws();
+        if self.byte() == Some(b']') {
+            self.i += 1;
+            return Ok(Json::Arr(items));
+        }
+        loop {
+            items.push(self.value()?);
+            self.ws();
+            match self.byte() {
+                Some(b',') => self.i += 1,
+                Some(b']') => {
+                    self.i += 1;
+                    break;
+                }
+                _ => return Err("expected `,` or `]` in JSON array".into()),
+            }
+        }
+        Ok(Json::Arr(items))
+    }
+    fn string(&mut self) -> Result<String, String> {
+        if self.byte() != Some(b'"') {
+            return Err("expected JSON string".into());
+        }
+        self.i += 1;
+        let mut out = String::new();
+        loop {
+            let ch = self.t[self.i..].chars().next().ok_or("unterminated JSON string")?;
+            match ch {
+                '"' => {
+                    self.i += 1;
+                    return Ok(out);
+                }
+                '\\' => {
+                    self.i += 1;
+                    let e = self.t[self.i..].chars().next().ok_or("unterminated escape")?;
+                    self.i += e.len_utf8();
+                    match e {
+                        '"' | '\\' | '/' => out.push(e),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => out.push(char::from_u32(self.hex4()?).unwrap_or('\u{FFFD}')),
+                        other => return Err(format!("invalid JSON escape `\\{other}`")),
+                    }
+                }
+                _ => {
+                    out.push(ch);
+                    self.i += ch.len_utf8();
+                }
+            }
+        }
+    }
+    fn hex4(&mut self) -> Result<u32, String> {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            let c = self.byte().ok_or("truncated `\\u` escape")?;
+            self.i += 1;
+            let d = match c {
+                b'0'..=b'9' => u32::from(c - b'0'),
+                b'a'..=b'f' => u32::from(c - b'a') + 10,
+                b'A'..=b'F' => u32::from(c - b'A') + 10,
+                _ => return Err("bad hex digit in `\\u` escape".into()),
+            };
+            v = v * 16 + d;
+        }
+        Ok(v)
+    }
+}
+

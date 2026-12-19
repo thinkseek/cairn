@@ -5,12 +5,16 @@
 //! - Real cross-language Swift 6 FFI call into Cairn's LLVM-compiled `libcairn.a`
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cairn::check::check_program;
 use cairn::parser::parse_unit;
-use cairn::verify::{BuildOptions, load_units_from_paths, verify_and_build};
+use cairn::sha256::sha256_hex;
+use cairn::verify::{
+    BuildOptions, LockStatus, evaluate_lock, load_units_from_paths, read_lock_file,
+    verify_and_build, write_lock_file,
+};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -224,4 +228,435 @@ int32_t pa_ext_redact_output(int32_t raw_code) { (void)raw_code; return -7; }
     assert!(!out_dir.join("cairn.proof.json").exists());
     assert!(!out_dir.join("libcairn.a").exists());
     let _ = fs::remove_dir_all(&out_dir);
+}
+
+// ===================== Content-addressed lock (`--lock`) E2E =====================
+
+/// A tiny always-passing native unit: 5 exhaustive i32 cases under a generous budget.
+const LOCK_FIXTURE_CA: &str = r#"unit lockdemo v1
+op add_one(x: i32) -> i32
+  budget mem <= 64B, steps <= 16
+  trace forbid io
+{
+  return x + 1;
+}
+"#;
+
+fn cairnc_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_cairnc"))
+}
+
+/// Run the built `cairnc` binary in `dir`. When `fake_bin` is set it is prepended to PATH
+/// so a failing logging `clang` shim intercepts compiler invocations.
+fn run_cairnc(
+    dir: &Path,
+    args: &[&str],
+    fake_bin: Option<&Path>,
+    fake_log: Option<&Path>,
+) -> std::process::Output {
+    let mut cmd = Command::new(cairnc_bin());
+    cmd.current_dir(dir).args(args);
+    if let Some(fake) = fake_bin {
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{old_path}", fake.display()));
+    }
+    if let Some(log) = fake_log {
+        cmd.env("CAIRN_FAKE_CLANG_LOG", log);
+    }
+    cmd.output().expect("spawn cairnc")
+}
+
+fn stdout_lossy(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr_lossy(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Install a `clang` shim that records every invocation and fails with status 97. A cache
+/// hit must never reach it; a cache miss that tries to rebuild will.
+fn install_failing_clang_shim(bin_dir: &Path) {
+    fs::create_dir_all(bin_dir).unwrap();
+    let clang = bin_dir.join("clang");
+    fs::write(
+        &clang,
+        "#!/bin/sh\necho clang-invoked >> \"$CAIRN_FAKE_CLANG_LOG\"\nexit 97\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&clang, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn lock_cache_hit_skips_rebuild_and_verify_lock_passes() {
+    let dir = fresh_tmp("lock_hit");
+    let src = dir.join("demo.ca");
+    fs::write(&src, LOCK_FIXTURE_CA).unwrap();
+    let archive = dir.join("out/libcairn.a");
+    let lock = "cairn.lock.json";
+
+    // First build is a real verify+build and writes the lock.
+    let first = run_cairnc(
+        &dir,
+        &["build", "demo.ca", "--out", "out", "--lock", lock],
+        None,
+        None,
+    );
+    assert!(
+        first.status.success(),
+        "initial build failed:\nSTDOUT:{}\nSTDERR:{}",
+        stdout_lossy(&first),
+        stderr_lossy(&first)
+    );
+    assert!(archive.is_file());
+    let lock_text = fs::read_to_string(dir.join(lock)).unwrap();
+    assert!(lock_text.contains("\"schema\": \"cairn.lock.v1\""));
+    assert!(lock_text.contains("canonical_ir_sha256"));
+    assert!(lock_text.contains("archive_sha256"));
+    assert!(lock_text.contains("demo.ca"));
+    let archive_before = fs::read(&archive).unwrap();
+
+    // Failing/logging clang shim: an exact hit must succeed without spawning it.
+    let fake_bin = dir.join("fakebin");
+    let fake_log = dir.join("clang-invocations.log");
+    install_failing_clang_shim(&fake_bin);
+
+    let hit = run_cairnc(
+        &dir,
+        &["build", "demo.ca", "--out", "out", "--lock", lock],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    assert!(
+        hit.status.success(),
+        "cache-hit build must not need clang:\nSTDOUT:{}\nSTDERR:{}",
+        stdout_lossy(&hit),
+        stderr_lossy(&hit)
+    );
+    assert!(stdout_lossy(&hit).contains("CACHE HIT"));
+    assert!(
+        !fake_log.exists(),
+        "clang was invoked even though the lock matched"
+    );
+    assert_eq!(
+        fs::read(&archive).unwrap(),
+        archive_before,
+        "archive bytes must be untouched on a cache hit"
+    );
+
+    // `verify --lock` is a pure zero-drift digest gate and also skips clang.
+    let verified = run_cairnc(
+        &dir,
+        &["verify", "demo.ca", "--out", "out", "--lock", lock],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    assert!(
+        verified.status.success(),
+        "verify --lock failed on a clean lock:\nSTDOUT:{}\nSTDERR:{}",
+        stdout_lossy(&verified),
+        stderr_lossy(&verified)
+    );
+    assert!(stdout_lossy(&verified).contains("LOCK OK"));
+    assert!(!fake_log.exists(), "clang invoked during verify --lock");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_source_edit_triggers_reverification_and_updates_lock() {
+    let dir = fresh_tmp("lock_edit");
+    let src = dir.join("demo.ca");
+    fs::write(&src, LOCK_FIXTURE_CA).unwrap();
+    let lock = "cairn.lock.json";
+
+    let first = run_cairnc(
+        &dir,
+        &["build", "demo.ca", "--out", "out", "--lock", lock],
+        None,
+        None,
+    );
+    assert!(first.status.success(), "initial build failed: {}", stderr_lossy(&first));
+    let lock_v1 = fs::read_to_string(dir.join(lock)).unwrap();
+
+    // Semantic source edit changes the source SHA-256 (and the lowered code).
+    let edited = LOCK_FIXTURE_CA.replace("return x + 1;", "return x + 2;");
+    fs::write(&src, edited).unwrap();
+
+    // With a failing clang shim, the edit must force a cache miss and an attempted rebuild.
+    let fake_bin = dir.join("fakebin");
+    let fake_log = dir.join("clang-invocations.log");
+    install_failing_clang_shim(&fake_bin);
+    let attempted = run_cairnc(
+        &dir,
+        &["build", "demo.ca", "--out", "out", "--lock", lock],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    assert!(
+        !attempted.status.success(),
+        "edited source must invalidate the lock and attempt re-verification"
+    );
+    assert!(
+        fake_log.exists(),
+        "rebuild after source edit must invoke clang"
+    );
+
+    // A real rebuild succeeds and refreshes the lock to the new digests.
+    let rebuilt = run_cairnc(
+        &dir,
+        &["build", "demo.ca", "--out", "out", "--lock", lock],
+        None,
+        None,
+    );
+    assert!(
+        rebuilt.status.success(),
+        "rebuild after edit failed:\nSTDOUT:{}\nSTDERR:{}",
+        stdout_lossy(&rebuilt),
+        stderr_lossy(&rebuilt)
+    );
+    let lock_v2 = fs::read_to_string(dir.join(lock)).unwrap();
+    assert_ne!(lock_v1, lock_v2, "lock file must be updated after a source edit");
+
+    let verified = run_cairnc(
+        &dir,
+        &["verify", "demo.ca", "--out", "out", "--lock", lock],
+        None,
+        None,
+    );
+    assert!(
+        verified.status.success(),
+        "verify --lock after rebuild should pass: {}",
+        stderr_lossy(&verified)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_tampered_archive_fails_closed() {
+    let dir = fresh_tmp("lock_tamper");
+    let archive = dir.join("out/libcairn.a");
+    let lock = "cairn.lock.json";
+    fs::write(dir.join("demo.ca"), LOCK_FIXTURE_CA).unwrap();
+
+    let first = run_cairnc(
+        &dir,
+        &["build", "demo.ca", "--out", "out", "--lock", lock],
+        None,
+        None,
+    );
+    assert!(first.status.success(), "initial build failed: {}", stderr_lossy(&first));
+    assert!(archive.is_file());
+
+    // Tamper with the locked static archive (append bytes).
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&archive)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"\nTAMPERED-BYTE\n"))
+        .unwrap();
+
+    // `verify --lock` must fail closed (non-zero) and name the drifted artifact.
+    let verified = run_cairnc(
+        &dir,
+        &["verify", "demo.ca", "--out", "out", "--lock", lock],
+        None,
+        None,
+    );
+    assert!(
+        !verified.status.success(),
+        "tampered libcairn.a must fail `cairnc verify --lock`"
+    );
+    let err = stderr_lossy(&verified);
+    assert!(
+        err.contains("libcairn.a"),
+        "failure must name libcairn.a, got: {err}"
+    );
+
+    // `build --lock` must also notice the archive drift and attempt a rebuild.
+    let fake_bin = dir.join("fakebin");
+    let fake_log = dir.join("clang-invocations.log");
+    install_failing_clang_shim(&fake_bin);
+    let rebuild_attempt = run_cairnc(
+        &dir,
+        &["build", "demo.ca", "--out", "out", "--lock", lock],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    assert!(
+        !rebuild_attempt.status.success(),
+        "tampered archive must be a cache miss for build --lock"
+    );
+    assert!(fake_log.exists(), "drifted archive must trigger a rebuild");
+
+    // A genuine rebuild repairs the archive and the lock, restoring a clean gate.
+    let repaired = run_cairnc(
+        &dir,
+        &["build", "demo.ca", "--out", "out", "--lock", lock],
+        None,
+        None,
+    );
+    assert!(
+        repaired.status.success(),
+        "repair rebuild failed:\nSTDOUT:{}\nSTDERR:{}",
+        stdout_lossy(&repaired),
+        stderr_lossy(&repaired)
+    );
+    let verified = run_cairnc(
+        &dir,
+        &["verify", "demo.ca", "--out", "out", "--lock", lock],
+        None,
+        None,
+    );
+    assert!(
+        verified.status.success(),
+        "verify --lock after repair should pass: {}",
+        stderr_lossy(&verified)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------- Focused lock classification / serialization tests (public API) ----------
+
+fn lock_fixture(dir: &Path, archive_bytes: &[u8]) -> (PathBuf, PathBuf) {
+    let lock = dir.join("cairn.lock.json");
+    let archive = dir.join("libcairn.a");
+    fs::write(&archive, archive_bytes).unwrap();
+    (lock, archive)
+}
+
+#[test]
+fn lock_api_round_trip_is_deterministic_and_classifies_hit() {
+    let dir = fresh_tmp("lock_api_hit");
+    let (lock, archive) = lock_fixture(&dir, b"archive-bytes");
+    let sources = vec![
+        ("zebra.ca".to_string(), "z-sha".to_string()),
+        ("alpha.ca".to_string(), "a-sha".to_string()),
+    ];
+    let arc_sha = sha256_hex(b"archive-bytes");
+    write_lock_file(&lock, &sources, "ir-sha", &arc_sha).unwrap();
+    let first = fs::read_to_string(&lock).unwrap();
+
+    // Re-writing in reversed source order must yield byte-identical, sorted output.
+    let reversed: Vec<_> = sources.iter().rev().cloned().collect();
+    write_lock_file(&lock, &reversed, "ir-sha", &arc_sha).unwrap();
+    assert_eq!(first, fs::read_to_string(&lock).unwrap());
+    assert!(first.contains("\"schema\": \"cairn.lock.v1\""));
+    assert!(first.find("alpha.ca").unwrap() < first.find("zebra.ca").unwrap());
+
+    let parsed = read_lock_file(&lock).unwrap();
+    assert_eq!(parsed.schema, "cairn.lock.v1");
+    assert_eq!(parsed.canonical_ir_sha256, "ir-sha");
+    assert_eq!(parsed.archive_sha256, arc_sha);
+
+    assert_eq!(
+        evaluate_lock(&lock, &sources, "ir-sha", &archive),
+        LockStatus::CacheHit {}
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_api_edited_source_is_tampered_named_path() {
+    let dir = fresh_tmp("lock_api_src");
+    let (lock, archive) = lock_fixture(&dir, b"arc");
+    let sources = vec![("mod.ca".to_string(), "old-src".to_string())];
+    write_lock_file(&lock, &sources, "ir", &sha256_hex(b"arc")).unwrap();
+    let edited = vec![("mod.ca".to_string(), "new-src".to_string())];
+    assert_eq!(
+        evaluate_lock(&lock, &edited, "ir", &archive),
+        LockStatus::Tampered { path: "mod.ca".to_string() }
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_api_tampered_archive_is_named_libcairn_a() {
+    let dir = fresh_tmp("lock_api_arc");
+    let (lock, archive) = lock_fixture(&dir, b"original");
+    let sources = vec![("m.ca".to_string(), "s".to_string())];
+    write_lock_file(&lock, &sources, "ir", &sha256_hex(b"original")).unwrap();
+    fs::write(&archive, b"tampered").unwrap();
+    assert_eq!(
+        evaluate_lock(&lock, &sources, "ir", &archive),
+        LockStatus::Tampered { path: "libcairn.a".to_string() }
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_api_ir_mismatch_is_named_canonical_ir() {
+    let dir = fresh_tmp("lock_api_ir");
+    let (lock, archive) = lock_fixture(&dir, b"arc");
+    let sources = vec![("m.ca".to_string(), "s".to_string())];
+    write_lock_file(&lock, &sources, "locked-ir", &sha256_hex(b"arc")).unwrap();
+    assert_eq!(
+        evaluate_lock(&lock, &sources, "different-ir", &archive),
+        LockStatus::Tampered { path: "canonical_ir_sha256".to_string() }
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_api_missing_malformed_or_bad_schema_is_cache_miss() {
+    let dir = fresh_tmp("lock_api_miss");
+    let archive = dir.join("libcairn.a");
+    fs::write(&archive, b"x").unwrap();
+    let sources = vec![("m.ca".to_string(), "s".to_string())];
+
+    let missing = dir.join("nope.json");
+    assert!(matches!(
+        evaluate_lock(&missing, &sources, "ir", &archive),
+        LockStatus::CacheMiss { .. }
+    ));
+
+    let bad = dir.join("bad.json");
+    fs::write(&bad, "{ not json").unwrap();
+    assert!(matches!(
+        evaluate_lock(&bad, &sources, "ir", &archive),
+        LockStatus::CacheMiss { .. }
+    ));
+
+    let wrong_schema = dir.join("schema.json");
+    fs::write(
+        &wrong_schema,
+        r#"{"schema":"other","canonical_ir_sha256":"i","archive_sha256":"a","sources":[]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        evaluate_lock(&wrong_schema, &sources, "ir", &archive),
+        LockStatus::CacheMiss { .. }
+    ));
+
+    // A source-set cardinality change is a miss (not a tamper).
+    write_lock_file(&dir.join("set.json"), &sources, "ir", &sha256_hex(b"x")).unwrap();
+    let changed = vec![
+        ("m.ca".to_string(), "s".to_string()),
+        ("n.ca".to_string(), "t".to_string()),
+    ];
+    assert!(matches!(
+        evaluate_lock(&dir.join("set.json"), &changed, "ir", &archive),
+        LockStatus::CacheMiss { .. }
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lock_api_json_escapes_round_trip_through_public_reader() {
+    let dir = fresh_tmp("lock_api_esc");
+    let lock = dir.join("lock.json");
+    // Path containing every escape `esc()` can emit: quote, backslash, newline.
+    let tricky = "a\"b\\c\nd.ca";
+    let sources = vec![(tricky.to_string(), "sha".to_string())];
+    write_lock_file(&lock, &sources, "ir", "arc").unwrap();
+    let parsed = read_lock_file(&lock).unwrap();
+    assert_eq!(parsed.sources.len(), 1);
+    assert_eq!(parsed.sources[0].path, tricky);
+    assert_eq!(parsed.sources[0].sha256, "sha");
+    let _ = fs::remove_dir_all(&dir);
 }
