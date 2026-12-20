@@ -261,6 +261,7 @@ fn identical_source_in_two_temp_dirs_yields_identical_digests_and_no_path_leaks(
     let members: Vec<&str> = std::str::from_utf8(&ar_t.stdout)
         .unwrap()
         .lines()
+        .filter(|line| !line.starts_with("__.SYMDEF"))
         .collect();
     assert_eq!(members, vec!["release.o"]);
 
