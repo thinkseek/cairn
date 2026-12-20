@@ -40,15 +40,15 @@
       },
       {
         "id": "spawn-state",
-        "pattern": ".spawn/**",
+        "pattern": "**/.spawn/**",
         "category": "runtime-state",
-        "reason": "Ephemeral Spawn agent state."
+        "reason": "Ephemeral Spawn agent state (glob form is matched by the feature gate's dot-directory-safe matcher)."
       },
       {
         "id": "claude-state",
-        "pattern": ".claude/**",
+        "pattern": "**/.claude/**",
         "category": "runtime-state",
-        "reason": "Ephemeral engine state."
+        "reason": "Ephemeral engine state (glob form is matched by the feature gate's dot-directory-safe matcher)."
       },
       {
         "id": "python-cache",
@@ -107,6 +107,14 @@
         "docs/feature-map/backlog/cairn/002.json",
         "docs/feature-map/backlog/cairn/003.json",
         "docs/feature-map/backlog/cairn/004.json",
+        "docs/feature-map/proposals/cairn/005.json",
+        "docs/feature-map/proposals/cairn/006.json",
+        "docs/feature-map/proposals/cairn/007.json",
+        "docs/feature-map/proposals/cairn/008.json",
+        "docs/feature-map/proposals/cairn/009.json",
+        "docs/feature-map/proposals/cairn/010.json",
+        "docs/feature-map/proposals/cairn/011.json",
+        "docs/feature-map/proposals/cairn/012.json",
         "docs/feature-map/registry.json",
         "gate.toml",
         "scripts/check-cairn.py"

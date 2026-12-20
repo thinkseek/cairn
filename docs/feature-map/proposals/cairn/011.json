@@ -1,0 +1,34 @@
+{
+  "id": 11,
+  "title": "Fail-closed extern verification: never silently synthesize black-box stubs",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/verify.rs",
+    "src/main.rs",
+    "tests/extern_fail_closed.rs"
+  ],
+  "after": [
+    6,
+    7,
+    10
+  ],
+  "adt_contract": {
+    "summary": "Refuse to emit a proof or archive when a unit declares `extern \"c\"`/`extern \"exec\"` black boxes but no real implementation is linked, unless the caller explicitly opts into stubs; record the policy and stubbed symbols in the proof.",
+    "types": [
+      "pub enum ExternPolicy { RequireReal, AllowStubs }",
+      "pub struct ExternCoverage { pub policy: ExternPolicy, pub linked_inputs: Vec<String>, pub stubbed_symbols: Vec<String> }",
+      "pub enum ExternRefusal { Uncovered { op: String, symbol: String } }",
+      "pub fn verify_and_build_with_policy(prog: &ResolvedProgram, opts: &BuildOptions, policy: ExternPolicy) -> Result<BuildReport, String>"
+    ],
+    "invariants": [
+      "`verify_and_build` keeps its signature and behaves as `ExternPolicy::RequireReal`",
+      "With RequireReal and at least one extern op while `opts.extern_inputs` is empty, the build fails before any clang/ar/verifier invocation and no `cairn.proof.json` or `libcairn.a` is left behind",
+      "With AllowStubs, the proof records `\"extern_policy\": \"allow_stubs\"` and every synthesized symbol in `\"extern_stubbed\"`; with real inputs it records `\"extern_policy\": \"require_real\"` and an empty list",
+      "Native-only units build identically under both policies",
+      "The CLI exposes `--allow-extern-stubs` and defaults to RequireReal; usage text lists it",
+      "Zero external crates and `python3 -I scripts/check-cairn.py` passes",
+      "Merged `extern \"exec\"` ops (objective 004) are process-backed black boxes with no synthesized C stub; they are never refused for lack of `--extern` inputs, and the policy applies only to `extern \"c\"` symbols"
+    ]
+  },
+  "prompt": "Close the silent-stub hole in Compile==Verify. `verify_and_build` currently calls `generate_verifier_driver(prog, opts.extern_inputs.is_empty())`, so a unit with `extern \"c\"` boundary rules and no `--extern` input is verified against generated stubs that return 0/false, then a proof and `libcairn.a` are emitted as if the real black box passed. That overstates the FFI guarantee.\n\nFiles (exclusive scope): `src/verify.rs`, `src/main.rs`, new `tests/extern_fail_closed.rs`.\n\nRequirements:\n1. Add `pub enum ExternPolicy { RequireReal, AllowStubs }`, `pub struct ExternCoverage { policy, linked_inputs, stubbed_symbols }`, `pub enum ExternRefusal { Uncovered { op, symbol } }`, and `pub fn verify_and_build_with_policy(prog: &ResolvedProgram, opts: &BuildOptions, policy: ExternPolicy) -> Result<BuildReport, String>`; keep `pub fn verify_and_build` as a thin wrapper over `RequireReal` so existing tests still compile and now fail closed.\n2. Collect every `OpBody::ExternC { symbol }`. Merged `OpBody::ExternExec { command }` ops are process-backed (`cairn_rt_exec`) and are never stubbed, so they are outside this refusal. Under RequireReal with at least one `extern \"c\"` op and no real extern inputs, return an error naming each uncovered op and symbol and instructing the caller to pass `--extern <file.c|file.o>` or `--allow-extern-stubs`. Perform this check before creating output artifacts and before running any compiler; ensure no stale proof/archive remains (the existing fail-closed removal stays first).\n3. Under AllowStubs, synthesize only the uncovered symbols as today, and record `ExternCoverage` in `cairn.proof.json` with additive fields `\"extern_policy\"` and `\"extern_stubbed\"` (array of symbols). With real inputs, `linked_inputs` lists the provided files and `stubbed_symbols` is empty.\n4. `src/main.rs`: add `--allow-extern-stubs` to `build` and `verify`, default RequireReal, and extend `usage()`.\n5. Add tests in `tests/extern_fail_closed.rs`: (a) a spec with `extern \"c\"` and a boundary rule plus no inputs fails with the symbol named and leaves no proof/archive; (b) AllowStubs succeeds, emits `\"extern_policy\": \"allow_stubs\"`, lists every stubbed symbol, and reports a non-zero case count; (c) real `extern_impl.c` succeeds with `\"require_real\"` and an empty stub list; (d) a native-only spec succeeds under RequireReal; (e) the CLI fails without `--extern`, succeeds with `--allow-extern-stubs`, and the failing invocation spawns no `clang` (failing PATH shim + log, same pattern as the lock tests); (f) the existing PA build with `examples/pa/extern_impl.c` still verifies.\n\nGuardrails: zero external crates (`Cargo.toml` stays stdlib-only), `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, register every added or removed file in `docs/feature-map/registry.json` in the same change, and finish with `python3 -I scripts/check-cairn.py` green (hygiene + registry + `cargo test` + `clippy -D warnings`)."
+}

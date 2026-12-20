@@ -1,0 +1,32 @@
+{
+  "id": 5,
+  "title": "Make canonical IR semantically complete (`cairn.ir.v2`) so proof digests cover all five primitives",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/ir.rs",
+    "tests/canonical_ir.rs"
+  ],
+  "after": [
+    1,
+    2
+  ],
+  "adt_contract": {
+    "summary": "Extend `emit_canonical_ir` from a name/budget/count summary to a full deterministic normal form of types, op signatures, budgets, rules, traces, and native bodies, so any semantic edit changes `canonical_ir_sha256`.",
+    "types": [
+      "pub const IR_SCHEMA: &str = \"cairn.ir.v2\";",
+      "pub enum IrTypeRef { Bool, I32, Named(String) }",
+      "pub enum IrExpr { Bool(bool), Int(i32), Var(String), Unary { op: String, expr: Box<IrExpr> }, Binary { op: String, lhs: Box<IrExpr>, rhs: Box<IrExpr> }, Call { callee: String, args: Vec<IrExpr> } }",
+      "pub enum IrStmt { Let { name: String, ty: IrTypeRef, expr: IrExpr }, Assign { name: String, expr: IrExpr }, If { cond: IrExpr, then_body: Vec<IrStmt>, else_body: Vec<IrStmt> }, Return { expr: IrExpr }, Repeat { count: u32, body: Vec<IrStmt> } }",
+      "pub enum IrTrace { Forbid { target: String }, Require { target: String }, Order { first: String, second: String }, When { cond: IrExpr, clauses: Vec<IrTrace> } }",
+      "pub enum IrType { Sum { variants: Vec<String> }, Struct { fields: Vec<(String, IrTypeRef)> } }"
+    ],
+    "invariants": [
+      "`emit_canonical_ir` keeps its signature `(String, String)` and returns a SHA-256 of the exact serialized bytes",
+      "Every semantic construct of all five primitives is represented: types (sum variants and product fields from objective 001), every op signature including `native`, `extern \"c\"` (with `as` symbol) and merged `extern \"exec\"` (with its command string from objective 004), budgets, every rule `when`/`assert`, every nested trace clause and condition, every statement and expression of native bodies (including objective 002 `repeat`)",
+      "Units are sorted by name and `uses` are sorted, so argument order cannot change the bytes; repeated calls are byte-identical",
+      "Editing only a rule predicate, a trace clause, or a body literal changes the digest",
+      "Zero external crates, closed ADT mirrors, and `python3 -I scripts/check-cairn.py` passes"
+    ]
+  },
+  "prompt": "Make `cairn.ir.json` a semantically complete canonical form so the Compile==Verify chain actually covers all five primitives. Today `src/ir.rs` records only unit/op names, `c_symbol`, budgets, and `rules.len()`/`traces.len()`, so editing a rule predicate, a body statement, or a trace clause does not change `canonical_ir_sha256`; the proof chain silently loses semantic coverage.\n\nFiles (exclusive scope): `src/ir.rs`, new `tests/canonical_ir.rs`.\n\nRequirements:\n1. Export `pub const IR_SCHEMA: &str = \"cairn.ir.v2\";` and keep `pub fn emit_canonical_ir(prog: &ResolvedProgram) -> (String, String)` returning `(json, sha256_hex(json.as_bytes()))`.\n2. Emit the full normal form deterministically: units sorted by `name` (input argument order must not matter) with sorted `uses`; `types` in declaration order, covering both the sum-enum form and the product-struct form delivered by objective 001; each op's name, kind (`native`/`extern_c`/`extern_exec`, the latter carrying the merged `command` string in addition to `c_symbol`), params as `{name, ty}`, return type, and `budget {mem_bytes, steps}`; every `rule` as `{when, assert}` canonical expression trees; every `trace` clause recursively including nested `when` conditions; and every native body statement (`let`, `assign`, `if` with both branches, `return`, `repeat` from objective 002) and expression (`bool`, `int`, `ident`, `unary`, `binary`, `call`).\n3. Add closed AST mirrors `IrExpr`, `IrStmt`, `IrTrace`, `IrTypeRef`, `IrType`, `IrOp`, `IrUnit`, canonicalizers `ir_expr(&Expr) -> IrExpr`, `ir_stmt(&Stmt) -> IrStmt`, `ir_trace(&TraceClause) -> IrTrace`, `ir_ty(&TypeRef) -> IrTypeRef`, and one JSON writer with fixed key order and the existing `esc` escaping. No hash-map iteration may reach the output.\n4. Replace the `\"rules\": n` / `\"traces\": n` summary fields with full arrays; the schema bump to `cairn.ir.v2` is the compatibility boundary.\n5. Add tests in `tests/canonical_ir.rs` using `parse_unit` + `check_program` + `emit_canonical_ir`: (a) changing only a rule predicate changes the digest; (b) changing only a trace clause changes the digest; (c) changing only an integer literal in a body changes the digest; (d) the same units supplied in reversed argument order, and repeated calls, produce byte-identical JSON; (e) the JSON contains the expected body/rule/trace nodes and `\"schema\": \"cairn.ir.v2\"`; (f) unit names containing quotes/newlines are escaped and round-trip.\n6. A `cairn.lock.json` written by objective 003 must become a safe `CacheMiss` after the digest change; do not special-case the old digest.\n\nGuardrails: zero external crates (`Cargo.toml` stays stdlib-only), `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, register every added or removed file in `docs/feature-map/registry.json` in the same change, and finish with `python3 -I scripts/check-cairn.py` green (hygiene + registry + `cargo test` + `clippy -D warnings`)."
+}

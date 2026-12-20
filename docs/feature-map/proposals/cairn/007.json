@@ -1,0 +1,33 @@
+{
+  "id": 7,
+  "title": "Falsifiable proof chain: independent `cairn.proof.json` verifier and `cairnc proof verify`",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/json.rs",
+    "src/proof.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "tests/proof_chain.rs"
+  ],
+  "after": [
+    3
+  ],
+  "adt_contract": {
+    "summary": "Add a std-only JSON reader and an independent proof-chain verifier that re-derives sources -> canonical IR -> verify.ll -> release.ll -> libcairn.a digests without invoking clang or ar, exposed as `cairnc proof verify`.",
+    "types": [
+      "pub enum Json { Null, Bool(bool), Number(i64), String(String), Array(Vec<Json>), Object(Vec<(String, Json)>) }",
+      "pub struct ProofChain { pub sources: Vec<(String, String)>, pub backend: String, pub compiler: String, pub canonical_ir_sha256: String, pub verify_llvm_ir_sha256: String, pub release_llvm_ir_sha256: String, pub native_archive_sha256: String, pub verified_cases: u64 }",
+      "pub enum ProofField { Sources, Backend, Compiler, CanonicalIr, VerifyLlvmIr, ReleaseLlvmIr, NativeArchive, VerifiedCases }",
+      "pub enum ProofStatus { Valid { verified_cases: u64, canonical_ir_sha256: String }, MissingArtifact { path: String }, DigestMismatch { field: ProofField, expected: String, actual: String }, Malformed { reason: String } }",
+      "pub fn verify_proof(proof_path: &Path, out_dir: &Path, source_root: &Path) -> Result<ProofStatus, String>"
+    ],
+    "invariants": [
+      "The verifier never spawns `clang`, `ar`, or the verifier binary; it only reads files and recomputes SHA-256 digests",
+      "Valid is returned only when every source digest, the recomputed canonical IR, both on-disk and regenerated `.ll` digests, the archive bytes, and a non-zero `verified_cases` all match; the merged `backend` field must be one of `clang-llvm`, `zig-cc-llvm`, `c99-fallback` and `compiler` must be non-empty (anything else => Malformed)",
+      "Missing schema, malformed JSON, duplicate keys, or a wrong schema literal yield Malformed; unknown extra fields are ignored for forward compatibility",
+      "CLI `cairnc proof verify` exits zero on Valid and non-zero otherwise, naming the mismatched field",
+      "Zero external crates and `python3 -I scripts/check-cairn.py` passes"
+    ]
+  },
+  "prompt": "Make `cairn.proof.json` falsifiable. The chain exists but nothing independent re-checks it, so any writer bug or post-hoc edit is undetectable. Add a pure verifier that re-derives every link from source without invoking a compiler.\n\nFiles (exclusive scope): new `src/json.rs`, new `src/proof.rs`, `src/lib.rs` (register `pub mod json; pub mod proof;`), `src/main.rs` (new subcommand), new `tests/proof_chain.rs`. Do not edit `src/verify.rs`; it already has a private JSON parser and this objective must stay collision-free.\n\nRequirements:\n1. `src/json.rs`: std-only strict JSON parser/serializer with `pub enum Json { Null, Bool(bool), Number(i64), String(String), Array(Vec<Json>), Object(Vec<(String, Json)>) }`, `pub fn parse(text: &str) -> Result<Json, String>` (reject trailing garbage and duplicate object keys), accessors `get`, `as_str`, `as_u64`, `as_array`, and `pub fn to_json(&self) -> String` with deterministic key order.\n2. `src/proof.rs`: `pub const PROOF_SCHEMA: &str = \"cairn.proof.v1\";`, `pub struct ProofChain { sources: Vec<(String, String)>, backend: String, compiler: String, canonical_ir_sha256, verify_llvm_ir_sha256, release_llvm_ir_sha256, native_archive_sha256, verified_cases }`, `pub enum ProofField { Sources, Backend, Compiler, CanonicalIr, VerifyLlvmIr, ReleaseLlvmIr, NativeArchive, VerifiedCases }`, `pub enum ProofStatus { Valid { verified_cases, canonical_ir_sha256 }, MissingArtifact { path }, DigestMismatch { field, expected, actual }, Malformed { reason } }`, and `pub fn verify_proof(proof_path: &Path, out_dir: &Path, source_root: &Path) -> Result<ProofStatus, String>`.\n3. Verification order: parse the proof (wrong schema, duplicate keys, non-string digests, or zero/missing `verified_cases` => Malformed; the merged `backend` token must be `clang-llvm`/`zig-cc-llvm`/`c99-fallback` and `compiler` non-empty, else Malformed naming that field); resolve each source path against `source_root`, hash it, and compare (missing file => MissingArtifact, differing hash => DigestMismatch Sources); load the units with `load_units_from_paths`, run `check_program`, recompute `emit_canonical_ir` and compare; hash the on-disk `out_dir/verify.ll` and `out_dir/release.ll` and compare them to the proof digests (missing file => MissingArtifact), then regenerate `emit_llvm_ir(prog, EmitMode::Verify)` and `EmitMode::Release` from source and compare both to the proof digests (any divergence => DigestMismatch); hash `out_dir/libcairn.a` and compare NativeArchive. Ignore unknown proof fields, including the merged `extern_bindings` array.\n4. `src/main.rs`: add `cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>]` (default source root = current directory), print `cairnc proof: VALID (schema=..., cases=N, ir=...)` on success, and on failure exit non-zero with a message naming the `ProofField` or missing path. Extend `usage()`.\n5. `tests/proof_chain.rs`: build a small two-unit proof in a temp dir with `verify_and_build`, assert `Valid`; flip one byte in `release.ll` => `DigestMismatch ReleaseLlvmIr`; edit a source => `DigestMismatch Sources` (or CanonicalIr); delete `libcairn.a` => `MissingArtifact`; corrupt the JSON/schema => `Malformed`; add an unknown extra field => still `Valid`; run the CLI with a failing `clang` shim on PATH (same pattern as `install_failing_clang_shim` in `tests/end_to_end.rs`) and assert exit zero, valid output, and an empty shim log. Add a wrong-archive-bytes case => `DigestMismatch NativeArchive`.\n\nGuardrails: zero external crates (`Cargo.toml` stays stdlib-only), `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, register every added or removed file in `docs/feature-map/registry.json` in the same change, and finish with `python3 -I scripts/check-cairn.py` green (hygiene + registry + `cargo test` + `clippy -D warnings`)."
+}

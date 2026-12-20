@@ -1,0 +1,34 @@
+{
+  "id": 8,
+  "title": "Cross-language FFI golden vectors shared by C, Rust, Swift, Kotlin/JNI, and CLI consumers",
+  "feature": "cap-cairn-pa-examples",
+  "files": [
+    "examples/pa/golden_vectors.json",
+    "examples/pa/rust_consumer.rs",
+    "examples/pa/golden_cli.py",
+    "examples/pa/swift_consumer.swift",
+    "examples/pa/kotlin/CairnFfi.kt",
+    "examples/pa/kotlin/cairn_jni.c",
+    "tests/ffi_golden.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Introduce one `cairn.golden.v1` vector file as the shared source of truth and make every language layer (C, Rust, Swift, Kotlin/JNI, Python CLI) assert the same calls and expected ABI values against the same `libcairn.a`.",
+    "types": [
+      "pub struct GoldenVectors { pub schema: String, pub vectors: Vec<GoldenVector> }",
+      "pub struct GoldenVector { pub id: String, pub op: String, pub symbol: String, pub args: Vec<GoldenArg>, pub expected: i32 }",
+      "pub struct GoldenArg { pub ty: GoldenTy, pub value: i32 }",
+      "pub enum GoldenTy { Bool, I32, Enum(String) }",
+      "pub enum ConsumerOutcome { Passed { layer: String, count: usize }, MissingToolchain { layer: String }, Failed { layer: String, vector: String, expected: i32, actual: i32 } }"
+    ],
+    "invariants": [
+      "`examples/pa/golden_vectors.json` is the only copy of the expected values; no consumer hard-codes a divergent table",
+      "Vectors cover `pa.approval.evaluate`, `pa.approval.decide`, `pa.guard.step`, and `pa.tools.dispatch`, including bool/enum discriminants exactly as emitted in `cairn.h`",
+      "Every consumer source carries a `golden:<id>` marker for every vector, checked even when a language toolchain is absent; the C layer is generated from the JSON at test time and always runs",
+      "Rust and Python CLI layers always run (rustc/python3 are present in the gate); Swift and Kotlin/JNI layers run when `swiftc` / `kotlinc`+`javac` are present and report a clear skip otherwise",
+      "All layers link the same verified `libcairn.a` plus `examples/pa/extern_impl.c`; no new language keywords and no external crates",
+      "`python3 -I scripts/check-cairn.py` passes"
+    ]
+  },
+  "prompt": "Prove cross-language black-box FFI convergence with one shared golden-vector corpus instead of per-language hard-coded expectations. The PA specs already verify 280 machine-code cases in C; the Swift consumer still asserts a hand-written subset. Make every consumer layer derive its expectations from the same vectors and execute against the same archive.\n\nFiles (exclusive scope): new `examples/pa/golden_vectors.json`, new `examples/pa/rust_consumer.rs`, new `examples/pa/golden_cli.py`, `examples/pa/swift_consumer.swift`, new `examples/pa/kotlin/CairnFfi.kt`, new `examples/pa/kotlin/cairn_jni.c`, new `tests/ffi_golden.rs`.\n\nRequirements:\n1. `examples/pa/golden_vectors.json` uses schema `cairn.golden.v1` with `{\"id\", \"op\", \"symbol\", \"args\": [{\"ty\": \"bool|i32|enum:<unit>.<Type>\", \"value\": <i32>}], \"expected\": <i32>}`. Cover all three `RiskLevel` values in `pa.approval.evaluate` with representative bool combinations, state transitions in `pa.approval.decide`, `pa.guard.step` confirm/reset cases, and `pa.tools.dispatch` outcomes. Values are C ABI discriminants and must match `cairn.h`.\n2. `examples/pa/rust_consumer.rs`: a binary with extern \"C\" declarations only (no unsafe) that reads the JSON path from `argv[1]` with a small std-only parser, calls the public `cairn_*` symbols, asserts every vector, and prints `RUST_CAIRN_FFI_OK <count>`.\n3. `examples/pa/golden_cli.py`: a pure-stdlib CLI consumer using `ctypes.CDLL` on a shared library built from the verified release object, reading the same JSON, asserting every vector, and printing `CLI_CAIRN_FFI_OK <count>`; runnable as `python3 -I examples/pa/golden_cli.py <vectors.json> <libcairn.so>`.\n4. `examples/pa/swift_consumer.swift`: keep the existing typed entry points and the `SWIFT_CAIRN_FFI_OK` output substring (the existing E2E asserts it), but load `golden_vectors.json` via Foundation, dispatch each vector by id, and assert the shared expectations.\n5. `examples/pa/kotlin/CairnFfi.kt` + `examples/pa/kotlin/cairn_jni.c`: JNI wrappers (`Java_...`) around the same C ABI symbols, a Kotlin `main` that reads the vectors and asserts them, printing `KOTLIN_CAIRN_FFI_OK <count>`; compile/run only when the JDK toolchain is available.\n6. `tests/ffi_golden.rs`: (a) a marker-coverage test that every `id` in the JSON appears as `golden:<id>` in each of the five consumer sources; (b) build the PA units once with `verify_and_build` and `extern_impl.c`; (c) generate a C driver from the JSON in a temp dir, compile/link it against `libcairn.a`, run it, and assert every vector; (d) compile and run the Rust consumer with `rustc -C link-arg=<extern_impl.o> -C link-arg=<libcairn.a>` (or equivalent) and assert `RUST_CAIRN_FFI_OK`; (e) build a `.so` from `release.o` and run the Python CLI consumer; (f) run the Swift layer when `swiftc` exists; (g) compile and run Kotlin/JNI when `kotlinc` and `javac` exist; (h) a drift test that a deliberately wrong expectation in a temp copy of the JSON makes the C layer fail.\n7. Keep all committed consumer sources in sync with the marker-coverage rule and clock-free output so reruns are deterministic.\n\nGuardrails: zero external crates (`Cargo.toml` stays stdlib-only), `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, register every added or removed file in `docs/feature-map/registry.json` in the same change, and finish with `python3 -I scripts/check-cairn.py` green (hygiene + registry + `cargo test` + `clippy -D warnings`)."
+}

@@ -1,0 +1,31 @@
+{
+  "id": 12,
+  "title": "`cairnc` CLI error taxonomy, stable exit codes, and `--json` diagnostics",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/main.rs",
+    "tests/cli_contract.rs"
+  ],
+  "after": [
+    7,
+    11
+  ],
+  "adt_contract": {
+    "summary": "Turn ad-hoc `String` errors into a typed CLI contract with stable exit codes and a machine-readable `cairn.cli.v1` JSON mode, covering check/build/verify/lock/proof.",
+    "types": [
+      "pub enum CliErrorKind { Usage, Input, Check, Verify, Lock, Proof }",
+      "pub struct CliError { pub kind: CliErrorKind, pub message: String }",
+      "pub enum ExitStatus { Ok = 0, Usage = 2, Check = 3, Verify = 4, Drift = 5 }",
+      "pub enum Command { Check, Build, Verify, ProofVerify }",
+      "pub struct CliReport { pub schema: &'static str, pub ok: bool, pub command: String, pub kind: Option<CliErrorKind>, pub message: Option<String>, pub verified_cases: Option<u64>, pub ir_sha256: Option<String> }"
+    ],
+    "invariants": [
+      "Exit codes are stable: 0 success, 2 usage, 3 input/parse/static-check, 4 Compile==Verify/build failure, 5 lock or proof drift",
+      "`--json` emits exactly one line of valid JSON on stdout with `\"schema\": \"cairn.cli.v1\"`; human mode keeps the existing human-readable text",
+      "`--help`/`-h` exits 0 and lists every subcommand and flag; no arguments exits 2 with usage",
+      "Existing `--lock`, `cairnc proof verify`, and `--allow-extern-stubs` behavior is preserved",
+      "No external crates and `python3 -I scripts/check-cairn.py` passes"
+    ]
+  },
+  "prompt": "Give `cairnc` a typed, testable CLI contract. Errors are currently formatted inline as `String` and every failure exits 1, which makes scripting and agent integration guesswork.\n\nFiles (exclusive scope): `src/main.rs`, new `tests/cli_contract.rs`.\n\nRequirements:\n1. Refactor argument parsing into `fn parse_args(args: &[String]) -> Result<Command, CliError>` with `pub enum Command { Check, Build, Verify, ProofVerify }`, `pub enum CliErrorKind { Usage, Input, Check, Verify, Lock, Proof }`, and `pub struct CliError { kind, message }`.\n2. Exit codes: 0 success; 2 usage (no args, unknown subcommand/flag, missing flag value); 3 input/parse/static-check errors from `load_units_from_paths`/`check_program`; 4 `verify_and_build*` failures; 5 non-`CacheHit` lock status from `verify --lock` and non-`Valid` proof status from `proof verify`.\n3. Add a global `--json` flag: on completion emit exactly one JSON object on stdout (`{\"schema\":\"cairn.cli.v1\",\"ok\":true|false,\"command\":...,\"kind\":...,\"message\":...,\"verified_cases\":...,\"ir_sha256\":...}`; omit null fields), keeping diagnostics off stdout. Without `--json`, preserve human output.\n4. Add `--help`/`-h` (exit 0) and no-argument handling (exit 2); usage lists `check`, `build`, `verify`, `proof verify`, `--out`, `--extern`, `--lock`, `--allow-extern-stubs`, `--json`.\n5. Keep `cairnc proof verify` from objective 007, `--lock` from objective 003, and `--allow-extern-stubs` from objective 011 working, and classify their failures as `Proof`/`Lock`.\n6. Add tests in `tests/cli_contract.rs` spawning `env!(\"CARGO_BIN_EXE_cairnc\")`: no args => 2 + usage; unknown flag => 2; `--help` => 0; missing input file => 3 and `--json` kind `input`; malformed `.ca` => 3; `verify --lock` with a hand-written lock whose archive digest is wrong => 5 and kind `lock`; `build --out /dev/null/x` => 4 (no compiler needed); successful `check --json` => 0, one parseable JSON line with `ok: true`; `proof verify` on a corrupted proof => 5 and kind `proof` when a proof can be produced, or a unit-level test of the classifier otherwise.\n7. Keep stdout/stderr clean: exactly one JSON line in JSON mode, and errors always on stderr in human mode.\n\nGuardrails: zero external crates (`Cargo.toml` stays stdlib-only), `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, register every added or removed file in `docs/feature-map/registry.json` in the same change, and finish with `python3 -I scripts/check-cairn.py` green (hygiene + registry + `cargo test` + `clippy -D warnings`)."
+}

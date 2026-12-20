@@ -1,0 +1,29 @@
+{
+  "id": 9,
+  "title": "Overflow-safe additive budget algebra with exact worst-case diagnostics",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/check.rs",
+    "tests/budget_semantics.rs"
+  ],
+  "after": [
+    2
+  ],
+  "adt_contract": {
+    "summary": "Replace saturating budget arithmetic with checked, compositional worst-case accounting over `let`/`assign`/`if`/`return`/`repeat` plus callee budgets, returning typed errors that name the dimension, op, declared and required values.",
+    "types": [
+      "pub struct BudgetCost { pub mem_bytes: u64, pub steps: u64 }",
+      "pub enum BudgetDimension { Memory, Steps }",
+      "pub enum BudgetError { Overflow { dimension: BudgetDimension, unit: String, op: String }, UnderDeclared { dimension: BudgetDimension, unit: String, op: String, declared: u64, required: u64 } }",
+      "impl BudgetError { pub fn message(&self) -> String }"
+    ],
+    "invariants": [
+      "No saturating arithmetic: any `u64` overflow while summing or multiplying a repeat count is a static error, never a silent clamp",
+      "`repeat N { body }` costs exactly `N * body`; `assign` costs one step; `if` costs condition + 1 + max(both branches); `return` ends the block; each call site adds the callee's declared mem/steps once (including extern ops)",
+      "Errors keep the existing `budget violation` substring and add declared vs required values plus the dimension",
+      "Exactly-equal declared budgets are accepted; one unit below is rejected for both memory and steps",
+      "`check_program` and `ResolvedProgram` signatures are unchanged; zero external crates; `python3 -I scripts/check-cairn.py` passes"
+    ]
+  },
+  "prompt": "Make Cairn's budget primitive exact and overflow-safe. `worst_case_path_budget`/`expr_budget` in `src/check.rs` currently use `saturating_add`, so a huge repeat or a long call chain can silently clamp at `u64::MAX` instead of failing, and diagnostics do not report both declared and required values.\n\nFiles (exclusive scope): `src/check.rs`, new `tests/budget_semantics.rs`.\n\nRequirements:\n1. Add `pub struct BudgetCost { pub mem_bytes: u64, pub steps: u64 }`, `pub enum BudgetDimension { Memory, Steps }`, `pub enum BudgetError { Overflow { dimension, unit, op }, UnderDeclared { dimension, unit, op, declared, required } }`, and `pub fn message(&self) -> String`.\n2. Change `worst_case_path_budget` and `expr_budget` to return `Result<BudgetCost, BudgetError>` and use `checked_add`/`checked_mul` throughout.\n3. Account exactly for the objective-002 statement forms: `let` = expr + 1 step; `assign` = expr + 1; `return` = expr + 1 and terminates the block; `if` = condition + 1 + max(then, else); `repeat N { body }` = N * body (checked); calls = argument costs + callee's declared budget per call site, including `extern \"c\"`/`extern \"exec\"` ops.\n4. In `check_op`, report `budget violation in <unit>.<op>: declared <dim> <= X < required Y` for UnderDeclared and `budget overflow in <unit>.<op>: <dim>` for Overflow, preserving the existing `budget violation` substring used by wave-1 tests.\n5. Add tests in `tests/budget_semantics.rs`: exact equality passes; one unit below fails for mem and for steps; `repeat 1000000` over a callee with a large budget produces an Overflow error instead of wrapping; nested `if` takes the max branch, not the sum; two sequential calls add both callee budgets; `assign` counts one step; an `extern \"c\"` op's declared budget is added at its call site.\n\nGuardrails: zero external crates (`Cargo.toml` stays stdlib-only), `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, register every added or removed file in `docs/feature-map/registry.json` in the same change, and finish with `python3 -I scripts/check-cairn.py` green (hygiene + registry + `cargo test` + `clippy -D warnings`)."
+}

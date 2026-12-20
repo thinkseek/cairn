@@ -1,0 +1,27 @@
+{
+  "id": 6,
+  "title": "Boundary-complete i32 parameter domains with reproducible counterexample witnesses",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/verify.rs",
+    "tests/verification_domain.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Replace the fixed five-value i32 sampling table in the generated verifier with a deterministic representative domain derived from every integer literal used by the op, and report the domain in every counterexample witness.",
+    "types": [
+      "pub enum Domain { Exhaustive { variants: usize }, Representatives { values: Vec<i32> }, Product { fields: Vec<(String, Domain)> } }",
+      "pub struct ParamDomain { pub param: String, pub domain: Domain }",
+      "pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain>",
+      "pub fn i32_domain_representatives(literals: &[i32]) -> Vec<i32>"
+    ],
+    "invariants": [
+      "bool parameters stay exhaustive over 2 values and closed `type` parameters over all variants; a product-struct parameter (objective 001) gets `Domain::Product` whose leaf fields obey the same bool/enum/i32 rules, so struct-typed parameters are not left on the old five-value field sample",
+      "Every i32 parameter's domain is sorted, deduplicated, and contains `i32::MIN`, `i32::MAX`, -1, 0, 1, plus `L-1`, `L`, `L+1` (checked, overflow-skipped) for every integer literal `L` appearing in that op's rules, trace clauses, native body, and (for product parameters) every field comparison",
+      "`verified_cases` equals the sum over native ops of the product of their per-leaf (parameter or product-field) domain sizes",
+      "Counterexample output names the offending parameter values and the representative-domain size; the documented claim is boundary-completeness over observed literals, not a proof over all 2^32 values",
+      "Zero external crates and `python3 -I scripts/check-cairn.py` passes"
+    ]
+  },
+  "prompt": "Close the i32 verification sampling hole in `src/verify.rs`. `emit_op_verification` currently enumerates every `i32` parameter over the fixed array `{-1, 0, 1, 42, 1024}`, so `rule when x == 8 => out == 0` over a body returning `x` is reported as verified even though it fails at `x = 8`. Compile==Verify must not overstate coverage.\n\nFiles (exclusive scope): `src/verify.rs`, new `tests/verification_domain.rs`.\n\nRequirements:\n1. Add `pub enum Domain { Exhaustive { variants: usize }, Representatives { values: Vec<i32> }, Product { fields: Vec<(String, Domain)> } }`, `pub struct ParamDomain { pub param: String, pub domain: Domain }`, and `pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain>` (bool => 2 exhaustive variants, closed `type` => its variant count, i32 => representatives, product type => a `Product` of per-field domains; reject a recursive product instead of recursing forever).\n2. Add `pub fn i32_domain_representatives(literals: &[i32]) -> Vec<i32>`: sorted and deduplicated; for every literal `L` include `L-1`, `L`, `L+1` using checked arithmetic (skip on overflow); always include `i32::MIN`, `i32::MAX`, -1, 0, 1. No arbitrary cap.\n3. Add `fn collect_i32_literals(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> BTreeSet<i32>` walking every `Expr::Int` in the op's rules (`when` and `assert`), all trace clauses and conditions, and the native body. Do not attempt to sample expression results.\n4. Emit one C array per i32 leaf (top-level parameter or product field, reusing the existing `_vals_{pi}` and `_fvals_{pi}_{fi}` loops) from `op_param_domains` instead of the two hard-coded five-value tables at the parameter and struct-field sites, preserving the nested-loop enumeration and `total_cases` accounting. Extend each counterexample witness with `domain: representatives[<n>]` while keeping the exact `param = value` / `param.field = value` lines so failures are reproducible.\n5. Document the honest claim in a doc comment: the domain is boundary-complete over the literals that appear in the op, not a proof over all 2^32 values.\n6. Add tests in `tests/verification_domain.rs`: (a) `i32_domain_representatives` includes neighbours, MIN/MAX, and dedupes deterministically; (b) `op_param_domains` reports exhaustive sizes for bool/enums and representative values for i32; (c) E2E: a spec with `rule when x == 8 => out == 0` and a body `return x;` fails Compile==Verify (via `verify_and_build` or `cairnc build`) and the witness names `x = 8` and `out = 8`; (d) E2E: the corrected spec passes and `verified_cases` equals the product of domain sizes per op; (e) a product-typed parameter whose struct field is compared to a literal (for example `p.x == 8`) gets that literal's representatives, and a body returning `p.x` with a wrong rule fails at `p.x = 8`.\n\nGuardrails: zero external crates (`Cargo.toml` stays stdlib-only), `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, register every added or removed file in `docs/feature-map/registry.json` in the same change, and finish with `python3 -I scripts/check-cairn.py` green (hygiene + registry + `cargo test` + `clippy -D warnings`)."
+}

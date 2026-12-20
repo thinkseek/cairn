@@ -1,0 +1,29 @@
+{
+  "id": 10,
+  "title": "Byte-reproducible release artifacts (`verify.ll`, `release.ll`, `cairn.h`, `libcairn.a`) and canonical proof ordering",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/llvm.rs",
+    "src/verify.rs",
+    "tests/reproducibility.rs"
+  ],
+  "after": [
+    6
+  ],
+  "adt_contract": {
+    "summary": "Make every emitted artifact byte-identical across repeated builds, different output directories, different working directories, and different input argument order.",
+    "types": [
+      "pub struct ArtifactDigests { pub ir_sha256: String, pub verify_ll_sha256: String, pub release_ll_sha256: String, pub header_sha256: String, pub archive_sha256: String }",
+      "pub fn artifact_digests(out_dir: &Path) -> Result<ArtifactDigests, String>"
+    ],
+    "invariants": [
+      "`verify.ll`, `release.ll`, `cairn.h`, and `cairn.ir.json` contain no absolute paths, temp directory names, timestamps, process ids, or pointer values",
+      "The archive is created deterministically (`ar rcsD`, falling back to `ar rcs` with `ZERO_AR_DATE=1`), so repeated builds produce the same `libcairn.a` SHA-256",
+      "Compiler invocations pass `-ffile-prefix-map=<out_dir>=.` and `-frandom-seed=cairn` (clang and the zig fallback) so objects do not embed the build directory",
+      "`cairn.proof.json` writes source digests sorted by path, making the proof independent of argument order",
+      "`emit_llvm_ir` and `emit_c_header` iterate only ordered collections",
+      "Zero external crates and `python3 -I scripts/check-cairn.py` passes"
+    ]
+  },
+  "prompt": "Make Cairn releases reproducible. Two builds of the same sources must produce byte-identical `cairn.ir.json`, `verify.ll`, `release.ll`, `cairn.h`, and `libcairn.a`, otherwise the proof chain cannot be independently rebuilt and CI cannot distinguish a semantic change from build noise.\n\nFiles (exclusive scope): `src/llvm.rs`, `src/verify.rs`, new `tests/reproducibility.rs`.\n\nRequirements:\n1. Audit `src/llvm.rs` emission: no absolute paths, temp names, timestamps, pids, or pointer values; use a constant `ModuleID`; emit all declarations/definitions/header entries in a fixed order (ordered maps only); both `EmitMode::Verify` and `EmitMode::Release` are deterministic.\n2. In `src/verify.rs`: pass `-ffile-prefix-map=<out_dir>=.` and `-frandom-seed=cairn` to every clang and zig invocation; create the archive with `ar rcsD` and fall back to `ar rcs` with `ZERO_AR_DATE=1` when `D` is unsupported; keep the archive member name constant (`release.o`).\n3. Sort `source_digests` by path before writing `cairn.proof.json` (paths preserved verbatim), so proof ordering does not depend on CLI argument order. Do not change the proof schema.\n4. Add `pub struct ArtifactDigests { pub ir_sha256, pub verify_ll_sha256, pub release_ll_sha256, pub header_sha256, pub archive_sha256 }` and `pub fn artifact_digests(out_dir: &Path) -> Result<ArtifactDigests, String>` in `src/verify.rs`.\n5. Add tests in `tests/reproducibility.rs`: build the same source copied into two different temp directories (different absolute paths and out dirs) and assert all five digests are equal; rebuild twice into the same directory and assert the archive digest is unchanged; assert neither `.ll` file contains either temp path; build a two-unit spec with the input order reversed and assert IR/`.ll`/archive equality plus sorted `sources` in the proof; verify the existing PA build still passes.\n6. Do not change `BuildOptions` or `BuildReport` fields; the public surface stays source-compatible.\n\nGuardrails: zero external crates (`Cargo.toml` stays stdlib-only), `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, register every added or removed file in `docs/feature-map/registry.json` in the same change, and finish with `python3 -I scripts/check-cairn.py` green (hygiene + registry + `cargo test` + `clippy -D warnings`)."
+}
