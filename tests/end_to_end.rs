@@ -1023,9 +1023,9 @@ op build_low(n: i32) -> Box
     )
     .expect("cross-unit struct ops must pass Compile==Verify");
 
-    // make_box: 2 levels * 5 n * 2 flag = 20; inspect(Box): 2*5*2 = 20;
-    // build_low: 5 n = 5. Total 45 exhaustive leaves.
-    assert_eq!(report.verified_cases, 45);
+    // make_box: 2 levels * 5 n * 2 flag = 20; inspect(Box): 2 * 7 n * 2 flag = 28
+    // (literals 1, 2 yield {MIN, -1, 0, 1, 2, 3, MAX}); build_low: 5 n = 5. Total 53 cases.
+    assert_eq!(report.verified_cases, 53);
 
     let header = fs::read_to_string(&report.header_path).unwrap();
     assert!(header.contains("typedef struct cairn_cstruct_base_Box {"));
@@ -1090,8 +1090,8 @@ fn bounded_repeat_accumulation_passes_compile_verify_at_exact_step_budget() {
     )
     .expect("bounded repeat must pass Compile==Verify at the exact step budget");
 
-    // Five scalar probe starts {-1,0,1,42,1024}, one exhaustive case each.
-    assert_eq!(report.verified_cases, 5);
+    // Literals 10 (rule) and 1 (body) yield {MIN, -1, 0, 1, 2, 9, 10, 11, MAX} (9 cases).
+    assert_eq!(report.verified_cases, 9);
     assert!(report.archive_path.is_file());
     assert!(report.header_path.is_file());
     assert!(report.proof_path.is_file());
@@ -1111,7 +1111,7 @@ fn bounded_repeat_accumulation_passes_compile_verify_at_exact_step_budget() {
     assert!(verify_ll.contains("call void @cairn_rt_step(i64 1)"));
 
     let proof = fs::read_to_string(&report.proof_path).unwrap();
-    assert!(proof.contains("\"verified_cases\": 5"));
+    assert!(proof.contains("\"verified_cases\": 9"));
 
     // Strong native check: link the release archive into a real C driver and
     // confirm the loop returns start + 10 for every probe value.

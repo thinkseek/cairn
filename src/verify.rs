@@ -1,10 +1,15 @@
 //! Compile == Verify engine:
 //! 1. Compiles verify-instrumented LLVM IR via `clang`
-//! 2. Synthesizes and runs an exhaustive native machine-code verifier covering
-//!    every `rule`, `trace`, `budget`, and `extern "c"` black-box boundary
+//! 2. Synthesizes and runs a native machine-code verifier covering every `rule`,
+//!    `trace`, `budget`, and `extern "c"` black-box boundary. `bool` and closed
+//!    sum `type` inputs are verified exhaustively; `i32` inputs (and `i32`
+//!    product fields) use a deterministic representative domain that is
+//!    boundary-complete over the integer literals appearing in the op (plus
+//!    `i32::MIN`, `i32::MAX`, `-1`, `0`, `1`), not a proof over all `2^32` values.
 //! 3. Only on 100% pass: compiles release `-O2` LLVM IR -> `libcairn.a` + `cairn.h`
 //!    and seals the cryptographic chain proof `cairn.proof.json`.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write;
 use std::fs;
@@ -172,6 +177,7 @@ pub fn verify_and_build(
             cc,
             &[
                 "-O1".to_string(),
+                "-fwrapv".to_string(),
                 "-c".to_string(),
                 native_c_path.to_string_lossy().into_owned(),
                 "-o".to_string(),
@@ -282,6 +288,7 @@ pub fn verify_and_build(
             cc,
             &[
                 "-O2".to_string(),
+                "-fwrapv".to_string(),
                 "-c".to_string(),
                 release_c_path.to_string_lossy().into_owned(),
                 "-o".to_string(),
@@ -568,6 +575,228 @@ int32_t cairn_rt_exec(const char *path, char *const argv[]) {
   return -1;
 }
 "#
+}
+
+fn c_i32_literal(v: i32) -> String {
+    if v == i32::MIN {
+        "(-2147483647 - 1)".to_string()
+    } else {
+        v.to_string()
+    }
+}
+
+/// Verification domain for a single parameter or product field.
+///
+/// # Honest coverage claim
+///
+/// - `bool` and closed sum `type` values use [`Domain::Exhaustive`] (every inhabitant).
+/// - `i32` values use [`Domain::Representatives`], which is **boundary-complete over
+///   the integer literals that appear in the op** (plus `i32::MIN`, `i32::MAX`, `-1`,
+///   `0`, `1` and checked `L - 1`, `L`, `L + 1` neighbours), **not** an exhaustive
+///   proof over all `2^32` values of `i32`.
+/// - Product types use [`Domain::Product`], recursively applying the same rules to
+///   each declared field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Domain {
+    Exhaustive { variants: usize },
+    Representatives { values: Vec<i32> },
+    Product { fields: Vec<(String, Domain)> },
+}
+
+/// One op parameter paired with its verification [`Domain`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamDomain {
+    pub param: String,
+    pub domain: Domain,
+}
+
+/// Build the sorted, deduplicated representative domain for an `i32` leaf.
+///
+/// Always includes `i32::MIN`, `-1`, `0`, `1`, and `i32::MAX`, plus checked
+/// `L - 1`, `L`, and `L + 1` (skipping overflow) for every literal `L` in
+/// `literals`. No arbitrary cap is applied.
+///
+/// This domain is **boundary-complete over the literals that appear in the
+/// op**, not an exhaustive proof over all `2^32` values of `i32`.
+pub fn i32_domain_representatives(literals: &[i32]) -> Vec<i32> {
+    let mut set = BTreeSet::from([i32::MIN, -1, 0, 1, i32::MAX]);
+    for &lit in literals {
+        if let Some(prev) = lit.checked_sub(1) {
+            set.insert(prev);
+        }
+        set.insert(lit);
+        if let Some(next) = lit.checked_add(1) {
+            set.insert(next);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn collect_i32_literals(_prog: &ResolvedProgram, _unit: &Unit, op: &OpDecl) -> BTreeSet<i32> {
+    let mut lits = BTreeSet::new();
+    for rule in &op.rules {
+        collect_expr_i32_literals(&rule.when, &mut lits);
+        collect_expr_i32_literals(&rule.assert, &mut lits);
+    }
+    for tr in &op.traces {
+        collect_trace_i32_literals(tr, &mut lits);
+    }
+    if let OpBody::Native(stmts) = &op.body {
+        collect_stmts_i32_literals(stmts, &mut lits);
+    }
+    lits
+}
+
+fn collect_trace_i32_literals(tr: &TraceClause, out: &mut BTreeSet<i32>) {
+    match tr {
+        TraceClause::When { cond, clauses, .. } => {
+            collect_expr_i32_literals(cond, out);
+            for cl in clauses {
+                collect_trace_i32_literals(cl, out);
+            }
+        }
+        TraceClause::Forbid { .. } | TraceClause::Require { .. } | TraceClause::Order { .. } => {}
+    }
+}
+
+fn collect_stmts_i32_literals(stmts: &[Stmt], out: &mut BTreeSet<i32>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                collect_expr_i32_literals(expr, out);
+            }
+            Stmt::Repeat { body, .. } => {
+                collect_stmts_i32_literals(body, out);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_expr_i32_literals(cond, out);
+                collect_stmts_i32_literals(then_body, out);
+                collect_stmts_i32_literals(else_body, out);
+            }
+        }
+    }
+}
+
+fn collect_expr_i32_literals(expr: &Expr, out: &mut BTreeSet<i32>) {
+    match expr {
+        Expr::Bool(_) | Expr::Ident(_) => {}
+        Expr::Int(n) => {
+            out.insert(*n);
+        }
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => {
+            if let Expr::Int(n) = expr.as_ref() {
+                out.insert(n.checked_neg().unwrap_or(*n));
+            } else {
+                collect_expr_i32_literals(expr, out);
+            }
+        }
+        Expr::Unary {
+            op: UnOp::Not,
+            expr,
+        } => {
+            collect_expr_i32_literals(expr, out);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_i32_literals(lhs, out);
+            collect_expr_i32_literals(rhs, out);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_expr_i32_literals(arg, out);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, e) in fields {
+                collect_expr_i32_literals(e, out);
+            }
+        }
+        Expr::Field { base, .. } => {
+            collect_expr_i32_literals(base, out);
+        }
+    }
+}
+
+/// Compute the verification [`Domain`] for every parameter of `op`.
+///
+/// `bool` parameters have 2 exhaustive variants, closed sum `type` parameters
+/// have their declared variant count, `i32` parameters use
+/// [`i32_domain_representatives`] over all integer literals appearing in the
+/// op's rules, traces, and native body, and product types recursively produce
+/// [`Domain::Product`]. Recursive product types panic rather than recursing
+/// forever.
+///
+/// The `i32` representative domain is **boundary-complete over the literals
+/// that appear in the op**, not a proof over all `2^32` values.
+pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
+    let lits: Vec<i32> = collect_i32_literals(prog, unit, op).into_iter().collect();
+    let i32_reps = i32_domain_representatives(&lits);
+    op.params
+        .iter()
+        .map(|p| ParamDomain {
+            param: p.name.clone(),
+            domain: domain_for_type(prog, unit, &p.ty, &i32_reps, &mut BTreeSet::new()),
+        })
+        .collect()
+}
+
+fn domain_for_type(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    ty: &TypeRef,
+    i32_reps: &[i32],
+    visiting: &mut BTreeSet<(String, String)>,
+) -> Domain {
+    match ty {
+        TypeRef::Bool => Domain::Exhaustive { variants: 2 },
+        TypeRef::I32 => Domain::Representatives {
+            values: i32_reps.to_vec(),
+        },
+        TypeRef::Named(tname) => {
+            if let Some(owner) = prog.struct_owner(unit, tname) {
+                let key = (owner.to_string(), tname.clone());
+                assert!(
+                    visiting.insert(key.clone()),
+                    "recursive product type `{owner}.{tname}` cannot be enumerated"
+                );
+                let fields = prog.struct_fields(unit, tname).expect("checked struct");
+                let owner_unit = prog.units.iter().find(|u| u.name == owner).unwrap_or(unit);
+                let mapped = fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            domain_for_type(prog, owner_unit, &f.ty, i32_reps, visiting),
+                        )
+                    })
+                    .collect();
+                visiting.remove(&key);
+                Domain::Product { fields: mapped }
+            } else {
+                let vs = prog.enum_variants(unit, tname).expect("checked enum");
+                Domain::Exhaustive { variants: vs.len() }
+            }
+        }
+    }
+}
+
+fn domain_rep_size(domain: &Domain) -> Option<usize> {
+    match domain {
+        Domain::Exhaustive { .. } => None,
+        Domain::Representatives { values } => Some(values.len()),
+        Domain::Product { fields } => fields.iter().find_map(|(_, d)| domain_rep_size(d)),
+    }
+}
+
+fn representative_domain_size(domains: &[ParamDomain]) -> Option<usize> {
+    domains.iter().find_map(|pd| domain_rep_size(&pd.domain))
 }
 
 fn c_string_literal(s: &str) -> String {
@@ -895,7 +1124,7 @@ impl<'a> CGen<'a> {
     fn expr_to_c(&self, expr: &Expr, env: &std::collections::HashMap<String, String>) -> String {
         match expr {
             Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-            Expr::Int(n) => format!("((int32_t){n})"),
+            Expr::Int(n) => format!("((int32_t){})", c_i32_literal(*n)),
             Expr::Ident(name) => {
                 if let Some(cname) = env.get(name) {
                     return cname.clone();
@@ -1119,18 +1348,21 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
     let sym = &prog.c_symbols[&q];
     let _ = writeln!(out, "  {{ /* verify {q} */");
 
-    // Open nested loops over the exhaustive domain of every parameter. Scalar
+    let param_domains = op_param_domains(prog, unit, op);
+
+    // Open nested loops over the verification domain of every parameter. Scalar
     // parameters contribute one loop; a struct parameter contributes one loop
-    // per field domain (bool 0/1, closed enum 0..N, i32 the fixed value set),
-    // after which the C struct variable is assembled from the field bindings.
+    // per field domain (bool 0/1, closed enum 0..N, i32 boundary-complete
+    // representatives from `op_param_domains`), after which the C struct
+    // variable is assembled from the field bindings.
     // `header_indents` records the indent-repeat count of every opened loop so
     // braces close in reverse order at exactly the right indentation.
     let mut header_indents: Vec<usize> = Vec::new();
     let mut level: usize = 2;
 
-    for (pi, p) in op.params.iter().enumerate() {
-        match &p.ty {
-            TypeRef::Bool => {
+    for (pi, (p, pd)) in op.params.iter().zip(&param_domains).enumerate() {
+        match (&p.ty, &pd.domain) {
+            (TypeRef::Bool, Domain::Exhaustive { .. }) => {
                 let ind = "  ".repeat(level);
                 let _ = writeln!(
                     out,
@@ -1140,13 +1372,18 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                 header_indents.push(level);
                 level += 1;
             }
-            TypeRef::Named(tname) if prog.struct_owner(unit, tname).is_some() => {
+            (
+                TypeRef::Named(tname),
+                Domain::Product {
+                    fields: field_domains,
+                },
+            ) => {
                 let fields = prog.struct_fields(unit, tname).expect("checked struct");
                 let mut field_values: Vec<(String, String)> = Vec::with_capacity(fields.len());
-                for (fi, f) in fields.iter().enumerate() {
+                for (fi, (f, (_, fdom))) in fields.iter().zip(field_domains).enumerate() {
                     let ind = "  ".repeat(level);
-                    let value = match &f.ty {
-                        TypeRef::Bool => {
+                    let value = match (&f.ty, fdom) {
+                        (TypeRef::Bool, Domain::Exhaustive { .. }) => {
                             let _ = writeln!(
                                 out,
                                 "{ind}for (int _fb_{pi}_{fi} = 0; _fb_{pi}_{fi} <= 1; _fb_{pi}_{fi}++) {{"
@@ -1157,14 +1394,20 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                             level += 1;
                             format!("_fv_{pi}_{fi}")
                         }
-                        TypeRef::I32 => {
+                        (TypeRef::I32, Domain::Representatives { values }) => {
+                            let items = values
+                                .iter()
+                                .map(|v| c_i32_literal(*v))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let len = values.len();
                             let _ = writeln!(
                                 out,
-                                "{ind}const int32_t _fvals_{pi}_{fi}[5] = {{-1, 0, 1, 42, 1024}};"
+                                "{ind}const int32_t _fvals_{pi}_{fi}[{len}] = {{ {items} }};"
                             );
                             let _ = writeln!(
                                 out,
-                                "{ind}for (int _fvi_{pi}_{fi} = 0; _fvi_{pi}_{fi} < 5; _fvi_{pi}_{fi}++) {{"
+                                "{ind}for (int _fvi_{pi}_{fi} = 0; _fvi_{pi}_{fi} < {len}; _fvi_{pi}_{fi}++) {{"
                             );
                             let _ = writeln!(
                                 out,
@@ -1174,17 +1417,21 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                             level += 1;
                             format!("_fv_{pi}_{fi}")
                         }
-                        TypeRef::Named(enum_name) => {
-                            let vs = prog.enum_variants(unit, enum_name).expect("checked enum");
+                        (TypeRef::Named(_), Domain::Exhaustive { variants }) => {
                             let _ = writeln!(
                                 out,
-                                "{ind}for (int32_t _fe_{pi}_{fi} = 0; _fe_{pi}_{fi} < {}; _fe_{pi}_{fi}++) {{",
-                                vs.len()
+                                "{ind}for (int32_t _fe_{pi}_{fi} = 0; _fe_{pi}_{fi} < {variants}; _fe_{pi}_{fi}++) {{"
                             );
                             header_indents.push(level);
                             level += 1;
                             format!("_fe_{pi}_{fi}")
                         }
+                        (_, Domain::Product { .. }) => {
+                            unreachable!(
+                                "nested product structs are not supported in verifier codegen"
+                            )
+                        }
+                        _ => unreachable!("param domain must match struct field type"),
                     };
                     field_values.push((f.name.clone(), value));
                 }
@@ -1196,34 +1443,34 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                     let _ = writeln!(out, "{pad}{}.{fname} = {fval};", p.name);
                 }
             }
-            TypeRef::Named(tname) => {
-                let vs = prog.enum_variants(unit, tname).expect("checked enum");
+            (TypeRef::Named(_), Domain::Exhaustive { variants }) => {
                 let ind = "  ".repeat(level);
                 let _ = writeln!(
                     out,
-                    "{ind}for (int32_t {} = 0; {} < {}; {}++) {{",
-                    p.name,
-                    p.name,
-                    vs.len(),
-                    p.name
+                    "{ind}for (int32_t {} = 0; {} < {variants}; {}++) {{",
+                    p.name, p.name, p.name
                 );
                 header_indents.push(level);
                 level += 1;
             }
-            TypeRef::I32 => {
+            (TypeRef::I32, Domain::Representatives { values }) => {
+                let items = values
+                    .iter()
+                    .map(|v| c_i32_literal(*v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let len = values.len();
                 let ind = "  ".repeat(level);
+                let _ = writeln!(out, "{ind}const int32_t _vals_{pi}[{len}] = {{ {items} }};");
                 let _ = writeln!(
                     out,
-                    "{ind}const int32_t _vals_{pi}[5] = {{-1, 0, 1, 42, 1024}};"
-                );
-                let _ = writeln!(
-                    out,
-                    "{ind}for (int _vi_{pi} = 0; _vi_{pi} < 5; _vi_{pi}++) {{"
+                    "{ind}for (int _vi_{pi} = 0; _vi_{pi} < {len}; _vi_{pi}++) {{"
                 );
                 let _ = writeln!(out, "{ind}  int32_t {} = _vals_{pi}[_vi_{pi}];", p.name);
                 header_indents.push(level);
                 level += 1;
             }
+            _ => unreachable!("param domain must match parameter type"),
         }
     }
 
@@ -1236,7 +1483,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
 
     // Helper to dump counterexample inputs (structs field-by-field).
     let dump_inputs = |out: &mut String, pad: &str| {
-        dump_counterexample_inputs(out, prog, unit, op, &q, pad);
+        dump_counterexample_inputs(out, prog, unit, op, &param_domains, &q, pad);
     };
 
     // 1. Check extern black-box boundary failure.
@@ -1287,41 +1534,46 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
     let _ = writeln!(out, "  }}");
 }
 
-/// Emit human-readable counterexample input/output diagnostics. Scalar
-/// parameters keep the historical `param <name> = %d` shape; product structs
-/// are printed field-by-field so a struct is never cast to `(int)`.
+/// Emit human-readable counterexample input/output diagnostics including the
+/// verification domain (`domain: representatives[<n>]` when any `i32` leaf is
+/// present, or `domain: exhaustive` otherwise). Scalar parameters emit
+/// `param <name> = <val>`; product structs emit one `param <name>.<field> = <val>`
+/// line per field so failures are reproducible without casting structs.
 fn dump_counterexample_inputs(
     out: &mut String,
     prog: &ResolvedProgram,
     unit: &Unit,
     op: &OpDecl,
+    param_domains: &[ParamDomain],
     q: &str,
     pad: &str,
 ) {
     let _ = writeln!(out, "{pad}  fprintf(stderr, \"  op: {q}\\n\");");
+    if let Some(n) = representative_domain_size(param_domains) {
+        let _ = writeln!(
+            out,
+            "{pad}  fprintf(stderr, \"  domain: representatives[{n}]\\n\");"
+        );
+    } else {
+        let _ = writeln!(out, "{pad}  fprintf(stderr, \"  domain: exhaustive\\n\");");
+    }
     for p in &op.params {
         if let TypeRef::Named(tname) = &p.ty
             && let Some(fields) = prog.struct_fields(unit, tname)
         {
-            let fmt = fields
-                .iter()
-                .map(|f| format!("{}=%d", f.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let args = fields
-                .iter()
-                .map(|f| format!("(int){}.{}", p.name, f.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = writeln!(
-                out,
-                "{pad}  fprintf(stderr, \"  param {} = {{{fmt}}}\\n\", {args});",
-                p.name
-            );
+            for f in fields {
+                let _ = writeln!(
+                    out,
+                    "{pad}  fprintf(stderr, \"  param {}.{name} = %ld\\n\", (long){}.{name});",
+                    p.name,
+                    p.name,
+                    name = f.name
+                );
+            }
         } else {
             let _ = writeln!(
                 out,
-                "{pad}  fprintf(stderr, \"  param {} = %d\\n\", (int){});",
+                "{pad}  fprintf(stderr, \"  param {} = %ld\\n\", (long){});",
                 p.name, p.name
             );
         }
@@ -1331,12 +1583,12 @@ fn dump_counterexample_inputs(
     {
         let fmt = fields
             .iter()
-            .map(|f| format!("{}=%d", f.name))
+            .map(|f| format!("{}=%ld", f.name))
             .collect::<Vec<_>>()
             .join(", ");
         let args = fields
             .iter()
-            .map(|f| format!("(int)out.{}", f.name))
+            .map(|f| format!("(long)out.{}", f.name))
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(
@@ -1344,7 +1596,7 @@ fn dump_counterexample_inputs(
             "{pad}  fprintf(stderr, \"  out = {{{fmt}}}\\n\", {args});"
         );
     } else {
-        let _ = writeln!(out, "{pad}  fprintf(stderr, \"  out = %d\\n\", (int)out);");
+        let _ = writeln!(out, "{pad}  fprintf(stderr, \"  out = %ld\\n\", (long)out);");
     }
     let _ = writeln!(
         out,
@@ -1428,7 +1680,7 @@ fn emit_trace_check<F>(
 fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> String {
     match expr {
         Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        Expr::Int(n) => format!("((int32_t){n})"),
+        Expr::Int(n) => format!("((int32_t){})", c_i32_literal(*n)),
         Expr::Ident(name) => {
             if name == "out" {
                 return "out".to_string();
@@ -1442,12 +1694,17 @@ fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> String {
             let inner = expr_to_c(prog, unit, expr);
             match op {
                 UnOp::Not => format!("(!({inner}))"),
-                UnOp::Neg => format!("(-({inner}))"),
+                UnOp::Neg => format!("((int32_t)(0U - (uint32_t)({inner})))"),
             }
         }
         Expr::Binary { op, lhs, rhs } => {
             let l = expr_to_c(prog, unit, lhs);
             let r = expr_to_c(prog, unit, rhs);
+            match op {
+                BinOp::Add => return format!("((int32_t)((uint32_t)({l}) + (uint32_t)({r})))"),
+                BinOp::Sub => return format!("((int32_t)((uint32_t)({l}) - (uint32_t)({r})))"),
+                _ => {}
+            }
             let sym = match op {
                 BinOp::Eq => "==",
                 BinOp::Ne => "!=",
@@ -1457,8 +1714,7 @@ fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> String {
                 BinOp::Ge => ">=",
                 BinOp::And => "&&",
                 BinOp::Or => "||",
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
+                BinOp::Add | BinOp::Sub => unreachable!("handled above"),
             };
             format!("(({l}) {sym} ({r}))")
         }
