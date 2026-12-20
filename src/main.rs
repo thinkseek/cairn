@@ -121,8 +121,9 @@ fn run() -> Result<(), String> {
                     &report.archive_sha256,
                 )?;
                 println!(
-                    "cairnc build: VERIFIED ({} machine-code cases, ir={}, archive={}, proof={}) + lock {}",
+                    "cairnc build: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={}) + lock {}",
                     report.verified_cases,
+                    report.backend.as_str(),
                     &report.ir_sha256[..12],
                     report.archive_path.display(),
                     report.proof_path.display(),
@@ -130,8 +131,9 @@ fn run() -> Result<(), String> {
                 );
             } else {
                 println!(
-                    "cairnc build: VERIFIED ({} machine-code cases, ir={}, archive={}, proof={})",
+                    "cairnc build: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={})",
                     report.verified_cases,
+                    report.backend.as_str(),
                     &report.ir_sha256[..12],
                     report.archive_path.display(),
                     report.proof_path.display()
@@ -166,8 +168,9 @@ fn run() -> Result<(), String> {
                     },
                 )?;
                 println!(
-                    "cairnc verify: VERIFIED ({} machine-code cases, ir={}, archive={}, proof={})",
+                    "cairnc verify: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={})",
                     report.verified_cases,
+                    report.backend.as_str(),
                     &report.ir_sha256[..12],
                     report.archive_path.display(),
                     report.proof_path.display()

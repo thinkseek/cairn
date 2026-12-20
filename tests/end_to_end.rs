@@ -1702,3 +1702,97 @@ op extern "exec" check_cmd as "/usr/bin/false"() -> i32
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dual_backend_proof_records_clang_llvm_and_c99_fallback_and_require_llvm() {
+    let dir = fresh_tmp("dual_backend");
+    fs::write(
+        dir.join("guard.ca"),
+        r#"
+unit dual_be v1
+type Risk = Low | High
+op need_confirm(r: Risk) -> bool
+  budget mem <= 0B, steps <= 8
+  trace forbid io
+  rule when r == Risk.Low => out == false
+  rule when r == Risk.High => out == true
+  {
+    if r == Risk.High { return true; }
+    return false;
+  }
+"#,
+    )
+    .unwrap();
+
+    // 1. Default path: when `clang` exists on PATH, proof MUST record `clang-llvm`.
+    let default_out = Command::new(cairnc_bin())
+        .current_dir(&dir)
+        .args(["build", "guard.ca", "--out", "out_default"])
+        .output()
+        .expect("spawn cairnc default");
+    assert!(
+        default_out.status.success(),
+        "default cairnc build failed:\nSTDOUT:{}\nSTDERR:{}",
+        stdout_lossy(&default_out),
+        stderr_lossy(&default_out)
+    );
+    let default_proof = fs::read_to_string(dir.join("out_default/cairn.proof.json")).unwrap();
+    let clang_on_path = Command::new("clang")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if clang_on_path {
+        assert!(
+            default_proof.contains("\"backend\": \"clang-llvm\""),
+            "expected clang-llvm backend in proof:\n{default_proof}"
+        );
+        assert!(
+            stdout_lossy(&default_out).contains("backend=clang-llvm"),
+            "expected backend=clang-llvm in stdout:\n{}",
+            stdout_lossy(&default_out)
+        );
+    }
+
+    // 2. Forced C99 fallback path: proof MUST record `c99-fallback` and match verified_cases.
+    let c99_out = Command::new(cairnc_bin())
+        .current_dir(&dir)
+        .env("CAIRN_FORCE_C99_FALLBACK", "1")
+        .args(["build", "guard.ca", "--out", "out_c99"])
+        .output()
+        .expect("spawn cairnc c99 fallback");
+    assert!(
+        c99_out.status.success(),
+        "c99 fallback build failed:\nSTDOUT:{}\nSTDERR:{}",
+        stdout_lossy(&c99_out),
+        stderr_lossy(&c99_out)
+    );
+    let c99_proof = fs::read_to_string(dir.join("out_c99/cairn.proof.json")).unwrap();
+    assert!(
+        c99_proof.contains("\"backend\": \"c99-fallback\""),
+        "expected c99-fallback backend in proof:\n{c99_proof}"
+    );
+    assert!(
+        c99_proof.contains("\"verified_cases\": 2"),
+        "expected 2 verified cases in c99 proof:\n{c99_proof}"
+    );
+
+    // 3. Fail-closed guard: CAIRN_REQUIRE_LLVM=1 refuses fallback when LLVM driver is unavailable.
+    let req_fail = Command::new(cairnc_bin())
+        .current_dir(&dir)
+        .env("CAIRN_FORCE_C99_FALLBACK", "1")
+        .env("CAIRN_REQUIRE_LLVM", "1")
+        .args(["build", "guard.ca", "--out", "out_req_fail"])
+        .output()
+        .expect("spawn cairnc require llvm");
+    assert!(
+        !req_fail.status.success(),
+        "CAIRN_REQUIRE_LLVM=1 must fail closed when LLVM path is unavailable"
+    );
+    assert!(
+        stderr_lossy(&req_fail).contains("CAIRN_REQUIRE_LLVM=1"),
+        "unexpected stderr: {}",
+        stderr_lossy(&req_fail)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

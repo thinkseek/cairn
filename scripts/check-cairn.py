@@ -88,11 +88,24 @@ def run_rust_gates() -> None:
             fail(f"command failed: {' '.join(args)}")
 
 
+def detect_backend_label() -> str:
+    for name, flag in (("clang", "--version"), ("zig", "version"), ("cc", "--version"), ("gcc", "--version")):
+        try:
+            proc = subprocess.run([name, flag], capture_output=True, text=True)
+        except FileNotFoundError:
+            continue
+        if proc.returncode == 0:
+            line = next((l.strip() for l in proc.stdout.splitlines() if l.strip()), name)
+            backend = "clang-llvm" if name == "clang" else ("zig-cc-llvm" if name == "zig" else "c99-fallback")
+            return f"{backend} [{line[:60]}]"
+    return "none"
+
+
 def main() -> None:
     check_hygiene()
     check_feature_registry()
     run_rust_gates()
-    print("check-cairn: OK (hygiene + feature-registry + rust test/clippy)")
+    print(f"check-cairn: OK (backend={detect_backend_label()}, hygiene + feature-registry + rust test/clippy)")
 
 
 if __name__ == "__main__":

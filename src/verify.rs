@@ -62,9 +62,28 @@ pub struct BuildOptions {
     pub source_digests: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileBackend {
+    ClangLlvm,
+    ZigCcLlvm,
+    C99Fallback,
+}
+
+impl CompileBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClangLlvm => "clang-llvm",
+            Self::ZigCcLlvm => "zig-cc-llvm",
+            Self::C99Fallback => "c99-fallback",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BuildReport {
     pub verified_cases: u64,
+    pub backend: CompileBackend,
+    pub compiler_version: String,
     pub ir_sha256: String,
     pub release_ll_sha256: String,
     pub archive_sha256: String,
@@ -111,13 +130,29 @@ pub fn verify_and_build(
 
     // Backend selection. A present `clang` (even one that later fails) always
     // takes the LLVM path so compiler shims and hard compile errors are never
-    // masked; only a host with neither clang nor zig uses the gcc/cc C99
+    // masked; only a host with neither clang nor zig (or explicit
+    // CAIRN_FORCE_C99_FALLBACK=1 for dual-path testing) uses the gcc/cc C99
     // fallback, which lowers the same checked program through natural C ABI.
-    let c_fallback = find_on_path("clang").is_none() && find_zig().is_none();
-    let c_compiler = if c_fallback {
-        Some(find_c_compiler().ok_or_else(|| NO_LLVM_DRIVER_ERR.to_string())?)
+    let require_llvm = env_flag_enabled("CAIRN_REQUIRE_LLVM");
+    let force_c99 = env_flag_enabled("CAIRN_FORCE_C99_FALLBACK");
+    let (backend, c_compiler, compiler_version) = if !force_c99 && find_on_path("clang").is_some() {
+        (
+            CompileBackend::ClangLlvm,
+            None,
+            probe_compiler_version(Path::new("clang"), &["--version"]),
+        )
+    } else if !force_c99 && let Some(zig) = find_zig() {
+        (
+            CompileBackend::ZigCcLlvm,
+            None,
+            probe_compiler_version(&zig, &["version"]),
+        )
+    } else if require_llvm {
+        return Err(format!("CAIRN_REQUIRE_LLVM=1: {NO_LLVM_DRIVER_ERR}"));
     } else {
-        None
+        let cc = find_c_compiler().ok_or_else(|| NO_LLVM_DRIVER_ERR.to_string())?;
+        let ver = probe_compiler_version(&cc, &["--version"]);
+        (CompileBackend::C99Fallback, Some(cc), ver)
     };
 
     let has_exec = has_extern_exec(prog);
@@ -307,6 +342,8 @@ pub fn verify_and_build(
     let proof_json = build_proof_json(
         prog,
         opts,
+        backend,
+        &compiler_version,
         &ir_sha256,
         &verify_ll_sha256,
         &release_ll_sha256,
@@ -317,6 +354,8 @@ pub fn verify_and_build(
 
     Ok(BuildReport {
         verified_cases,
+        backend,
+        compiler_version,
         ir_sha256,
         release_ll_sha256,
         archive_sha256,
@@ -449,6 +488,27 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 /// common fallback when `cc` is absent.
 fn find_c_compiler() -> Option<PathBuf> {
     find_on_path("cc").or_else(|| find_on_path("gcc"))
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+}
+
+fn probe_compiler_version(bin: &Path, args: &[&str]) -> String {
+    Command::new(bin)
+        .args(args)
+        .output()
+        .ok()
+        .and_then(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| l.chars().take(120).collect())
+        })
+        .unwrap_or_else(|| bin.display().to_string())
 }
 
 /// Run a native C compiler (`cc`/`gcc`) with owned string arguments. Unlike
@@ -1433,9 +1493,12 @@ fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_proof_json(
     prog: &ResolvedProgram,
     opts: &BuildOptions,
+    backend: CompileBackend,
+    compiler_version: &str,
     ir_sha: &str,
     verify_ll_sha: &str,
     release_ll_sha: &str,
@@ -1444,6 +1507,8 @@ fn build_proof_json(
 ) -> String {
     let mut out = String::new();
     out.push_str("{\n  \"schema\": \"cairn.proof.v1\",\n");
+    let _ = writeln!(out, "  \"backend\": \"{}\",", backend.as_str());
+    let _ = writeln!(out, "  \"compiler\": \"{}\",", esc(compiler_version));
     out.push_str("  \"sources\": [\n");
     for (i, (path, sha)) in opts.source_digests.iter().enumerate() {
         let comma = if i + 1 < opts.source_digests.len() {
