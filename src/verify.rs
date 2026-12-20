@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fmt::Write;
+use std::fmt::{self, Write};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -84,6 +84,45 @@ impl CompileBackend {
     }
 }
 
+/// Policy controlling whether `extern "c"` black-box ops require real linked
+/// implementations during Compile==Verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternPolicy {
+    RequireReal,
+    AllowStubs,
+}
+
+impl ExternPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RequireReal => "require_real",
+            Self::AllowStubs => "allow_stubs",
+        }
+    }
+}
+
+/// Recorded `extern "c"` coverage for a Compile==Verify build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternCoverage {
+    pub policy: ExternPolicy,
+    pub linked_inputs: Vec<String>,
+    pub stubbed_symbols: Vec<String>,
+}
+
+/// An `extern "c"` op left without a real implementation under [`ExternPolicy::RequireReal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternRefusal {
+    Uncovered { op: String, symbol: String },
+}
+
+impl fmt::Display for ExternRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uncovered { op, symbol } => write!(f, "`{op}` (symbol `{symbol}`)"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BuildReport {
     pub verified_cases: u64,
@@ -95,6 +134,7 @@ pub struct BuildReport {
     pub proof_path: PathBuf,
     pub archive_path: PathBuf,
     pub header_path: PathBuf,
+    pub extern_coverage: ExternCoverage,
 }
 
 /// SHA-256 digests of the five deterministic release artifacts emitted into
@@ -126,19 +166,86 @@ pub fn artifact_digests(out_dir: &Path) -> Result<ArtifactDigests, String> {
     })
 }
 
+/// Evaluate `extern "c"` coverage under `policy`.
+///
+/// Process-backed `extern "exec"` ops are executed via `cairn_rt_exec` and never
+/// stubbed, so they are excluded from this check.
+pub fn evaluate_extern_coverage(
+    prog: &ResolvedProgram,
+    extern_inputs: &[PathBuf],
+    policy: ExternPolicy,
+) -> Result<ExternCoverage, Vec<ExternRefusal>> {
+    let mut extern_c_ops: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            if let OpBody::ExternC { symbol } = &op.body {
+                extern_c_ops.push((format!("{}.{}", u.name, op.name), symbol.clone()));
+            }
+        }
+    }
+
+    let linked_inputs: Vec<String> = extern_inputs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+
+    if extern_c_ops.is_empty() || !extern_inputs.is_empty() {
+        return Ok(ExternCoverage {
+            policy,
+            linked_inputs,
+            stubbed_symbols: Vec::new(),
+        });
+    }
+
+    match policy {
+        ExternPolicy::RequireReal => Err(extern_c_ops
+            .into_iter()
+            .map(|(op, symbol)| ExternRefusal::Uncovered { op, symbol })
+            .collect()),
+        ExternPolicy::AllowStubs => {
+            let stubbed: BTreeSet<String> =
+                extern_c_ops.into_iter().map(|(_, symbol)| symbol).collect();
+            Ok(ExternCoverage {
+                policy,
+                linked_inputs,
+                stubbed_symbols: stubbed.into_iter().collect(),
+            })
+        }
+    }
+}
+
+fn format_extern_refusals(refusals: &[ExternRefusal]) -> String {
+    let items: Vec<String> = refusals.iter().map(ToString::to_string).collect();
+    format!(
+        "refusing to verify or emit artifacts without real `extern \"c\"` implementation(s): {}. Pass `--extern <file.c|file.o>` to link real implementations, or `--allow-extern-stubs` to explicitly allow synthesized stubs.",
+        items.join(", ")
+    )
+}
+
 pub fn verify_and_build(
     prog: &ResolvedProgram,
     opts: &BuildOptions,
 ) -> Result<BuildReport, String> {
-    fs::create_dir_all(&opts.out_dir)
-        .map_err(|e| format!("failed to create out dir `{}`: {e}", opts.out_dir.display()))?;
+    verify_and_build_with_policy(prog, opts, ExternPolicy::RequireReal)
+}
 
+pub fn verify_and_build_with_policy(
+    prog: &ResolvedProgram,
+    opts: &BuildOptions,
+    policy: ExternPolicy,
+) -> Result<BuildReport, String> {
     // Remove any stale proof/archive up front (fail-closed!).
     let proof_path = opts.out_dir.join("cairn.proof.json");
     let archive_path = opts.out_dir.join("libcairn.a");
     let header_path = opts.out_dir.join("cairn.h");
     let _ = fs::remove_file(&proof_path);
     let _ = fs::remove_file(&archive_path);
+
+    let extern_coverage = evaluate_extern_coverage(prog, &opts.extern_inputs, policy)
+        .map_err(|refusals| format_extern_refusals(&refusals))?;
+
+    fs::create_dir_all(&opts.out_dir)
+        .map_err(|e| format!("failed to create out dir `{}`: {e}", opts.out_dir.display()))?;
 
     // Stage 1: Canonical IR.
     let (ir_json, ir_sha256) = emit_canonical_ir(prog);
@@ -157,7 +264,7 @@ pub fn verify_and_build(
     let header = emit_c_header(prog);
     fs::write(&header_path, &header).map_err(|e| format!("write cairn.h: {e}"))?;
 
-    let driver_c = generate_verifier_driver(prog, opts.extern_inputs.is_empty());
+    let driver_c = generate_verifier_driver(prog, &extern_coverage.stubbed_symbols);
     let driver_c_path = opts.out_dir.join("verify_driver.c");
     let driver_bin_path = opts.out_dir.join("verify_runner");
     fs::write(&driver_c_path, &driver_c).map_err(|e| format!("write verify_driver.c: {e}"))?;
@@ -397,6 +504,7 @@ pub fn verify_and_build(
         &release_ll_sha256,
         &archive_sha256,
         verified_cases,
+        &extern_coverage,
     );
     fs::write(&proof_path, proof_json).map_err(|e| format!("write cairn.proof.json: {e}"))?;
 
@@ -410,6 +518,7 @@ pub fn verify_and_build(
         proof_path,
         archive_path,
         header_path,
+        extern_coverage,
     })
 }
 
@@ -1316,7 +1425,7 @@ impl<'a> CGen<'a> {
     }
 }
 
-fn generate_verifier_driver(prog: &ResolvedProgram, synthesize_extern_stubs: bool) -> String {
+fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#include <stdbool.h>");
     let _ = writeln!(out, "#include <stdint.h>");
@@ -1388,10 +1497,15 @@ static void print_trace(void) {
 "#,
     );
 
-    if synthesize_extern_stubs {
+    if !stubbed_symbols.is_empty() {
+        let requested: BTreeSet<&str> = stubbed_symbols.iter().map(String::as_str).collect();
+        let mut emitted: BTreeSet<&str> = BTreeSet::new();
         for u in &prog.units {
             for op in &u.ops {
-                if let OpBody::ExternC { symbol } = &op.body {
+                if let OpBody::ExternC { symbol } = &op.body
+                    && requested.contains(symbol.as_str())
+                    && emitted.insert(symbol.as_str())
+                {
                     let ret_c = c_type_name(prog, u, &op.ret);
                     let params_c: Vec<String> = op
                         .params
@@ -1860,6 +1974,7 @@ fn build_proof_json(
     release_ll_sha: &str,
     archive_sha: &str,
     verified_cases: u64,
+    extern_coverage: &ExternCoverage,
 ) -> String {
     let mut out = String::new();
     out.push_str("{\n  \"schema\": \"cairn.proof.v1\",\n");
@@ -1886,6 +2001,17 @@ fn build_proof_json(
     let _ = writeln!(out, "  \"release_llvm_ir_sha256\": \"{release_ll_sha}\",");
     let _ = writeln!(out, "  \"native_archive_sha256\": \"{archive_sha}\",");
     let _ = writeln!(out, "  \"verified_cases\": {verified_cases},");
+    let _ = writeln!(
+        out,
+        "  \"extern_policy\": \"{}\",",
+        extern_coverage.policy.as_str()
+    );
+    let stubbed_json: Vec<String> = extern_coverage
+        .stubbed_symbols
+        .iter()
+        .map(|s| format!("\"{}\"", esc(s)))
+        .collect();
+    let _ = writeln!(out, "  \"extern_stubbed\": [{}],", stubbed_json.join(", "));
     out.push_str("  \"extern_bindings\": [");
     let mut externs: Vec<String> = Vec::new();
     for u in &prog.units {

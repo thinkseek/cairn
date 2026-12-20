@@ -12,8 +12,8 @@ use cairn::check::check_program;
 use cairn::parser::parse_unit;
 use cairn::sha256::sha256_hex;
 use cairn::verify::{
-    BuildOptions, LockStatus, evaluate_lock, load_units_from_paths, read_lock_file,
-    verify_and_build, write_lock_file,
+    BuildOptions, ExternPolicy, LockStatus, evaluate_lock, load_units_from_paths, read_lock_file,
+    verify_and_build, verify_and_build_with_policy, write_lock_file,
 };
 
 fn repo_root() -> PathBuf {
@@ -180,13 +180,14 @@ op run(r: Risk, x: i32) -> i32
     .unwrap();
     let prog = check_program(vec![u]).unwrap();
     let out_dir = fresh_tmp("bad_trace");
-    let err = verify_and_build(
+    let err = verify_and_build_with_policy(
         &prog,
         &BuildOptions {
             out_dir: out_dir.clone(),
             extern_inputs: vec![],
             source_digests: vec![],
         },
+        ExternPolicy::AllowStubs,
     )
     .unwrap_err();
     assert!(err.contains("forbid dangerous"), "got: {err}");

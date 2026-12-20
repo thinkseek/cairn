@@ -12,7 +12,8 @@ use cairn::parser::parse_unit;
 use cairn::proof::{ProofStatus, parse_proof, verify_proof};
 use cairn::sha256::sha256_hex;
 use cairn::verify::{
-    ArtifactDigests, BuildOptions, artifact_digests, load_units_from_paths, verify_and_build,
+    ArtifactDigests, BuildOptions, ExternPolicy, artifact_digests, load_units_from_paths,
+    verify_and_build, verify_and_build_with_policy,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -112,15 +113,21 @@ fn repo_root() -> PathBuf {
 fn build_paths(paths: &[PathBuf], out_dir: &Path, extern_inputs: Vec<PathBuf>) -> ArtifactDigests {
     let (units, source_digests) = load_units_from_paths(paths).expect("load units");
     let prog = check_program(units).expect("check program");
-    verify_and_build(
+    let policy = if extern_inputs.is_empty() {
+        ExternPolicy::AllowStubs
+    } else {
+        ExternPolicy::RequireReal
+    };
+    verify_and_build_with_policy(
         &prog,
         &BuildOptions {
             out_dir: out_dir.to_path_buf(),
             extern_inputs,
             source_digests,
         },
+        policy,
     )
-    .expect("verify_and_build must succeed");
+    .expect("verify_and_build_with_policy must succeed");
     artifact_digests(out_dir).expect("artifact_digests must succeed")
 }
 
@@ -171,26 +178,28 @@ fn identical_source_in_two_temp_dirs_yields_identical_digests_and_no_path_leaks(
 
     let (units_a, source_digests_a) = load_units_from_paths(std::slice::from_ref(&src_a)).unwrap();
     let prog_a = check_program(units_a).unwrap();
-    let report_a = verify_and_build(
+    let report_a = verify_and_build_with_policy(
         &prog_a,
         &BuildOptions {
             out_dir: out_a.clone(),
             extern_inputs: Vec::new(),
             source_digests: source_digests_a,
         },
+        ExternPolicy::AllowStubs,
     )
     .unwrap();
     let digests_a = artifact_digests(&out_a).unwrap();
 
     let (units_b, source_digests_b) = load_units_from_paths(std::slice::from_ref(&src_b)).unwrap();
     let prog_b = check_program(units_b).unwrap();
-    verify_and_build(
+    verify_and_build_with_policy(
         &prog_b,
         &BuildOptions {
             out_dir: out_b.clone(),
             extern_inputs: Vec::new(),
             source_digests: source_digests_b,
         },
+        ExternPolicy::AllowStubs,
     )
     .unwrap();
     let digests_b = artifact_digests(&out_b).unwrap();
@@ -322,7 +331,7 @@ fn reversed_two_unit_input_order_produces_identical_artifacts_and_sorted_proof_s
     let (units, _) = load_units_from_paths(&[zebra, alpha]).unwrap();
     let prog = check_program(units).unwrap();
     let out_sub = dir.path().join("out_sub");
-    verify_and_build(
+    verify_and_build_with_policy(
         &prog,
         &BuildOptions {
             out_dir: out_sub.clone(),
@@ -338,6 +347,7 @@ fn reversed_two_unit_input_order_produces_identical_artifacts_and_sorted_proof_s
                 ),
             ],
         },
+        ExternPolicy::AllowStubs,
     )
     .unwrap();
     let sub_proof = parse_proof(&fs::read_to_string(out_sub.join("cairn.proof.json")).unwrap())
@@ -361,7 +371,14 @@ fn cli_builds_from_different_working_directories_are_byte_identical() {
 
     let out_a = Command::new(env!("CARGO_BIN_EXE_cairnc"))
         .current_dir(cwd_a.path())
-        .args(["build", "zebra_base.ca", "alpha_app.ca", "--out", "out"])
+        .args([
+            "build",
+            "zebra_base.ca",
+            "alpha_app.ca",
+            "--out",
+            "out",
+            "--allow-extern-stubs",
+        ])
         .output()
         .expect("spawn cairnc in cwd_a");
     assert!(
@@ -372,7 +389,14 @@ fn cli_builds_from_different_working_directories_are_byte_identical() {
 
     let out_b = Command::new(env!("CARGO_BIN_EXE_cairnc"))
         .current_dir(cwd_b.path())
-        .args(["build", "alpha_app.ca", "zebra_base.ca", "--out", "out"])
+        .args([
+            "build",
+            "alpha_app.ca",
+            "zebra_base.ca",
+            "--out",
+            "out",
+            "--allow-extern-stubs",
+        ])
         .output()
         .expect("spawn cairnc in cwd_b");
     assert!(
@@ -433,6 +457,7 @@ fn compiler_invocations_pass_repro_flags_and_ar_falls_back_to_zero_ar_date() {
             src.to_str().unwrap(),
             "--out",
             out_a.to_str().unwrap(),
+            "--allow-extern-stubs",
         ])
         .output()
         .expect("spawn cairnc with logging shims");
@@ -484,6 +509,7 @@ fn compiler_invocations_pass_repro_flags_and_ar_falls_back_to_zero_ar_date() {
             src.to_str().unwrap(),
             "--out",
             out_b.to_str().unwrap(),
+            "--allow-extern-stubs",
         ])
         .output()
         .expect("spawn cairnc with ar fallback shim");

@@ -11,8 +11,8 @@ use cairn::check::{ResolvedProgram, check_program};
 use cairn::parser::parse_unit;
 use cairn::sha256::sha256_hex;
 use cairn::verify::{
-    BuildOptions, Domain, ParamDomain, i32_domain_representatives, op_param_domains,
-    verify_and_build,
+    BuildOptions, Domain, ExternPolicy, ParamDomain, i32_domain_representatives, op_param_domains,
+    verify_and_build, verify_and_build_with_policy,
 };
 
 fn fresh_tmp(tag: &str) -> PathBuf {
@@ -335,13 +335,14 @@ op choose(m: Mode, flag: bool, x: i32) -> i32
 
     let dir = fresh_tmp("fixed_dom");
     let out = dir.join("out");
-    let report = verify_and_build(
+    let report = verify_and_build_with_policy(
         &prog,
         &BuildOptions {
             out_dir: out.clone(),
             extern_inputs: Vec::new(),
             source_digests: vec![("fixed_dom.ca".to_string(), sha256_hex(src.as_bytes()))],
         },
+        ExternPolicy::AllowStubs,
     )
     .expect("corrected spec must pass Compile==Verify");
     assert_eq!(report.verified_cases, expected_cases);

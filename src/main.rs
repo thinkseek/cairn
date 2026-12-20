@@ -1,7 +1,7 @@
 //! `cairnc` CLI:
 //!   cairnc check <files.ca...>
-//!   cairnc build <files.ca...> --out <dir> [--extern <file.c|file.o>] [--lock <cairn.lock.json>]
-//!   cairnc verify <files.ca...> --out <dir> [--lock <cairn.lock.json>]
+//!   cairnc build <files.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]
+//!   cairnc verify <files.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]
 //!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>]
 
 use std::env;
@@ -12,8 +12,8 @@ use cairn::check::check_program;
 use cairn::ir::emit_canonical_ir;
 use cairn::proof::{PROOF_SCHEMA, ProofStatus, verify_proof};
 use cairn::verify::{
-    BuildOptions, LockStatus, evaluate_lock, load_units_from_paths, lock_status_message,
-    verify_and_build, write_lock_file,
+    BuildOptions, ExternPolicy, LockStatus, evaluate_lock, load_units_from_paths,
+    lock_status_message, verify_and_build_with_policy, write_lock_file,
 };
 
 fn main() -> ExitCode {
@@ -39,6 +39,7 @@ fn run() -> Result<(), String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
     let mut extern_inputs = Vec::new();
+    let mut extern_policy = ExternPolicy::RequireReal;
 
     let mut i = 1;
     while i < args.len() {
@@ -60,6 +61,9 @@ fn run() -> Result<(), String> {
                 i += 1;
                 let v = args.get(i).ok_or("--extern requires a file path")?;
                 extern_inputs.push(PathBuf::from(v));
+            }
+            "--allow-extern-stubs" => {
+                extern_policy = ExternPolicy::AllowStubs;
             }
             other if other.starts_with("--") => {
                 return Err(format!("unknown flag `{other}`\n{}", usage()));
@@ -109,13 +113,14 @@ fn run() -> Result<(), String> {
                 );
             }
 
-            let report = verify_and_build(
+            let report = verify_and_build_with_policy(
                 &prog,
                 &BuildOptions {
                     out_dir: out_dir.clone(),
                     extern_inputs,
                     source_digests: source_digests.clone(),
                 },
+                extern_policy,
             )?;
 
             if let Some(lock) = &lock_path {
@@ -164,13 +169,14 @@ fn run() -> Result<(), String> {
                     Err(lock_status_message(&status, lock))
                 }
             } else {
-                let report = verify_and_build(
+                let report = verify_and_build_with_policy(
                     &prog,
                     &BuildOptions {
                         out_dir,
                         extern_inputs,
                         source_digests,
                     },
+                    extern_policy,
                 )?;
                 println!(
                     "cairnc verify: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={})",
@@ -250,5 +256,5 @@ fn run_proof(args: &[String]) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage:\n  cairnc check <file.ca...>\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--lock <cairn.lock.json>]\n  cairnc verify <file.ca...> --out <dir> [--lock <cairn.lock.json>]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>]".to_string()
+    "usage:\n  cairnc check <file.ca...>\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>]".to_string()
 }
