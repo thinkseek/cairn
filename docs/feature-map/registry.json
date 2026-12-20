@@ -153,16 +153,19 @@
         "src/ast.rs",
         "src/check.rs",
         "src/ir.rs",
+        "src/json.rs",
         "src/lexer.rs",
         "src/lib.rs",
         "src/llvm.rs",
         "src/main.rs",
         "src/parser.rs",
+        "src/proof.rs",
         "src/sha256.rs",
         "src/verify.rs",
         "tests/canonical_ir.rs",
         "tests/end_to_end.rs",
-        "tests/loop_units.rs"
+        "tests/loop_units.rs",
+        "tests/proof_chain.rs"
       ],
       "relations": [
         {
@@ -178,7 +181,8 @@
         "tests": [
           "tests/canonical_ir.rs",
           "tests/end_to_end.rs",
-          "tests/loop_units.rs"
+          "tests/loop_units.rs",
+          "tests/proof_chain.rs"
         ],
         "deploys": [],
         "artifacts": [],

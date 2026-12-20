@@ -2,6 +2,7 @@
 //!   cairnc check <files.ca...>
 //!   cairnc build <files.ca...> --out <dir> [--extern <file.c|file.o>] [--lock <cairn.lock.json>]
 //!   cairnc verify <files.ca...> --out <dir> [--lock <cairn.lock.json>]
+//!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>]
 
 use std::env;
 use std::path::PathBuf;
@@ -9,6 +10,7 @@ use std::process::ExitCode;
 
 use cairn::check::check_program;
 use cairn::ir::emit_canonical_ir;
+use cairn::proof::{PROOF_SCHEMA, ProofStatus, verify_proof};
 use cairn::verify::{
     BuildOptions, LockStatus, evaluate_lock, load_units_from_paths, lock_status_message,
     verify_and_build, write_lock_file,
@@ -30,6 +32,9 @@ fn run() -> Result<(), String> {
         return Err(usage());
     }
     let cmd = args[0].as_str();
+    if cmd == "proof" {
+        return run_proof(&args[1..]);
+    }
     let mut files = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut lock_path: Option<PathBuf> = None;
@@ -182,6 +187,68 @@ fn run() -> Result<(), String> {
     }
 }
 
+fn run_proof(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) != Some("verify") {
+        return Err(format!("expected `proof verify`\n{}", usage()));
+    }
+    let mut proof_path: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut source_root: Option<PathBuf> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let v = args.get(i).ok_or("--out requires a directory path")?;
+                out_dir = Some(PathBuf::from(v));
+            }
+            other if other.starts_with("--out=") => {
+                out_dir = Some(PathBuf::from(other.trim_start_matches("--out=")));
+            }
+            "--source-root" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--source-root requires a directory path")?;
+                source_root = Some(PathBuf::from(v));
+            }
+            other if other.starts_with("--source-root=") => {
+                source_root = Some(PathBuf::from(other.trim_start_matches("--source-root=")));
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown flag `{other}`\n{}", usage()));
+            }
+            path if proof_path.is_none() => proof_path = Some(PathBuf::from(path)),
+            extra => return Err(format!("unexpected argument `{extra}`\n{}", usage())),
+        }
+        i += 1;
+    }
+    let proof_path = proof_path.ok_or_else(|| format!("missing proof file path\n{}", usage()))?;
+    let out_dir = out_dir.ok_or_else(|| format!("--out is required\n{}", usage()))?;
+    let source_root = source_root.unwrap_or_else(|| PathBuf::from("."));
+
+    match verify_proof(&proof_path, &out_dir, &source_root)? {
+        ProofStatus::Valid {
+            verified_cases,
+            canonical_ir_sha256,
+        } => {
+            println!(
+                "cairnc proof: VALID (schema={PROOF_SCHEMA}, cases={verified_cases}, ir={canonical_ir_sha256})"
+            );
+            Ok(())
+        }
+        ProofStatus::MissingArtifact { path } => Err(format!("proof missing artifact `{path}`")),
+        ProofStatus::DigestMismatch {
+            field,
+            expected,
+            actual,
+        } => Err(format!(
+            "proof digest mismatch on {field}: expected {expected}, actual {actual}"
+        )),
+        ProofStatus::Malformed { reason } => Err(format!("malformed proof: {reason}")),
+    }
+}
+
 fn usage() -> String {
-    "usage:\n  cairnc check <file.ca...>\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--lock <cairn.lock.json>]\n  cairnc verify <file.ca...> --out <dir> [--lock <cairn.lock.json>]".to_string()
+    "usage:\n  cairnc check <file.ca...>\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--lock <cairn.lock.json>]\n  cairnc verify <file.ca...> --out <dir> [--lock <cairn.lock.json>]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>]".to_string()
 }
