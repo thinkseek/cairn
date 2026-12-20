@@ -2,8 +2,201 @@
 //! monotonic conservation checker, and `trace` effect-containment checker.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use crate::ast::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BudgetCost {
+    pub mem_bytes: u64,
+    pub steps: u64,
+}
+
+impl BudgetCost {
+    const ZERO: Self = Self {
+        mem_bytes: 0,
+        steps: 0,
+    };
+
+    fn checked_add(self, rhs: Self, unit: &str, op: &str) -> Result<Self, BudgetError> {
+        let mem_bytes =
+            self.mem_bytes
+                .checked_add(rhs.mem_bytes)
+                .ok_or_else(|| BudgetError::Overflow {
+                    dimension: BudgetDimension::Memory,
+                    unit: unit.to_string(),
+                    op: op.to_string(),
+                })?;
+        let steps = self
+            .steps
+            .checked_add(rhs.steps)
+            .ok_or_else(|| BudgetError::Overflow {
+                dimension: BudgetDimension::Steps,
+                unit: unit.to_string(),
+                op: op.to_string(),
+            })?;
+        Ok(Self { mem_bytes, steps })
+    }
+
+    fn checked_add_steps(self, extra_steps: u64, unit: &str, op: &str) -> Result<Self, BudgetError> {
+        let steps = self
+            .steps
+            .checked_add(extra_steps)
+            .ok_or_else(|| BudgetError::Overflow {
+                dimension: BudgetDimension::Steps,
+                unit: unit.to_string(),
+                op: op.to_string(),
+            })?;
+        Ok(Self {
+            mem_bytes: self.mem_bytes,
+            steps,
+        })
+    }
+
+    fn checked_mul(self, factor: u64, unit: &str, op: &str) -> Result<Self, BudgetError> {
+        let mem_bytes =
+            self.mem_bytes
+                .checked_mul(factor)
+                .ok_or_else(|| BudgetError::Overflow {
+                    dimension: BudgetDimension::Memory,
+                    unit: unit.to_string(),
+                    op: op.to_string(),
+                })?;
+        let steps = self
+            .steps
+            .checked_mul(factor)
+            .ok_or_else(|| BudgetError::Overflow {
+                dimension: BudgetDimension::Steps,
+                unit: unit.to_string(),
+                op: op.to_string(),
+            })?;
+        Ok(Self { mem_bytes, steps })
+    }
+
+    fn max_branch(self, other: Self) -> Self {
+        Self {
+            mem_bytes: self.mem_bytes.max(other.mem_bytes),
+            steps: self.steps.max(other.steps),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetDimension {
+    Memory,
+    Steps,
+}
+
+impl BudgetDimension {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "mem",
+            Self::Steps => "steps",
+        }
+    }
+}
+
+impl fmt::Display for BudgetDimension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BudgetError {
+    Overflow {
+        dimension: BudgetDimension,
+        unit: String,
+        op: String,
+    },
+    UnderDeclared {
+        dimension: BudgetDimension,
+        unit: String,
+        op: String,
+        declared: u64,
+        required: u64,
+    },
+}
+
+impl BudgetError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Overflow {
+                dimension,
+                unit,
+                op,
+            } => format!("budget overflow in {unit}.{op}: {dimension}"),
+            Self::UnderDeclared {
+                dimension,
+                unit,
+                op,
+                declared,
+                required,
+            } => format!(
+                "budget violation in {unit}.{op}: declared {dimension} <= {declared} < required {required}"
+            ),
+        }
+    }
+}
+
+impl fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for BudgetError {}
+
+pub fn check_op_budget(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+) -> Result<BudgetCost, BudgetError> {
+    match &op.body {
+        OpBody::Native(stmts) => {
+            let required = worst_case_path_budget(prog, unit, &op.name, stmts)?;
+            if op.budget.mem_bytes < required.mem_bytes {
+                return Err(BudgetError::UnderDeclared {
+                    dimension: BudgetDimension::Memory,
+                    unit: unit.name.clone(),
+                    op: op.name.clone(),
+                    declared: op.budget.mem_bytes,
+                    required: required.mem_bytes,
+                });
+            }
+            if op.budget.steps < required.steps {
+                return Err(BudgetError::UnderDeclared {
+                    dimension: BudgetDimension::Steps,
+                    unit: unit.name.clone(),
+                    op: op.name.clone(),
+                    declared: op.budget.steps,
+                    required: required.steps,
+                });
+            }
+            Ok(required)
+        }
+        OpBody::ExternC { .. } | OpBody::ExternExec { .. } => Ok(BudgetCost {
+            mem_bytes: op.budget.mem_bytes,
+            steps: op.budget.steps,
+        }),
+    }
+}
+
+fn format_budget_diagnostic(span: Span, err: &BudgetError) -> String {
+    match err {
+        BudgetError::Overflow { .. } => format!("{}:{}: {}", span.line, span.col, err.message()),
+        BudgetError::UnderDeclared {
+            dimension,
+            required,
+            ..
+        } => format!(
+            "{}:{}: {} (worst-case path {dimension} {required})",
+            span.line,
+            span.col,
+            err.message()
+        ),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedProgram {
@@ -446,19 +639,7 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
 
         // Compositional monotonic budget conservation:
         // parent budget must cover worst-case path sum of callee budgets + own statements.
-        let (path_mem, path_steps) = worst_case_path_budget(prog, unit, stmts);
-        if op.budget.mem_bytes < path_mem {
-            return Err(format!(
-                "{}:{}: budget violation in `{}.{}`: declared mem <= {}B < worst-case callee mem {}B",
-                op.span.line, op.span.col, unit.name, op.name, op.budget.mem_bytes, path_mem
-            ));
-        }
-        if op.budget.steps < path_steps {
-            return Err(format!(
-                "{}:{}: budget violation in `{}.{}`: declared steps <= {} < worst-case path steps {}",
-                op.span.line, op.span.col, unit.name, op.name, op.budget.steps, path_steps
-            ));
-        }
+        check_op_budget(prog, unit, op).map_err(|err| format_budget_diagnostic(op.span, &err))?;
     }
 
     Ok(())
@@ -832,39 +1013,42 @@ fn check_struct_literal(
     Ok(TypeRef::Named(name.to_string()))
 }
 
-fn worst_case_path_budget(prog: &ResolvedProgram, unit: &Unit, stmts: &[Stmt]) -> (u64, u64) {
-    let mut mem = 0u64;
-    let mut steps = 0u64;
+pub fn worst_case_path_budget(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op_name: &str,
+    stmts: &[Stmt],
+) -> Result<BudgetCost, BudgetError> {
+    let mut total = BudgetCost::ZERO;
     for stmt in stmts {
         match stmt {
-            Stmt::Let { expr, .. } => {
-                let (em, es) = expr_budget(prog, unit, expr);
-                mem = mem.saturating_add(em);
-                steps = steps.saturating_add(es).saturating_add(1);
-            }
-            Stmt::Assign { expr, .. } => {
-                // Reassignment is one statement step plus its expression cost.
-                let (em, es) = expr_budget(prog, unit, expr);
-                mem = mem.saturating_add(em);
-                steps = steps.saturating_add(es).saturating_add(1);
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => {
+                // Both `let` and reassignment cost one statement step plus their expression cost.
+                let cost = expr_budget(prog, unit, op_name, expr)?.checked_add_steps(
+                    1,
+                    &unit.name,
+                    op_name,
+                )?;
+                total = total.checked_add(cost, &unit.name, op_name)?;
             }
             Stmt::Repeat { count, body, .. } => {
                 // Statically bounded iteration: the body's worst-case cost is
-                // multiplied by the constant bound. The `repeat` statement itself
-                // is instrumented once (the generic per-statement step), and the
-                // body is executed exactly `count` times. Saturating arithmetic
-                // keeps the checker total overflow-safe for huge bounds.
-                let (bm, bs) = worst_case_path_budget(prog, unit, body);
-                let iterations = u64::from(*count);
-                mem = mem.saturating_add(bm.saturating_mul(iterations));
-                steps = steps
-                    .saturating_add(1)
-                    .saturating_add(bs.saturating_mul(iterations));
+                // multiplied by the constant bound with checked arithmetic. The
+                // `repeat` header itself is instrumented once as a single step,
+                // matching `emit_stmts` in `llvm.rs` and `verify.rs`.
+                let body_cost = worst_case_path_budget(prog, unit, op_name, body)?;
+                let repeat_cost = body_cost
+                    .checked_mul(u64::from(*count), &unit.name, op_name)?
+                    .checked_add_steps(1, &unit.name, op_name)?;
+                total = total.checked_add(repeat_cost, &unit.name, op_name)?;
             }
             Stmt::Return { expr, .. } => {
-                let (em, es) = expr_budget(prog, unit, expr);
-                mem = mem.saturating_add(em);
-                steps = steps.saturating_add(es).saturating_add(1);
+                let cost = expr_budget(prog, unit, op_name, expr)?.checked_add_steps(
+                    1,
+                    &unit.name,
+                    op_name,
+                )?;
+                total = total.checked_add(cost, &unit.name, op_name)?;
                 break;
             }
             Stmt::If {
@@ -873,55 +1057,59 @@ fn worst_case_path_budget(prog: &ResolvedProgram, unit: &Unit, stmts: &[Stmt]) -
                 else_body,
                 ..
             } => {
-                let (cm, cs) = expr_budget(prog, unit, cond);
-                let (tm, ts) = worst_case_path_budget(prog, unit, then_body);
-                let (em, es) = worst_case_path_budget(prog, unit, else_body);
-                mem = mem.saturating_add(cm).saturating_add(tm.max(em));
-                steps = steps
-                    .saturating_add(cs)
-                    .saturating_add(1)
-                    .saturating_add(ts.max(es));
+                let cond_cost = expr_budget(prog, unit, op_name, cond)?;
+                let then_cost = worst_case_path_budget(prog, unit, op_name, then_body)?;
+                let else_cost = worst_case_path_budget(prog, unit, op_name, else_body)?;
+                let branch_cost = then_cost.max_branch(else_cost);
+                let if_cost = cond_cost
+                    .checked_add_steps(1, &unit.name, op_name)?
+                    .checked_add(branch_cost, &unit.name, op_name)?;
+                total = total.checked_add(if_cost, &unit.name, op_name)?;
             }
         }
     }
-    (mem, steps)
+    Ok(total)
 }
 
-fn expr_budget(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> (u64, u64) {
+pub fn expr_budget(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op_name: &str,
+    expr: &Expr,
+) -> Result<BudgetCost, BudgetError> {
     match expr {
-        Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => (0, 0),
-        Expr::Field { base, .. } => expr_budget(prog, unit, base),
+        Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => Ok(BudgetCost::ZERO),
+        Expr::Field { base, .. } => expr_budget(prog, unit, op_name, base),
         Expr::StructLit { fields, .. } => {
-            let mut m = 0u64;
-            let mut s = 0u64;
+            let mut total = BudgetCost::ZERO;
             for (_, value) in fields {
-                let (am, as_) = expr_budget(prog, unit, value);
-                m = m.saturating_add(am);
-                s = s.saturating_add(as_);
+                let field_cost = expr_budget(prog, unit, op_name, value)?;
+                total = total.checked_add(field_cost, &unit.name, op_name)?;
             }
-            (m, s)
+            Ok(total)
         }
-        Expr::Unary { expr, .. } => expr_budget(prog, unit, expr),
+        Expr::Unary { expr, .. } => expr_budget(prog, unit, op_name, expr),
         Expr::Binary { lhs, rhs, .. } => {
-            let (lm, ls) = expr_budget(prog, unit, lhs);
-            let (rm, rs) = expr_budget(prog, unit, rhs);
-            (lm.saturating_add(rm), ls.saturating_add(rs))
+            let left = expr_budget(prog, unit, op_name, lhs)?;
+            let right = expr_budget(prog, unit, op_name, rhs)?;
+            left.checked_add(right, &unit.name, op_name)
         }
         Expr::Call { callee, args } => {
-            let mut m = 0u64;
-            let mut s = 0u64;
-            for a in args {
-                let (am, as_) = expr_budget(prog, unit, a);
-                m = m.saturating_add(am);
-                s = s.saturating_add(as_);
+            let mut total = BudgetCost::ZERO;
+            for arg in args {
+                let arg_cost = expr_budget(prog, unit, op_name, arg)?;
+                total = total.checked_add(arg_cost, &unit.name, op_name)?;
             }
             if let Some(q) = prog.resolve_callee(unit, callee)
                 && let Some(op) = prog.find_op(&q)
             {
-                m = m.saturating_add(op.budget.mem_bytes);
-                s = s.saturating_add(op.budget.steps);
+                let callee_cost = BudgetCost {
+                    mem_bytes: op.budget.mem_bytes,
+                    steps: op.budget.steps,
+                };
+                total = total.checked_add(callee_cost, &unit.name, op_name)?;
             }
-            (m, s)
+            Ok(total)
         }
     }
 }
