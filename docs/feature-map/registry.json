@@ -167,6 +167,7 @@
         "tests/end_to_end.rs",
         "tests/loop_units.rs",
         "tests/proof_chain.rs",
+        "tests/reproducibility.rs",
         "tests/verification_domain.rs"
       ],
       "relations": [
@@ -186,6 +187,7 @@
           "tests/end_to_end.rs",
           "tests/loop_units.rs",
           "tests/proof_chain.rs",
+          "tests/reproducibility.rs",
           "tests/verification_domain.rs"
         ],
         "deploys": [],

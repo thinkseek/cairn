@@ -9,7 +9,7 @@
 //! 3. Only on 100% pass: compiles release `-O2` LLVM IR -> `libcairn.a` + `cairn.h`
 //!    and seals the cryptographic chain proof `cairn.proof.json`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write;
 use std::fs;
@@ -97,6 +97,35 @@ pub struct BuildReport {
     pub header_path: PathBuf,
 }
 
+/// SHA-256 digests of the five deterministic release artifacts emitted into
+/// an output directory: `cairn.ir.json`, `verify.ll`, `release.ll`,
+/// `cairn.h`, and `libcairn.a`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactDigests {
+    pub ir_sha256: String,
+    pub verify_ll_sha256: String,
+    pub release_ll_sha256: String,
+    pub header_sha256: String,
+    pub archive_sha256: String,
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read artifact `{}`: {e}", path.display()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Compute SHA-256 digests for all five deterministic release artifacts in `out_dir`.
+pub fn artifact_digests(out_dir: &Path) -> Result<ArtifactDigests, String> {
+    Ok(ArtifactDigests {
+        ir_sha256: sha256_file(&out_dir.join("cairn.ir.json"))?,
+        verify_ll_sha256: sha256_file(&out_dir.join("verify.ll"))?,
+        release_ll_sha256: sha256_file(&out_dir.join("release.ll"))?,
+        header_sha256: sha256_file(&out_dir.join("cairn.h"))?,
+        archive_sha256: sha256_file(&out_dir.join("libcairn.a"))?,
+    })
+}
+
 pub fn verify_and_build(
     prog: &ResolvedProgram,
     opts: &BuildOptions,
@@ -175,6 +204,7 @@ pub fn verify_and_build(
             .map_err(|e| format!("write cairn_native_verify.c: {e}"))?;
         run_c(
             cc,
+            &opts.out_dir,
             &[
                 "-O1".to_string(),
                 "-fwrapv".to_string(),
@@ -194,6 +224,7 @@ pub fn verify_and_build(
             let rt_obj = opts.out_dir.join("cairn_exec_rt_verify.o");
             run_c(
                 cc,
+                &opts.out_dir,
                 &[
                     "-O1".to_string(),
                     "-c".to_string(),
@@ -209,19 +240,22 @@ pub fn verify_and_build(
         }
         link_args.push("-o".to_string());
         link_args.push(driver_bin_path.to_string_lossy().into_owned());
-        run_c(cc, &link_args)?;
+        run_c(cc, &opts.out_dir, &link_args)?;
     } else {
         let verify_obj_path = opts.out_dir.join("verify.o");
-        run_cc(&[
-            "-x",
-            "ir",
-            "-O1",
-            "-Wno-override-module",
-            "-c",
-            verify_ll_path.to_str().unwrap(),
-            "-o",
-            verify_obj_path.to_str().unwrap(),
-        ])?;
+        run_cc(
+            &opts.out_dir,
+            &[
+                "-x",
+                "ir",
+                "-O1",
+                "-Wno-override-module",
+                "-c",
+                verify_ll_path.to_str().unwrap(),
+                "-o",
+                verify_obj_path.to_str().unwrap(),
+            ],
+        )?;
 
         let mut link_args: Vec<String> = vec![
             "-O1".to_string(),
@@ -230,13 +264,16 @@ pub fn verify_and_build(
         ];
         if has_exec {
             let rt_obj = opts.out_dir.join("cairn_exec_rt_verify.o");
-            run_cc(&[
-                "-O1",
-                "-c",
-                exec_rt_c_path.to_str().unwrap(),
-                "-o",
-                rt_obj.to_str().unwrap(),
-            ])?;
+            run_cc(
+                &opts.out_dir,
+                &[
+                    "-O1",
+                    "-c",
+                    exec_rt_c_path.to_str().unwrap(),
+                    "-o",
+                    rt_obj.to_str().unwrap(),
+                ],
+            )?;
             link_args.push(rt_obj.to_string_lossy().into_owned());
         }
         for ext in &opts.extern_inputs {
@@ -245,7 +282,7 @@ pub fn verify_and_build(
         link_args.push("-o".to_string());
         link_args.push(driver_bin_path.to_string_lossy().into_owned());
         let link_refs: Vec<&str> = link_args.iter().map(|s| s.as_str()).collect();
-        run_cc(&link_refs)?;
+        run_cc(&opts.out_dir, &link_refs)?;
     }
 
     let run_out = Command::new(&driver_bin_path)
@@ -286,6 +323,7 @@ pub fn verify_and_build(
             .map_err(|e| format!("write cairn_native_release.c: {e}"))?;
         run_c(
             cc,
+            &opts.out_dir,
             &[
                 "-O2".to_string(),
                 "-fwrapv".to_string(),
@@ -299,6 +337,7 @@ pub fn verify_and_build(
             let rt_obj = opts.out_dir.join("cairn_exec_rt_release.o");
             run_c(
                 cc,
+                &opts.out_dir,
                 &[
                     "-O2".to_string(),
                     "-c".to_string(),
@@ -310,37 +349,39 @@ pub fn verify_and_build(
             exec_rt_release_obj = Some(rt_obj);
         }
     } else {
-        run_cc(&[
-            "-x",
-            "ir",
-            "-O2",
-            "-Wno-override-module",
-            "-c",
-            release_ll_path.to_str().unwrap(),
-            "-o",
-            release_obj_path.to_str().unwrap(),
-        ])?;
+        run_cc(
+            &opts.out_dir,
+            &[
+                "-x",
+                "ir",
+                "-O2",
+                "-Wno-override-module",
+                "-c",
+                release_ll_path.to_str().unwrap(),
+                "-o",
+                release_obj_path.to_str().unwrap(),
+            ],
+        )?;
         if has_exec {
             let rt_obj = opts.out_dir.join("cairn_exec_rt_release.o");
-            run_cc(&[
-                "-O2",
-                "-c",
-                exec_rt_c_path.to_str().unwrap(),
-                "-o",
-                rt_obj.to_str().unwrap(),
-            ])?;
+            run_cc(
+                &opts.out_dir,
+                &[
+                    "-O2",
+                    "-c",
+                    exec_rt_c_path.to_str().unwrap(),
+                    "-o",
+                    rt_obj.to_str().unwrap(),
+                ],
+            )?;
             exec_rt_release_obj = Some(rt_obj);
         }
     }
-    let mut ar_args: Vec<&str> = vec![
-        "rcs",
-        archive_path.to_str().unwrap(),
-        release_obj_path.to_str().unwrap(),
-    ];
+    let mut ar_objects: Vec<&Path> = vec![release_obj_path.as_path()];
     if let Some(rt_obj) = &exec_rt_release_obj {
-        ar_args.push(rt_obj.to_str().unwrap());
+        ar_objects.push(rt_obj.as_path());
     }
-    run_cmd("ar", &ar_args)?;
+    create_deterministic_archive(&archive_path, &ar_objects)?;
 
     let archive_bytes =
         fs::read(&archive_path).map_err(|e| format!("read libcairn.a for hash: {e}"))?;
@@ -372,20 +413,78 @@ pub fn verify_and_build(
     })
 }
 
-fn run_cmd(bin: &str, args: &[&str]) -> Result<(), String> {
-    let out = Command::new(bin)
-        .args(args)
+/// Create a deterministic static archive at `archive_path` from `objects`.
+///
+/// Uses `ar rcsD` (GNU/LLVM deterministic mode) and falls back to `ar rcs`
+/// with `ZERO_AR_DATE=1` when `D` is unsupported (e.g. BSD/macOS `ar`).
+fn create_deterministic_archive(archive_path: &Path, objects: &[&Path]) -> Result<(), String> {
+    let _ = fs::remove_file(archive_path);
+    let out = Command::new("ar")
+        .arg("rcsD")
+        .arg(archive_path)
+        .args(objects)
         .output()
-        .map_err(|e| format!("failed to spawn `{bin}`: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "`{bin} {}` failed:\n{}{}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
+        .map_err(|e| format!("failed to spawn `ar`: {e}"))?;
+    if out.status.success() {
+        return Ok(());
     }
-    Ok(())
+
+    let _ = fs::remove_file(archive_path);
+    let fallback = Command::new("ar")
+        .env("ZERO_AR_DATE", "1")
+        .arg("rcs")
+        .arg(archive_path)
+        .args(objects)
+        .output()
+        .map_err(|e| format!("failed to spawn `ar`: {e}"))?;
+    if fallback.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "`ar rcsD` and fallback `ZERO_AR_DATE=1 ar rcs` failed for `{}`:\n[rcsD]: {}{}\n[rcs]: {}{}",
+        archive_path.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&fallback.stdout),
+        String::from_utf8_lossy(&fallback.stderr),
+    ))
+}
+
+fn prefix_map_dir(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        raw.into_owned()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Reproducibility flags prepended to every C / LLVM-IR compiler invocation.
+///
+/// Clang and GCC give higher priority to later `-ffile-prefix-map` flags, so
+/// mapping `cwd` (and canonical `out_dir` when symlinks differ) before
+/// `out_dir` strips `DW_AT_comp_dir` (e.g. under `zig cc`, which emits DWARF
+/// by default) while ensuring `<out_dir>/file` always maps to `./file`.
+fn repro_cc_flags(out_dir: &Path) -> Vec<String> {
+    let out_str = prefix_map_dir(out_dir);
+    let mut flags = Vec::with_capacity(4);
+    if let Ok(cwd) = env::current_dir() {
+        let cwd_str = prefix_map_dir(&cwd);
+        if cwd_str != out_str {
+            flags.push(format!("-ffile-prefix-map={cwd_str}=."));
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(out_dir) {
+        let canon_str = prefix_map_dir(&canon);
+        let canon_flag = format!("-ffile-prefix-map={canon_str}=.");
+        if canon_str != out_str && !flags.contains(&canon_flag) {
+            flags.push(canon_flag);
+        }
+    }
+    flags.push(format!("-ffile-prefix-map={out_str}=."));
+    flags.push("-frandom-seed=cairn".to_string());
+    flags
 }
 
 /// Compile/link through a clang-compatible C/LLVM-IR driver.
@@ -395,25 +494,24 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<(), String> {
 /// still run the exact same Compile==Verify pipeline. A `clang` that spawns but exits
 /// non-zero is a genuine compile failure and is reported as such (never masked by a
 /// fallback).
-fn run_cc(args: &[&str]) -> Result<(), String> {
-    match Command::new("clang").args(args).output() {
+fn run_cc(out_dir: &Path, args: &[&str]) -> Result<(), String> {
+    let mut full_args = repro_cc_flags(out_dir);
+    full_args.extend(args.iter().map(|a| (*a).to_string()));
+    match Command::new("clang").args(&full_args).output() {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => Err(format!(
             "`clang {}` failed:\n{}{}",
-            args.join(" "),
+            full_args.join(" "),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         )),
-        Err(e) if e.kind() == ErrorKind::NotFound => run_zig_cc(args),
+        Err(e) if e.kind() == ErrorKind::NotFound => run_zig_cc(&full_args),
         Err(e) => Err(format!("failed to spawn `clang`: {e}")),
     }
 }
 
-fn run_zig_cc(args: &[&str]) -> Result<(), String> {
-    let zig = find_zig().ok_or_else(|| {
-        "neither `clang` nor a clang-compatible `zig cc` driver is available on this host"
-            .to_string()
-    })?;
+fn run_zig_cc(args: &[String]) -> Result<(), String> {
+    let zig = find_zig().ok_or_else(|| NO_LLVM_DRIVER_ERR.to_string())?;
     // `zig cc` infers LLVM IR from the `.ll` extension and does not accept `-x ir`.
     let mut zargs: Vec<String> = vec!["cc".to_string()];
     let mut skip_next = false;
@@ -422,14 +520,14 @@ fn run_zig_cc(args: &[&str]) -> Result<(), String> {
             skip_next = false;
             continue;
         }
-        if *a == "-x" {
+        if a == "-x" {
             skip_next = true;
             continue;
         }
         if a.starts_with("-x") && a.len() > 2 {
             continue;
         }
-        zargs.push((*a).to_string());
+        zargs.push(a.clone());
     }
     let out = Command::new(&zig)
         .args(&zargs)
@@ -520,16 +618,18 @@ fn probe_compiler_version(bin: &Path, args: &[&str]) -> String {
 
 /// Run a native C compiler (`cc`/`gcc`) with owned string arguments. Unlike
 /// [`run_cc`] this never speaks LLVM IR: every input is C source or an object.
-fn run_c(bin: &Path, args: &[String]) -> Result<(), String> {
+fn run_c(bin: &Path, out_dir: &Path, args: &[String]) -> Result<(), String> {
+    let mut full_args = repro_cc_flags(out_dir);
+    full_args.extend(args.iter().cloned());
     let out = Command::new(bin)
-        .args(args)
+        .args(&full_args)
         .output()
         .map_err(|e| format!("failed to spawn `{}`: {e}", bin.display()))?;
     if !out.status.success() {
         return Err(format!(
             "`{} {}` failed:\n{}{}",
             bin.display(),
-            args.join(" "),
+            full_args.join(" "),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         ));
@@ -921,7 +1021,7 @@ fn emit_native_op_c(
     }
 
     let mut cg = CGen::new(prog, unit);
-    let mut env: std::collections::HashMap<String, String> = op
+    let mut env: BTreeMap<String, String> = op
         .params
         .iter()
         .map(|p| (p.name.clone(), p.name.clone()))
@@ -1055,7 +1155,7 @@ impl<'a> CGen<'a> {
         &mut self,
         out: &mut String,
         stmts: &[Stmt],
-        env: &mut std::collections::HashMap<String, String>,
+        env: &mut BTreeMap<String, String>,
         indent: usize,
         mode: CCodeMode,
     ) {
@@ -1121,7 +1221,7 @@ impl<'a> CGen<'a> {
         }
     }
 
-    fn expr_to_c(&self, expr: &Expr, env: &std::collections::HashMap<String, String>) -> String {
+    fn expr_to_c(&self, expr: &Expr, env: &BTreeMap<String, String>) -> String {
         match expr {
             Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Expr::Int(n) => format!("((int32_t){})", c_i32_literal(*n)),
@@ -1765,9 +1865,11 @@ fn build_proof_json(
     out.push_str("{\n  \"schema\": \"cairn.proof.v1\",\n");
     let _ = writeln!(out, "  \"backend\": \"{}\",", backend.as_str());
     let _ = writeln!(out, "  \"compiler\": \"{}\",", esc(compiler_version));
+    let mut ordered_sources = opts.source_digests.clone();
+    ordered_sources.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out.push_str("  \"sources\": [\n");
-    for (i, (path, sha)) in opts.source_digests.iter().enumerate() {
-        let comma = if i + 1 < opts.source_digests.len() {
+    for (i, (path, sha)) in ordered_sources.iter().enumerate() {
+        let comma = if i + 1 < ordered_sources.len() {
             ","
         } else {
             ""
@@ -1960,7 +2062,7 @@ pub fn evaluate_lock(
     if lock.canonical_ir_sha256.is_empty() || lock.archive_sha256.is_empty() {
         return cache_miss("lock is missing required digest fields");
     }
-    let current: std::collections::HashMap<&str, &str> = current_sources
+    let current: BTreeMap<&str, &str> = current_sources
         .iter()
         .map(|(p, h)| (p.as_str(), h.as_str()))
         .collect();
