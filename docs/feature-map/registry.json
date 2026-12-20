@@ -164,6 +164,7 @@
         "src/verify.rs",
         "tests/budget_semantics.rs",
         "tests/canonical_ir.rs",
+        "tests/cli_contract.rs",
         "tests/end_to_end.rs",
         "tests/extern_fail_closed.rs",
         "tests/loop_units.rs",
@@ -185,6 +186,7 @@
         "tests": [
           "tests/budget_semantics.rs",
           "tests/canonical_ir.rs",
+          "tests/cli_contract.rs",
           "tests/end_to_end.rs",
           "tests/extern_fail_closed.rs",
           "tests/loop_units.rs",

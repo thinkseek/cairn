@@ -1,260 +1,498 @@
 //! `cairnc` CLI:
-//!   cairnc check <files.ca...>
-//!   cairnc build <files.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]
-//!   cairnc verify <files.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]
-//!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>]
+//!   cairnc check <file.ca...> [--json]
+//!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
+//!   cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
+//!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--json]
+//!   cairnc --help | -h
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cairn::check::check_program;
+use cairn::check::{ResolvedProgram, check_program};
 use cairn::ir::emit_canonical_ir;
+use cairn::json::Json;
 use cairn::proof::{PROOF_SCHEMA, ProofStatus, verify_proof};
 use cairn::verify::{
-    BuildOptions, ExternPolicy, LockStatus, evaluate_lock, load_units_from_paths,
+    BuildOptions, BuildReport, ExternPolicy, LockStatus, evaluate_lock, load_units_from_paths,
     lock_status_message, verify_and_build_with_policy, write_lock_file,
 };
 
+pub const CLI_SCHEMA: &str = "cairn.cli.v1";
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitStatus {
+    Ok = 0,
+    Usage = 2,
+    Check = 3,
+    Verify = 4,
+    Drift = 5,
+}
+
+impl ExitStatus {
+    pub fn to_exit_code(self) -> ExitCode {
+        ExitCode::from(self as u8)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliErrorKind { Usage, Input, Check, Verify, Lock, Proof }
+
+impl CliErrorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::Input => "input",
+            Self::Check => "check",
+            Self::Verify => "verify",
+            Self::Lock => "lock",
+            Self::Proof => "proof",
+        }
+    }
+
+    pub const fn exit_status(self) -> ExitStatus {
+        match self {
+            Self::Usage => ExitStatus::Usage,
+            Self::Input | Self::Check => ExitStatus::Check,
+            Self::Verify => ExitStatus::Verify,
+            Self::Lock | Self::Proof => ExitStatus::Drift,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliError { pub kind: CliErrorKind, pub message: String }
+
+impl CliError {
+    pub fn new(kind: CliErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+    pub fn usage(message: impl Into<String>) -> Self { Self::new(CliErrorKind::Usage, message) }
+    pub const fn exit_status(&self) -> ExitStatus { self.kind.exit_status() }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Check { files: Vec<PathBuf>, json: bool },
+    Build {
+        files: Vec<PathBuf>,
+        out_dir: PathBuf,
+        extern_inputs: Vec<PathBuf>,
+        extern_policy: ExternPolicy,
+        lock_path: Option<PathBuf>,
+        json: bool,
+    },
+    Verify {
+        files: Vec<PathBuf>,
+        out_dir: PathBuf,
+        extern_inputs: Vec<PathBuf>,
+        extern_policy: ExternPolicy,
+        lock_path: Option<PathBuf>,
+        json: bool,
+    },
+    ProofVerify { proof_path: PathBuf, out_dir: PathBuf, source_root: PathBuf, json: bool },
+    Help { json: bool },
+}
+
+impl Command {
+    pub const fn command_name(&self) -> &'static str {
+        match self {
+            Self::Check { .. } => "check",
+            Self::Build { .. } => "build",
+            Self::Verify { .. } => "verify",
+            Self::ProofVerify { .. } => "proof verify",
+            Self::Help { .. } => "help",
+        }
+    }
+
+    pub const fn is_json(&self) -> bool {
+        match self {
+            Self::Check { json, .. } | Self::Build { json, .. } | Self::Verify { json, .. }
+            | Self::ProofVerify { json, .. } | Self::Help { json } => *json,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliReport {
+    pub schema: &'static str,
+    pub ok: bool,
+    pub command: String,
+    pub kind: Option<CliErrorKind>,
+    pub message: Option<String>,
+    pub verified_cases: Option<u64>,
+    pub ir_sha256: Option<String>,
+}
+
+impl CliReport {
+    pub fn ok(command: &str, message: Option<String>, verified_cases: Option<u64>, ir_sha256: Option<String>) -> Self {
+        Self { schema: CLI_SCHEMA, ok: true, command: command.to_owned(), kind: None, message, verified_cases, ir_sha256 }
+    }
+
+    pub fn err(command: &str, err: &CliError) -> Self {
+        Self {
+            schema: CLI_SCHEMA, ok: false, command: command.to_owned(),
+            kind: Some(err.kind), message: Some(err.message.clone()), verified_cases: None, ir_sha256: None,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut entries = vec![
+            ("schema".to_owned(), Json::String(self.schema.to_owned())),
+            ("ok".to_owned(), Json::Bool(self.ok)),
+            ("command".to_owned(), Json::String(self.command.clone())),
+        ];
+        if let Some(kind) = self.kind { entries.push(("kind".to_owned(), Json::String(kind.as_str().to_owned()))); }
+        if let Some(msg) = &self.message { entries.push(("message".to_owned(), Json::String(msg.clone()))); }
+        if let Some(n) = self.verified_cases { entries.push(("verified_cases".to_owned(), Json::Number(i64::try_from(n).unwrap_or(i64::MAX)))); }
+        if let Some(ir) = &self.ir_sha256 { entries.push(("ir_sha256".to_owned(), Json::String(ir.clone()))); }
+        Json::Object(entries).to_json()
+    }
+}
+
+struct CliOutcome { human_stdout: String, report: CliReport }
+
+impl CliOutcome {
+    fn ok(command: &str, human_stdout: String, cases: Option<u64>, ir_sha256: Option<String>) -> Self {
+        let report = CliReport::ok(command, Some(human_stdout.clone()), cases, ir_sha256);
+        Self { human_stdout, report }
+    }
+}
+
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("cairnc error: {msg}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        return Err(usage());
+    let json_hint = detect_json_flag(&args);
+    let cmd_hint = detect_command_name(&args);
+    match parse_args(&args) {
+        Ok(cmd) => {
+            let (json, name) = (cmd.is_json(), cmd.command_name());
+            match execute(cmd) {
+                Ok(out) => {
+                    println!("{}", if json { out.report.to_json() } else { out.human_stdout });
+                    ExitStatus::Ok.to_exit_code()
+                }
+                Err(err) => { emit_error(name, &err, json); err.exit_status().to_exit_code() }
+            }
+        }
+        Err(err) => { emit_error(&cmd_hint, &err, json_hint); err.exit_status().to_exit_code() }
     }
-    let cmd = args[0].as_str();
-    if cmd == "proof" {
-        return run_proof(&args[1..]);
-    }
-    let mut files = Vec::new();
-    let mut out_dir: Option<PathBuf> = None;
-    let mut lock_path: Option<PathBuf> = None;
-    let mut extern_inputs = Vec::new();
-    let mut extern_policy = ExternPolicy::RequireReal;
+}
 
-    let mut i = 1;
+fn emit_error(command: &str, err: &CliError, json: bool) {
+    if json { println!("{}", CliReport::err(command, err).to_json()); }
+    else { eprintln!("cairnc error: {}", err.message); }
+}
+
+fn is_value_flag(arg: &str) -> bool {
+    matches!(arg, "--out" | "--lock" | "--extern" | "--source-root")
+}
+
+fn detect_json_flag(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" { return true; }
+        i += if is_value_flag(arg) { 2 } else { 1 };
+    }
+    false
+}
+
+fn detect_command_name(args: &[String]) -> String {
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--out" => {
-                i += 1;
-                let v = args.get(i).ok_or("--out requires a directory path")?;
-                out_dir = Some(PathBuf::from(v));
+            "--json" => i += 1,
+            a if is_value_flag(a) => i += 2,
+            "--help" | "-h" => return "help".to_owned(),
+            "proof" => {
+                let mut j = i + 1;
+                while j < args.len() && args[j] == "--json" { j += 1; }
+                return if args.get(j).map(String::as_str) == Some("verify") { "proof verify" } else { "proof" }.to_owned();
             }
-            "--lock" => {
-                i += 1;
-                let v = args.get(i).ok_or("--lock requires a lock file path")?;
-                lock_path = Some(PathBuf::from(v));
-            }
-            other if other.starts_with("--lock=") => {
-                lock_path = Some(PathBuf::from(other.trim_start_matches("--lock=")));
-            }
-            "--extern" => {
-                i += 1;
-                let v = args.get(i).ok_or("--extern requires a file path")?;
-                extern_inputs.push(PathBuf::from(v));
-            }
-            "--allow-extern-stubs" => {
-                extern_policy = ExternPolicy::AllowStubs;
-            }
-            other if other.starts_with("--") => {
-                return Err(format!("unknown flag `{other}`\n{}", usage()));
-            }
-            path => files.push(PathBuf::from(path)),
+            a @ ("check" | "build" | "verify") => return a.to_owned(),
+            _ => break,
         }
-        i += 1;
     }
+    "cairnc".to_owned()
+}
 
-    if files.is_empty() {
-        return Err(format!("no `.ca` input files provided\n{}", usage()));
+fn take_or_eq(args: &[String], i: &mut usize, flag: &str, what: &str) -> Result<Option<PathBuf>, CliError> {
+    let arg = args[*i].as_str();
+    if arg == flag {
+        *i += 1;
+        let v = args.get(*i).filter(|s| !s.is_empty()).ok_or_else(|| CliError::usage(format!("{flag} requires {what}")))?;
+        return Ok(Some(PathBuf::from(v)));
     }
+    if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+        if rest.is_empty() { return Err(CliError::usage(format!("{flag} requires {what}"))); }
+        return Ok(Some(PathBuf::from(rest)));
+    }
+    Ok(None)
+}
 
-    let (units, source_digests) = load_units_from_paths(&files)?;
-    let prog = check_program(units)?;
-    let (_, ir_sha256) = emit_canonical_ir(&prog);
+fn unknown_flag_error(flag: &str) -> CliError {
+    CliError::usage(format!("unknown flag `{flag}`\n{}", usage()))
+}
 
+pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
+    if args.is_empty() { return Err(CliError::usage(usage())); }
+    let mut json = detect_json_flag(args);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => { json = true; i += 1; }
+            "--help" | "-h" => return Ok(Command::Help { json }),
+            other if other.starts_with('-') => return Err(unknown_flag_error(other)),
+            _ => break,
+        }
+    }
+    let Some(cmd) = args.get(i).map(String::as_str) else { return Err(CliError::usage(usage())); };
+    let rest = &args[i + 1..];
     match cmd {
-        "check" => {
-            println!(
-                "cairnc check: OK ({} unit(s), ir_sha256={ir_sha256})",
-                prog.units.len()
-            );
-            Ok(())
-        }
-        "build" => {
-            let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
-            let archive_path = out_dir.join("libcairn.a");
-
-            // Content-addressed fast path: an exact lock hit skips the whole
-            // clang/Compile==Verify pipeline (and therefore never spawns clang).
-            if let Some(lock) = &lock_path {
-                let status = evaluate_lock(lock, &source_digests, &ir_sha256, &archive_path);
-                if let LockStatus::CacheHit {} = status {
-                    println!(
-                        "cairnc build: CACHE HIT (lock={}, {} source(s), ir={}, archive={}) — no rebuild",
-                        lock.display(),
-                        source_digests.len(),
-                        &ir_sha256[..12],
-                        archive_path.display(),
-                    );
-                    return Ok(());
-                }
-                eprintln!(
-                    "cairnc build: lock miss — {}; verifying and rebuilding",
-                    lock_status_message(&status, lock)
-                );
-            }
-
-            let report = verify_and_build_with_policy(
-                &prog,
-                &BuildOptions {
-                    out_dir: out_dir.clone(),
-                    extern_inputs,
-                    source_digests: source_digests.clone(),
-                },
-                extern_policy,
-            )?;
-
-            if let Some(lock) = &lock_path {
-                write_lock_file(
-                    lock,
-                    &source_digests,
-                    &report.ir_sha256,
-                    &report.archive_sha256,
-                )?;
-                println!(
-                    "cairnc build: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={}) + lock {}",
-                    report.verified_cases,
-                    report.backend.as_str(),
-                    &report.ir_sha256[..12],
-                    report.archive_path.display(),
-                    report.proof_path.display(),
-                    lock.display(),
-                );
-            } else {
-                println!(
-                    "cairnc build: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={})",
-                    report.verified_cases,
-                    report.backend.as_str(),
-                    &report.ir_sha256[..12],
-                    report.archive_path.display(),
-                    report.proof_path.display()
-                );
-            }
-            Ok(())
-        }
-        "verify" => {
-            let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
-            if let Some(lock) = &lock_path {
-                // Zero-drift gate: compare digests only; never spawn a compiler.
-                let archive_path = out_dir.join("libcairn.a");
-                let status = evaluate_lock(lock, &source_digests, &ir_sha256, &archive_path);
-                if let LockStatus::CacheHit {} = status {
-                    println!(
-                        "cairnc verify: LOCK OK (lock={}, {} source(s), ir={})",
-                        lock.display(),
-                        source_digests.len(),
-                        &ir_sha256[..12],
-                    );
-                    Ok(())
-                } else {
-                    Err(lock_status_message(&status, lock))
-                }
-            } else {
-                let report = verify_and_build_with_policy(
-                    &prog,
-                    &BuildOptions {
-                        out_dir,
-                        extern_inputs,
-                        source_digests,
-                    },
-                    extern_policy,
-                )?;
-                println!(
-                    "cairnc verify: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={})",
-                    report.verified_cases,
-                    report.backend.as_str(),
-                    &report.ir_sha256[..12],
-                    report.archive_path.display(),
-                    report.proof_path.display()
-                );
-                Ok(())
-            }
-        }
-        _ => Err(format!("unknown subcommand `{cmd}`\n{}", usage())),
+        "proof" => parse_proof_args(rest, json),
+        "check" | "build" | "verify" => parse_unit_command(cmd, rest, json),
+        _ => Err(CliError::usage(format!("unknown subcommand `{cmd}`\n{}", usage()))),
     }
 }
 
-fn run_proof(args: &[String]) -> Result<(), String> {
-    if args.first().map(String::as_str) != Some("verify") {
-        return Err(format!("expected `proof verify`\n{}", usage()));
-    }
-    let mut proof_path: Option<PathBuf> = None;
-    let mut out_dir: Option<PathBuf> = None;
-    let mut source_root: Option<PathBuf> = None;
-    let mut i = 1;
+fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Command, CliError> {
+    let (mut files, mut extern_inputs) = (Vec::new(), Vec::new());
+    let (mut out_dir, mut lock_path) = (None, None);
+    let mut extern_policy = ExternPolicy::RequireReal;
+    let build_flags = cmd != "check";
+    let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--out" => {
-                i += 1;
-                let v = args.get(i).ok_or("--out requires a directory path")?;
-                out_dir = Some(PathBuf::from(v));
-            }
-            other if other.starts_with("--out=") => {
-                out_dir = Some(PathBuf::from(other.trim_start_matches("--out=")));
-            }
-            "--source-root" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or("--source-root requires a directory path")?;
-                source_root = Some(PathBuf::from(v));
-            }
-            other if other.starts_with("--source-root=") => {
-                source_root = Some(PathBuf::from(other.trim_start_matches("--source-root=")));
-            }
-            other if other.starts_with("--") => {
-                return Err(format!("unknown flag `{other}`\n{}", usage()));
-            }
-            path if proof_path.is_none() => proof_path = Some(PathBuf::from(path)),
-            extra => return Err(format!("unexpected argument `{extra}`\n{}", usage())),
-        }
+        let arg = args[i].as_str();
+        if arg == "--json" { json = true; }
+        else if matches!(arg, "--help" | "-h") { return Ok(Command::Help { json }); }
+        else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")? { out_dir = Some(v); }
+        else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--lock", "a lock file path")? { lock_path = Some(v); }
+        else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--extern", "a file path")? { extern_inputs.push(v); }
+        else if build_flags && arg == "--allow-extern-stubs" { extern_policy = ExternPolicy::AllowStubs; }
+        else if arg.starts_with('-') { return Err(unknown_flag_error(arg)); }
+        else { files.push(PathBuf::from(arg)); }
         i += 1;
     }
-    let proof_path = proof_path.ok_or_else(|| format!("missing proof file path\n{}", usage()))?;
-    let out_dir = out_dir.ok_or_else(|| format!("--out is required\n{}", usage()))?;
-    let source_root = source_root.unwrap_or_else(|| PathBuf::from("."));
+    if files.is_empty() { return Err(CliError::usage(format!("no `.ca` input files provided\n{}", usage()))); }
+    let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
+    Ok(match cmd {
+        "check" => Command::Check { files, json },
+        "build" => Command::Build { files, out_dir, extern_inputs, extern_policy, lock_path, json },
+        _ => Command::Verify { files, out_dir, extern_inputs, extern_policy, lock_path, json },
+    })
+}
 
-    match verify_proof(&proof_path, &out_dir, &source_root)? {
-        ProofStatus::Valid {
-            verified_cases,
-            canonical_ir_sha256,
-        } => {
-            println!(
-                "cairnc proof: VALID (schema={PROOF_SCHEMA}, cases={verified_cases}, ir={canonical_ir_sha256})"
-            );
-            Ok(())
+fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => { json = true; i += 1; }
+            "--help" | "-h" => return Ok(Command::Help { json }),
+            _ => break,
         }
-        ProofStatus::MissingArtifact { path } => Err(format!("proof missing artifact `{path}`")),
-        ProofStatus::DigestMismatch {
-            field,
-            expected,
-            actual,
-        } => Err(format!(
-            "proof digest mismatch on {field}: expected {expected}, actual {actual}"
-        )),
-        ProofStatus::Malformed { reason } => Err(format!("malformed proof: {reason}")),
+    }
+    if args.get(i).map(String::as_str) != Some("verify") {
+        return Err(CliError::usage(format!("expected `proof verify`\n{}", usage())));
+    }
+    i += 1;
+    let (mut proof_path, mut out_dir, mut source_root) = (None, None, None);
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" { json = true; }
+        else if matches!(arg, "--help" | "-h") { return Ok(Command::Help { json }); }
+        else if let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")? { out_dir = Some(v); }
+        else if let Some(v) = take_or_eq(args, &mut i, "--source-root", "a directory path")? { source_root = Some(v); }
+        else if arg.starts_with('-') { return Err(unknown_flag_error(arg)); }
+        else if proof_path.is_none() { proof_path = Some(PathBuf::from(arg)); }
+        else { return Err(CliError::usage(format!("unexpected argument `{arg}`\n{}", usage()))); }
+        i += 1;
+    }
+    let proof_path = proof_path.ok_or_else(|| CliError::usage(format!("missing proof file path\n{}", usage())))?;
+    let out_dir = out_dir.ok_or_else(|| CliError::usage(format!("--out is required\n{}", usage())))?;
+    Ok(Command::ProofVerify { proof_path, out_dir, source_root: source_root.unwrap_or_else(|| PathBuf::from(".")), json })
+}
+
+pub fn classify_lock_status(status: &LockStatus, lock_path: &Path) -> Result<(), CliError> {
+    match status {
+        LockStatus::CacheHit {} => Ok(()),
+        LockStatus::CacheMiss { .. } | LockStatus::Tampered { .. } => {
+            Err(CliError::new(CliErrorKind::Lock, lock_status_message(status, lock_path)))
+        }
     }
 }
 
-fn usage() -> String {
-    "usage:\n  cairnc check <file.ca...>\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>]".to_string()
+pub fn classify_proof_status(status: ProofStatus) -> Result<(u64, String), CliError> {
+    match status {
+        ProofStatus::Valid { verified_cases, canonical_ir_sha256 } => Ok((verified_cases, canonical_ir_sha256)),
+        ProofStatus::MissingArtifact { path } => Err(CliError::new(CliErrorKind::Proof, format!("proof missing artifact `{path}`"))),
+        ProofStatus::DigestMismatch { field, expected, actual } => Err(CliError::new(CliErrorKind::Proof, format!("proof digest mismatch on {field}: expected {expected}, actual {actual}"))),
+        ProofStatus::Malformed { reason } => Err(CliError::new(CliErrorKind::Proof, format!("malformed proof: {reason}"))),
+    }
+}
+
+type CheckedProgram = (ResolvedProgram, Vec<(String, String)>, String);
+
+fn load_and_check(files: &[PathBuf]) -> Result<CheckedProgram, CliError> {
+    let (units, digests) = load_units_from_paths(files).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+    let prog = check_program(units).map_err(|e| CliError::new(CliErrorKind::Check, e))?;
+    let (_, ir_sha256) = emit_canonical_ir(&prog);
+    Ok((prog, digests, ir_sha256))
+}
+
+fn format_verified_line(subcmd: &str, report: &BuildReport, lock: Option<&Path>) -> String {
+    let base = format!(
+        "cairnc {subcmd}: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={})",
+        report.verified_cases, report.backend.as_str(), &report.ir_sha256[..12],
+        report.archive_path.display(), report.proof_path.display()
+    );
+    match lock { Some(p) => format!("{base} + lock {}", p.display()), None => base }
+}
+
+fn execute(cmd: Command) -> Result<CliOutcome, CliError> {
+    match cmd {
+        Command::Help { .. } => Ok(CliOutcome::ok("help", usage(), None, None)),
+        Command::Check { files, .. } => {
+            let (prog, _, ir_sha256) = load_and_check(&files)?;
+            let line = format!("cairnc check: OK ({} unit(s), ir_sha256={ir_sha256})", prog.units.len());
+            Ok(CliOutcome::ok("check", line, None, Some(ir_sha256)))
+        }
+        Command::Build { files, out_dir, extern_inputs, extern_policy, lock_path, json } => {
+            let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
+            let archive_path = out_dir.join("libcairn.a");
+            if let Some(lock) = &lock_path {
+                let status = evaluate_lock(lock, &source_digests, &ir_sha256, &archive_path);
+                if matches!(status, LockStatus::CacheHit {}) {
+                    let line = format!(
+                        "cairnc build: CACHE HIT (lock={}, {} source(s), ir={}, archive={}) — no rebuild",
+                        lock.display(), source_digests.len(), &ir_sha256[..12], archive_path.display()
+                    );
+                    return Ok(CliOutcome::ok("build", line, None, Some(ir_sha256)));
+                }
+                if !json { eprintln!("cairnc build: lock miss — {}; verifying and rebuilding", lock_status_message(&status, lock)); }
+            }
+            let opts = BuildOptions { out_dir, extern_inputs, source_digests: source_digests.clone() };
+            let report = verify_and_build_with_policy(&prog, &opts, extern_policy).map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
+            if let Some(lock) = &lock_path {
+                write_lock_file(lock, &source_digests, &report.ir_sha256, &report.archive_sha256)
+                    .map_err(|e| CliError::new(CliErrorKind::Lock, e))?;
+            }
+            let line = format_verified_line("build", &report, lock_path.as_deref());
+            Ok(CliOutcome::ok("build", line, Some(report.verified_cases), Some(report.ir_sha256)))
+        }
+        Command::Verify { files, out_dir, extern_inputs, extern_policy, lock_path, .. } => {
+            let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
+            if let Some(lock) = &lock_path {
+                let status = evaluate_lock(lock, &source_digests, &ir_sha256, &out_dir.join("libcairn.a"));
+                classify_lock_status(&status, lock)?;
+                let line = format!("cairnc verify: LOCK OK (lock={}, {} source(s), ir={})", lock.display(), source_digests.len(), &ir_sha256[..12]);
+                return Ok(CliOutcome::ok("verify", line, None, Some(ir_sha256)));
+            }
+            let opts = BuildOptions { out_dir, extern_inputs, source_digests };
+            let report = verify_and_build_with_policy(&prog, &opts, extern_policy).map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
+            let line = format_verified_line("verify", &report, None);
+            Ok(CliOutcome::ok("verify", line, Some(report.verified_cases), Some(report.ir_sha256)))
+        }
+        Command::ProofVerify { proof_path, out_dir, source_root, .. } => {
+            let status = verify_proof(&proof_path, &out_dir, &source_root).map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
+            let (cases, ir) = classify_proof_status(status)?;
+            let line = format!("cairnc proof: VALID (schema={PROOF_SCHEMA}, cases={cases}, ir={ir})");
+            Ok(CliOutcome::ok("proof verify", line, Some(cases), Some(ir)))
+        }
+    }
+}
+
+pub fn usage() -> String {
+    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--json]\n  cairnc --help | -h".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn::json::parse as parse_json;
+    use cairn::proof::ProofField;
+
+    fn args(items: &[&str]) -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() }
+
+    #[test]
+    fn exit_status_and_error_kind_mapping() {
+        assert_eq!((ExitStatus::Ok as u8, ExitStatus::Usage as u8, ExitStatus::Check as u8, ExitStatus::Verify as u8, ExitStatus::Drift as u8), (0, 2, 3, 4, 5));
+        for (kind, name, code) in [
+            (CliErrorKind::Usage, "usage", ExitStatus::Usage), (CliErrorKind::Input, "input", ExitStatus::Check),
+            (CliErrorKind::Check, "check", ExitStatus::Check), (CliErrorKind::Verify, "verify", ExitStatus::Verify),
+            (CliErrorKind::Lock, "lock", ExitStatus::Drift), (CliErrorKind::Proof, "proof", ExitStatus::Drift),
+        ] {
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(kind.exit_status(), code);
+        }
+    }
+
+    #[test]
+    fn parse_args_valid_commands_and_global_json() {
+        assert_eq!(parse_args(&args(&["check", "a.ca", "b.ca"])).unwrap(), Command::Check { files: vec!["a.ca".into(), "b.ca".into()], json: false });
+        assert_eq!(parse_args(&args(&["--json", "check", "a.ca"])).unwrap(), Command::Check { files: vec!["a.ca".into()], json: true });
+        assert_eq!(
+            parse_args(&args(&["build", "a.ca", "--out=out_dir", "--extern=ext.c", "--lock=cairn.lock.json", "--allow-extern-stubs", "--json"])).unwrap(),
+            Command::Build { files: vec!["a.ca".into()], out_dir: "out_dir".into(), extern_inputs: vec!["ext.c".into()], extern_policy: ExternPolicy::AllowStubs, lock_path: Some("cairn.lock.json".into()), json: true }
+        );
+        assert_eq!(parse_args(&args(&["verify", "a.ca"])).unwrap(), Command::Verify { files: vec!["a.ca".into()], out_dir: "cairn-out".into(), extern_inputs: vec![], extern_policy: ExternPolicy::RequireReal, lock_path: None, json: false });
+        assert_eq!(
+            parse_args(&args(&["proof", "--json", "verify", "p.json", "--out", "out", "--source-root=src_root"])).unwrap(),
+            Command::ProofVerify { proof_path: "p.json".into(), out_dir: "out".into(), source_root: "src_root".into(), json: true }
+        );
+        for (a, json) in [(&["--help"][..], false), (&["-h"][..], false), (&["--json", "--help"][..], true), (&["check", "--help"][..], false), (&["proof", "-h"][..], false), (&["proof", "verify", "--help"][..], false)] {
+            assert_eq!(parse_args(&args(a)).unwrap(), Command::Help { json });
+        }
+    }
+
+    #[test]
+    fn parse_args_rejects_usage_errors() {
+        let cases: [&[&str]; 15] = [
+            &[], &["--json"], &["bogus"], &["--unknown"], &["-x"], &["check"], &["check", "--out", "out", "a.ca"],
+            &["build", "a.ca", "--out"], &["build", "a.ca", "--out="], &["build", "a.ca", "--lock"], &["build", "a.ca", "--extern"],
+            &["verify", "--unknown", "a.ca"], &["proof", "nope"], &["proof", "verify", "p.json"], &["proof", "verify", "p.json", "extra.json", "--out", "out"],
+        ];
+        for case in cases {
+            let err = parse_args(&args(case)).expect_err(&format!("expected error for {case:?}"));
+            assert_eq!((err.kind, err.exit_status()), (CliErrorKind::Usage, ExitStatus::Usage), "case={case:?}");
+        }
+    }
+
+    #[test]
+    fn classifiers_map_lock_and_proof_statuses() {
+        let lock = Path::new("cairn.lock.json");
+        assert!(classify_lock_status(&LockStatus::CacheHit {}, lock).is_ok());
+        assert_eq!(classify_lock_status(&LockStatus::CacheMiss { reason: "missing".into() }, lock).unwrap_err().kind, CliErrorKind::Lock);
+        let tampered = classify_lock_status(&LockStatus::Tampered { path: "libcairn.a".into() }, lock).unwrap_err();
+        assert_eq!((tampered.kind, tampered.exit_status()), (CliErrorKind::Lock, ExitStatus::Drift));
+        assert!(tampered.message.contains("libcairn.a"));
+
+        assert_eq!(classify_proof_status(ProofStatus::Valid { verified_cases: 12, canonical_ir_sha256: "abc".into() }).unwrap(), (12, "abc".into()));
+        let missing = classify_proof_status(ProofStatus::MissingArtifact { path: "out/libcairn.a".into() }).unwrap_err();
+        assert!(missing.kind == CliErrorKind::Proof && missing.message.contains("out/libcairn.a"));
+        let mismatch = classify_proof_status(ProofStatus::DigestMismatch { field: ProofField::ReleaseLlvmIr, expected: "aa".into(), actual: "bb".into() }).unwrap_err();
+        assert!(mismatch.kind == CliErrorKind::Proof && mismatch.message.contains("ReleaseLlvmIr"));
+        let malformed = classify_proof_status(ProofStatus::Malformed { reason: "bad schema".into() }).unwrap_err();
+        assert!(malformed.kind == CliErrorKind::Proof && malformed.message.contains("bad schema"));
+    }
+
+    #[test]
+    fn cli_report_json_omits_nulls_and_escapes_single_line() {
+        let ok_line = CliReport::ok("check", None, None, Some("deadbeef".into())).to_json();
+        assert!(!ok_line.contains('\n'));
+        let parsed = parse_json(&ok_line).unwrap();
+        assert_eq!(parsed.get("schema").and_then(Json::as_str), Some(CLI_SCHEMA));
+        assert_eq!(parsed.get("ok"), Some(&Json::Bool(true)));
+        assert_eq!(parsed.get("command").and_then(Json::as_str), Some("check"));
+        assert_eq!(parsed.get("ir_sha256").and_then(Json::as_str), Some("deadbeef"));
+        assert!(parsed.get("kind").is_none() && parsed.get("message").is_none() && parsed.get("verified_cases").is_none());
+
+        let err_line = CliReport::err("build", &CliError::usage("line1\nline2\t\"quoted\"")).to_json();
+        assert!(!err_line.contains('\n'));
+        let pe = parse_json(&err_line).unwrap();
+        assert_eq!(pe.get("ok"), Some(&Json::Bool(false)));
+        assert_eq!(pe.get("kind").and_then(Json::as_str), Some("usage"));
+        assert_eq!(pe.get("message").and_then(Json::as_str), Some("line1\nline2\t\"quoted\""));
+        assert!(pe.as_object().unwrap().iter().all(|(_, v)| *v != Json::Null));
+    }
 }
