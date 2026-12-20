@@ -1,0 +1,385 @@
+{
+  "schema": "cairn.golden.v1",
+  "vectors": [
+    {
+      "id": "eval_low_auto_allow",
+      "op": "pa.approval.evaluate",
+      "symbol": "cairn_pa_approval__evaluate",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 1 }
+      ],
+      "expected": 0
+    },
+    {
+      "id": "eval_low_denied_match",
+      "op": "pa.approval.evaluate",
+      "symbol": "cairn_pa_approval__evaluate",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 1 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "eval_low_no_allowed_match",
+      "op": "pa.approval.evaluate",
+      "symbol": "cairn_pa_approval__evaluate",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "eval_medium_allowed",
+      "op": "pa.approval.evaluate",
+      "symbol": "cairn_pa_approval__evaluate",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 1 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 1 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "eval_medium_denied",
+      "op": "pa.approval.evaluate",
+      "symbol": "cairn_pa_approval__evaluate",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 1 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 1 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "eval_high_allowed",
+      "op": "pa.approval.evaluate",
+      "symbol": "cairn_pa_approval__evaluate",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 2 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 1 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "eval_high_denied",
+      "op": "pa.approval.evaluate",
+      "symbol": "cairn_pa_approval__evaluate",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 2 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "eval_high_no_matches",
+      "op": "pa.approval.evaluate",
+      "symbol": "cairn_pa_approval__evaluate",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 2 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "decide_pending_approve",
+      "op": "pa.approval.decide",
+      "symbol": "cairn_pa_approval__decide",
+      "args": [
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "enum:pa.approval.ApprovalDecision", "value": 0 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "decide_pending_deny",
+      "op": "pa.approval.decide",
+      "symbol": "cairn_pa_approval__decide",
+      "args": [
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "enum:pa.approval.ApprovalDecision", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "decide_pending_expired",
+      "op": "pa.approval.decide",
+      "symbol": "cairn_pa_approval__decide",
+      "args": [
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "enum:pa.approval.ApprovalDecision", "value": 0 },
+        { "ty": "bool", "value": 1 }
+      ],
+      "expected": 3
+    },
+    {
+      "id": "decide_approved_sticky",
+      "op": "pa.approval.decide",
+      "symbol": "cairn_pa_approval__decide",
+      "args": [
+        { "ty": "enum:pa.approval.ApprovalState", "value": 1 },
+        { "ty": "enum:pa.approval.ApprovalDecision", "value": 0 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "decide_denied_sticky",
+      "op": "pa.approval.decide",
+      "symbol": "cairn_pa_approval__decide",
+      "args": [
+        { "ty": "enum:pa.approval.ApprovalState", "value": 2 },
+        { "ty": "enum:pa.approval.ApprovalDecision", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "decide_expired_sticky",
+      "op": "pa.approval.decide",
+      "symbol": "cairn_pa_approval__decide",
+      "args": [
+        { "ty": "enum:pa.approval.ApprovalState", "value": 3 },
+        { "ty": "enum:pa.approval.ApprovalDecision", "value": 0 },
+        { "ty": "bool", "value": 1 }
+      ],
+      "expected": 3
+    },
+    {
+      "id": "guard_idle_begin",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 0 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 0 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "guard_confirm_match",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 1 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 1 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "guard_confirm_wrong_id",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 1 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 1 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "guard_reset_from_confirming",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 1 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 3 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 0
+    },
+    {
+      "id": "guard_cancel_confirming",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 1 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 2 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 0
+    },
+    {
+      "id": "guard_cancel_idle",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 0 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 2 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 0
+    },
+    {
+      "id": "guard_begin_blank_id",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 0 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 0 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 1 }
+      ],
+      "expected": 0
+    },
+    {
+      "id": "guard_begin_wrong_req_state",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 0 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 0 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 1 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 0
+    },
+    {
+      "id": "guard_submitted_begin_same",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 2 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 0 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "guard_submitted_begin_diff_id",
+      "op": "pa.guard.step",
+      "symbol": "cairn_pa_guard__step",
+      "args": [
+        { "ty": "enum:pa.guard.GuardState", "value": 2 },
+        { "ty": "enum:pa.guard.GuardAction", "value": 0 },
+        { "ty": "enum:pa.approval.ApprovalState", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 0 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "dispatch_low_executed",
+      "op": "pa.tools.dispatch",
+      "symbol": "cairn_pa_tools__dispatch",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "i32", "value": 7 }
+      ],
+      "expected": 0
+    },
+    {
+      "id": "dispatch_denied",
+      "op": "pa.tools.dispatch",
+      "symbol": "cairn_pa_tools__dispatch",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "i32", "value": 7 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "dispatch_high_pending",
+      "op": "pa.tools.dispatch",
+      "symbol": "cairn_pa_tools__dispatch",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 2 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "i32", "value": 7 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "dispatch_medium_pending",
+      "op": "pa.tools.dispatch",
+      "symbol": "cairn_pa_tools__dispatch",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 1 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "i32", "value": 7 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "dispatch_low_not_allowed",
+      "op": "pa.tools.dispatch",
+      "symbol": "cairn_pa_tools__dispatch",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "i32", "value": 42 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "dispatch_denied_high",
+      "op": "pa.tools.dispatch",
+      "symbol": "cairn_pa_tools__dispatch",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 2 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "i32", "value": 9 }
+      ],
+      "expected": 2
+    },
+    {
+      "id": "dispatch_medium_no_match",
+      "op": "pa.tools.dispatch",
+      "symbol": "cairn_pa_tools__dispatch",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 1 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "i32", "value": 0 }
+      ],
+      "expected": 1
+    },
+    {
+      "id": "dispatch_low_executed_negative_tool",
+      "op": "pa.tools.dispatch",
+      "symbol": "cairn_pa_tools__dispatch",
+      "args": [
+        { "ty": "enum:pa.approval.RiskLevel", "value": 0 },
+        { "ty": "bool", "value": 0 },
+        { "ty": "bool", "value": 1 },
+        { "ty": "i32", "value": -3 }
+      ],
+      "expected": 0
+    }
+  ]
+}

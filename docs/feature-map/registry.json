@@ -210,9 +210,15 @@
       "files": [
         "examples/pa/approval.ca",
         "examples/pa/extern_impl.c",
+        "examples/pa/golden_cli.py",
+        "examples/pa/golden_vectors.json",
         "examples/pa/guard.ca",
+        "examples/pa/kotlin/CairnFfi.kt",
+        "examples/pa/kotlin/cairn_jni.c",
+        "examples/pa/rust_consumer.rs",
         "examples/pa/swift_consumer.swift",
-        "examples/pa/tools.ca"
+        "examples/pa/tools.ca",
+        "tests/ffi_golden.rs"
       ],
       "relations": [
         {
@@ -226,7 +232,8 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "tests/end_to_end.rs"
+          "tests/end_to_end.rs",
+          "tests/ffi_golden.rs"
         ],
         "deploys": [],
         "artifacts": [],
