@@ -160,6 +160,7 @@
         "src/parser.rs",
         "src/sha256.rs",
         "src/verify.rs",
+        "tests/canonical_ir.rs",
         "tests/end_to_end.rs",
         "tests/loop_units.rs"
       ],
@@ -175,6 +176,7 @@
         "agents": [],
         "commits": [],
         "tests": [
+          "tests/canonical_ir.rs",
           "tests/end_to_end.rs",
           "tests/loop_units.rs"
         ],
