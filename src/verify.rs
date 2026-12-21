@@ -81,6 +81,21 @@ pub struct LockFile {
     pub canonical_ir_sha256: String,
     pub archive_sha256: String,
     pub sources: Vec<LockSource>,
+    pub header_sha256: Option<String>,
+    pub extern_policy: Option<ExternPolicy>,
+    pub extern_inputs: Vec<LockSource>,
+}
+
+/// Full workspace specification evaluated against or written to `cairn.lock.json`.
+#[derive(Debug, Clone, Copy)]
+pub struct LockSpec<'a> {
+    pub sources: &'a [(String, String)],
+    pub ir_sha256: &'a str,
+    pub archive_path: &'a Path,
+    pub header_path: &'a Path,
+    pub extern_policy: ExternPolicy,
+    pub extern_inputs: &'a [(String, String)],
+    pub has_extern_c: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +302,7 @@ pub fn verify_and_build_with_policy(
 
     // Stage 3: Generate & run exhaustive native machine-code verifier.
     let header = emit_c_header(prog);
+    let header_sha256 = sha256_hex(header.as_bytes());
     fs::write(&header_path, &header).map_err(|e| format!("write cairn.h: {e}"))?;
 
     let driver_c = generate_verifier_driver(prog, &extern_coverage.stubbed_symbols);
@@ -531,6 +547,7 @@ pub fn verify_and_build_with_policy(
         &ir_sha256,
         &verify_ll_sha256,
         &release_ll_sha256,
+        &header_sha256,
         &archive_sha256,
         verified_cases,
         &extern_coverage,
@@ -2455,6 +2472,7 @@ fn build_proof_json(
     ir_sha: &str,
     verify_ll_sha: &str,
     release_ll_sha: &str,
+    header_sha: &str,
     archive_sha: &str,
     verified_cases: u64,
     extern_coverage: &ExternCoverage,
@@ -2474,14 +2492,16 @@ fn build_proof_json(
         };
         let _ = writeln!(
             out,
-            "    {{\"path\": \"{}\", \"sha256\": \"{sha}\"}}{comma}",
-            esc(path)
+            "    {{\"path\": \"{}\", \"sha256\": \"{}\"}}{comma}",
+            esc(path),
+            esc(sha)
         );
     }
     out.push_str("  ],\n");
     let _ = writeln!(out, "  \"canonical_ir_sha256\": \"{ir_sha}\",");
     let _ = writeln!(out, "  \"verify_llvm_ir_sha256\": \"{verify_ll_sha}\",");
     let _ = writeln!(out, "  \"release_llvm_ir_sha256\": \"{release_ll_sha}\",");
+    let _ = writeln!(out, "  \"header_sha256\": \"{header_sha}\",");
     let _ = writeln!(out, "  \"native_archive_sha256\": \"{archive_sha}\",");
     let _ = writeln!(out, "  \"verified_cases\": {verified_cases},");
     let _ = writeln!(
@@ -2532,25 +2552,83 @@ pub type LoadedUnits = (Vec<Unit>, Vec<(String, String)>);
 pub fn load_units_from_paths(paths: &[PathBuf]) -> Result<LoadedUnits, String> {
     let mut units = Vec::new();
     let mut digests = Vec::new();
+    let mut seen_names = BTreeSet::new();
     for p in paths {
+        let name = Path::new(p)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.display().to_string());
+        if !seen_names.insert(name.clone()) {
+            return Err(format!(
+                "duplicate `.ca` source filename `{name}` (`{}` collides with an earlier input)",
+                p.display()
+            ));
+        }
         let content =
             fs::read_to_string(p).map_err(|e| format!("failed to read `{}`: {e}", p.display()))?;
         let sha = sha256_hex(content.as_bytes());
         let unit =
             crate::parser::parse_unit(&content).map_err(|e| format!("{}:{e}", p.display()))?;
         units.push(unit);
-        digests.push((
-            Path::new(p)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p.display().to_string()),
-            sha,
-        ));
+        digests.push((name, sha));
     }
     Ok((units, digests))
 }
 
 // ===================== Content-addressed proof lock =====================
+
+/// Hash `--extern` input files (bytes) into deterministically sorted `(basename, sha256)` pairs,
+/// rejecting duplicate basenames.
+pub fn hash_extern_inputs(paths: &[PathBuf]) -> Result<Vec<(String, String)>, String> {
+    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    for p in paths {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("extern input `{}` has no valid filename", p.display()))?;
+        if by_name.contains_key(&name) {
+            return Err(format!(
+                "duplicate extern input filename `{name}` (`{}` collides with an earlier `--extern` input)",
+                p.display()
+            ));
+        }
+        let bytes = fs::read(p)
+            .map_err(|e| format!("failed to read extern input `{}`: {e}", p.display()))?;
+        by_name.insert(name, sha256_hex(&bytes));
+    }
+    Ok(by_name.into_iter().collect())
+}
+
+fn ensure_lock_parent(lock_path: &Path) -> Result<(), String> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create lock dir `{}`: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn format_lock_entries(entries: &[(String, String)]) -> String {
+    if entries.is_empty() {
+        return "[]".to_string();
+    }
+    let mut ordered = entries.to_vec();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = String::from("[\n");
+    for (i, (path, sha)) in ordered.iter().enumerate() {
+        let comma = if i + 1 < ordered.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"path\": \"{}\", \"sha256\": \"{}\"}}{comma}",
+            esc(path),
+            esc(sha)
+        );
+    }
+    out.push_str("  ]");
+    out
+}
 
 /// Write the deterministic `cairn.lock.json`; sources are sorted so output is
 /// byte-identical regardless of the order `.ca` files were passed.
@@ -2560,26 +2638,64 @@ pub fn write_lock_file(
     ir_sha256: &str,
     archive_sha256: &str,
 ) -> Result<(), String> {
-    if let Some(parent) = lock_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create lock dir `{}`: {e}", parent.display()))?;
-    }
-    let mut ordered = sources.to_vec();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = format!(
-        "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{ir_sha256}\",\n  \"archive_sha256\": \"{archive_sha256}\",\n  \"sources\": [\n"
+    ensure_lock_parent(lock_path)?;
+    let out = format!(
+        "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{}\",\n  \"archive_sha256\": \"{}\",\n  \"sources\": {}\n}}\n",
+        esc(ir_sha256),
+        esc(archive_sha256),
+        format_lock_entries(sources)
     );
-    for (i, (path, sha)) in ordered.iter().enumerate() {
-        let comma = if i + 1 < ordered.len() { "," } else { "" };
-        out.push_str(&format!(
-            "    {{\"path\": \"{}\", \"sha256\": \"{sha}\"}}{comma}\n",
-            esc(path)
-        ));
-    }
-    out.push_str("  ]\n}\n");
     fs::write(lock_path, out).map_err(|e| format!("write lock `{}`: {e}", lock_path.display()))
+}
+
+/// Write a hardened `cairn.lock.json` sealing `header_sha256`, `extern_policy`, and sorted
+/// `extern_inputs` alongside the legacy fields.
+pub fn write_lock_spec(
+    lock_path: &Path,
+    spec: &LockSpec<'_>,
+    archive_sha256: &str,
+    header_sha256: &str,
+) -> Result<(), String> {
+    ensure_lock_parent(lock_path)?;
+    let out = format!(
+        "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{}\",\n  \"archive_sha256\": \"{}\",\n  \"header_sha256\": \"{}\",\n  \"extern_policy\": \"{}\",\n  \"sources\": {},\n  \"extern_inputs\": {}\n}}\n",
+        esc(spec.ir_sha256),
+        esc(archive_sha256),
+        esc(header_sha256),
+        spec.extern_policy.as_str(),
+        format_lock_entries(spec.sources),
+        format_lock_entries(spec.extern_inputs)
+    );
+    fs::write(lock_path, out).map_err(|e| format!("write lock `{}`: {e}", lock_path.display()))
+}
+
+fn parse_lock_sources(val: &Json, field: &str) -> Result<Vec<LockSource>, String> {
+    let items = val
+        .as_array()
+        .ok_or_else(|| format!("lock field `{field}` must be an array"))?;
+    let mut entries = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        if item.as_object().is_none() {
+            return Err(format!("lock `{field}` entry must be an object"));
+        }
+        let path = item
+            .get("path")
+            .and_then(Json::as_str)
+            .ok_or_else(|| format!("lock `{field}` entry missing `path`"))?;
+        if !seen.insert(path.to_owned()) {
+            return Err(format!("duplicate `{field}` entry path `{path}`"));
+        }
+        let sha256 = item
+            .get("sha256")
+            .and_then(Json::as_str)
+            .ok_or_else(|| format!("lock `{field}` entry missing `sha256`"))?;
+        entries.push(LockSource {
+            path: path.to_owned(),
+            sha256: sha256.to_owned(),
+        });
+    }
+    Ok(entries)
 }
 
 /// Read a lock file into [`LockFile`]; any parse/shape error is returned so the
@@ -2614,37 +2730,46 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
     let canonical_ir_sha256 = req("canonical_ir_sha256")?;
     let archive_sha256 = req("archive_sha256")?;
     let sources = match root.get("sources") {
-        Some(val) => {
-            let items = val
-                .as_array()
-                .ok_or_else(|| "lock field `sources` must be an array".to_string())?;
-            let mut entries = Vec::with_capacity(items.len());
-            for item in items {
-                if item.as_object().is_none() {
-                    return Err("lock source entry must be an object".to_string());
-                }
-                let path = item
-                    .get("path")
-                    .and_then(Json::as_str)
-                    .ok_or("source entry missing `path`")?;
-                let sha256 = item
-                    .get("sha256")
-                    .and_then(Json::as_str)
-                    .ok_or("source entry missing `sha256`")?;
-                entries.push(LockSource {
-                    path: path.to_owned(),
-                    sha256: sha256.to_owned(),
-                });
-            }
-            entries
-        }
+        Some(val) => parse_lock_sources(val, "sources")?,
         None => return Err(format!("lock `{}` missing `sources`", lock_path.display())),
+    };
+    let header_sha256 = match root.get("header_sha256") {
+        None => None,
+        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => {
+            return Err(format!(
+                "lock `{}` has invalid or empty string field `header_sha256`",
+                lock_path.display()
+            ));
+        }
+    };
+    let extern_policy = match root.get("extern_policy") {
+        None => None,
+        Some(Json::String(s)) if s == ExternPolicy::RequireReal.as_str() => {
+            Some(ExternPolicy::RequireReal)
+        }
+        Some(Json::String(s)) if s == ExternPolicy::AllowStubs.as_str() => {
+            Some(ExternPolicy::AllowStubs)
+        }
+        Some(_) => {
+            return Err(format!(
+                "lock `{}` has invalid `extern_policy` field",
+                lock_path.display()
+            ));
+        }
+    };
+    let extern_inputs = match root.get("extern_inputs") {
+        None => Vec::new(),
+        Some(val) => parse_lock_sources(val, "extern_inputs")?,
     };
     Ok(LockFile {
         schema,
         canonical_ir_sha256,
         archive_sha256,
         sources,
+        header_sha256,
+        extern_policy,
+        extern_inputs,
     })
 }
 
@@ -2656,6 +2781,84 @@ fn cache_miss(reason: impl Into<String>) -> LockStatus {
 
 fn tampered(path: impl Into<String>) -> LockStatus {
     LockStatus::Tampered { path: path.into() }
+}
+
+fn check_locked_entries(
+    locked_entries: &[LockSource],
+    current_entries: &[(String, String)],
+    label: &str,
+) -> Option<LockStatus> {
+    let current: BTreeMap<&str, &str> = current_entries
+        .iter()
+        .map(|(p, h)| (p.as_str(), h.as_str()))
+        .collect();
+    if current.len() != current_entries.len() {
+        return Some(cache_miss(format!("duplicate {label} filename")));
+    }
+    if locked_entries.len() != current_entries.len() {
+        return Some(cache_miss(format!(
+            "{label} set changed: lock records {} file(s), workspace provides {}",
+            locked_entries.len(),
+            current_entries.len()
+        )));
+    }
+    let mut locked: Vec<&LockSource> = locked_entries.iter().collect();
+    locked.sort_by(|a, b| a.path.cmp(&b.path));
+    for entry in locked {
+        match current.get(entry.path.as_str()) {
+            None => {
+                return Some(cache_miss(format!(
+                    "locked {label} `{}` is no longer provided",
+                    entry.path
+                )));
+            }
+            Some(h) if *h != entry.sha256 => return Some(tampered(entry.path.clone())),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn evaluate_lock_core(
+    lock: &LockFile,
+    current_sources: &[(String, String)],
+    ir_sha256: &str,
+    archive_path: &Path,
+) -> Option<LockStatus> {
+    if lock.schema != LOCK_SCHEMA {
+        return Some(cache_miss(format!(
+            "unsupported lock schema `{}` (expected `{LOCK_SCHEMA}`)",
+            lock.schema
+        )));
+    }
+    if lock.canonical_ir_sha256.is_empty() || lock.archive_sha256.is_empty() {
+        return Some(cache_miss("lock is missing required digest fields"));
+    }
+    if let Some(status) = check_locked_entries(&lock.sources, current_sources, "source") {
+        return Some(status);
+    }
+    if lock.canonical_ir_sha256 != ir_sha256 {
+        return Some(tampered("canonical_ir_sha256"));
+    }
+    if !archive_path.is_file() {
+        return Some(cache_miss(format!(
+            "archive `{}` is missing",
+            archive_path.display()
+        )));
+    }
+    let bytes = match fs::read(archive_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Some(cache_miss(format!(
+                "cannot read archive `{}`: {e}",
+                archive_path.display()
+            )));
+        }
+    };
+    if sha256_hex(&bytes) != lock.archive_sha256 {
+        return Some(tampered("libcairn.a"));
+    }
+    None
 }
 
 /// Compare current sources / canonical IR / archive against the lock without
@@ -2672,57 +2875,56 @@ pub fn evaluate_lock(
         Ok(lock) => lock,
         Err(reason) => return cache_miss(reason),
     };
-    if lock.schema != LOCK_SCHEMA {
-        return cache_miss(format!(
-            "unsupported lock schema `{}` (expected `{LOCK_SCHEMA}`)",
-            lock.schema
-        ));
+    evaluate_lock_core(&lock, current_sources, ir_sha256, archive_path)
+        .unwrap_or(LockStatus::CacheHit {})
+}
+
+/// Compare the full workspace specification (sources, IR, archive, `cairn.h`, `extern_policy`,
+/// and `extern_inputs`) against `lock_path` without spawning a compiler.
+pub fn evaluate_lock_spec(lock_path: &Path, spec: &LockSpec<'_>) -> LockStatus {
+    let lock = match read_lock_file(lock_path) {
+        Ok(lock) => lock,
+        Err(reason) => return cache_miss(reason),
+    };
+    if let Some(status) =
+        evaluate_lock_core(&lock, spec.sources, spec.ir_sha256, spec.archive_path)
+    {
+        return status;
     }
-    if lock.canonical_ir_sha256.is_empty() || lock.archive_sha256.is_empty() {
-        return cache_miss("lock is missing required digest fields");
-    }
-    let current: BTreeMap<&str, &str> = current_sources
-        .iter()
-        .map(|(p, h)| (p.as_str(), h.as_str()))
-        .collect();
-    if lock.sources.len() != current_sources.len() {
-        return cache_miss(format!(
-            "source set changed: lock records {} file(s), workspace provides {}",
-            lock.sources.len(),
-            current_sources.len()
-        ));
-    }
-    let mut locked = lock.sources;
-    locked.sort_by(|a, b| a.path.cmp(&b.path));
-    for entry in &locked {
-        match current.get(entry.path.as_str()) {
-            None => {
+    if let Some(expected_header) = &lock.header_sha256 {
+        if !spec.header_path.is_file() {
+            return cache_miss(format!("header `{}` is missing", spec.header_path.display()));
+        }
+        let bytes = match fs::read(spec.header_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
                 return cache_miss(format!(
-                    "locked source `{}` is no longer provided",
-                    entry.path
+                    "cannot read header `{}`: {e}",
+                    spec.header_path.display()
                 ));
             }
-            Some(h) if *h != entry.sha256 => return tampered(entry.path.clone()),
-            _ => {}
+        };
+        if sha256_hex(&bytes) != *expected_header {
+            return tampered("cairn.h");
         }
     }
-    if lock.canonical_ir_sha256 != ir_sha256 {
-        return tampered("canonical_ir_sha256");
-    }
-    if !archive_path.is_file() {
-        return cache_miss(format!("archive `{}` is missing", archive_path.display()));
-    }
-    let bytes = match fs::read(archive_path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            return cache_miss(format!(
-                "cannot read archive `{}`: {e}",
-                archive_path.display()
-            ));
+    if spec.has_extern_c || !spec.extern_inputs.is_empty() {
+        if lock.extern_policy.is_none() {
+            return cache_miss("legacy lock is missing extern policy/input metadata");
         }
-    };
-    if sha256_hex(&bytes) != lock.archive_sha256 {
-        return tampered("libcairn.a");
+        if lock.extern_policy != Some(spec.extern_policy) {
+            return tampered("extern_policy");
+        }
+        if let Some(status) =
+            check_locked_entries(&lock.extern_inputs, spec.extern_inputs, "extern input")
+        {
+            return status;
+        }
+    } else if !lock.extern_inputs.is_empty() {
+        return cache_miss(format!(
+            "extern input set changed: lock records {} file(s), workspace provides 0",
+            lock.extern_inputs.len()
+        ));
     }
     LockStatus::CacheHit {}
 }
