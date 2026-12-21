@@ -1061,3 +1061,621 @@ int main(void) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn struct_equality_in_extern_exec_rules_lowers_without_struct_icmp() {
+    let src = r#"
+unit exec_eq v1
+type Pair = { a: bool, b: i32 }
+
+op extern "exec" run_true as "/bin/true"() -> i32
+  budget mem <= 64B, steps <= 16
+  rule when Pair { a: true, b: 1 } == Pair { a: true, b: 1 } => out == 0
+  rule when Pair { a: true, b: 1 } != Pair { a: false, b: 2 } => out == 0
+"#;
+    let prog = check_program(vec![parse_unit(src).unwrap()]).unwrap();
+
+    for mode in [EmitMode::Release, EmitMode::Verify] {
+        let ir = emit_llvm_ir(&prog, mode);
+        let ir2 = emit_llvm_ir(&prog, mode);
+        assert_eq!(ir, ir2, "emitted LLVM IR must be deterministic");
+        assert!(ir.contains("; ModuleID = 'cairn'"));
+        assert!(
+            !ir.contains("icmp eq %struct."),
+            "must never emit `icmp eq %struct.`:\n{ir}"
+        );
+        assert!(
+            !ir.contains("icmp ne %struct."),
+            "must never emit `icmp ne %struct.`:\n{ir}"
+        );
+
+        let body = fn_body(&ir, "cairn_exec_eq__run_true");
+        assert!(body.contains("extractvalue %struct.cairn_exec_eq_Pair "));
+        assert!(body.contains("icmp eq i1"));
+        assert!(body.contains("icmp eq i32"));
+        assert!(body.contains("and i1"));
+        assert!(body.contains("xor i1 "));
+        assert!(body.contains(", true\n"));
+    }
+
+    if let Some((driver, prefix, accepts_x_ir)) = llvm_driver() {
+        let dir = fresh_tmp("exec_eq_compile");
+        let ll_path = dir.join("release.ll");
+        let obj_path = dir.join("release.o");
+        fs::write(&ll_path, emit_llvm_ir(&prog, EmitMode::Release)).unwrap();
+        let mut cmd = Command::new(&driver);
+        cmd.args(&prefix);
+        cmd.arg("-O2");
+        if accepts_x_ir {
+            cmd.args(["-x", "ir"]);
+        }
+        cmd.args([
+            "-c",
+            ll_path.to_str().unwrap(),
+            "-o",
+            obj_path.to_str().unwrap(),
+        ]);
+        let out = cmd.output().expect("compile exec_eq release.ll");
+        assert!(
+            out.status.success(),
+            "exec_eq LLVM IR failed to compile at -O2:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn cross_unit_shadowed_transitive_and_ambiguous_struct_eq_compiles_and_runs() {
+    let base_a = parse_unit(
+        r#"
+unit base_a v1
+type Box = { x: i32, y: i32 }
+type Item = One | Two
+
+op make_a(x: i32, y: i32) -> Box
+  budget mem <= 64B, steps <= 16
+{
+  return Box { x: x, y: y };
+}
+
+op make_item(high: bool) -> Item
+  budget mem <= 64B, steps <= 16
+{
+  if high {
+    return Item.Two;
+  }
+  return Item.One;
+}
+"#,
+    )
+    .unwrap();
+    let base_b = parse_unit(
+        r#"
+unit base_b v1
+type Box = { flag: bool, code: i32 }
+
+op make_b(flag: bool, code: i32) -> Box
+  budget mem <= 64B, steps <= 16
+{
+  return Box { flag: flag, code: code };
+}
+"#,
+    )
+    .unwrap();
+    let mid = parse_unit(
+        r#"
+unit mid v1
+uses base_a
+
+op forward_a(x: i32, y: i32) -> Box
+  budget mem <= 128B, steps <= 64
+{
+  return base_a.make_a(x, y);
+}
+"#,
+    )
+    .unwrap();
+    let shadow_app = parse_unit(
+        r#"
+unit shadow_app v1
+uses base_a
+type Box = { flag: bool }
+type Item = { v: i32 }
+
+op eq_shadowed_box(x1: i32, y1: i32, x2: i32, y2: i32) -> bool
+  budget mem <= 256B, steps <= 128
+{
+  return base_a.make_a(x1, y1) == base_a.make_a(x2, y2);
+}
+
+op ne_shadowed_box(x1: i32, y1: i32, x2: i32, y2: i32) -> bool
+  budget mem <= 256B, steps <= 128
+{
+  return base_a.make_a(x1, y1) != base_a.make_a(x2, y2);
+}
+
+op proj_local_box(b: Box) -> bool
+  budget mem <= 64B, steps <= 16
+{
+  return b.flag;
+}
+
+op eq_shadowed_item(h1: bool, h2: bool) -> bool
+  budget mem <= 256B, steps <= 128
+{
+  return base_a.make_item(h1) == base_a.make_item(h2);
+}
+
+op ne_shadowed_item(h1: bool, h2: bool) -> bool
+  budget mem <= 256B, steps <= 128
+{
+  return base_a.make_item(h1) != base_a.make_item(h2);
+}
+"#,
+    )
+    .unwrap();
+    let trans_app = parse_unit(
+        r#"
+unit trans_app v1
+uses mid
+
+op eq_trans_box(x1: i32, y1: i32, x2: i32, y2: i32) -> bool
+  budget mem <= 512B, steps <= 256
+{
+  return mid.forward_a(x1, y1) == mid.forward_a(x2, y2);
+}
+
+op ne_trans_box(x1: i32, y1: i32, x2: i32, y2: i32) -> bool
+  budget mem <= 512B, steps <= 256
+{
+  return mid.forward_a(x1, y1) != mid.forward_a(x2, y2);
+}
+"#,
+    )
+    .unwrap();
+    let ambig_app = parse_unit(
+        r#"
+unit ambig_app v1
+uses base_a, base_b
+
+op eq_ambig_a(x1: i32, y1: i32, x2: i32, y2: i32) -> bool
+  budget mem <= 256B, steps <= 128
+{
+  return base_a.make_a(x1, y1) == base_a.make_a(x2, y2);
+}
+
+op ne_ambig_a(x1: i32, y1: i32, x2: i32, y2: i32) -> bool
+  budget mem <= 256B, steps <= 128
+{
+  return base_a.make_a(x1, y1) != base_a.make_a(x2, y2);
+}
+
+op eq_ambig_b(f1: bool, c1: i32, f2: bool, c2: i32) -> bool
+  budget mem <= 256B, steps <= 128
+{
+  return base_b.make_b(f1, c1) == base_b.make_b(f2, c2);
+}
+
+op ne_ambig_b(f1: bool, c1: i32, f2: bool, c2: i32) -> bool
+  budget mem <= 256B, steps <= 128
+{
+  return base_b.make_b(f1, c1) != base_b.make_b(f2, c2);
+}
+"#,
+    )
+    .unwrap();
+
+    let prog = check_program(vec![
+        base_a, base_b, mid, shadow_app, trans_app, ambig_app,
+    ])
+    .expect("cross-unit nominal fixtures must type-check");
+
+    for mode in [EmitMode::Release, EmitMode::Verify] {
+        let ir = emit_llvm_ir(&prog, mode);
+        let ir2 = emit_llvm_ir(&prog, mode);
+        assert_eq!(ir, ir2, "emitted LLVM IR must be deterministic");
+        assert!(!ir.contains("icmp eq %struct."), "found struct icmp eq:\n{ir}");
+        assert!(!ir.contains("icmp ne %struct."), "found struct icmp ne:\n{ir}");
+
+        for sym in [
+            "cairn_shadow_app__eq_shadowed_box",
+            "cairn_shadow_app__ne_shadowed_box",
+            "cairn_trans_app__eq_trans_box",
+            "cairn_trans_app__ne_trans_box",
+            "cairn_ambig_app__eq_ambig_a",
+            "cairn_ambig_app__ne_ambig_a",
+        ] {
+            let body = fn_body(&ir, sym);
+            assert!(
+                body.contains("extractvalue %struct.cairn_base_a_Box "),
+                "expected base_a.Box extractvalue in @{sym}:\n{body}"
+            );
+            assert!(body.contains("icmp eq i32"), "missing i32 eq in @{sym}");
+            assert!(body.contains("and i1"), "missing and i1 fold in @{sym}");
+            if sym.contains("__ne_") {
+                assert!(body.contains("xor i1 "), "missing xor negation in @{sym}");
+            }
+        }
+
+        for sym in [
+            "cairn_shadow_app__eq_shadowed_item",
+            "cairn_shadow_app__ne_shadowed_item",
+        ] {
+            let body = fn_body(&ir, sym);
+            assert!(
+                !body.contains("extractvalue "),
+                "shadowed enum @{sym} must not lower via extractvalue:\n{body}"
+            );
+            if sym.contains("__eq_") {
+                assert!(body.contains("icmp eq i32"), "missing icmp eq i32 in @{sym}");
+            } else {
+                assert!(body.contains("icmp ne i32"), "missing icmp ne i32 in @{sym}");
+            }
+        }
+
+        for sym in [
+            "cairn_ambig_app__eq_ambig_b",
+            "cairn_ambig_app__ne_ambig_b",
+        ] {
+            let body = fn_body(&ir, sym);
+            assert!(
+                body.contains("extractvalue %struct.cairn_base_b_Box "),
+                "expected base_b.Box extractvalue in @{sym}:\n{body}"
+            );
+            assert!(body.contains("icmp eq i1"), "missing i1 eq in @{sym}");
+            assert!(body.contains("icmp eq i32"), "missing i32 eq in @{sym}");
+            assert!(body.contains("and i1"), "missing and i1 fold in @{sym}");
+        }
+    }
+
+    if let Some((driver, prefix, accepts_x_ir)) = llvm_driver() {
+        let dir = fresh_tmp("cross_unit_eq");
+        let header_path = dir.join("cairn.h");
+        let ll_path = dir.join("release.ll");
+        let obj_path = dir.join("release.o");
+        let harness_c = dir.join("harness.c");
+        let harness_bin = dir.join("harness");
+
+        fs::write(&header_path, emit_c_header(&prog)).unwrap();
+        fs::write(&ll_path, emit_llvm_ir(&prog, EmitMode::Release)).unwrap();
+
+        let mut ll_cmd = Command::new(&driver);
+        ll_cmd.args(&prefix);
+        ll_cmd.arg("-O2");
+        if accepts_x_ir {
+            ll_cmd.args(["-x", "ir"]);
+        }
+        ll_cmd.args([
+            "-c",
+            ll_path.to_str().unwrap(),
+            "-o",
+            obj_path.to_str().unwrap(),
+        ]);
+        let ll_out = ll_cmd.output().expect("compile cross_unit release.ll");
+        assert!(
+            ll_out.status.success(),
+            "cross_unit LLVM IR failed to compile at -O2:\n{}",
+            String::from_utf8_lossy(&ll_out.stderr)
+        );
+
+        fs::write(
+            &harness_c,
+            r#"
+#include <stdio.h>
+#include "cairn.h"
+
+int main(void) {
+    if (!cairn_shadow_app__eq_shadowed_box(3, 7, 3, 7)) return 1;
+    if (cairn_shadow_app__ne_shadowed_box(3, 7, 3, 7)) return 2;
+    if (cairn_shadow_app__eq_shadowed_box(3, 7, 3, 8)) return 3;
+    if (!cairn_shadow_app__ne_shadowed_box(3, 7, 3, 8)) return 4;
+    cairn_shadow_app_Box local_b = { true };
+    if (!cairn_shadow_app__proj_local_box(local_b)) return 5;
+    local_b.flag = false;
+    if (cairn_shadow_app__proj_local_box(local_b)) return 6;
+
+    if (!cairn_shadow_app__eq_shadowed_item(true, true)) return 10;
+    if (cairn_shadow_app__ne_shadowed_item(true, true)) return 11;
+    if (cairn_shadow_app__eq_shadowed_item(true, false)) return 12;
+    if (!cairn_shadow_app__ne_shadowed_item(true, false)) return 13;
+
+    if (!cairn_trans_app__eq_trans_box(11, 22, 11, 22)) return 20;
+    if (cairn_trans_app__ne_trans_box(11, 22, 11, 22)) return 21;
+    if (cairn_trans_app__eq_trans_box(11, 22, 99, 22)) return 22;
+    if (!cairn_trans_app__ne_trans_box(11, 22, 99, 22)) return 23;
+
+    if (!cairn_ambig_app__eq_ambig_a(5, 6, 5, 6)) return 30;
+    if (cairn_ambig_app__ne_ambig_a(5, 6, 5, 6)) return 31;
+    if (cairn_ambig_app__eq_ambig_a(5, 6, 5, 9)) return 32;
+    if (!cairn_ambig_app__ne_ambig_a(5, 6, 5, 9)) return 33;
+
+    if (!cairn_ambig_app__eq_ambig_b(true, 77, true, 77)) return 40;
+    if (cairn_ambig_app__ne_ambig_b(true, 77, true, 77)) return 41;
+    if (cairn_ambig_app__eq_ambig_b(true, 77, false, 77)) return 42;
+    if (!cairn_ambig_app__ne_ambig_b(true, 77, false, 77)) return 43;
+    if (cairn_ambig_app__eq_ambig_b(true, 77, true, 78)) return 44;
+    if (!cairn_ambig_app__ne_ambig_b(true, 77, true, 78)) return 45;
+
+    printf("CROSS_UNIT_EQ_OK\n");
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+
+        let mut link_cmd = Command::new(&driver);
+        link_cmd.args(&prefix);
+        link_cmd.args([
+            "-O2",
+            "-I",
+            dir.to_str().unwrap(),
+            harness_c.to_str().unwrap(),
+            obj_path.to_str().unwrap(),
+            "-o",
+            harness_bin.to_str().unwrap(),
+        ]);
+        let link_out = link_cmd.output().expect("link cross_unit harness");
+        assert!(
+            link_out.status.success(),
+            "cross_unit harness failed to link:\n{}",
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+        let run = Command::new(&harness_bin).output().unwrap();
+        assert!(
+            run.status.success(),
+            "cross_unit harness failed:\nSTDOUT:{}\nSTDERR:{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stdout).contains("CROSS_UNIT_EQ_OK"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn direct_struct_push_call_arg_zero_initializes_padding_across_c_ffi_o2() {
+    let Some((driver, prefix, accepts_x_ir)) = llvm_driver() else {
+        return;
+    };
+
+    let src = r#"
+unit ffi_pad_arg v1
+type BoolPad = { a: bool, b: i32 }
+type Eight = { a: i32, b: bool, c: bool }
+type TwelvePad = { a: bool, b: i32, c: bool }
+type Twenty = { a: i32, b: i32, c: i32, d: i32, e: i32 }
+
+op extern "c" check_bp as "c_check_bp"(p: BoolPad) -> bool
+  budget mem <= 64B, steps <= 16
+
+op extern "c" check_eight as "c_check_eight"(p: Eight) -> bool
+  budget mem <= 64B, steps <= 16
+
+op extern "c" check_twelve as "c_check_twelve"(p: TwelvePad) -> bool
+  budget mem <= 64B, steps <= 16
+
+op extern "c" ext_twenty as "c_ext_twenty"(p: Twenty) -> Twenty
+  budget mem <= 64B, steps <= 16
+  rule when true => out == p
+
+op call_check_bp(a: bool, b: i32) -> bool
+  budget mem <= 128B, steps <= 64
+{
+  return check_bp(BoolPad { a: a, b: b });
+}
+
+op call_check_eight(a: i32, b: bool, c: bool) -> bool
+  budget mem <= 128B, steps <= 64
+{
+  return check_eight(Eight { a: a, b: b, c: c });
+}
+
+op call_check_twelve(a: bool, b: i32, c: bool) -> bool
+  budget mem <= 128B, steps <= 64
+{
+  return check_twelve(TwelvePad { a: a, b: b, c: c });
+}
+
+op call_ext_twenty(x: i32) -> Twenty
+  budget mem <= 128B, steps <= 64
+{
+  return ext_twenty(Twenty { a: x, b: 20, c: 30, d: 40, e: 50 });
+}
+"#;
+    let prog = check_program(vec![parse_unit(src).unwrap()]).unwrap();
+    let release_ll = emit_llvm_ir(&prog, EmitMode::Release);
+    assert_pack_zero_initialized(
+        fn_body(&release_ll, "cairn_ffi_pad_arg__call_check_bp"),
+        "%struct.cairn_ffi_pad_arg_BoolPad",
+        &[(0, "i64")],
+    );
+    assert_pack_zero_initialized(
+        fn_body(&release_ll, "cairn_ffi_pad_arg__call_check_eight"),
+        "%struct.cairn_ffi_pad_arg_Eight",
+        &[(0, "i64")],
+    );
+    assert_pack_zero_initialized(
+        fn_body(&release_ll, "cairn_ffi_pad_arg__call_check_twelve"),
+        "%struct.cairn_ffi_pad_arg_TwelvePad",
+        &[(0, "i64"), (8, "i32")],
+    );
+
+    let dir = fresh_tmp("push_arg_pad");
+    let header_path = dir.join("cairn.h");
+    let ll_path = dir.join("release.ll");
+    let obj_path = dir.join("release.o");
+    let harness_c = dir.join("harness.c");
+    let harness_bin = dir.join("harness");
+
+    fs::write(&header_path, emit_c_header(&prog)).unwrap();
+    fs::write(&ll_path, &release_ll).unwrap();
+
+    let mut ll_cmd = Command::new(&driver);
+    ll_cmd.args(&prefix);
+    ll_cmd.arg("-O2");
+    if accepts_x_ir {
+        ll_cmd.args(["-x", "ir"]);
+    }
+    ll_cmd.args([
+        "-c",
+        ll_path.to_str().unwrap(),
+        "-o",
+        obj_path.to_str().unwrap(),
+    ]);
+    let ll_out = ll_cmd.output().expect("compile ffi_pad_arg release.ll");
+    assert!(
+        ll_out.status.success(),
+        "ffi_pad_arg LLVM IR failed to compile at -O2:\n{}",
+        String::from_utf8_lossy(&ll_out.stderr)
+    );
+
+    fs::write(
+        &harness_c,
+        r#"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "cairn.h"
+
+static bool g_bp_a;
+static int32_t g_bp_b;
+static int32_t g_e_a;
+static bool g_e_b;
+static bool g_e_c;
+static bool g_tw_a;
+static int32_t g_tw_b;
+static bool g_tw_c;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void dirty_stack(void) {
+    volatile uint8_t buf[256];
+    for (int i = 0; i < 256; i++) {
+        buf[i] = 0xA5;
+    }
+    (void)buf[0];
+}
+
+bool c_check_bp(cairn_ffi_pad_arg_BoolPad p) {
+    cairn_ffi_pad_arg_BoolPad exp;
+    memset(&exp, 0, sizeof(exp));
+    exp.a = g_bp_a;
+    exp.b = g_bp_b;
+
+    uint8_t raw[8];
+    uint8_t exp_raw[8];
+    memcpy(raw, &p, 8);
+    memcpy(exp_raw, &exp, 8);
+    return raw[1] == 0 && raw[2] == 0 && raw[3] == 0 && memcmp(raw, exp_raw, 8) == 0;
+}
+
+bool c_check_eight(cairn_ffi_pad_arg_Eight p) {
+    cairn_ffi_pad_arg_Eight exp;
+    memset(&exp, 0, sizeof(exp));
+    exp.a = g_e_a;
+    exp.b = g_e_b;
+    exp.c = g_e_c;
+
+    uint8_t raw[8];
+    uint8_t exp_raw[8];
+    memcpy(raw, &p, 8);
+    memcpy(exp_raw, &exp, 8);
+    return raw[6] == 0 && raw[7] == 0 && memcmp(raw, exp_raw, 8) == 0;
+}
+
+bool c_check_twelve(cairn_ffi_pad_arg_TwelvePad p) {
+    cairn_ffi_pad_arg_TwelvePad exp;
+    memset(&exp, 0, sizeof(exp));
+    exp.a = g_tw_a;
+    exp.b = g_tw_b;
+    exp.c = g_tw_c;
+
+    uint8_t raw[12];
+    uint8_t exp_raw[12];
+    memcpy(raw, &p, 12);
+    memcpy(exp_raw, &exp, 12);
+    /* Clang passes {bool, int32_t, bool} as (i64, i8) on SysV x86-64, so bytes
+       9..11 are outside the C argument's passed chunk and undefined in C; check
+       the internal padding bytes (1..3) inside chunk 0 plus all value fields. */
+    return raw[0] == exp_raw[0] &&
+           raw[1] == 0 && raw[2] == 0 && raw[3] == 0 &&
+           memcmp(raw + 4, exp_raw + 4, 4) == 0 &&
+           raw[8] == exp_raw[8];
+}
+
+cairn_ffi_pad_arg_Twenty c_ext_twenty(cairn_ffi_pad_arg_Twenty p) {
+    return p;
+}
+
+int main(void) {
+    if (sizeof(cairn_ffi_pad_arg_TwelvePad) != 12 ||
+        offsetof(cairn_ffi_pad_arg_TwelvePad, b) != 4 ||
+        offsetof(cairn_ffi_pad_arg_TwelvePad, c) != 8) {
+        return 10;
+    }
+
+    g_bp_a = true; g_bp_b = 0x13579BDF;
+    dirty_stack();
+    if (!cairn_ffi_pad_arg__call_check_bp(g_bp_a, g_bp_b)) return 20;
+    g_bp_a = false; g_bp_b = -99;
+    dirty_stack();
+    if (!cairn_ffi_pad_arg__call_check_bp(g_bp_a, g_bp_b)) return 21;
+
+    g_e_a = 0x2468ACE0; g_e_b = true; g_e_c = false;
+    dirty_stack();
+    if (!cairn_ffi_pad_arg__call_check_eight(g_e_a, g_e_b, g_e_c)) return 30;
+    g_e_a = -123; g_e_b = false; g_e_c = true;
+    dirty_stack();
+    if (!cairn_ffi_pad_arg__call_check_eight(g_e_a, g_e_b, g_e_c)) return 31;
+
+    g_tw_a = true; g_tw_b = 0x7F112233; g_tw_c = true;
+    dirty_stack();
+    if (!cairn_ffi_pad_arg__call_check_twelve(g_tw_a, g_tw_b, g_tw_c)) return 40;
+    g_tw_a = false; g_tw_b = -456; g_tw_c = false;
+    dirty_stack();
+    if (!cairn_ffi_pad_arg__call_check_twelve(g_tw_a, g_tw_b, g_tw_c)) return 41;
+
+    dirty_stack();
+    cairn_ffi_pad_arg_Twenty t = cairn_ffi_pad_arg__call_ext_twenty(10);
+    if (t.a != 10 || t.b != 20 || t.c != 30 || t.d != 40 || t.e != 50) return 50;
+
+    printf("PUSH_ARG_PAD_OK\n");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let mut link_cmd = Command::new(&driver);
+    link_cmd.args(&prefix);
+    link_cmd.args([
+        "-O2",
+        "-I",
+        dir.to_str().unwrap(),
+        harness_c.to_str().unwrap(),
+        obj_path.to_str().unwrap(),
+        "-o",
+        harness_bin.to_str().unwrap(),
+    ]);
+    let link_out = link_cmd.output().expect("link push_arg_pad harness");
+    assert!(
+        link_out.status.success(),
+        "push_arg_pad harness failed to link:\n{}",
+        String::from_utf8_lossy(&link_out.stderr)
+    );
+    let run = Command::new(&harness_bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "push_arg_pad harness failed:\nSTDOUT:{}\nSTDERR:{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("PUSH_ARG_PAD_OK"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

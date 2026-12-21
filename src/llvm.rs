@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::check::ResolvedProgram;
+use crate::check::{ResolvedProgram, ResolvedType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitMode {
@@ -61,6 +61,16 @@ pub fn llvm_value_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Strin
     }
 }
 
+/// LLVM IR value type for a canonically resolved type, preserving nominal
+/// ownership across shadowed, transitive, and ambiguous multi-unit boundaries.
+fn llvm_value_ty_resolved(ty: &ResolvedType) -> String {
+    match ty {
+        ResolvedType::Bool => "i1".to_string(),
+        ResolvedType::I32 | ResolvedType::Enum { .. } => "i32".to_string(),
+        ResolvedType::Struct { unit, name } => llvm_struct_type(unit, name),
+    }
+}
+
 /// Byte size/align of a scalar field type (`bool`/`i32`/closed enum). Product
 /// fields are restricted to these by the checker, so this never sees a struct.
 fn scalar_size_align(ty: &TypeRef) -> (usize, usize) {
@@ -82,8 +92,14 @@ pub struct StructLayout {
     pub align: usize,
 }
 
-pub fn struct_layout(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Option<StructLayout> {
-    let fields = prog.struct_fields(unit, type_name)?;
+fn struct_layout_by_owner(
+    prog: &ResolvedProgram,
+    owner: &str,
+    type_name: &str,
+) -> Option<StructLayout> {
+    let fields = prog
+        .structs
+        .get(&(owner.to_string(), type_name.to_string()))?;
     let mut offset = 0usize;
     let mut align = 1usize;
     for f in fields {
@@ -96,6 +112,11 @@ pub fn struct_layout(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Op
         size: round_up(offset, align),
         align,
     })
+}
+
+pub fn struct_layout(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Option<StructLayout> {
+    let owner = prog.struct_owner(unit, type_name)?;
+    struct_layout_by_owner(prog, owner, type_name)
 }
 
 /// One integer register chunk of the SysV integer-only coercion of a struct.
@@ -122,9 +143,12 @@ pub struct StructAbi {
     pub chunks: Vec<ChunkAbi>,
 }
 
-pub fn struct_abi(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Option<StructAbi> {
-    let owner = prog.struct_owner(unit, type_name)?;
-    let layout = struct_layout(prog, unit, type_name)?;
+fn struct_abi_by_owner(
+    prog: &ResolvedProgram,
+    owner: &str,
+    type_name: &str,
+) -> Option<StructAbi> {
+    let layout = struct_layout_by_owner(prog, owner, type_name)?;
     let ll_ty = llvm_struct_type(owner, type_name);
     let indirect = layout.size > 16;
     let mut chunks = Vec::new();
@@ -156,6 +180,11 @@ pub fn struct_abi(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Optio
         indirect,
         chunks,
     })
+}
+
+pub fn struct_abi(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Option<StructAbi> {
+    let owner = prog.struct_owner(unit, type_name)?;
+    struct_abi_by_owner(prog, owner, type_name)
 }
 
 fn struct_abi_for_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Option<StructAbi> {
@@ -516,21 +545,21 @@ fn emit_extern_wrapper(
         }
     }
 
+    let out_rty = prog.resolve_type(unit, &op.ret).expect("checked ret type");
     if !op.rules.is_empty() {
-        let rty = llvm_value_ty(prog, unit, &op.ret);
+        let rty = llvm_value_ty_resolved(&out_rty);
         if is_sret {
             // The foreign call wrote directly into the forwarded sret slot.
             cg.locals.insert(
                 "out".to_string(),
-                (sig.sret.clone().expect("sret name"), op.ret.clone()),
+                (sig.sret.clone().expect("sret name"), out_rty.clone()),
             );
         } else {
             let out_slot = "%slot_out".to_string();
             let out_val = out_value.clone().expect("direct out value");
             let _ = writeln!(cg.body, "  {out_slot} = alloca {rty}");
             let _ = writeln!(cg.body, "  store {rty} {out_val}, ptr {out_slot}");
-            cg.locals
-                .insert("out".to_string(), (out_slot, op.ret.clone()));
+            cg.locals.insert("out".to_string(), (out_slot, out_rty.clone()));
         }
 
         emit_boundary_rules(&mut cg, op, trace_id, mode);
@@ -540,7 +569,7 @@ fn emit_extern_wrapper(
         let _ = writeln!(cg.body, "  ret void");
     } else {
         let out_val = out_value.expect("direct out value");
-        cg.emit_return_value(&out_val, &op.ret);
+        cg.emit_return_value(&out_val, &out_rty);
     }
     out.push_str(&cg.body);
     let _ = writeln!(out, "}}\n");
@@ -624,7 +653,7 @@ fn emit_extern_exec_op(
         let _ = writeln!(cg.body, "  %slot_out = alloca i32");
         let _ = writeln!(cg.body, "  store i32 {out_val}, ptr %slot_out");
         cg.locals
-            .insert("out".to_string(), ("%slot_out".to_string(), TypeRef::I32));
+            .insert("out".to_string(), ("%slot_out".to_string(), ResolvedType::I32));
         emit_boundary_rules(&mut cg, op, trace_id, mode);
     }
     let _ = writeln!(cg.body, "  ret i32 {out_val}");
@@ -690,7 +719,7 @@ struct FnCodegen<'a> {
     unit: &'a Unit,
     mode: EmitMode,
     body: String,
-    locals: BTreeMap<String, (String, TypeRef)>,
+    locals: BTreeMap<String, (String, ResolvedType)>,
     next_tmp: usize,
     next_lbl: usize,
     terminated: bool,
@@ -754,7 +783,11 @@ impl<'a> FnCodegen<'a> {
         } else {
             let _ = writeln!(self.body, "  store {lty} {}, ptr {slot}", incoming[0]);
         }
-        self.locals.insert(p.name.clone(), (slot, p.ty.clone()));
+        let param_rty = self
+            .prog
+            .resolve_type(self.unit, &p.ty)
+            .expect("checked param type");
+        self.locals.insert(p.name.clone(), (slot, param_rty));
     }
 
     /// Zero-initialize every integer ABI chunk on `pack` before storing the
@@ -772,10 +805,12 @@ impl<'a> FnCodegen<'a> {
         }
     }
 
-    /// Emit the function `ret` for a computed value of Cairn type `ty`,
+    /// Emit the function `ret` for a computed value of canonically resolved type `ty`,
     /// performing struct chunk packing or `sret` storage as required.
-    fn emit_return_value(&mut self, val: &str, ty: &TypeRef) {
-        if let Some(abi) = struct_abi_for_ty(self.prog, self.unit, ty) {
+    fn emit_return_value(&mut self, val: &str, ty: &ResolvedType) {
+        if let ResolvedType::Struct { unit, name } = ty {
+            let abi =
+                struct_abi_by_owner(self.prog, unit, name).expect("checked struct abi");
             if abi.indirect {
                 let sret = self
                     .sret
@@ -826,7 +861,7 @@ impl<'a> FnCodegen<'a> {
             }
             return;
         }
-        let rt = llvm_value_ty(self.prog, self.unit, ty);
+        let rt = llvm_value_ty_resolved(ty);
         let _ = writeln!(self.body, "  ret {rt} {val}");
     }
 
@@ -922,11 +957,15 @@ impl<'a> FnCodegen<'a> {
             match stmt {
                 Stmt::Let { name, ty, expr, .. } => {
                     let (val, _) = self.emit_expr(expr);
-                    let lty = llvm_value_ty(self.prog, self.unit, ty);
+                    let rty = self
+                        .prog
+                        .resolve_type(self.unit, ty)
+                        .expect("checked let type");
+                    let lty = llvm_value_ty_resolved(&rty);
                     let slot = self.fresh();
                     let _ = writeln!(self.body, "  {slot} = alloca {lty}");
                     let _ = writeln!(self.body, "  store {lty} {val}, ptr {slot}");
-                    self.locals.insert(name.clone(), (slot, ty.clone()));
+                    self.locals.insert(name.clone(), (slot, rty));
                 }
                 Stmt::Assign { name, expr, .. } => {
                     // Reassignment stores into the existing alloca slot, so
@@ -937,7 +976,7 @@ impl<'a> FnCodegen<'a> {
                         .get(name)
                         .cloned()
                         .expect("checked assignment target is a known local");
-                    let lty = llvm_value_ty(self.prog, self.unit, &local_ty);
+                    let lty = llvm_value_ty_resolved(&local_ty);
                     let _ = writeln!(self.body, "  store {lty} {val}, ptr {slot}");
                 }
                 Stmt::Repeat { count, body, .. } => {
@@ -1043,22 +1082,36 @@ impl<'a> FnCodegen<'a> {
         }
     }
 
-    /// Lower structural equality on a product struct by extracting every field
-    /// in declaration order, comparing with `icmp eq <field_ll_ty>`, and folding
-    /// the `i1` comparisons with `and i1`.
+    /// Lower structural equality on a product struct visible from `self.unit`
+    /// by extracting every field in declaration order, comparing with
+    /// `icmp eq <field_ll_ty>`, and folding the `i1` comparisons with `and i1`.
     fn emit_struct_eq(&mut self, struct_name: &str, lhs: &str, rhs: &str) -> String {
-        let prog = self.prog;
-        let unit = self.unit;
-        let owner = prog
-            .struct_owner(unit, struct_name)
+        let owner = self
+            .prog
+            .struct_owner(self.unit, struct_name)
             .expect("checked struct owner");
+        self.emit_struct_eq_resolved(owner, struct_name, lhs, rhs)
+    }
+
+    /// Lower structural equality on a product struct identified by its nominal
+    /// `(owner, struct_name)` pair so shadowed, transitive, and ambiguous
+    /// cross-unit values compare against their true aggregate definition.
+    fn emit_struct_eq_resolved(
+        &mut self,
+        owner: &str,
+        struct_name: &str,
+        lhs: &str,
+        rhs: &str,
+    ) -> String {
+        let prog = self.prog;
         let owner_unit = prog
             .units
             .iter()
             .find(|u| u.name == owner)
             .expect("checked struct owner unit");
         let fields = prog
-            .struct_fields(unit, struct_name)
+            .structs
+            .get(&(owner.to_string(), struct_name.to_string()))
             .expect("checked struct fields");
         let struct_ty = llvm_struct_type(owner, struct_name);
         let mut acc: Option<String> = None;
@@ -1082,17 +1135,20 @@ impl<'a> FnCodegen<'a> {
         acc.unwrap_or_else(|| "true".to_string())
     }
 
-    fn emit_expr(&mut self, expr: &Expr) -> (String, TypeRef) {
+    fn emit_expr(&mut self, expr: &Expr) -> (String, ResolvedType) {
         match expr {
-            Expr::Bool(b) => (if *b { "true" } else { "false" }.to_string(), TypeRef::Bool),
-            Expr::Int(n) => (n.to_string(), TypeRef::I32),
+            Expr::Bool(b) => (
+                if *b { "true" } else { "false" }.to_string(),
+                ResolvedType::Bool,
+            ),
+            Expr::Int(n) => (n.to_string(), ResolvedType::I32),
             Expr::Ident(name) => {
                 if let Some((slot, ty)) = self.locals.get(name).cloned() {
                     let tmp = self.fresh();
                     let _ = writeln!(
                         self.body,
                         "  {tmp} = load {}, ptr {slot}",
-                        llvm_value_ty(self.prog, self.unit, &ty)
+                        llvm_value_ty_resolved(&ty)
                     );
                     return (tmp, ty);
                 }
@@ -1100,7 +1156,20 @@ impl<'a> FnCodegen<'a> {
                     .prog
                     .resolve_variant(self.unit, name)
                     .expect("checked variant");
-                (disc.to_string(), TypeRef::Named(tname))
+                let enum_owner = match self
+                    .prog
+                    .resolve_type(self.unit, &TypeRef::Named(tname.clone()))
+                {
+                    Ok(ResolvedType::Enum { unit, .. }) => unit,
+                    _ => String::new(),
+                };
+                (
+                    disc.to_string(),
+                    ResolvedType::Enum {
+                        unit: enum_owner,
+                        name: tname,
+                    },
+                )
             }
             Expr::Unary { op, expr } => {
                 let (v, ty) = self.emit_expr(expr);
@@ -1108,7 +1177,7 @@ impl<'a> FnCodegen<'a> {
                 match op {
                     UnOp::Not => {
                         let _ = writeln!(self.body, "  {tmp} = xor i1 {v}, true");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     UnOp::Neg => {
                         let _ = writeln!(self.body, "  {tmp} = sub i32 0, {v}");
@@ -1120,59 +1189,67 @@ impl<'a> FnCodegen<'a> {
                 let (lv, lty) = self.emit_expr(lhs);
                 let (rv, _) = self.emit_expr(rhs);
                 if matches!(op, BinOp::Eq | BinOp::Ne)
-                    && let TypeRef::Named(struct_name) = &lty
-                    && self.prog.struct_owner(self.unit, struct_name).is_some()
+                    && let ResolvedType::Struct {
+                        unit: owner,
+                        name: struct_name,
+                    } = &lty
                 {
-                    let eq = self.emit_struct_eq(struct_name, &lv, &rv);
+                    let eq = if self.prog.struct_owner(self.unit, struct_name)
+                        == Some(owner.as_str())
+                    {
+                        self.emit_struct_eq(struct_name, &lv, &rv)
+                    } else {
+                        self.emit_struct_eq_resolved(owner, struct_name, &lv, &rv)
+                    };
                     if matches!(op, BinOp::Ne) {
                         let tmp = self.fresh();
                         let _ = writeln!(self.body, "  {tmp} = xor i1 {eq}, true");
-                        return (tmp, TypeRef::Bool);
+                        return (tmp, ResolvedType::Bool);
                     }
-                    return (eq, TypeRef::Bool);
+                    return (eq, ResolvedType::Bool);
                 }
                 let tmp = self.fresh();
-                let lt = llvm_value_ty(self.prog, self.unit, &lty);
+                let lt = llvm_value_ty_resolved(&lty);
                 match op {
                     BinOp::Eq => {
                         let _ = writeln!(self.body, "  {tmp} = icmp eq {lt} {lv}, {rv}");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     BinOp::Ne => {
                         let _ = writeln!(self.body, "  {tmp} = icmp ne {lt} {lv}, {rv}");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     BinOp::Lt => {
                         let _ = writeln!(self.body, "  {tmp} = icmp slt i32 {lv}, {rv}");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     BinOp::Le => {
                         let _ = writeln!(self.body, "  {tmp} = icmp sle i32 {lv}, {rv}");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     BinOp::Gt => {
                         let _ = writeln!(self.body, "  {tmp} = icmp sgt i32 {lv}, {rv}");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     BinOp::Ge => {
                         let _ = writeln!(self.body, "  {tmp} = icmp sge i32 {lv}, {rv}");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     BinOp::And => {
                         let _ = writeln!(self.body, "  {tmp} = and i1 {lv}, {rv}");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     BinOp::Or => {
                         let _ = writeln!(self.body, "  {tmp} = or i1 {lv}, {rv}");
-                        (tmp, TypeRef::Bool)
+                        (tmp, ResolvedType::Bool)
                     }
                     BinOp::Add => {
                         let _ = writeln!(self.body, "  {tmp} = add i32 {lv}, {rv}");
-                        (tmp, TypeRef::I32)
+                        (tmp, ResolvedType::I32)
                     }
                     BinOp::Sub => {
                         let _ = writeln!(self.body, "  {tmp} = sub i32 {lv}, {rv}");
-                        (tmp, TypeRef::I32)
+                        (tmp, ResolvedType::I32)
                     }
                 }
             }
@@ -1189,6 +1266,10 @@ impl<'a> FnCodegen<'a> {
                     .iter()
                     .find(|u| &u.name == owner_name)
                     .expect("checked owner unit");
+                let ret_rty = self
+                    .prog
+                    .resolve_type(owner_unit, &target_op.ret)
+                    .expect("checked callee return type");
 
                 // Evaluate arguments and pack structs into the legalized ABI.
                 let mut eval_args: Vec<String> = Vec::with_capacity(args.len());
@@ -1212,9 +1293,9 @@ impl<'a> FnCodegen<'a> {
                         );
                         if struct_abi_for_ty(self.prog, owner_unit, &target_op.ret).is_some() {
                             let agg = self.unpack_direct_result(owner_unit, &target_op.ret, &tmp);
-                            (agg, target_op.ret.clone())
+                            (agg, ret_rty)
                         } else {
-                            (tmp, target_op.ret.clone())
+                            (tmp, ret_rty)
                         }
                     }
                     RetAbi::Sret(abi) => {
@@ -1231,7 +1312,7 @@ impl<'a> FnCodegen<'a> {
                             writeln!(self.body, "  call void @{}({})", sym, all_args.join(", "));
                         let agg = self.fresh();
                         let _ = writeln!(self.body, "  {agg} = load {}, ptr {ret_slot}", abi.ll_ty);
-                        (agg, target_op.ret.clone())
+                        (agg, ret_rty)
                     }
                 }
             }
@@ -1255,7 +1336,7 @@ impl<'a> FnCodegen<'a> {
                         .iter()
                         .position(|f| &f.name == fname)
                         .expect("checked struct field");
-                    emitted.push((idx, fv, llvm_value_ty(self.prog, self.unit, &fty)));
+                    emitted.push((idx, fv, llvm_value_ty_resolved(&fty)));
                 }
                 emitted.sort_by_key(|(idx, _, _)| *idx);
                 let mut agg = "undef".to_string();
@@ -1267,36 +1348,66 @@ impl<'a> FnCodegen<'a> {
                     );
                     agg = tmp;
                 }
-                (agg, TypeRef::Named(name.clone()))
+                (
+                    agg,
+                    ResolvedType::Struct {
+                        unit: owner.to_string(),
+                        name: name.clone(),
+                    },
+                )
             }
             Expr::Field { base, field } => {
                 // Qualified closed-enum variant `TypeName.VariantName`.
                 if let Expr::Ident(tname) = base.as_ref()
+                    && !self.locals.contains_key(tname)
                     && let Some((resolved_t, disc)) = self
                         .prog
                         .resolve_variant(self.unit, &format!("{tname}.{field}"))
                 {
-                    return (disc.to_string(), TypeRef::Named(resolved_t));
+                    let enum_owner = match self
+                        .prog
+                        .resolve_type(self.unit, &TypeRef::Named(resolved_t.clone()))
+                    {
+                        Ok(ResolvedType::Enum { unit, .. }) => unit,
+                        _ => String::new(),
+                    };
+                    return (
+                        disc.to_string(),
+                        ResolvedType::Enum {
+                            unit: enum_owner,
+                            name: resolved_t,
+                        },
+                    );
                 }
                 // Struct field projection: load/derive the aggregate then extract.
                 let (bv, bty) = self.emit_expr(base);
-                let TypeRef::Named(struct_name) = bty else {
+                let ResolvedType::Struct {
+                    unit: owner,
+                    name: struct_name,
+                } = bty
+                else {
                     panic!("checked field projection requires struct, got `{bty:?}`");
                 };
                 let field_decls = self
                     .prog
-                    .struct_fields(self.unit, &struct_name)
+                    .structs
+                    .get(&(owner.clone(), struct_name.clone()))
                     .expect("checked struct field");
+                let owner_unit = self
+                    .prog
+                    .units
+                    .iter()
+                    .find(|u| u.name == owner)
+                    .expect("checked struct owner unit");
                 let idx = field_decls
                     .iter()
                     .position(|f| &f.name == field)
                     .expect("checked field");
-                let fty = field_decls[idx].ty.clone();
-                let owner = self
+                let fty = self
                     .prog
-                    .struct_owner(self.unit, &struct_name)
-                    .expect("checked struct owner");
-                let struct_ty = llvm_struct_type(owner, &struct_name);
+                    .resolve_type(owner_unit, &field_decls[idx].ty)
+                    .expect("checked field type");
+                let struct_ty = llvm_struct_type(&owner, &struct_name);
                 let tmp = self.fresh();
                 let _ = writeln!(self.body, "  {tmp} = extractvalue {struct_ty} {bv}, {idx}");
                 (tmp, fty)
