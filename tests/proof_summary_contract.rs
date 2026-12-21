@@ -1,0 +1,583 @@
+//! Contract tests for `cairnc proof summary` and `cairn::proof::summarize_proof`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cairn::json::{Json, parse as parse_json};
+use cairn::proof::{PROOF_SUMMARY_SCHEMA, ProofSummary, summarize_proof};
+use cairn::sha256::sha256_hex;
+use cairn::verify::ExternPolicy;
+
+const DOMAIN_BASE_CA: &str = r#"unit zbase v1
+
+type Mode = Safe | Strict
+type FlagPair = { active: bool, mode: Mode }
+type Metric = { ok: bool, value: i32 }
+
+op check_flag(p: FlagPair) -> bool
+  budget mem <= 32B, steps <= 16
+  rule when p.active == false => out == false
+{
+  if p.active && p.mode == Safe {
+    return true;
+  }
+  return false;
+}
+
+op clamp_metric(m: Metric) -> i32
+  budget mem <= 32B, steps <= 16
+  rule when true => out >= 0
+{
+  if !m.ok || m.value < 0 {
+    return 0;
+  }
+  return m.value;
+}
+"#;
+
+const DOMAIN_APP_CA: &str = r#"unit app v1
+uses zbase
+
+op is_safe(mode: Mode, flag: bool) -> bool
+  budget mem <= 32B, steps <= 16
+  rule when flag == false => out == false
+{
+  return flag && mode == Safe;
+}
+
+op bump(x: i32) -> i32
+  budget mem <= 32B, steps <= 16
+  rule when x < 10 => out == x + 1
+{
+  if x < 10 {
+    return x + 1;
+  }
+  return x;
+}
+"#;
+
+const EXTERN_CA: &str = r#"unit extdemo v1
+
+op extern "c" ext_norm as "cairn_summary_ext_norm"(x: i32) -> i32
+  budget mem <= 16B, steps <= 8
+  rule when true => out >= 0
+
+op call_norm(x: i32) -> i32
+  budget mem <= 64B, steps <= 16
+  rule when true => out >= 0
+{
+  return ext_norm(x);
+}
+"#;
+
+const EXTERN_IMPL_C: &str = r#"#include <stdint.h>
+
+int32_t cairn_summary_ext_norm(int32_t x) {
+  return x >= 0 ? x : 0;
+}
+"#;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cairn-proof-summary-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_cairnc(cwd: &Path, args: &[&str], path_override: Option<&str>, fake_log: Option<&Path>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairnc"));
+    cmd.current_dir(cwd).args(args);
+    if let Some(p) = path_override {
+        cmd.env("PATH", p);
+    }
+    if let Some(log) = fake_log {
+        cmd.env("CAIRN_FAKE_TOOL_LOG", log);
+    }
+    cmd.output().expect("spawn cairnc")
+}
+
+fn stdout_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn assert_no_nulls(val: &Json, raw: &str) {
+    match val {
+        Json::Null => panic!("unexpected null field in JSON: {raw}"),
+        Json::Array(items) => {
+            for item in items {
+                assert_no_nulls(item, raw);
+            }
+        }
+        Json::Object(entries) => {
+            for (_, v) in entries {
+                assert_no_nulls(v, raw);
+            }
+        }
+        Json::Bool(_) | Json::Number(_) | Json::String(_) => {}
+    }
+}
+
+fn parse_summary_json_line(out: &Output) -> Json {
+    let err = stderr_str(out);
+    assert!(err.is_empty(), "expected empty stderr in --json mode, got:\n{err}");
+    let raw = stdout_str(out);
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly one JSON line on stdout, got {} lines:\n{raw:?}",
+        lines.len()
+    );
+    assert!(!lines[0].is_empty(), "expected non-empty JSON line");
+    let parsed = parse_json(lines[0]).expect("stdout must be valid JSON");
+    assert_no_nulls(&parsed, &raw);
+    assert_eq!(
+        parsed.get("schema").and_then(Json::as_str),
+        Some(PROOF_SUMMARY_SCHEMA)
+    );
+    parsed
+}
+
+fn json_str_vec(val: &Json, key: &str) -> Vec<String> {
+    val.get(key)
+        .and_then(Json::as_array)
+        .unwrap_or_else(|| panic!("missing array field `{key}` in {}", val.to_json()))
+        .iter()
+        .map(|item| item.as_str().expect("expected string item").to_owned())
+        .collect()
+}
+
+fn with_json_field(text: &str, key: &str, val: Json) -> String {
+    let mut entries = parse_json(text).unwrap().as_object().unwrap().to_vec();
+    if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+        *slot = val;
+    } else {
+        entries.push((key.to_owned(), val));
+    }
+    Json::Object(entries).to_json()
+}
+
+fn install_failing_toolchain_shims(bin_dir: &Path) {
+    fs::create_dir_all(bin_dir).unwrap();
+    for name in ["clang", "zig", "cc", "gcc", "ar"] {
+        let shim = bin_dir.join(name);
+        fs::write(
+            &shim,
+            format!("#!/bin/sh\necho {name}-invoked >> \"$CAIRN_FAKE_TOOL_LOG\"\nexit 97\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+fn build_multi_unit_fixture(label: &str, emit_rust: bool) -> (TempDir, PathBuf) {
+    let tmp = TempDir::new(label);
+    fs::write(tmp.path().join("zbase.ca"), DOMAIN_BASE_CA).unwrap();
+    fs::write(tmp.path().join("app.ca"), DOMAIN_APP_CA).unwrap();
+    let mut args = vec!["build", "zbase.ca", "app.ca", "--out", "out", "--json"];
+    if emit_rust {
+        args.push("--emit-rust");
+    }
+    let out = run_cairnc(tmp.path(), &args, None, None);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "build failed: stdout={} stderr={}",
+        stdout_str(&out),
+        stderr_str(&out)
+    );
+    let out_dir = tmp.path().join("out");
+    (tmp, out_dir)
+}
+
+#[test]
+fn valid_proof_summary_reports_domains_digests_and_omits_nulls() {
+    // With --emit-rust: rust_sha256 is present and matches cairn_verified.rs.
+    let (tmp_rust, out_rust) = build_multi_unit_fixture("valid_rust", true);
+    let proof_rust = out_rust.join("cairn.proof.json");
+    let proof_rust_json = parse_json(&fs::read_to_string(&proof_rust).unwrap()).unwrap();
+    let expected_ir = proof_rust_json.get("canonical_ir_sha256").and_then(Json::as_str).unwrap();
+    let expected_header = proof_rust_json.get("header_sha256").and_then(Json::as_str).unwrap();
+    let expected_cases = proof_rust_json.get("verified_cases").and_then(Json::as_u64).unwrap();
+    let expected_rust_sha = sha256_hex(&fs::read(out_rust.join("cairn_verified.rs")).unwrap());
+
+    let api_summary: ProofSummary = summarize_proof(
+        &proof_rust,
+        &out_rust,
+        tmp_rust.path(),
+        ExternPolicy::RequireReal,
+    );
+    assert!(api_summary.verified_ok);
+    assert_eq!(api_summary.schema, PROOF_SUMMARY_SCHEMA);
+    assert_eq!(api_summary.units, vec!["app".to_owned(), "zbase".to_owned()]);
+    assert_eq!(api_summary.ops_count, 4);
+    assert_eq!(api_summary.exhaustive_ops, 2);
+    assert_eq!(api_summary.representative_ops, 2);
+    assert_eq!(api_summary.verified_cases, Some(expected_cases));
+    assert_eq!(api_summary.extern_policy.as_deref(), Some("require_real"));
+    assert_eq!(api_summary.ir_sha256.as_deref(), Some(expected_ir));
+    assert_eq!(api_summary.header_sha256.as_deref(), Some(expected_header));
+    assert_eq!(api_summary.rust_sha256.as_deref(), Some(expected_rust_sha.as_str()));
+    assert!(api_summary.error_kind.is_none());
+    assert!(api_summary.error_field.is_none());
+    assert!(api_summary.error_message.is_none());
+    assert!(!api_summary.to_json().contains('\n'));
+    assert_no_nulls(&parse_json(&api_summary.to_json()).unwrap(), &api_summary.to_json());
+
+    // CLI with explicit --out and with omitted --out both emit identical JSON.
+    let cli_explicit = run_cairnc(
+        tmp_rust.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--out", "out", "--source-root", ".", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(cli_explicit.status.code(), Some(0));
+    let je = parse_summary_json_line(&cli_explicit);
+    assert_eq!(je.get("verified_ok"), Some(&Json::Bool(true)));
+    assert_eq!(json_str_vec(&je, "units"), vec!["app", "zbase"]);
+    assert_eq!(je.get("ops_count").and_then(Json::as_u64), Some(4));
+    assert_eq!(je.get("exhaustive_ops").and_then(Json::as_u64), Some(2));
+    assert_eq!(je.get("representative_ops").and_then(Json::as_u64), Some(2));
+    assert_eq!(
+        je.get("exhaustive_ops").and_then(Json::as_u64).unwrap()
+            + je.get("representative_ops").and_then(Json::as_u64).unwrap(),
+        je.get("ops_count").and_then(Json::as_u64).unwrap()
+    );
+    assert_eq!(je.get("verified_cases").and_then(Json::as_u64), Some(expected_cases));
+    assert_eq!(je.get("extern_policy").and_then(Json::as_str), Some("require_real"));
+    assert_eq!(je.get("ir_sha256").and_then(Json::as_str), Some(expected_ir));
+    assert_eq!(je.get("header_sha256").and_then(Json::as_str), Some(expected_header));
+    assert_eq!(je.get("rust_sha256").and_then(Json::as_str), Some(expected_rust_sha.as_str()));
+    assert!(je.get("extern_stubbed").is_none());
+    assert!(je.get("error_kind").is_none());
+    assert!(je.get("error_field").is_none());
+    assert!(je.get("error_message").is_none());
+
+    let cli_inferred = run_cairnc(
+        tmp_rust.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(cli_inferred.status.code(), Some(0));
+    assert_eq!(stdout_str(&cli_inferred), stdout_str(&cli_explicit));
+
+    // Human mode exits 0 with empty stderr and readable summary line.
+    let cli_human = run_cairnc(
+        tmp_rust.path(),
+        &["proof", "summary", "out/cairn.proof.json"],
+        None,
+        None,
+    );
+    assert_eq!(cli_human.status.code(), Some(0));
+    assert!(stderr_str(&cli_human).is_empty());
+    let human_line = stdout_str(&cli_human);
+    assert!(human_line.contains("VERIFIED"), "got: {human_line}");
+    assert!(human_line.contains(PROOF_SUMMARY_SCHEMA), "got: {human_line}");
+
+    // Without --emit-rust: rust_sha256 is omitted (not null).
+    let (tmp_no_rust, _out_no_rust) = build_multi_unit_fixture("valid_no_rust", false);
+    let cli_no_rust = run_cairnc(
+        tmp_no_rust.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(cli_no_rust.status.code(), Some(0));
+    let jn = parse_summary_json_line(&cli_no_rust);
+    assert_eq!(jn.get("verified_ok"), Some(&Json::Bool(true)));
+    assert!(jn.get("header_sha256").and_then(Json::as_str).is_some());
+    assert!(jn.get("rust_sha256").is_none());
+    assert!(jn.get("error_kind").is_none());
+}
+
+#[test]
+fn proof_and_proof_manifest_filenames_produce_identical_summaries() {
+    let (tmp, out_dir) = build_multi_unit_fixture("manifest_parity", true);
+    let manifest_path = out_dir.join("cairn.proof-manifest.json");
+    fs::copy(out_dir.join("cairn.proof.json"), &manifest_path).unwrap();
+
+    let proof_out = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--json"],
+        None,
+        None,
+    );
+    let manifest_out = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out/cairn.proof-manifest.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(proof_out.status.code(), Some(0));
+    assert_eq!(manifest_out.status.code(), Some(0));
+    assert_eq!(stdout_str(&proof_out), stdout_str(&manifest_out));
+    parse_summary_json_line(&manifest_out);
+}
+
+#[test]
+fn tampered_malformed_and_missing_proofs_exit_5_with_structured_json() {
+    let (tmp, out_dir) = build_multi_unit_fixture("tampered", true);
+    let proof_path = out_dir.join("cairn.proof.json");
+    let orig_proof = fs::read_to_string(&proof_path).unwrap();
+    let orig_archive = fs::read(out_dir.join("libcairn.a")).unwrap();
+    let orig_rust = fs::read(out_dir.join("cairn_verified.rs")).unwrap();
+
+    // 1. Tampered libcairn.a => exit 5, digest_mismatch on native_archive_sha256.
+    let mut bad_archive = orig_archive.clone();
+    bad_archive[0] ^= 0xff;
+    fs::write(out_dir.join("libcairn.a"), &bad_archive).unwrap();
+
+    let out_arc_json = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(out_arc_json.status.code(), Some(5));
+    let ja = parse_summary_json_line(&out_arc_json);
+    assert_eq!(ja.get("verified_ok"), Some(&Json::Bool(false)));
+    assert_eq!(ja.get("error_kind").and_then(Json::as_str), Some("digest_mismatch"));
+    assert_eq!(ja.get("error_field").and_then(Json::as_str), Some("native_archive_sha256"));
+    assert!(!ja.get("error_message").and_then(Json::as_str).unwrap().is_empty());
+    assert_eq!(json_str_vec(&ja, "units"), vec!["app", "zbase"]);
+    assert_eq!(ja.get("ops_count").and_then(Json::as_u64), Some(4));
+    assert!(ja.get("ir_sha256").and_then(Json::as_str).is_some());
+
+    let out_arc_human = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out/cairn.proof.json"],
+        None,
+        None,
+    );
+    assert_eq!(out_arc_human.status.code(), Some(5));
+    assert!(stdout_str(&out_arc_human).is_empty());
+    assert!(stderr_str(&out_arc_human).contains("FAILED"));
+    fs::write(out_dir.join("libcairn.a"), &orig_archive).unwrap();
+
+    // 2. Tampered cairn_verified.rs => exit 5, digest_mismatch on rust_sha256.
+    let mut bad_rust = orig_rust.clone();
+    bad_rust.extend_from_slice(b"\n// tampered\n");
+    fs::write(out_dir.join("cairn_verified.rs"), &bad_rust).unwrap();
+
+    let out_rust = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(out_rust.status.code(), Some(5));
+    let jr = parse_summary_json_line(&out_rust);
+    assert_eq!(jr.get("verified_ok"), Some(&Json::Bool(false)));
+    assert_eq!(jr.get("error_kind").and_then(Json::as_str), Some("digest_mismatch"));
+    assert_eq!(jr.get("error_field").and_then(Json::as_str), Some("rust_sha256"));
+    fs::write(out_dir.join("cairn_verified.rs"), &orig_rust).unwrap();
+
+    // 3. Tampered canonical_ir_sha256 => exit 5, digest_mismatch on canonical_ir_sha256.
+    let forged_ir = "0".repeat(64);
+    fs::write(
+        &proof_path,
+        with_json_field(&orig_proof, "canonical_ir_sha256", Json::String(forged_ir)),
+    )
+    .unwrap();
+    let out_ir = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(out_ir.status.code(), Some(5));
+    let ji = parse_summary_json_line(&out_ir);
+    assert_eq!(ji.get("verified_ok"), Some(&Json::Bool(false)));
+    assert_eq!(ji.get("error_kind").and_then(Json::as_str), Some("digest_mismatch"));
+    assert_eq!(ji.get("error_field").and_then(Json::as_str), Some("canonical_ir_sha256"));
+
+    // 4. Malformed proof JSON => exit 5, error_kind: malformed, zero nulls.
+    let bad_proof = tmp.path().join("bad.proof.json");
+    fs::write(&bad_proof, "{not-valid-json").unwrap();
+    let out_mal = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "bad.proof.json", "--out", "out", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(out_mal.status.code(), Some(5));
+    let jm = parse_summary_json_line(&out_mal);
+    assert_eq!(jm.get("verified_ok"), Some(&Json::Bool(false)));
+    assert_eq!(jm.get("error_kind").and_then(Json::as_str), Some("malformed"));
+    assert_eq!(jm.get("units").and_then(Json::as_array).unwrap().len(), 0);
+    assert_eq!(jm.get("ops_count").and_then(Json::as_u64), Some(0));
+    assert!(jm.get("ir_sha256").is_none());
+    assert!(jm.get("error_field").is_none());
+
+    // 5. Missing proof file => exit 5, error_kind: missing_artifact, zero nulls.
+    let out_miss = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "does_not_exist.proof.json", "--out", "out", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(out_miss.status.code(), Some(5));
+    let jmiss = parse_summary_json_line(&out_miss);
+    assert_eq!(jmiss.get("verified_ok"), Some(&Json::Bool(false)));
+    assert_eq!(jmiss.get("error_kind").and_then(Json::as_str), Some("missing_artifact"));
+    assert!(jmiss.get("ir_sha256").is_none());
+}
+
+#[test]
+fn require_real_externs_rejects_stubbed_proof_and_accepts_real_extern() {
+    let tmp = TempDir::new("extern_policy");
+    fs::write(tmp.path().join("extdemo.ca"), EXTERN_CA).unwrap();
+    fs::write(tmp.path().join("ext_impl.c"), EXTERN_IMPL_C).unwrap();
+
+    // Stubbed build.
+    let stub_build = run_cairnc(
+        tmp.path(),
+        &["build", "extdemo.ca", "--out", "out_stub", "--allow-extern-stubs", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(stub_build.status.code(), Some(0), "stderr={}", stderr_str(&stub_build));
+
+    // Default policy allows stubbed proof and reports ops_count = 1 (extern "c" decl excluded).
+    let stub_ok = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out_stub/cairn.proof.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(stub_ok.status.code(), Some(0));
+    let js_ok = parse_summary_json_line(&stub_ok);
+    assert_eq!(js_ok.get("verified_ok"), Some(&Json::Bool(true)));
+    assert_eq!(js_ok.get("extern_policy").and_then(Json::as_str), Some("allow_stubs"));
+    assert_eq!(json_str_vec(&js_ok, "extern_stubbed"), vec!["cairn_summary_ext_norm"]);
+    assert_eq!(js_ok.get("ops_count").and_then(Json::as_u64), Some(1));
+    assert_eq!(js_ok.get("exhaustive_ops").and_then(Json::as_u64), Some(0));
+    assert_eq!(js_ok.get("representative_ops").and_then(Json::as_u64), Some(1));
+
+    // --require-real-externs rejects stubbed proof with exit 5 and structured JSON.
+    let stub_refused = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out_stub/cairn.proof.json", "--require-real-externs", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(stub_refused.status.code(), Some(5));
+    let js_ref = parse_summary_json_line(&stub_refused);
+    assert_eq!(js_ref.get("verified_ok"), Some(&Json::Bool(false)));
+    assert_eq!(js_ref.get("extern_policy").and_then(Json::as_str), Some("allow_stubs"));
+    assert_eq!(json_str_vec(&js_ref, "extern_stubbed"), vec!["cairn_summary_ext_norm"]);
+    assert_eq!(js_ref.get("error_kind").and_then(Json::as_str), Some("extern_policy"));
+    assert_eq!(js_ref.get("error_field").and_then(Json::as_str), Some("extern_policy"));
+    assert!(!js_ref.get("error_message").and_then(Json::as_str).unwrap().is_empty());
+
+    // Real C extern build passes --require-real-externs.
+    let real_build = run_cairnc(
+        tmp.path(),
+        &["build", "extdemo.ca", "--out", "out_real", "--extern", "ext_impl.c", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(real_build.status.code(), Some(0), "stderr={}", stderr_str(&real_build));
+    let real_ok = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out_real/cairn.proof.json", "--require-real-externs", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(real_ok.status.code(), Some(0));
+    let jr_ok = parse_summary_json_line(&real_ok);
+    assert_eq!(jr_ok.get("verified_ok"), Some(&Json::Bool(true)));
+    assert_eq!(jr_ok.get("extern_policy").and_then(Json::as_str), Some("require_real"));
+    assert!(jr_ok.get("extern_stubbed").is_none());
+}
+
+#[test]
+fn proof_summary_spawns_zero_compiler_or_archiver_processes() {
+    let (tmp, out_dir) = build_multi_unit_fixture("no_spawn", false);
+    let fake_bin = tmp.path().join("fakebin");
+    let fake_log = tmp.path().join("tools.log");
+    install_failing_toolchain_shims(&fake_bin);
+    let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+
+    let ok = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--json"],
+        Some(&path_env),
+        Some(&fake_log),
+    );
+    assert_eq!(ok.status.code(), Some(0));
+    parse_summary_json_line(&ok);
+
+    let archive = out_dir.join("libcairn.a");
+    let mut bytes = fs::read(&archive).unwrap();
+    bytes[0] ^= 0xaa;
+    fs::write(&archive, bytes).unwrap();
+    let bad = run_cairnc(
+        tmp.path(),
+        &["proof", "summary", "out/cairn.proof.json", "--json"],
+        Some(&path_env),
+        Some(&fake_log),
+    );
+    assert_eq!(bad.status.code(), Some(5));
+    parse_summary_json_line(&bad);
+
+    assert!(
+        !fake_log.exists() || fs::read_to_string(&fake_log).unwrap().is_empty(),
+        "proof summary must never spawn compiler or archiver processes"
+    );
+}
+
+#[test]
+fn proof_summary_help_and_usage_errors() {
+    let tmp = TempDir::new("usage");
+
+    let help = run_cairnc(tmp.path(), &["--help"], None, None);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(stdout_str(&help).contains("proof summary"));
+
+    let missing_human = run_cairnc(tmp.path(), &["proof", "summary"], None, None);
+    assert_eq!(missing_human.status.code(), Some(2));
+    assert!(stdout_str(&missing_human).is_empty());
+    assert!(stderr_str(&missing_human).contains("missing proof file path"));
+
+    let missing_json = run_cairnc(tmp.path(), &["proof", "summary", "--json"], None, None);
+    assert_eq!(missing_json.status.code(), Some(2));
+    assert!(stderr_str(&missing_json).is_empty());
+    let j = parse_json(stdout_str(&missing_json).trim()).unwrap();
+    assert_no_nulls(&j, &stdout_str(&missing_json));
+    assert_eq!(j.get("schema").and_then(Json::as_str), Some("cairn.cli.v1"));
+    assert_eq!(j.get("ok"), Some(&Json::Bool(false)));
+    assert_eq!(j.get("command").and_then(Json::as_str), Some("proof summary"));
+    assert_eq!(j.get("kind").and_then(Json::as_str), Some("usage"));
+}

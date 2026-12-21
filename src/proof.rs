@@ -16,6 +16,7 @@ use crate::sha256::sha256_hex;
 use crate::verify::{Domain, ExternPolicy, load_units_from_paths, op_param_domains};
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
+pub const PROOF_SUMMARY_SCHEMA: &str = "cairn.proof-summary.v1";
 const VALID_BACKENDS: [&str; 3] = ["clang-llvm", "zig-cc-llvm", "c99-fallback"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,4 +410,219 @@ pub fn verify_proof_with_policy(
         verified_cases: chain.verified_cases,
         canonical_ir_sha256: chain.canonical_ir_sha256,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofSummary {
+    pub schema: &'static str,
+    pub verified_ok: bool,
+    pub units: Vec<String>,
+    pub ops_count: u64,
+    pub exhaustive_ops: u64,
+    pub representative_ops: u64,
+    pub verified_cases: Option<u64>,
+    pub backend: Option<String>,
+    pub extern_policy: Option<String>,
+    pub extern_stubbed: Vec<String>,
+    pub ir_sha256: Option<String>,
+    pub header_sha256: Option<String>,
+    pub rust_sha256: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_field: Option<String>,
+    pub error_message: Option<String>,
+}
+
+impl ProofSummary {
+    pub fn to_json(&self) -> String {
+        let mut entries = vec![
+            ("schema".to_owned(), Json::String(self.schema.to_owned())),
+            ("verified_ok".to_owned(), Json::Bool(self.verified_ok)),
+            (
+                "units".to_owned(),
+                Json::Array(self.units.iter().cloned().map(Json::String).collect()),
+            ),
+            (
+                "ops_count".to_owned(),
+                Json::Number(i64::try_from(self.ops_count).unwrap_or(i64::MAX)),
+            ),
+            (
+                "exhaustive_ops".to_owned(),
+                Json::Number(i64::try_from(self.exhaustive_ops).unwrap_or(i64::MAX)),
+            ),
+            (
+                "representative_ops".to_owned(),
+                Json::Number(i64::try_from(self.representative_ops).unwrap_or(i64::MAX)),
+            ),
+        ];
+        if let Some(n) = self.verified_cases {
+            entries.push((
+                "verified_cases".to_owned(),
+                Json::Number(i64::try_from(n).unwrap_or(i64::MAX)),
+            ));
+        }
+        if let Some(b) = &self.backend {
+            entries.push(("backend".to_owned(), Json::String(b.clone())));
+        }
+        if let Some(ep) = &self.extern_policy {
+            entries.push(("extern_policy".to_owned(), Json::String(ep.clone())));
+        }
+        if !self.extern_stubbed.is_empty() {
+            entries.push((
+                "extern_stubbed".to_owned(),
+                Json::Array(self.extern_stubbed.iter().cloned().map(Json::String).collect()),
+            ));
+        }
+        if let Some(ir) = &self.ir_sha256 {
+            entries.push(("ir_sha256".to_owned(), Json::String(ir.clone())));
+        }
+        if let Some(h) = &self.header_sha256 {
+            entries.push(("header_sha256".to_owned(), Json::String(h.clone())));
+        }
+        if let Some(r) = &self.rust_sha256 {
+            entries.push(("rust_sha256".to_owned(), Json::String(r.clone())));
+        }
+        if let Some(k) = &self.error_kind {
+            entries.push(("error_kind".to_owned(), Json::String(k.clone())));
+        }
+        if let Some(f) = &self.error_field {
+            entries.push(("error_field".to_owned(), Json::String(f.clone())));
+        }
+        if let Some(m) = &self.error_message {
+            entries.push(("error_message".to_owned(), Json::String(m.clone())));
+        }
+        Json::Object(entries).to_json()
+    }
+}
+
+fn domain_is_representative(domain: &Domain) -> bool {
+    match domain {
+        Domain::Exhaustive { .. } => false,
+        Domain::Representatives { .. } => true,
+        Domain::Product { fields } => fields.iter().any(|(_, fdom)| domain_is_representative(fdom)),
+    }
+}
+
+fn summarize_program(prog: &ResolvedProgram) -> (Vec<String>, u64, u64, u64) {
+    let mut units: Vec<String> = prog.units.iter().map(|u| u.name.clone()).collect();
+    units.sort();
+    let mut exhaustive_ops = 0u64;
+    let mut representative_ops = 0u64;
+    for unit in &prog.units {
+        for op in &unit.ops {
+            if !matches!(op.body, OpBody::Native(_) | OpBody::ExternExec { .. }) {
+                continue;
+            }
+            let domains = op_param_domains(prog, unit, op);
+            if domains.iter().any(|pd| domain_is_representative(&pd.domain)) {
+                representative_ops = representative_ops.saturating_add(1);
+            } else {
+                exhaustive_ops = exhaustive_ops.saturating_add(1);
+            }
+        }
+    }
+    let ops_count = exhaustive_ops.saturating_add(representative_ops);
+    (units, ops_count, exhaustive_ops, representative_ops)
+}
+
+fn load_verified_sources_stats(
+    chain: &ProofChain,
+    source_root: &Path,
+) -> Option<(Vec<String>, u64, u64, u64)> {
+    let mut source_paths = Vec::with_capacity(chain.sources.len());
+    for (rel_path, expected_sha) in &chain.sources {
+        let full = source_root.join(rel_path);
+        let bytes = fs::read(&full).ok()?;
+        if sha256_hex(&bytes) != *expected_sha {
+            return None;
+        }
+        source_paths.push(full);
+    }
+    let (units, _) = load_units_from_paths(&source_paths).ok()?;
+    let prog = check_program(units).ok()?;
+    Some(summarize_program(&prog))
+}
+
+pub fn summarize_proof(
+    proof_path: &Path,
+    out_dir: &Path,
+    source_root: &Path,
+    policy: ExternPolicy,
+) -> ProofSummary {
+    let verification = verify_proof_with_policy(proof_path, out_dir, source_root, policy);
+    let chain = fs::read_to_string(proof_path)
+        .ok()
+        .and_then(|text| parse_proof(&text).ok());
+    let (units, ops_count, exhaustive_ops, representative_ops) = chain
+        .as_ref()
+        .and_then(|c| load_verified_sources_stats(c, source_root))
+        .unwrap_or_default();
+
+    let (verified_ok, error_kind, error_field, error_message) = match verification {
+        Ok(ProofStatus::Valid { .. }) => (true, None, None, None),
+        Ok(ProofStatus::MissingArtifact { path }) => (
+            false,
+            Some("missing_artifact".to_owned()),
+            None,
+            Some(format!("proof missing artifact `{path}`")),
+        ),
+        Ok(ProofStatus::DigestMismatch { field, expected, actual }) => {
+            let kind = if field == ProofField::ExternPolicy {
+                "extern_policy"
+            } else {
+                "digest_mismatch"
+            };
+            (
+                false,
+                Some(kind.to_owned()),
+                Some(field.as_str().to_owned()),
+                Some(format!(
+                    "proof digest mismatch on {field}: expected {expected}, actual {actual}"
+                )),
+            )
+        }
+        Ok(ProofStatus::Malformed { reason }) => (
+            false,
+            Some("malformed".to_owned()),
+            None,
+            Some(format!("malformed proof: {reason}")),
+        ),
+        Err(reason) => (false, Some("verification_error".to_owned()), None, Some(reason)),
+    };
+
+    let verified_cases = chain.as_ref().map(|c| c.verified_cases);
+    let backend = chain.as_ref().map(|c| c.backend.clone());
+    let extern_policy = chain.as_ref().and_then(|c| {
+        c.extern_policy
+            .map(|p| p.as_str().to_owned())
+            .or_else(|| {
+                (!c.extern_stubbed.is_empty())
+                    .then(|| ExternPolicy::AllowStubs.as_str().to_owned())
+            })
+    });
+    let extern_stubbed = chain
+        .as_ref()
+        .map(|c| c.extern_stubbed.clone())
+        .unwrap_or_default();
+    let ir_sha256 = chain.as_ref().map(|c| c.canonical_ir_sha256.clone());
+    let header_sha256 = chain.as_ref().and_then(|c| c.header_sha256.clone());
+    let rust_sha256 = chain.as_ref().and_then(|c| c.rust_sha256.clone());
+
+    ProofSummary {
+        schema: PROOF_SUMMARY_SCHEMA,
+        verified_ok,
+        units,
+        ops_count,
+        exhaustive_ops,
+        representative_ops,
+        verified_cases,
+        backend,
+        extern_policy,
+        extern_stubbed,
+        ir_sha256,
+        header_sha256,
+        rust_sha256,
+        error_kind,
+        error_field,
+        error_message,
+    }
 }
