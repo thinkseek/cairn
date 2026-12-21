@@ -1,0 +1,151 @@
+{
+  "schema": "cairn.struct_golden.v1",
+  "unit": "pa.policy_struct",
+  "note": "Single source of truth for product-struct FFI convergence across the <=8B / 9-16B / >16B SysV ABI tiers. Enum discriminants match cairn.h (RiskLevel: Low=0, Medium=1, High=2). Every consumer layer asserts these exact field objects and carries a literal golden_struct:<id> marker.",
+  "vectors": [
+    {
+      "id": "eval_req_low_allowed",
+      "op": "pa.policy_struct.evaluate_request",
+      "symbol": "cairn_pa_policy_struct__evaluate_request",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 0, "tool_id": 7, "allowed": true, "denied": false },
+      "expected": { "allow": true, "code": 0 }
+    },
+    {
+      "id": "eval_req_low_denied",
+      "op": "pa.policy_struct.evaluate_request",
+      "symbol": "cairn_pa_policy_struct__evaluate_request",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 0, "tool_id": 7, "allowed": true, "denied": true },
+      "expected": { "allow": false, "code": 2 }
+    },
+    {
+      "id": "eval_req_medium_allowed",
+      "op": "pa.policy_struct.evaluate_request",
+      "symbol": "cairn_pa_policy_struct__evaluate_request",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 1, "tool_id": 3, "allowed": true, "denied": false },
+      "expected": { "allow": false, "code": 1 }
+    },
+    {
+      "id": "eval_req_high_allowed",
+      "op": "pa.policy_struct.evaluate_request",
+      "symbol": "cairn_pa_policy_struct__evaluate_request",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 2, "tool_id": 9, "allowed": true, "denied": false },
+      "expected": { "allow": false, "code": 1 }
+    },
+    {
+      "id": "eval_req_low_not_allowed",
+      "op": "pa.policy_struct.evaluate_request",
+      "symbol": "cairn_pa_policy_struct__evaluate_request",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 0, "tool_id": 5, "allowed": false, "denied": false },
+      "expected": { "allow": false, "code": 1 }
+    },
+    {
+      "id": "eval_req_high_denied",
+      "op": "pa.policy_struct.evaluate_request",
+      "symbol": "cairn_pa_policy_struct__evaluate_request",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 2, "tool_id": 9, "allowed": false, "denied": true },
+      "expected": { "allow": false, "code": 2 }
+    },
+    {
+      "id": "norm_env_steady",
+      "op": "pa.policy_struct.normalize_envelope",
+      "symbol": "cairn_pa_policy_struct__normalize_envelope",
+      "input_type": "GuardEnvelope",
+      "output_type": "GuardEnvelope",
+      "input": { "risk": 0, "tool_id": 11, "attempts": 3, "budget_tag": 4, "policy_code": 5 },
+      "expected": { "risk": 0, "tool_id": 11, "attempts": 3, "budget_tag": 4, "policy_code": 5 }
+    },
+    {
+      "id": "norm_env_negative_attempts",
+      "op": "pa.policy_struct.normalize_envelope",
+      "symbol": "cairn_pa_policy_struct__normalize_envelope",
+      "input_type": "GuardEnvelope",
+      "output_type": "GuardEnvelope",
+      "input": { "risk": 2, "tool_id": 100, "attempts": -2, "budget_tag": 7, "policy_code": 9 },
+      "expected": { "risk": 2, "tool_id": 100, "attempts": 0, "budget_tag": 7, "policy_code": 9 }
+    },
+    {
+      "id": "norm_env_zero",
+      "op": "pa.policy_struct.normalize_envelope",
+      "symbol": "cairn_pa_policy_struct__normalize_envelope",
+      "input_type": "GuardEnvelope",
+      "output_type": "GuardEnvelope",
+      "input": { "risk": 0, "tool_id": 0, "attempts": 0, "budget_tag": 0, "policy_code": 0 },
+      "expected": { "risk": 0, "tool_id": 0, "attempts": 0, "budget_tag": 0, "policy_code": 0 }
+    },
+    {
+      "id": "norm_env_high_values",
+      "op": "pa.policy_struct.normalize_envelope",
+      "symbol": "cairn_pa_policy_struct__normalize_envelope",
+      "input_type": "GuardEnvelope",
+      "output_type": "GuardEnvelope",
+      "input": { "risk": 2, "tool_id": 42, "attempts": 8, "budget_tag": 16, "policy_code": 32 },
+      "expected": { "risk": 2, "tool_id": 42, "attempts": 8, "budget_tag": 16, "policy_code": 32 }
+    },
+    {
+      "id": "check_env_steady",
+      "op": "pa.policy_struct.check_envelope",
+      "symbol": "cairn_pa_policy_struct__check_envelope",
+      "input_type": "GuardEnvelope",
+      "output_type": "GuardEnvelope",
+      "input": { "risk": 1, "tool_id": 21, "attempts": 2, "budget_tag": 1, "policy_code": 3 },
+      "expected": { "risk": 1, "tool_id": 21, "attempts": 2, "budget_tag": 1, "policy_code": 3 }
+    },
+    {
+      "id": "check_env_clamp",
+      "op": "pa.policy_struct.check_envelope",
+      "symbol": "cairn_pa_policy_struct__check_envelope",
+      "input_type": "GuardEnvelope",
+      "output_type": "GuardEnvelope",
+      "input": { "risk": 0, "tool_id": 5, "attempts": -7, "budget_tag": 6, "policy_code": 8 },
+      "expected": { "risk": 0, "tool_id": 5, "attempts": 0, "budget_tag": 6, "policy_code": 8 }
+    },
+    {
+      "id": "check_env_zero",
+      "op": "pa.policy_struct.check_envelope",
+      "symbol": "cairn_pa_policy_struct__check_envelope",
+      "input_type": "GuardEnvelope",
+      "output_type": "GuardEnvelope",
+      "input": { "risk": 0, "tool_id": 0, "attempts": 0, "budget_tag": 0, "policy_code": 0 },
+      "expected": { "risk": 0, "tool_id": 0, "attempts": 0, "budget_tag": 0, "policy_code": 0 }
+    },
+    {
+      "id": "dispatch_low_allowed",
+      "op": "pa.policy_struct.dispatch_badge",
+      "symbol": "cairn_pa_policy_struct__dispatch_badge",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 0, "tool_id": 7, "allowed": true, "denied": false },
+      "expected": { "allow": true, "code": 0 }
+    },
+    {
+      "id": "dispatch_denied",
+      "op": "pa.policy_struct.dispatch_badge",
+      "symbol": "cairn_pa_policy_struct__dispatch_badge",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 2, "tool_id": 9, "allowed": true, "denied": true },
+      "expected": { "allow": false, "code": 2 }
+    },
+    {
+      "id": "dispatch_medium_pending",
+      "op": "pa.policy_struct.dispatch_badge",
+      "symbol": "cairn_pa_policy_struct__dispatch_badge",
+      "input_type": "AuditRequest",
+      "output_type": "DecisionBadge",
+      "input": { "risk": 1, "tool_id": 3, "allowed": true, "denied": false },
+      "expected": { "allow": false, "code": 1 }
+    }
+  ]
+}

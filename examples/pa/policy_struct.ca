@@ -1,0 +1,104 @@
+// Objective 018: product-struct FFI convergence across all three SysV ABI tiers
+// (<=8B / 9-16B / >16B sret-byval) plus struct-taking/struct-returning extern "c"
+// black boxes. One shared `struct_golden_vectors.json` corpus drives C / Rust /
+// Python / Swift / Kotlin consumers.
+
+unit pa.policy_struct v1
+uses pa.approval
+
+// 8B: bool at offset 0 + 3 bytes internal padding + i32 at offset 4 -> one i64
+// register chunk (the <=8B tier).
+type DecisionBadge = { allow: bool, code: i32 }
+
+// 12B: two i32s then two bools -> { i64, i32 } two-chunk tier (9-16B).
+type AuditRequest = { risk: RiskLevel, tool_id: i32, allowed: bool, denied: bool }
+
+// 20B: five i32s -> the >16B tier, passed by hidden pointer / returned via sret.
+type GuardEnvelope = { risk: RiskLevel, tool_id: i32, attempts: i32, budget_tag: i32, policy_code: i32 }
+
+op evaluate_request(req: AuditRequest) -> DecisionBadge
+  budget mem <= 256B, steps <= 64
+  trace  forbid io
+  rule   when req.denied == true => out.allow == false && out.code == 2
+  rule   when req.denied == false && req.risk == RiskLevel.Low && req.allowed == true => out.allow == true && out.code == 0
+  rule   when req.denied == false && (req.risk != RiskLevel.Low || req.allowed == false) => out.allow == false && out.code == 1
+{
+  if req.denied {
+    return DecisionBadge { allow: false, code: 2 };
+  }
+  if req.risk == RiskLevel.Low && req.allowed {
+    return DecisionBadge { allow: true, code: 0 };
+  }
+  return DecisionBadge { allow: false, code: 1 };
+}
+
+// Accepts and returns the 20B envelope through the >16B sret/byval ABI path; this
+// is the op that exercises objective 014's -O2 readnone/indirect-struct fix.
+// Normalization clamps a negative attempt counter to zero; every other field is
+// preserved verbatim.
+op normalize_envelope(env: GuardEnvelope) -> GuardEnvelope
+  budget mem <= 256B, steps <= 48
+  trace  forbid io
+  rule   when env.attempts < 0 => out.attempts == 0
+  rule   when env.attempts >= 0 => out.attempts == env.attempts
+  rule   when true => out.risk == env.risk
+  rule   when true => out.tool_id == env.tool_id
+  rule   when true => out.budget_tag == env.budget_tag
+  rule   when true => out.policy_code == env.policy_code
+{
+  if env.attempts < 0 {
+    return GuardEnvelope {
+      risk: env.risk,
+      tool_id: env.tool_id,
+      attempts: 0,
+      budget_tag: env.budget_tag,
+      policy_code: env.policy_code
+    };
+  }
+  return GuardEnvelope {
+    risk: env.risk,
+    tool_id: env.tool_id,
+    attempts: env.attempts,
+    budget_tag: env.budget_tag,
+    policy_code: env.policy_code
+  };
+}
+
+// Native caller of the >16B struct op plus field-by-field struct equality inside
+// a boundary rule (objectives 014 + 019; lowered in both LLVM and C99 fallback).
+op check_envelope(env: GuardEnvelope) -> GuardEnvelope
+  budget mem <= 256B, steps <= 64
+  trace  forbid io
+  rule   when env.attempts < 0 => out.attempts == 0
+  rule   when env.attempts >= 0 => out.attempts == env.attempts
+  rule   when true => out.risk == env.risk
+  rule   when true => out.tool_id == env.tool_id
+  rule   when true => out.budget_tag == env.budget_tag
+  rule   when true => out.policy_code == env.policy_code
+  rule   when env == GuardEnvelope { risk: RiskLevel.Low, tool_id: 0, attempts: 0, budget_tag: 0, policy_code: 0 } => out == GuardEnvelope { risk: RiskLevel.Low, tool_id: 0, attempts: 0, budget_tag: 0, policy_code: 0 }
+{
+  let normalized: GuardEnvelope = normalize_envelope(env);
+  return normalized;
+}
+
+// Real struct-taking / struct-returning foreign black box. The C implementation
+// in struct_extern_impl.c includes the generated cairn.h directly and is linked
+// and verified under ExternPolicy::RequireReal.
+op extern "c" audit_badge as "pa_ext_audit_badge"(req: AuditRequest) -> DecisionBadge
+  budget mem <= 256B, steps <= 64
+  rule   when req.denied == true => out.allow == false && out.code == 2
+  rule   when req.denied == false && req.risk == RiskLevel.Low && req.allowed == true => out.allow == true && out.code == 0
+  rule   when req.denied == false && (req.risk != RiskLevel.Low || req.allowed == false) => out.allow == false && out.code == 1
+
+// Composes the extern struct box and checks its returned badge fields via rules.
+// The explicit `require audit_badge` trace proves the black box is really called.
+op dispatch_badge(req: AuditRequest) -> DecisionBadge
+  budget mem <= 256B, steps <= 72
+  trace  require audit_badge
+  rule   when req.denied == true => out.allow == false && out.code == 2
+  rule   when req.denied == false && req.risk == RiskLevel.Low && req.allowed == true => out.allow == true && out.code == 0
+  rule   when req.denied == false && (req.risk != RiskLevel.Low || req.allowed == false) => out.allow == false && out.code == 1
+{
+  let badge: DecisionBadge = audit_badge(req);
+  return badge;
+}
