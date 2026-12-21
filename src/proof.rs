@@ -1,16 +1,18 @@
 //! Independent falsifiable verifier for `cairn.proof.json` (zero compiler/archiver spawns).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use crate::check::check_program;
+use crate::ast::OpBody;
+use crate::check::{ResolvedProgram, check_program};
 use crate::ir::emit_canonical_ir;
 use crate::json::{Json, parse as parse_json};
-use crate::llvm::{EmitMode, emit_llvm_ir};
+use crate::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
 use crate::sha256::sha256_hex;
-use crate::verify::load_units_from_paths;
+use crate::verify::{Domain, ExternPolicy, load_units_from_paths, op_param_domains};
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
 const VALID_BACKENDS: [&str; 3] = ["clang-llvm", "zig-cc-llvm", "c99-fallback"];
@@ -25,6 +27,9 @@ pub struct ProofChain {
     pub release_llvm_ir_sha256: String,
     pub native_archive_sha256: String,
     pub verified_cases: u64,
+    pub header_sha256: Option<String>,
+    pub extern_policy: Option<ExternPolicy>,
+    pub extern_stubbed: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +42,8 @@ pub enum ProofField {
     ReleaseLlvmIr,
     NativeArchive,
     VerifiedCases,
+    Header,
+    ExternPolicy,
 }
 
 impl ProofField {
@@ -50,6 +57,8 @@ impl ProofField {
             Self::ReleaseLlvmIr => "release_llvm_ir_sha256",
             Self::NativeArchive => "native_archive_sha256",
             Self::VerifiedCases => "verified_cases",
+            Self::Header => "header_sha256",
+            Self::ExternPolicy => "extern_policy",
         }
     }
 }
@@ -75,6 +84,32 @@ fn req_str(obj: &Json, key: &str, ctx: &str) -> Result<String, String> {
     }
 }
 
+fn validate_source_path(raw: &str, idx: usize) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err(format!("{} entry #{idx} `path` must not be empty", ProofField::Sources));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => normalized.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "unsafe {} entry #{idx} `path` `{raw}`: must be a relative path without `..`, root, or prefix components",
+                    ProofField::Sources
+                ));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(format!(
+            "invalid {} entry #{idx} `path` `{raw}`: must name a file",
+            ProofField::Sources
+        ));
+    }
+    Ok(normalized)
+}
+
 pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     let root = parse_json(text)?;
     if root.as_object().is_none() {
@@ -98,11 +133,16 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         .filter(|a| !a.is_empty())
         .ok_or_else(|| format!("missing or empty array field {}", ProofField::Sources))?;
     let mut sources = Vec::with_capacity(items.len());
+    let mut seen_paths = BTreeSet::new();
     for (idx, item) in items.iter().enumerate() {
         if item.as_object().is_none() {
             return Err(format!("{} entry #{idx} must be a JSON object", ProofField::Sources));
         }
         let path = req_str(item, "path", &format!("{} entry #{idx} `path`", ProofField::Sources))?;
+        let normalized = validate_source_path(&path, idx)?;
+        if !seen_paths.insert(normalized) {
+            return Err(format!("duplicate {} entry `path` `{path}`", ProofField::Sources));
+        }
         let sha = req_str(item, "sha256", &format!("{} entry #{idx} `sha256`", ProofField::Sources))?;
         sources.push((path, sha));
     }
@@ -114,6 +154,54 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     let verified_cases = root.get(ProofField::VerifiedCases.as_str()).and_then(Json::as_u64)
         .filter(|&n| n > 0)
         .ok_or_else(|| format!("missing, zero, or non-integer field {}", ProofField::VerifiedCases))?;
+    let header_sha256 = match root.get(ProofField::Header.as_str()) {
+        None => None,
+        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err(format!("invalid or empty string field {}", ProofField::Header)),
+    };
+    let extern_policy = match root.get(ProofField::ExternPolicy.as_str()) {
+        None => None,
+        Some(Json::String(s)) if s == ExternPolicy::RequireReal.as_str() => {
+            Some(ExternPolicy::RequireReal)
+        }
+        Some(Json::String(s)) if s == ExternPolicy::AllowStubs.as_str() => {
+            Some(ExternPolicy::AllowStubs)
+        }
+        Some(Json::String(other)) => {
+            return Err(format!(
+                "invalid {} value `{other}` (expected `{}` or `{}`)",
+                ProofField::ExternPolicy,
+                ExternPolicy::RequireReal.as_str(),
+                ExternPolicy::AllowStubs.as_str()
+            ));
+        }
+        Some(_) => return Err(format!("non-string field {}", ProofField::ExternPolicy)),
+    };
+    let extern_stubbed = match root.get("extern_stubbed") {
+        None => Vec::new(),
+        Some(Json::Array(arr)) => {
+            let mut stubbed = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                match item.as_str() {
+                    Some(s) if !s.is_empty() => stubbed.push(s.to_owned()),
+                    _ => {
+                        return Err(format!(
+                            "invalid or empty string in `extern_stubbed` entry #{idx}"
+                        ));
+                    }
+                }
+            }
+            stubbed
+        }
+        Some(_) => return Err("non-array field `extern_stubbed`".to_string()),
+    };
+    if extern_policy == Some(ExternPolicy::RequireReal) && !extern_stubbed.is_empty() {
+        return Err(format!(
+            "inconsistent {}: `{}` cannot have non-empty `extern_stubbed`",
+            ProofField::ExternPolicy,
+            ExternPolicy::RequireReal.as_str()
+        ));
+    }
     Ok(ProofChain {
         sources,
         backend,
@@ -123,7 +211,41 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         release_llvm_ir_sha256,
         native_archive_sha256,
         verified_cases,
+        header_sha256,
+        extern_policy,
+        extern_stubbed,
     })
+}
+
+fn domain_case_count(domain: &Domain) -> Option<u64> {
+    match domain {
+        Domain::Exhaustive { variants } => u64::try_from(*variants).ok(),
+        Domain::Representatives { values } => u64::try_from(values.len()).ok(),
+        Domain::Product { fields } => fields
+            .iter()
+            .try_fold(1u64, |acc, (_, fdom)| acc.checked_mul(domain_case_count(fdom)?)),
+    }
+}
+
+fn try_expected_verified_cases(prog: &ResolvedProgram) -> Option<u64> {
+    let mut total = 0u64;
+    for unit in &prog.units {
+        for op in &unit.ops {
+            if !matches!(op.body, OpBody::Native(_) | OpBody::ExternExec { .. }) {
+                continue;
+            }
+            let domains = op_param_domains(prog, unit, op);
+            let op_cases = domains
+                .iter()
+                .try_fold(1u64, |acc, pd| acc.checked_mul(domain_case_count(&pd.domain)?))?;
+            total = total.checked_add(op_cases)?;
+        }
+    }
+    Some(total)
+}
+
+pub fn expected_verified_cases(prog: &ResolvedProgram) -> u64 {
+    try_expected_verified_cases(prog).expect("expected verified case count overflowed u64")
 }
 
 fn read_bytes(path: &Path) -> Result<Result<Vec<u8>, ProofStatus>, String> {
@@ -148,6 +270,15 @@ fn check_file_digest(path: &Path, field: ProofField, expected: &str) -> Result<O
 }
 
 pub fn verify_proof(proof_path: &Path, out_dir: &Path, source_root: &Path) -> Result<ProofStatus, String> {
+    verify_proof_with_policy(proof_path, out_dir, source_root, ExternPolicy::AllowStubs)
+}
+
+pub fn verify_proof_with_policy(
+    proof_path: &Path,
+    out_dir: &Path,
+    source_root: &Path,
+    policy: ExternPolicy,
+) -> Result<ProofStatus, String> {
     let proof_bytes = match read_bytes(proof_path)? {
         Ok(bytes) => bytes,
         Err(missing) => return Ok(missing),
@@ -176,6 +307,21 @@ pub fn verify_proof(proof_path: &Path, out_dir: &Path, source_root: &Path) -> Re
     if let Some(mismatch) = check_digest(ProofField::CanonicalIr, &chain.canonical_ir_sha256, actual_ir) {
         return Ok(mismatch);
     }
+    if let Some(s) = check_file_digest(&out_dir.join("cairn.ir.json"), ProofField::CanonicalIr, &chain.canonical_ir_sha256)? {
+        return Ok(s);
+    }
+
+    let regen_header = emit_c_header(&prog);
+    let regen_header_sha = sha256_hex(regen_header.as_bytes());
+    if let Some(expected_header) = &chain.header_sha256
+        && let Some(mismatch) = check_digest(ProofField::Header, expected_header, regen_header_sha.clone())
+    {
+        return Ok(mismatch);
+    }
+    let expected_header_disk = chain.header_sha256.as_deref().unwrap_or(&regen_header_sha);
+    if let Some(s) = check_file_digest(&out_dir.join("cairn.h"), ProofField::Header, expected_header_disk)? {
+        return Ok(s);
+    }
 
     if let Some(s) = check_file_digest(&out_dir.join("verify.ll"), ProofField::VerifyLlvmIr, &chain.verify_llvm_ir_sha256)? {
         return Ok(s);
@@ -194,6 +340,47 @@ pub fn verify_proof(proof_path: &Path, out_dir: &Path, source_root: &Path) -> Re
     }
     if let Some(s) = check_file_digest(&out_dir.join("libcairn.a"), ProofField::NativeArchive, &chain.native_archive_sha256)? {
         return Ok(s);
+    }
+
+    let Some(expected_cases) = try_expected_verified_cases(&prog) else {
+        return Ok(ProofStatus::Malformed {
+            reason: "expected verified case count overflowed u64".to_owned(),
+        });
+    };
+    if chain.verified_cases != expected_cases {
+        return Ok(ProofStatus::DigestMismatch {
+            field: ProofField::VerifiedCases,
+            expected: chain.verified_cases.to_string(),
+            actual: expected_cases.to_string(),
+        });
+    }
+
+    let mut declared_externs: BTreeSet<&str> = BTreeSet::new();
+    for unit in &prog.units {
+        for op in &unit.ops {
+            if let OpBody::ExternC { symbol } = &op.body {
+                declared_externs.insert(symbol.as_str());
+            }
+        }
+    }
+    for sym in &chain.extern_stubbed {
+        if !declared_externs.contains(sym.as_str()) {
+            return Ok(ProofStatus::Malformed {
+                reason: format!(
+                    "unknown stubbed symbol `{sym}` in `extern_stubbed` is not declared as `extern \"c\"`"
+                ),
+            });
+        }
+    }
+
+    if policy == ExternPolicy::RequireReal
+        && (chain.extern_policy == Some(ExternPolicy::AllowStubs) || !chain.extern_stubbed.is_empty())
+    {
+        return Ok(ProofStatus::DigestMismatch {
+            field: ProofField::ExternPolicy,
+            expected: ExternPolicy::RequireReal.as_str().to_owned(),
+            actual: ExternPolicy::AllowStubs.as_str().to_owned(),
+        });
     }
 
     Ok(ProofStatus::Valid {
