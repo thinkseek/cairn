@@ -182,6 +182,7 @@
         "tests/reproducibility.rs",
         "tests/static_soundness.rs",
         "tests/struct_llvm_abi.rs",
+        "tests/trace_and_struct_verify.rs",
         "tests/verification_domain.rs"
       ],
       "relations": [
@@ -208,6 +209,7 @@
           "tests/reproducibility.rs",
           "tests/static_soundness.rs",
           "tests/struct_llvm_abi.rs",
+          "tests/trace_and_struct_verify.rs",
           "tests/verification_domain.rs"
         ],
         "deploys": [],

@@ -18,12 +18,37 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::ast::*;
-use crate::check::ResolvedProgram;
+use crate::check::{ResolvedProgram, ResolvedType};
 use crate::ir::{emit_canonical_ir, esc};
+use crate::json::{Json, parse as parse_json};
 use crate::llvm::{
-    EmitMode, c_type_name, emit_c_header, emit_llvm_ir, extern_wrapper_name, has_extern_exec,
+    EmitMode, c_type_name, cairn_type_base, emit_c_header, emit_llvm_ir, extern_wrapper_name,
+    has_extern_exec,
 };
 use crate::sha256::sha256_hex;
+
+/// Maximum trace events buffered per verified op invocation before failing closed.
+pub const TRACE_CAPACITY: usize = 4096;
+
+/// Return `true` when `op` is an effectful IO source at runtime:
+/// `extern "exec"` ops are always effectful; `extern "c"` ops are effectful
+/// unless they declare a top-level `trace forbid io`; native ops are not
+/// direct IO sources (their effectful callees record their own trace events).
+pub fn op_is_io_source(op: &OpDecl) -> bool {
+    match &op.body {
+        OpBody::ExternExec { .. } => true,
+        OpBody::ExternC { .. } => !op
+            .traces
+            .iter()
+            .any(|t| matches!(t, TraceClause::Forbid { target, .. } if target == "io")),
+        OpBody::Native(_) => false,
+    }
+}
+
+/// Deterministic C helper name for field-by-field product struct equality.
+pub fn struct_eq_helper_name(unit_name: &str, type_name: &str) -> String {
+    format!("cairn_eq_{}", cairn_type_base(unit_name, type_name))
+}
 
 /// Schema identifier for content-addressed proof lock files.
 pub const LOCK_SCHEMA: &str = "cairn.lock.v1";
@@ -324,6 +349,8 @@ pub fn verify_and_build_with_policy(
 
         let mut link_args: Vec<String> = vec![
             "-O1".to_string(),
+            "-I".to_string(),
+            opts.out_dir.to_string_lossy().into_owned(),
             driver_c_path.to_string_lossy().into_owned(),
             native_obj_path.to_string_lossy().into_owned(),
         ];
@@ -366,6 +393,8 @@ pub fn verify_and_build_with_policy(
 
         let mut link_args: Vec<String> = vec![
             "-O1".to_string(),
+            "-I".to_string(),
+            opts.out_dir.to_string_lossy().into_owned(),
             driver_c_path.to_string_lossy().into_owned(),
             verify_obj_path.to_string_lossy().into_owned(),
         ];
@@ -1265,6 +1294,7 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
     let _ = writeln!(out, "#include <stdint.h>");
     let _ = writeln!(out, "#include <stdlib.h>");
     let _ = writeln!(out, "#include \"cairn.h\"\n");
+    emit_struct_eq_helpers(&mut out, prog);
 
     if mode == CCodeMode::Verify {
         let _ = writeln!(
@@ -1322,6 +1352,74 @@ fn c_signature(params: &[String]) -> String {
     }
 }
 
+fn emit_struct_eq_helpers(out: &mut String, prog: &ResolvedProgram) {
+    let mut emitted_any = false;
+    for u in &prog.units {
+        for td in &u.types {
+            let Some(fields) = td.fields() else {
+                continue;
+            };
+            let cty = c_type_name(prog, u, &TypeRef::Named(td.name.clone()));
+            let helper = struct_eq_helper_name(&u.name, &td.name);
+            let expr = if fields.is_empty() {
+                "true".to_string()
+            } else {
+                fields
+                    .iter()
+                    .map(|f| format!("(_a.{} == _b.{})", f.name, f.name))
+                    .collect::<Vec<_>>()
+                    .join(" && ")
+            };
+            let _ = writeln!(out, "static inline bool {helper}({cty} _a, {cty} _b) {{");
+            let _ = writeln!(out, "  return {expr};");
+            let _ = writeln!(out, "}}");
+            emitted_any = true;
+        }
+    }
+    if emitted_any {
+        out.push('\n');
+    }
+}
+
+fn op_value_env(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> BTreeMap<String, ResolvedType> {
+    let mut env: BTreeMap<String, ResolvedType> = op
+        .params
+        .iter()
+        .map(|p| {
+            let rty = prog.resolve_type(unit, &p.ty).expect("checked param type");
+            (p.name.clone(), rty)
+        })
+        .collect();
+    let ret_rty = prog.resolve_type(unit, &op.ret).expect("checked ret type");
+    env.insert("out".to_string(), ret_rty);
+    env
+}
+
+fn field_resolved_type(
+    prog: &ResolvedProgram,
+    base_ty: &ResolvedType,
+    field: &str,
+) -> ResolvedType {
+    let ResolvedType::Struct { unit: owner, name } = base_ty else {
+        panic!("checked field projection requires struct, got `{base_ty:?}`");
+    };
+    let field_decls = prog
+        .structs
+        .get(&(owner.clone(), name.clone()))
+        .expect("checked struct fields");
+    let decl = field_decls
+        .iter()
+        .find(|f| f.name == field)
+        .expect("checked struct field");
+    let owner_unit = prog
+        .units
+        .iter()
+        .find(|u| &u.name == owner)
+        .expect("checked struct owner unit");
+    prog.resolve_type(owner_unit, &decl.ty)
+        .expect("checked field type")
+}
+
 fn emit_native_op_c(
     out: &mut String,
     prog: &ResolvedProgram,
@@ -1341,10 +1439,13 @@ fn emit_native_op_c(
     }
 
     let mut cg = CGen::new(prog, unit);
-    let mut env: BTreeMap<String, String> = op
+    let mut env: BTreeMap<String, (String, ResolvedType)> = op
         .params
         .iter()
-        .map(|p| (p.name.clone(), p.name.clone()))
+        .map(|p| {
+            let rty = prog.resolve_type(unit, &p.ty).expect("checked param type");
+            (p.name.clone(), (p.name.clone(), rty))
+        })
         .collect();
     cg.emit_stmts(out, stmts, &mut env, 1, mode);
 
@@ -1383,9 +1484,10 @@ fn emit_extern_wrapper_c(
         .join(", ");
     let _ = writeln!(out, "  {ret_c} out = {symbol}({call_args});");
 
+    let op_env = op_value_env(prog, unit, op);
     for (ridx, rule) in op.rules.iter().enumerate() {
-        let when = expr_to_c(prog, unit, &rule.when);
-        let assert = expr_to_c(prog, unit, &rule.assert);
+        let when = expr_to_c(prog, unit, &op_env, &rule.when);
+        let assert = expr_to_c(prog, unit, &op_env, &rule.assert);
         if mode == CCodeMode::Verify {
             let _ = writeln!(
                 out,
@@ -1430,9 +1532,10 @@ fn emit_extern_exec_c(
     }
     let _ = writeln!(out, "  char *_cairn_argv[] = {{ {} }};", argv_lits.join(", "));
     let _ = writeln!(out, "  int32_t out = cairn_rt_exec({prog_lit}, _cairn_argv);");
+    let op_env = op_value_env(prog, unit, op);
     for (ridx, rule) in op.rules.iter().enumerate() {
-        let when = expr_to_c(prog, unit, &rule.when);
-        let assert = expr_to_c(prog, unit, &rule.assert);
+        let when = expr_to_c(prog, unit, &op_env, &rule.when);
+        let assert = expr_to_c(prog, unit, &op_env, &rule.assert);
         if mode == CCodeMode::Verify {
             let _ = writeln!(
                 out,
@@ -1449,7 +1552,7 @@ fn emit_extern_exec_c(
 /// Recursive Cairn-AST -> C statement/expression lowering for the fallback.
 /// Local `let` bindings receive unique C identifiers so repeated names and
 /// nested shadowing never collide; the environment maps Cairn names to the
-/// currently visible C identifier.
+/// currently visible C identifier paired with its canonical [`ResolvedType`].
 struct CGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
@@ -1475,7 +1578,7 @@ impl<'a> CGen<'a> {
         &mut self,
         out: &mut String,
         stmts: &[Stmt],
-        env: &mut BTreeMap<String, String>,
+        env: &mut BTreeMap<String, (String, ResolvedType)>,
         indent: usize,
         mode: CCodeMode,
     ) {
@@ -1486,18 +1589,22 @@ impl<'a> CGen<'a> {
             }
             match stmt {
                 Stmt::Let { name, ty, expr, .. } => {
-                    let value = self.expr_to_c(expr, env);
+                    let (value, _) = self.expr_to_c(expr, env);
+                    let rty = self
+                        .prog
+                        .resolve_type(self.unit, ty)
+                        .expect("checked let type");
                     let cty = c_type_name(self.prog, self.unit, ty);
                     let cname = self.fresh_local();
                     let _ = writeln!(out, "{pad}{cty} {cname} = {value};");
-                    env.insert(name.clone(), cname);
+                    env.insert(name.clone(), (cname, rty));
                 }
                 Stmt::Assign { name, expr, .. } => {
                     // Reassign the existing C binding (parameter or `let` slot).
-                    let value = self.expr_to_c(expr, env);
+                    let (value, _) = self.expr_to_c(expr, env);
                     let cname = env
                         .get(name)
-                        .cloned()
+                        .map(|(c, _)| c.clone())
                         .expect("checked assignment target is a known local");
                     let _ = writeln!(out, "{pad}{cname} = {value};");
                 }
@@ -1515,7 +1622,7 @@ impl<'a> CGen<'a> {
                     let _ = writeln!(out, "{pad}}}");
                 }
                 Stmt::Return { expr, .. } => {
-                    let value = self.expr_to_c(expr, env);
+                    let (value, _) = self.expr_to_c(expr, env);
                     let _ = writeln!(out, "{pad}return {value};");
                 }
                 Stmt::If {
@@ -1524,7 +1631,7 @@ impl<'a> CGen<'a> {
                     else_body,
                     ..
                 } => {
-                    let cond_c = self.expr_to_c(cond, env);
+                    let (cond_c, _) = self.expr_to_c(cond, env);
                     let _ = writeln!(out, "{pad}if ({cond_c}) {{");
                     let mut then_env = env.clone();
                     self.emit_stmts(out, then_body, &mut then_env, indent + 1, mode);
@@ -1541,32 +1648,56 @@ impl<'a> CGen<'a> {
         }
     }
 
-    fn expr_to_c(&self, expr: &Expr, env: &BTreeMap<String, String>) -> String {
+    fn expr_to_c(
+        &self,
+        expr: &Expr,
+        env: &BTreeMap<String, (String, ResolvedType)>,
+    ) -> (String, ResolvedType) {
         match expr {
-            Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-            Expr::Int(n) => format!("((int32_t){})", c_i32_literal(*n)),
+            Expr::Bool(b) => (
+                if *b { "true" } else { "false" }.to_string(),
+                ResolvedType::Bool,
+            ),
+            Expr::Int(n) => (format!("((int32_t){})", c_i32_literal(*n)), ResolvedType::I32),
             Expr::Ident(name) => {
-                if let Some(cname) = env.get(name) {
-                    return cname.clone();
+                if let Some((cname, rty)) = env.get(name) {
+                    return (cname.clone(), rty.clone());
                 }
-                if name == "out" {
-                    return "out".to_string();
+                if let Some((tname, disc)) = self.prog.resolve_variant(self.unit, name) {
+                    return (
+                        format!("((int32_t){disc})"),
+                        ResolvedType::Enum {
+                            unit: String::new(),
+                            name: tname,
+                        },
+                    );
                 }
-                if let Some((_, disc)) = self.prog.resolve_variant(self.unit, name) {
-                    return format!("((int32_t){disc})");
-                }
-                name.clone()
+                (name.clone(), ResolvedType::I32)
             }
             Expr::Unary { op, expr } => {
-                let inner = self.expr_to_c(expr, env);
+                let (inner, ty) = self.expr_to_c(expr, env);
                 match op {
-                    UnOp::Not => format!("(!({inner}))"),
-                    UnOp::Neg => format!("(-({inner}))"),
+                    UnOp::Not => (format!("(!({inner}))"), ResolvedType::Bool),
+                    UnOp::Neg => (format!("(-({inner}))"), ty),
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
-                let l = self.expr_to_c(lhs, env);
-                let r = self.expr_to_c(rhs, env);
+                let (l, lty) = self.expr_to_c(lhs, env);
+                let (r, _) = self.expr_to_c(rhs, env);
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && let ResolvedType::Struct { unit: owner, name } = &lty
+                {
+                    let helper = struct_eq_helper_name(owner, name);
+                    let call = format!("{helper}({l}, {r})");
+                    return (
+                        if matches!(op, BinOp::Ne) {
+                            format!("(!({call}))")
+                        } else {
+                            call
+                        },
+                        ResolvedType::Bool,
+                    );
+                }
                 let sym = match op {
                     BinOp::Eq => "==",
                     BinOp::Ne => "!=",
@@ -1579,7 +1710,12 @@ impl<'a> CGen<'a> {
                     BinOp::Add => "+",
                     BinOp::Sub => "-",
                 };
-                format!("(({l}) {sym} ({r}))")
+                let out_ty = if matches!(op, BinOp::Add | BinOp::Sub) {
+                    ResolvedType::I32
+                } else {
+                    ResolvedType::Bool
+                };
+                (format!("(({l}) {sym} ({r}))"), out_ty)
             }
             Expr::Call { callee, args } => {
                 let q = self
@@ -1588,6 +1724,16 @@ impl<'a> CGen<'a> {
                     .expect("checked callee");
                 let target = self.prog.find_op(&q).expect("checked target");
                 let (owner_name, _) = &self.prog.op_index[&q];
+                let owner_unit = self
+                    .prog
+                    .units
+                    .iter()
+                    .find(|u| &u.name == owner_name)
+                    .expect("checked callee owner unit");
+                let ret_rty = self
+                    .prog
+                    .resolve_type(owner_unit, &target.ret)
+                    .expect("checked callee return type");
                 let sym = match &target.body {
                     OpBody::Native(_) | OpBody::ExternExec { .. } => self.prog.c_symbols[&q].clone(),
                     OpBody::ExternC { .. } => extern_wrapper_name(owner_name, &target.name),
@@ -1596,23 +1742,35 @@ impl<'a> CGen<'a> {
                 // Arity/types were checked; under the natural C ABI each argument
                 // (including product structs) is passed exactly as declared.
                 for a in args {
-                    rendered.push(self.expr_to_c(a, env));
+                    rendered.push(self.expr_to_c(a, env).0);
                 }
-                format!("{sym}({})", rendered.join(", "))
+                (format!("{sym}({})", rendered.join(", ")), ret_rty)
             }
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
-                    && let Some((_, disc)) = self
+                    && !env.contains_key(tname)
+                    && let Some((resolved_t, disc)) = self
                         .prog
                         .resolve_variant(self.unit, &format!("{tname}.{field}"))
                 {
-                    return format!("((int32_t){disc})");
+                    return (
+                        format!("((int32_t){disc})"),
+                        ResolvedType::Enum {
+                            unit: String::new(),
+                            name: resolved_t,
+                        },
+                    );
                 }
-                let base_c = self.expr_to_c(base, env);
-                format!("({base_c}).{field}")
+                let (base_c, base_ty) = self.expr_to_c(base, env);
+                let fty = field_resolved_type(self.prog, &base_ty, field);
+                (format!("({base_c}).{field}"), fty)
             }
             Expr::StructLit { name, fields } => {
-                let cty = c_type_name(self.prog, self.unit, &TypeRef::Named(name.clone()));
+                let owner = self
+                    .prog
+                    .struct_owner(self.unit, name)
+                    .expect("checked struct literal");
+                let cty = cairn_type_base(owner, name);
                 let decls = self
                     .prog
                     .struct_fields(self.unit, name)
@@ -1627,10 +1785,16 @@ impl<'a> CGen<'a> {
                     inits.push(format!(
                         ".{} = {}",
                         fd.name,
-                        self.expr_to_c(value_expr, env)
+                        self.expr_to_c(value_expr, env).0
                     ));
                 }
-                format!("(({cty}){{ {} }})", inits.join(", "))
+                (
+                    format!("(({cty}){{ {} }})", inits.join(", ")),
+                    ResolvedType::Struct {
+                        unit: owner.to_string(),
+                        name: name.clone(),
+                    },
+                )
             }
         }
     }
@@ -1643,8 +1807,9 @@ fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) 
     let _ = writeln!(out, "#include <stdio.h>");
     let _ = writeln!(out, "#include <stdlib.h>");
     let _ = writeln!(out, "#include \"cairn.h\"\n");
+    emit_struct_eq_helpers(&mut out, prog);
 
-    // Trace name table for human-readable counterexamples.
+    // Trace name and IO-effect tables for human-readable counterexamples.
     let max_tid = prog.trace_ids.values().copied().max().unwrap_or(0) as usize;
     let _ = writeln!(out, "static const char *TRACE_NAMES[{}] = {{", max_tid + 1);
     let _ = writeln!(out, "  [0] = \"<none>\",");
@@ -1653,12 +1818,21 @@ fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) 
     }
     let _ = writeln!(out, "}};\n");
 
+    let _ = writeln!(out, "static const bool TRACE_IS_IO[{}] = {{", max_tid + 1);
+    let _ = writeln!(out, "  [0] = false,");
+    for (q, id) in &prog.trace_ids {
+        let is_io = prog.find_op(q).is_some_and(op_is_io_source);
+        let _ = writeln!(out, "  [{id}] = {is_io},");
+    }
+    let _ = writeln!(out, "}};\n");
+
     // Runtime accounting & trace recorder.
     out.push_str(
-        r#"static uint64_t g_steps = 0;
+        &r#"static uint64_t g_steps = 0;
 static uint64_t g_mem = 0;
-static int32_t g_trace[1024];
+static int32_t g_trace[__TRACE_CAP__];
 static int g_trace_len = 0;
+static int g_trace_overflow = 0;
 static int g_extern_failed = 0;
 static int32_t g_extern_fail_sym = 0;
 static int32_t g_extern_fail_rule = 0;
@@ -1667,6 +1841,7 @@ static void cairn_rt_reset(void) {
   g_steps = 0;
   g_mem = 0;
   g_trace_len = 0;
+  g_trace_overflow = 0;
   g_extern_failed = 0;
   g_extern_fail_sym = 0;
   g_extern_fail_rule = 0;
@@ -1674,7 +1849,11 @@ static void cairn_rt_reset(void) {
 
 void cairn_rt_step(uint64_t n) { g_steps += n; }
 void cairn_rt_trace(int32_t id) {
-  if (g_trace_len < 1024) g_trace[g_trace_len++] = id;
+  if (g_trace_len < __TRACE_CAP__) {
+    g_trace[g_trace_len++] = id;
+  } else {
+    g_trace_overflow = 1;
+  }
 }
 void cairn_rt_extern_budget(uint64_t mem, uint64_t steps) {
   g_mem += mem;
@@ -1692,6 +1871,10 @@ static int trace_first_idx(int32_t id) {
   for (int i = 0; i < g_trace_len; i++) if (g_trace[i] == id) return i;
   return -1;
 }
+static int trace_first_io_idx(void) {
+  for (int i = 0; i < g_trace_len; i++) if (TRACE_IS_IO[g_trace[i]]) return i;
+  return -1;
+}
 static int trace_count(int32_t id) {
   int c = 0;
   for (int i = 0; i < g_trace_len; i++) if (g_trace[i] == id) c++;
@@ -1703,9 +1886,11 @@ static void print_trace(void) {
     if (i > 0) fprintf(stderr, " -> ");
     fprintf(stderr, "%s", TRACE_NAMES[g_trace[i]]);
   }
+  if (g_trace_overflow) fprintf(stderr, " -> <overflow>");
   fprintf(stderr, "]\n");
 }
-"#,
+"#
+        .replace("__TRACE_CAP__", &TRACE_CAPACITY.to_string()),
     );
 
     if !stubbed_symbols.is_empty() {
@@ -1920,6 +2105,15 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
     dump_inputs(out, &pad);
     let _ = writeln!(out, "{pad}  return 1;\n{pad}}}");
 
+    // 1b. Fail closed if trace events overflowed the fixed buffer.
+    let _ = writeln!(out, "{pad}if (g_trace_overflow) {{");
+    let _ = writeln!(
+        out,
+        "{pad}  fprintf(stderr, \"COUNTEREXAMPLE: trace buffer overflow (cap {TRACE_CAPACITY})\\n\");"
+    );
+    dump_inputs(out, &pad);
+    let _ = writeln!(out, "{pad}  return 1;\n{pad}}}");
+
     // 2. Check runtime budget bounds.
     let _ = writeln!(
         out,
@@ -1933,10 +2127,12 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
     dump_inputs(out, &pad);
     let _ = writeln!(out, "{pad}  return 1;\n{pad}}}");
 
+    let op_env = op_value_env(prog, unit, op);
+
     // 3. Check every `rule`.
     for (ridx, rule) in op.rules.iter().enumerate() {
-        let w = expr_to_c(prog, unit, &rule.when);
-        let a = expr_to_c(prog, unit, &rule.assert);
+        let w = expr_to_c(prog, unit, &op_env, &rule.when);
+        let a = expr_to_c(prog, unit, &op_env, &rule.assert);
         let _ = writeln!(out, "{pad}if (({w}) && !({a})) {{");
         let _ = writeln!(
             out,
@@ -1949,7 +2145,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
 
     // 4. Check every `trace`.
     for tr in &op.traces {
-        emit_trace_check(out, prog, unit, tr, &pad, &dump_inputs);
+        emit_trace_check(out, prog, unit, &op_env, tr, &pad, &dump_inputs);
     }
 
     for h in header_indents.iter().rev() {
@@ -2035,6 +2231,7 @@ fn emit_trace_check<F>(
     out: &mut String,
     prog: &ResolvedProgram,
     unit: &Unit,
+    env: &BTreeMap<String, ResolvedType>,
     tr: &TraceClause,
     pad: &str,
     dump_inputs: &F,
@@ -2044,6 +2241,14 @@ fn emit_trace_check<F>(
     match tr {
         TraceClause::Forbid { target, span } => {
             if target == "io" {
+                let _ = writeln!(out, "{pad}if (trace_first_io_idx() >= 0) {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}  fprintf(stderr, \"COUNTEREXAMPLE: trace `forbid io` violated by `%s` (line {})\\n\", TRACE_NAMES[g_trace[trace_first_io_idx()]]);",
+                    span.line
+                );
+                dump_inputs(out, pad);
+                let _ = writeln!(out, "{pad}  return 1;\n{pad}}}");
                 return;
             }
             let q = prog.resolve_callee(unit, target).expect("checked");
@@ -2091,43 +2296,90 @@ fn emit_trace_check<F>(
             let _ = writeln!(out, "{pad}  return 1;\n{pad}}}");
         }
         TraceClause::When { cond, clauses, .. } => {
-            let c = expr_to_c(prog, unit, cond);
+            let c = expr_to_c(prog, unit, env, cond);
             let _ = writeln!(out, "{pad}if ({c}) {{");
             let inner = format!("{pad}  ");
             for cl in clauses {
-                emit_trace_check(out, prog, unit, cl, &inner, dump_inputs);
+                emit_trace_check(out, prog, unit, env, cl, &inner, dump_inputs);
             }
             let _ = writeln!(out, "{pad}}}");
         }
     }
 }
 
-fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> String {
+fn expr_to_c(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    env: &BTreeMap<String, ResolvedType>,
+    expr: &Expr,
+) -> String {
+    expr_to_c_typed(prog, unit, env, expr).0
+}
+
+fn expr_to_c_typed(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    env: &BTreeMap<String, ResolvedType>,
+    expr: &Expr,
+) -> (String, ResolvedType) {
     match expr {
-        Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        Expr::Int(n) => format!("((int32_t){})", c_i32_literal(*n)),
+        Expr::Bool(b) => (
+            if *b { "true" } else { "false" }.to_string(),
+            ResolvedType::Bool,
+        ),
+        Expr::Int(n) => (format!("((int32_t){})", c_i32_literal(*n)), ResolvedType::I32),
         Expr::Ident(name) => {
-            if name == "out" {
-                return "out".to_string();
+            if let Some(rty) = env.get(name) {
+                return (name.clone(), rty.clone());
             }
-            if let Some((_, disc)) = prog.resolve_variant(unit, name) {
-                return format!("((int32_t){disc})");
+            if let Some((tname, disc)) = prog.resolve_variant(unit, name) {
+                return (
+                    format!("((int32_t){disc})"),
+                    ResolvedType::Enum {
+                        unit: String::new(),
+                        name: tname,
+                    },
+                );
             }
-            name.clone()
+            (name.clone(), ResolvedType::I32)
         }
         Expr::Unary { op, expr } => {
-            let inner = expr_to_c(prog, unit, expr);
+            let (inner, ty) = expr_to_c_typed(prog, unit, env, expr);
             match op {
-                UnOp::Not => format!("(!({inner}))"),
-                UnOp::Neg => format!("((int32_t)(0U - (uint32_t)({inner})))"),
+                UnOp::Not => (format!("(!({inner}))"), ResolvedType::Bool),
+                UnOp::Neg => (format!("((int32_t)(0U - (uint32_t)({inner})))"), ty),
             }
         }
         Expr::Binary { op, lhs, rhs } => {
-            let l = expr_to_c(prog, unit, lhs);
-            let r = expr_to_c(prog, unit, rhs);
+            let (l, lty) = expr_to_c_typed(prog, unit, env, lhs);
+            let (r, _) = expr_to_c_typed(prog, unit, env, rhs);
             match op {
-                BinOp::Add => return format!("((int32_t)((uint32_t)({l}) + (uint32_t)({r})))"),
-                BinOp::Sub => return format!("((int32_t)((uint32_t)({l}) - (uint32_t)({r})))"),
+                BinOp::Add => {
+                    return (
+                        format!("((int32_t)((uint32_t)({l}) + (uint32_t)({r})))"),
+                        ResolvedType::I32,
+                    );
+                }
+                BinOp::Sub => {
+                    return (
+                        format!("((int32_t)((uint32_t)({l}) - (uint32_t)({r})))"),
+                        ResolvedType::I32,
+                    );
+                }
+                BinOp::Eq | BinOp::Ne => {
+                    if let ResolvedType::Struct { unit: owner, name } = &lty {
+                        let helper = struct_eq_helper_name(owner, name);
+                        let call = format!("{helper}({l}, {r})");
+                        return (
+                            if matches!(op, BinOp::Ne) {
+                                format!("(!({call}))")
+                            } else {
+                                call
+                            },
+                            ResolvedType::Bool,
+                        );
+                    }
+                }
                 _ => {}
             }
             let sym = match op {
@@ -2141,22 +2393,32 @@ fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> String {
                 BinOp::Or => "||",
                 BinOp::Add | BinOp::Sub => unreachable!("handled above"),
             };
-            format!("(({l}) {sym} ({r}))")
+            (format!("(({l}) {sym} ({r}))"), ResolvedType::Bool)
         }
         Expr::Call { .. } => unreachable!("calls disallowed in predicates"),
         Expr::Field { base, field } => {
             // Qualified closed-enum variant `TypeName.VariantName`.
             if let Expr::Ident(tname) = base.as_ref()
-                && let Some((_, disc)) = prog.resolve_variant(unit, &format!("{tname}.{field}"))
+                && !env.contains_key(tname)
+                && let Some((resolved_t, disc)) =
+                    prog.resolve_variant(unit, &format!("{tname}.{field}"))
             {
-                return format!("((int32_t){disc})");
+                return (
+                    format!("((int32_t){disc})"),
+                    ResolvedType::Enum {
+                        unit: String::new(),
+                        name: resolved_t,
+                    },
+                );
             }
             // Struct field projection; `out.field` / `param.field` are valid C.
-            let base_c = expr_to_c(prog, unit, base);
-            format!("({base_c}).{field}")
+            let (base_c, base_ty) = expr_to_c_typed(prog, unit, env, base);
+            let fty = field_resolved_type(prog, &base_ty, field);
+            (format!("({base_c}).{field}"), fty)
         }
         Expr::StructLit { name, fields } => {
-            let cty = c_type_name(prog, unit, &TypeRef::Named(name.clone()));
+            let owner = prog.struct_owner(unit, name).expect("checked struct literal");
+            let cty = cairn_type_base(owner, name);
             let decls = prog
                 .struct_fields(unit, name)
                 .expect("checked struct literal");
@@ -2167,9 +2429,19 @@ fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, expr: &Expr) -> String {
                     .find(|(n, _)| n == &fd.name)
                     .map(|(_, e)| e)
                     .expect("checked struct field");
-                inits.push(format!(".{} = {}", fd.name, expr_to_c(prog, unit, expr)));
+                inits.push(format!(
+                    ".{} = {}",
+                    fd.name,
+                    expr_to_c(prog, unit, env, expr)
+                ));
             }
-            format!("(({cty}){{ {} }})", inits.join(", "))
+            (
+                format!("(({cty}){{ {} }})", inits.join(", ")),
+                ResolvedType::Struct {
+                    unit: owner.to_string(),
+                    name: name.clone(),
+                },
+            )
         }
     }
 }
@@ -2310,44 +2582,55 @@ pub fn write_lock_file(
     fs::write(lock_path, out).map_err(|e| format!("write lock `{}`: {e}", lock_path.display()))
 }
 
-fn jfield<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-fn jstr<'a>(obj: &'a [(String, Json)], key: &str) -> Option<&'a str> {
-    jfield(obj, key).and_then(Json::as_str)
-}
-
 /// Read a lock file into [`LockFile`]; any parse/shape error is returned so the
 /// caller can classify it as a safe `CacheMiss`.
 pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
     let text = fs::read_to_string(lock_path)
         .map_err(|e| format!("read lock `{}`: {e}", lock_path.display()))?;
     let root =
-        Json::parse(&text).map_err(|e| format!("parse lock `{}`: {e}", lock_path.display()))?;
-    let obj = root
-        .as_obj()
-        .ok_or_else(|| format!("lock `{}` root must be a JSON object", lock_path.display()))?;
+        parse_json(&text).map_err(|e| format!("parse lock `{}`: {e}", lock_path.display()))?;
+    if root.as_object().is_none() {
+        return Err(format!(
+            "lock `{}` root must be a JSON object",
+            lock_path.display()
+        ));
+    }
     let req = |key: &str| -> Result<String, String> {
-        jstr(obj, key).map(str::to_owned).ok_or_else(|| {
-            format!(
-                "lock `{}` missing string field `{key}`",
-                lock_path.display()
-            )
-        })
+        root.get(key)
+            .and_then(Json::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!(
+                    "lock `{}` missing string field `{key}`",
+                    lock_path.display()
+                )
+            })
     };
-    let schema = jstr(obj, "schema").unwrap_or("").to_owned();
+    let schema = root
+        .get("schema")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_owned();
     let canonical_ir_sha256 = req("canonical_ir_sha256")?;
     let archive_sha256 = req("archive_sha256")?;
-    let sources = match jfield(obj, "sources") {
-        Some(Json::Arr(items)) => {
+    let sources = match root.get("sources") {
+        Some(val) => {
+            let items = val
+                .as_array()
+                .ok_or_else(|| "lock field `sources` must be an array".to_string())?;
             let mut entries = Vec::with_capacity(items.len());
             for item in items {
-                let entry = item
-                    .as_obj()
-                    .ok_or_else(|| "lock source entry must be an object".to_string())?;
-                let path = jstr(entry, "path").ok_or("source entry missing `path`")?;
-                let sha256 = jstr(entry, "sha256").ok_or("source entry missing `sha256`")?;
+                if item.as_object().is_none() {
+                    return Err("lock source entry must be an object".to_string());
+                }
+                let path = item
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .ok_or("source entry missing `path`")?;
+                let sha256 = item
+                    .get("sha256")
+                    .and_then(Json::as_str)
+                    .ok_or("source entry missing `sha256`")?;
                 entries.push(LockSource {
                     path: path.to_owned(),
                     sha256: sha256.to_owned(),
@@ -2355,7 +2638,6 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
             }
             entries
         }
-        Some(_) => return Err("lock field `sources` must be an array".to_string()),
         None => return Err(format!("lock `{}` missing `sources`", lock_path.display())),
     };
     Ok(LockFile {
@@ -2464,192 +2746,6 @@ pub fn lock_status_message(status: &LockStatus, lock_path: &Path) -> String {
             "lock `{}` detected drift at `{path}`: digest differs from the locked value",
             lock_path.display()
         ),
-    }
-}
-
-// ---- Minimal std-only JSON reader for the fixed `cairn.lock.v1` shape ----
-// Strings/objects/arrays are modelled precisely; other scalars are retained as
-// raw tokens and rejected by the typed field extraction above, so malformed or
-// foreign locks always classify as a safe `CacheMiss`.
-#[derive(Debug, Clone, PartialEq)]
-enum Json {
-    Raw(String),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn parse(text: &str) -> Result<Json, String> {
-        let mut p = Parser { t: text, i: 0 };
-        p.ws();
-        let v = p.value()?;
-        p.ws();
-        if p.i != text.len() {
-            return Err(format!("unexpected trailing JSON at byte {}", p.i));
-        }
-        Ok(v)
-    }
-    fn as_str(&self) -> Option<&str> {
-        if let Json::Str(s) = self {
-            Some(s)
-        } else {
-            None
-        }
-    }
-    fn as_obj(&self) -> Option<&Vec<(String, Json)>> {
-        if let Json::Obj(o) = self {
-            Some(o)
-        } else {
-            None
-        }
-    }
-}
-
-struct Parser<'a> {
-    t: &'a str,
-    i: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn byte(&self) -> Option<u8> {
-        self.t.as_bytes().get(self.i).copied()
-    }
-    fn ws(&mut self) {
-        while matches!(self.byte(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.i += 1;
-        }
-    }
-    fn value(&mut self) -> Result<Json, String> {
-        self.ws();
-        match self.byte().ok_or("unexpected end of JSON")? {
-            b'{' => self.object(),
-            b'[' => self.array(),
-            b'"' => Ok(Json::Str(self.string()?)),
-            c => {
-                let start = self.i;
-                while let Some(b) = self.byte() {
-                    if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
-                        break;
-                    }
-                    self.i += 1;
-                }
-                if self.i == start {
-                    return Err(format!(
-                        "unexpected JSON char `{}` at byte {}",
-                        c as char, self.i
-                    ));
-                }
-                Ok(Json::Raw(self.t[start..self.i].to_string()))
-            }
-        }
-    }
-    fn object(&mut self) -> Result<Json, String> {
-        self.i += 1;
-        let mut items = Vec::new();
-        self.ws();
-        if self.byte() == Some(b'}') {
-            self.i += 1;
-            return Ok(Json::Obj(items));
-        }
-        loop {
-            self.ws();
-            let key = self.string()?;
-            self.ws();
-            if self.byte() != Some(b':') {
-                return Err("expected `:` in JSON object".into());
-            }
-            self.i += 1;
-            items.push((key, self.value()?));
-            self.ws();
-            match self.byte() {
-                Some(b',') => self.i += 1,
-                Some(b'}') => {
-                    self.i += 1;
-                    break;
-                }
-                _ => return Err("expected `,` or `}` in JSON object".into()),
-            }
-        }
-        Ok(Json::Obj(items))
-    }
-    fn array(&mut self) -> Result<Json, String> {
-        self.i += 1;
-        let mut items = Vec::new();
-        self.ws();
-        if self.byte() == Some(b']') {
-            self.i += 1;
-            return Ok(Json::Arr(items));
-        }
-        loop {
-            items.push(self.value()?);
-            self.ws();
-            match self.byte() {
-                Some(b',') => self.i += 1,
-                Some(b']') => {
-                    self.i += 1;
-                    break;
-                }
-                _ => return Err("expected `,` or `]` in JSON array".into()),
-            }
-        }
-        Ok(Json::Arr(items))
-    }
-    fn string(&mut self) -> Result<String, String> {
-        if self.byte() != Some(b'"') {
-            return Err("expected JSON string".into());
-        }
-        self.i += 1;
-        let mut out = String::new();
-        loop {
-            let ch = self.t[self.i..]
-                .chars()
-                .next()
-                .ok_or("unterminated JSON string")?;
-            match ch {
-                '"' => {
-                    self.i += 1;
-                    return Ok(out);
-                }
-                '\\' => {
-                    self.i += 1;
-                    let e = self.t[self.i..]
-                        .chars()
-                        .next()
-                        .ok_or("unterminated escape")?;
-                    self.i += e.len_utf8();
-                    match e {
-                        '"' | '\\' | '/' => out.push(e),
-                        'b' => out.push('\u{0008}'),
-                        'f' => out.push('\u{000C}'),
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        'u' => out.push(char::from_u32(self.hex4()?).unwrap_or('\u{FFFD}')),
-                        other => return Err(format!("invalid JSON escape `\\{other}`")),
-                    }
-                }
-                _ => {
-                    out.push(ch);
-                    self.i += ch.len_utf8();
-                }
-            }
-        }
-    }
-    fn hex4(&mut self) -> Result<u32, String> {
-        let mut v = 0u32;
-        for _ in 0..4 {
-            let c = self.byte().ok_or("truncated `\\u` escape")?;
-            self.i += 1;
-            let d = match c {
-                b'0'..=b'9' => u32::from(c - b'0'),
-                b'a'..=b'f' => u32::from(c - b'a') + 10,
-                b'A'..=b'F' => u32::from(c - b'A') + 10,
-                _ => return Err("bad hex digit in `\\u` escape".into()),
-            };
-            v = v * 16 + d;
-        }
-        Ok(v)
     }
 }
 
