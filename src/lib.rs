@@ -8,5 +8,6 @@ pub mod lexer;
 pub mod llvm;
 pub mod parser;
 pub mod proof;
+pub mod rust_emit;
 pub mod sha256;
 pub mod verify;

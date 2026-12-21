@@ -25,6 +25,7 @@ use crate::llvm::{
     EmitMode, c_type_name, cairn_type_base, emit_c_header, emit_llvm_ir, extern_wrapper_name,
     has_extern_exec,
 };
+use crate::rust_emit::emit_rust_module;
 use crate::sha256::sha256_hex;
 
 /// Maximum trace events buffered per verified op invocation before failing closed.
@@ -82,6 +83,7 @@ pub struct LockFile {
     pub archive_sha256: String,
     pub sources: Vec<LockSource>,
     pub header_sha256: Option<String>,
+    pub rust_sha256: Option<String>,
     pub extern_policy: Option<ExternPolicy>,
     pub extern_inputs: Vec<LockSource>,
 }
@@ -174,6 +176,8 @@ pub struct BuildReport {
     pub proof_path: PathBuf,
     pub archive_path: PathBuf,
     pub header_path: PathBuf,
+    pub rust_path: Option<PathBuf>,
+    pub rust_sha256: Option<String>,
     pub extern_coverage: ExternCoverage,
 }
 
@@ -274,12 +278,23 @@ pub fn verify_and_build_with_policy(
     opts: &BuildOptions,
     policy: ExternPolicy,
 ) -> Result<BuildReport, String> {
-    // Remove any stale proof/archive up front (fail-closed!).
+    verify_and_build_with_options(prog, opts, policy, false)
+}
+
+pub fn verify_and_build_with_options(
+    prog: &ResolvedProgram,
+    opts: &BuildOptions,
+    policy: ExternPolicy,
+    emit_rust: bool,
+) -> Result<BuildReport, String> {
+    // Remove any stale proof/archive/rust output up front (fail-closed!).
     let proof_path = opts.out_dir.join("cairn.proof.json");
     let archive_path = opts.out_dir.join("libcairn.a");
     let header_path = opts.out_dir.join("cairn.h");
+    let rust_out_path = opts.out_dir.join("cairn_verified.rs");
     let _ = fs::remove_file(&proof_path);
     let _ = fs::remove_file(&archive_path);
+    let _ = fs::remove_file(&rust_out_path);
 
     let extern_coverage = evaluate_extern_coverage(prog, &opts.extern_inputs, policy)
         .map_err(|refusals| format_extern_refusals(&refusals))?;
@@ -461,6 +476,14 @@ pub fn verify_and_build_with_policy(
         .ok_or_else(|| format!("unexpected verifier output: {stdout}"))?;
 
     // Stage 4: Only AFTER 100% verification pass -> emit release -O2 LLVM IR + static lib + proof!
+    let rust_artifact = if emit_rust {
+        let src = emit_rust_module(prog)?;
+        let sha = sha256_hex(src.as_bytes());
+        Some((src, sha))
+    } else {
+        None
+    };
+
     let release_ll = emit_llvm_ir(prog, EmitMode::Release);
     let release_ll_sha256 = sha256_hex(release_ll.as_bytes());
     let release_ll_path = opts.out_dir.join("release.ll");
@@ -539,6 +562,13 @@ pub fn verify_and_build_with_policy(
         fs::read(&archive_path).map_err(|e| format!("read libcairn.a for hash: {e}"))?;
     let archive_sha256 = sha256_hex(&archive_bytes);
 
+    let (rust_path, rust_sha256) = if let Some((src, sha)) = rust_artifact {
+        fs::write(&rust_out_path, src).map_err(|e| format!("write cairn_verified.rs: {e}"))?;
+        (Some(rust_out_path), Some(sha))
+    } else {
+        (None, None)
+    };
+
     let proof_json = build_proof_json(
         prog,
         opts,
@@ -548,6 +578,7 @@ pub fn verify_and_build_with_policy(
         &verify_ll_sha256,
         &release_ll_sha256,
         &header_sha256,
+        rust_sha256.as_deref(),
         &archive_sha256,
         verified_cases,
         &extern_coverage,
@@ -564,6 +595,8 @@ pub fn verify_and_build_with_policy(
         proof_path,
         archive_path,
         header_path,
+        rust_path,
+        rust_sha256,
         extern_coverage,
     })
 }
@@ -2473,6 +2506,7 @@ fn build_proof_json(
     verify_ll_sha: &str,
     release_ll_sha: &str,
     header_sha: &str,
+    rust_sha: Option<&str>,
     archive_sha: &str,
     verified_cases: u64,
     extern_coverage: &ExternCoverage,
@@ -2502,6 +2536,9 @@ fn build_proof_json(
     let _ = writeln!(out, "  \"verify_llvm_ir_sha256\": \"{verify_ll_sha}\",");
     let _ = writeln!(out, "  \"release_llvm_ir_sha256\": \"{release_ll_sha}\",");
     let _ = writeln!(out, "  \"header_sha256\": \"{header_sha}\",");
+    if let Some(rs) = rust_sha {
+        let _ = writeln!(out, "  \"rust_sha256\": \"{rs}\",");
+    }
     let _ = writeln!(out, "  \"native_archive_sha256\": \"{archive_sha}\",");
     let _ = writeln!(out, "  \"verified_cases\": {verified_cases},");
     let _ = writeln!(
@@ -2656,9 +2693,23 @@ pub fn write_lock_spec(
     archive_sha256: &str,
     header_sha256: &str,
 ) -> Result<(), String> {
+    write_lock_spec_with_rust(lock_path, spec, archive_sha256, header_sha256, None)
+}
+
+/// Write a hardened `cairn.lock.json`, optionally sealing `rust_sha256`.
+pub fn write_lock_spec_with_rust(
+    lock_path: &Path,
+    spec: &LockSpec<'_>,
+    archive_sha256: &str,
+    header_sha256: &str,
+    rust_sha256: Option<&str>,
+) -> Result<(), String> {
     ensure_lock_parent(lock_path)?;
+    let rust_line = rust_sha256
+        .map(|s| format!("  \"rust_sha256\": \"{}\",\n", esc(s)))
+        .unwrap_or_default();
     let out = format!(
-        "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{}\",\n  \"archive_sha256\": \"{}\",\n  \"header_sha256\": \"{}\",\n  \"extern_policy\": \"{}\",\n  \"sources\": {},\n  \"extern_inputs\": {}\n}}\n",
+        "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{}\",\n  \"archive_sha256\": \"{}\",\n  \"header_sha256\": \"{}\",\n{rust_line}  \"extern_policy\": \"{}\",\n  \"sources\": {},\n  \"extern_inputs\": {}\n}}\n",
         esc(spec.ir_sha256),
         esc(archive_sha256),
         esc(header_sha256),
@@ -2743,6 +2794,16 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
             ));
         }
     };
+    let rust_sha256 = match root.get("rust_sha256") {
+        None => None,
+        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => {
+            return Err(format!(
+                "lock `{}` has invalid or empty string field `rust_sha256`",
+                lock_path.display()
+            ));
+        }
+    };
     let extern_policy = match root.get("extern_policy") {
         None => None,
         Some(Json::String(s)) if s == ExternPolicy::RequireReal.as_str() => {
@@ -2768,6 +2829,7 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
         archive_sha256,
         sources,
         header_sha256,
+        rust_sha256,
         extern_policy,
         extern_inputs,
     })
@@ -2882,6 +2944,16 @@ pub fn evaluate_lock(
 /// Compare the full workspace specification (sources, IR, archive, `cairn.h`, `extern_policy`,
 /// and `extern_inputs`) against `lock_path` without spawning a compiler.
 pub fn evaluate_lock_spec(lock_path: &Path, spec: &LockSpec<'_>) -> LockStatus {
+    evaluate_lock_spec_with_rust(lock_path, spec, false)
+}
+
+/// Evaluate `lock_path` against `spec`, verifying `cairn_verified.rs` whenever
+/// `rust_sha256` is recorded or `require_rust` is set.
+pub fn evaluate_lock_spec_with_rust(
+    lock_path: &Path,
+    spec: &LockSpec<'_>,
+    require_rust: bool,
+) -> LockStatus {
     let lock = match read_lock_file(lock_path) {
         Ok(lock) => lock,
         Err(reason) => return cache_miss(reason),
@@ -2907,6 +2979,31 @@ pub fn evaluate_lock_spec(lock_path: &Path, spec: &LockSpec<'_>) -> LockStatus {
         if sha256_hex(&bytes) != *expected_header {
             return tampered("cairn.h");
         }
+    }
+    if let Some(expected_rust) = &lock.rust_sha256 {
+        let out_dir = spec
+            .archive_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let rust_path = out_dir.join("cairn_verified.rs");
+        if !rust_path.is_file() {
+            return cache_miss(format!("rust module `{}` is missing", rust_path.display()));
+        }
+        let bytes = match fs::read(&rust_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return cache_miss(format!(
+                    "cannot read rust module `{}`: {e}",
+                    rust_path.display()
+                ));
+            }
+        };
+        if sha256_hex(&bytes) != *expected_rust {
+            return tampered("cairn_verified.rs");
+        }
+    } else if require_rust {
+        return cache_miss("lock is missing `rust_sha256` for `--emit-rust`");
     }
     if spec.has_extern_c || !spec.extern_inputs.is_empty() {
         if lock.extern_policy.is_none() {

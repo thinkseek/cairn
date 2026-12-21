@@ -11,6 +11,7 @@ use crate::check::{ResolvedProgram, check_program};
 use crate::ir::emit_canonical_ir;
 use crate::json::{Json, parse as parse_json};
 use crate::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
+use crate::rust_emit::emit_rust_module;
 use crate::sha256::sha256_hex;
 use crate::verify::{Domain, ExternPolicy, load_units_from_paths, op_param_domains};
 
@@ -28,6 +29,7 @@ pub struct ProofChain {
     pub native_archive_sha256: String,
     pub verified_cases: u64,
     pub header_sha256: Option<String>,
+    pub rust_sha256: Option<String>,
     pub extern_policy: Option<ExternPolicy>,
     pub extern_stubbed: Vec<String>,
 }
@@ -43,6 +45,7 @@ pub enum ProofField {
     NativeArchive,
     VerifiedCases,
     Header,
+    RustModule,
     ExternPolicy,
 }
 
@@ -58,6 +61,7 @@ impl ProofField {
             Self::NativeArchive => "native_archive_sha256",
             Self::VerifiedCases => "verified_cases",
             Self::Header => "header_sha256",
+            Self::RustModule => "rust_sha256",
             Self::ExternPolicy => "extern_policy",
         }
     }
@@ -159,6 +163,11 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
         Some(_) => return Err(format!("invalid or empty string field {}", ProofField::Header)),
     };
+    let rust_sha256 = match root.get(ProofField::RustModule.as_str()) {
+        None => None,
+        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err(format!("invalid or empty string field {}", ProofField::RustModule)),
+    };
     let extern_policy = match root.get(ProofField::ExternPolicy.as_str()) {
         None => None,
         Some(Json::String(s)) if s == ExternPolicy::RequireReal.as_str() => {
@@ -212,6 +221,7 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         native_archive_sha256,
         verified_cases,
         header_sha256,
+        rust_sha256,
         extern_policy,
         extern_stubbed,
     })
@@ -321,6 +331,18 @@ pub fn verify_proof_with_policy(
     let expected_header_disk = chain.header_sha256.as_deref().unwrap_or(&regen_header_sha);
     if let Some(s) = check_file_digest(&out_dir.join("cairn.h"), ProofField::Header, expected_header_disk)? {
         return Ok(s);
+    }
+    if let Some(expected_rust) = &chain.rust_sha256 {
+        let regen_rust = match emit_rust_module(&prog) {
+            Ok(src) => src,
+            Err(reason) => return Ok(ProofStatus::Malformed { reason }),
+        };
+        if let Some(mismatch) = check_digest(ProofField::RustModule, expected_rust, sha256_hex(regen_rust.as_bytes())) {
+            return Ok(mismatch);
+        }
+        if let Some(s) = check_file_digest(&out_dir.join("cairn_verified.rs"), ProofField::RustModule, expected_rust)? {
+            return Ok(s);
+        }
     }
 
     if let Some(s) = check_file_digest(&out_dir.join("verify.ll"), ProofField::VerifyLlvmIr, &chain.verify_llvm_ir_sha256)? {

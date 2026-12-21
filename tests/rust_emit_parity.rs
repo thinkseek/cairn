@@ -1,0 +1,744 @@
+//! Parity, reproducibility, and proof-chain hardening tests for `--emit-rust`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cairn::check::check_program;
+use cairn::json::{Json, parse as parse_json};
+use cairn::parser::parse_unit;
+use cairn::proof::{ProofField, ProofStatus, parse_proof, verify_proof};
+use cairn::rust_emit::emit_rust_module;
+use cairn::sha256::sha256_hex;
+
+const CLI_SCHEMA: &str = "cairn.cli.v1";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cairn_rust_emit_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn cairnc_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_cairnc"))
+}
+
+fn find_rustc() -> PathBuf {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("rustc");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".cargo/bin/rustc");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("rustc not found on PATH or in $HOME/.cargo/bin");
+}
+
+fn run_cairnc(cwd: &Path, args: &[&str], extra_path: Option<&Path>, log: Option<&Path>) -> Output {
+    let mut cmd = Command::new(cairnc_bin());
+    cmd.current_dir(cwd).args(args);
+    if let Some(bin) = extra_path {
+        let old = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{old}", bin.display()));
+    }
+    if let Some(log_path) = log {
+        cmd.env("CAIRN_FAKE_CC_LOG", log_path);
+    }
+    cmd.output().expect("spawn cairnc")
+}
+
+fn assert_ok(out: &Output, label: &str) {
+    assert!(
+        out.status.success(),
+        "{label} failed (code={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn parse_single_json_line(out: &Output) -> Json {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.is_empty(), "expected empty stderr with --json, got:\n{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 JSON line, got:\n{stdout:?}");
+    let parsed = parse_json(lines[0]).expect("valid JSON");
+    assert_eq!(parsed.get("schema").and_then(Json::as_str), Some(CLI_SCHEMA));
+    for (k, v) in parsed.as_object().expect("object") {
+        assert_ne!(*v, Json::Null, "JSON field `{k}` must not be null");
+    }
+    parsed
+}
+
+fn compile_rust_both_editions(rust_file: &Path, out_dir: &Path) -> PathBuf {
+    let rustc = find_rustc();
+    let rlib_2021 = out_dir.join("libcairn_verified_2021.rlib");
+    let rlib_2024 = out_dir.join("libcairn_verified_2024.rlib");
+    for (edition, rlib) in [("2021", &rlib_2021), ("2024", &rlib_2024)] {
+        let out = Command::new(&rustc)
+            .args(["--edition", edition, "--crate-type", "lib", "--crate-name", "cairn_verified", "-D", "warnings"])
+            .arg(rust_file)
+            .arg("-o")
+            .arg(rlib)
+            .output()
+            .expect("spawn rustc");
+        assert_ok(&out, &format!("rustc --edition {edition} cairn_verified.rs"));
+    }
+    rlib_2024
+}
+
+fn run_parity_harness(tmp: &Path, lib_dir: &Path, rlib: &Path, harness_src: &str) {
+    let rustc = find_rustc();
+    let harness_rs = tmp.join("parity_harness.rs");
+    let harness_bin = tmp.join("parity_harness");
+    fs::write(&harness_rs, harness_src).expect("write harness");
+    let compile = Command::new(&rustc)
+        .args(["--edition", "2024", "-D", "warnings"])
+        .arg(&harness_rs)
+        .arg("--extern")
+        .arg(format!("cairn_verified={}", rlib.display()))
+        .arg("-L")
+        .arg(format!("native={}", lib_dir.display()))
+        .args(["-l", "static=cairn"])
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile parity harness");
+    assert_ok(&compile, "compile parity harness");
+    let run = Command::new(&harness_bin).output().expect("run parity harness");
+    assert_ok(&run, "run parity harness");
+}
+
+fn assert_clean_zero_unsafe_header(src: &str) {
+    assert!(src.starts_with("#![forbid(unsafe_code)]\n"), "missing forbid(unsafe_code):\n{src}");
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed == "#![forbid(unsafe_code)]" {
+            continue;
+        }
+        assert!(!trimmed.contains("unsafe ") && !trimmed.contains("unsafe{"), "unexpected `unsafe` in code line: {line}");
+    }
+}
+
+fn install_failing_toolchain_shims(bin_dir: &Path) {
+    fs::create_dir_all(bin_dir).unwrap();
+    for tool in ["clang", "zig", "cc", "gcc", "ar"] {
+        let shim = bin_dir.join(tool);
+        fs::write(
+            &shim,
+            format!("#!/bin/sh\necho {tool}-invoked >> \"$CAIRN_FAKE_CC_LOG\"\nexit 97\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn pa_approval_and_guard_emit_rust_and_match_llvm_exhaustively() {
+    let tmp = TempDir::new("pa_parity");
+    let pa_dir = repo_root().join("examples/pa");
+    let approval = pa_dir.join("approval.ca");
+    let guard = pa_dir.join("guard.ca");
+    let out_dir = tmp.path().join("out");
+    let out_rev = tmp.path().join("out_rev");
+
+    let build_out = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            approval.to_str().unwrap(),
+            guard.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--emit-rust",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&build_out, "cairnc build --emit-rust pa approval+guard");
+    let json = parse_single_json_line(&build_out);
+
+    let rust_path = out_dir.join("cairn_verified.rs");
+    let rust_src = fs::read_to_string(&rust_path).expect("read cairn_verified.rs");
+    assert_clean_zero_unsafe_header(&rust_src);
+    assert!(rust_src.contains("pa.approval (v1)") && rust_src.contains("pa.guard (v1)"));
+    let rust_sha = sha256_hex(rust_src.as_bytes());
+    assert_eq!(json.get("rust_sha256").and_then(Json::as_str), Some(rust_sha.as_str()));
+
+    let proof_text = fs::read_to_string(out_dir.join("cairn.proof.json")).unwrap();
+    let proof = parse_proof(&proof_text).expect("parse proof");
+    assert_eq!(proof.rust_sha256.as_deref(), Some(rust_sha.as_str()));
+
+    // Deterministic output regardless of input file order.
+    let build_rev = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            guard.to_str().unwrap(),
+            approval.to_str().unwrap(),
+            "--out",
+            out_rev.to_str().unwrap(),
+            "--emit-rust",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&build_rev, "cairnc build --emit-rust reversed order");
+    assert_eq!(rust_src, fs::read_to_string(out_rev.join("cairn_verified.rs")).unwrap());
+
+    let rlib = compile_rust_both_editions(&rust_path, tmp.path());
+    let harness = r#"
+use cairn_verified::{
+    PaApprovalApprovalDecision, PaApprovalApprovalState, PaApprovalRiskLevel, PaApprovalVerdict,
+    PaGuardGuardAction, PaGuardGuardState, pa_approval_decide, pa_approval_evaluate, pa_guard_step,
+};
+
+unsafe extern "C" {
+    safe fn cairn_pa_approval__evaluate(risk: i32, denied_match: bool, allowed_match: bool) -> i32;
+    safe fn cairn_pa_approval__decide(state: i32, decision: i32, expired: bool) -> i32;
+    safe fn cairn_pa_guard__step(guard: i32, action: i32, req_state: i32, same_id: bool, blank_id: bool) -> i32;
+}
+
+fn main() {
+    for d in 0..3 {
+        assert_eq!(PaApprovalRiskLevel::from_i32(d).unwrap().as_i32(), d);
+        assert_eq!(PaApprovalVerdict::from_i32(d).unwrap().as_i32(), d);
+        assert_eq!(PaGuardGuardState::from_i32(d).unwrap().as_i32(), d);
+    }
+    for d in 0..4 {
+        assert_eq!(PaApprovalApprovalState::from_i32(d).unwrap().as_i32(), d);
+        assert_eq!(PaGuardGuardAction::from_i32(d).unwrap().as_i32(), d);
+    }
+    for d in 0..2 {
+        assert_eq!(PaApprovalApprovalDecision::from_i32(d).unwrap().as_i32(), d);
+    }
+    assert_eq!(PaApprovalRiskLevel::from_i32(-1), None);
+    assert_eq!(PaApprovalRiskLevel::from_i32(3), None);
+    assert_eq!(PaApprovalRiskLevel::from_i32(i32::MAX), None);
+    assert_eq!(PaGuardGuardAction::from_i32(4), None);
+
+    let mut eval_cases = 0u32;
+    for r in 0..3 {
+        let risk = PaApprovalRiskLevel::from_i32(r).unwrap();
+        for denied in [false, true] {
+            for allowed in [false, true] {
+                let got_rs = pa_approval_evaluate(risk, denied, allowed).as_i32();
+                let got_ll = cairn_pa_approval__evaluate(r, denied, allowed);
+                assert_eq!(got_rs, got_ll, "evaluate({r}, {denied}, {allowed})");
+                eval_cases += 1;
+            }
+        }
+    }
+    assert_eq!(eval_cases, 12);
+
+    let mut decide_cases = 0u32;
+    for s in 0..4 {
+        let state = PaApprovalApprovalState::from_i32(s).unwrap();
+        for d in 0..2 {
+            let dec = PaApprovalApprovalDecision::from_i32(d).unwrap();
+            for expired in [false, true] {
+                let got_rs = pa_approval_decide(state, dec, expired).as_i32();
+                let got_ll = cairn_pa_approval__decide(s, d, expired);
+                assert_eq!(got_rs, got_ll, "decide({s}, {d}, {expired})");
+                decide_cases += 1;
+            }
+        }
+    }
+    assert_eq!(decide_cases, 16);
+
+    let mut step_cases = 0u32;
+    for g in 0..3 {
+        let guard = PaGuardGuardState::from_i32(g).unwrap();
+        for a in 0..4 {
+            let action = PaGuardGuardAction::from_i32(a).unwrap();
+            for rs in 0..4 {
+                let req_state = PaApprovalApprovalState::from_i32(rs).unwrap();
+                for same_id in [false, true] {
+                    for blank_id in [false, true] {
+                        let got_rs = pa_guard_step(guard, action, req_state, same_id, blank_id).as_i32();
+                        let got_ll = cairn_pa_guard__step(g, a, rs, same_id, blank_id);
+                        assert_eq!(got_rs, got_ll, "step({g}, {a}, {rs}, {same_id}, {blank_id})");
+                        step_cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(step_cases, 192);
+}
+"#;
+    run_parity_harness(tmp.path(), &out_dir, &rlib, harness);
+
+    let pv = run_cairnc(
+        tmp.path(),
+        &[
+            "proof",
+            "verify",
+            out_dir.join("cairn.proof.json").to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--source-root",
+            pa_dir.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&pv, "cairnc proof verify pa approval+guard");
+    let pv_json = parse_single_json_line(&pv);
+    assert_eq!(pv_json.get("ok"), Some(&Json::Bool(true)));
+}
+
+#[test]
+fn struct_repeat_reassign_wrapping_parity_with_llvm() {
+    let tmp = TempDir::new("struct_repeat");
+    let src_path = tmp.path().join("kernel.ca");
+    let out_dir = tmp.path().join("out");
+    let ca = r#"
+unit demo.kernel v1
+
+type Mode = Zero | AddOne | SubOne
+type Tiny = { ok: bool, code: i32 }
+type Mid = { mode: Mode, count: i32, bump: bool, clamp: bool }
+type Wide = { mode: Mode, a: i32, b: i32, c: i32, d: i32 }
+
+op wrap_math(x: i32) -> i32
+  budget mem <= 64B, steps <= 32
+  trace forbid io
+{
+  let y: i32 = -x;
+  if x == -2147483647 - 1 {
+    return y - 1;
+  }
+  x = x + 1;
+  return x + y;
+}
+
+op repeat_return() -> i32
+  budget mem <= 16B, steps <= 16
+  trace forbid io
+{
+  repeat 1 {
+    return 7;
+  }
+}
+
+op step_mid(in: Mid) -> Tiny
+  budget mem <= 128B, steps <= 128
+  trace forbid io
+{
+  if in == Mid { mode: Zero, count: 0, bump: false, clamp: false } {
+    return Tiny { code: 42, ok: true };
+  }
+  let acc: i32 = in.count;
+  repeat 0 {
+    acc = acc + 99;
+  }
+  repeat 3 {
+    if in.mode == Mode.AddOne {
+      acc = acc + 1;
+    } else {
+      if in.mode == Mode.SubOne {
+        acc = acc - 1;
+      }
+    }
+  }
+  if in.bump {
+    acc = wrap_math(acc);
+  }
+  if in.clamp && acc < 0 {
+    acc = 0;
+  }
+  return Tiny { code: acc, ok: acc >= 0 };
+}
+
+op shift_wide(w: Wide) -> Wide
+  budget mem <= 128B, steps <= 64
+  trace forbid io
+{
+  let cur: i32 = w.a;
+  repeat 2 {
+    if w.mode == AddOne {
+      cur = cur + 1;
+    } else {
+      if w.mode == SubOne {
+        cur = cur - 1;
+      }
+    }
+  }
+  return Wide { d: w.d + 1, c: -w.c, b: w.b - 1, a: cur, mode: w.mode };
+}
+"#;
+    fs::write(&src_path, ca).unwrap();
+
+    let build_out = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            src_path.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--emit-rust",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&build_out, "cairnc build --emit-rust struct+repeat+reassign");
+
+    let rust_path = out_dir.join("cairn_verified.rs");
+    let rust_src = fs::read_to_string(&rust_path).unwrap();
+    assert_clean_zero_unsafe_header(&rust_src);
+    assert!(rust_src.contains("for _ in 0..3u32 {"));
+    assert!(rust_src.contains("for _ in 0..0u32 {"));
+    assert!(rust_src.contains("r#in: DemoKernelMid"));
+    assert!(rust_src.contains(".wrapping_add(") && rust_src.contains(".wrapping_sub("));
+    assert!(rust_src.contains(".wrapping_neg()"));
+
+    let rlib = compile_rust_both_editions(&rust_path, tmp.path());
+    let harness = r#"
+use cairn_verified::{
+    DemoKernelMid, DemoKernelMode, DemoKernelTiny, DemoKernelWide,
+    demo_kernel_repeat_return, demo_kernel_shift_wide, demo_kernel_step_mid, demo_kernel_wrap_math,
+};
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CTiny {
+    ok: bool,
+    code: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CMid {
+    mode: i32,
+    count: i32,
+    bump: bool,
+    clamp: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CWide {
+    mode: i32,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+}
+
+unsafe extern "C" {
+    safe fn cairn_demo_kernel__wrap_math(x: i32) -> i32;
+    safe fn cairn_demo_kernel__repeat_return() -> i32;
+    safe fn cairn_demo_kernel__step_mid(r#in: CMid) -> CTiny;
+    safe fn cairn_demo_kernel__shift_wide(w: CWide) -> CWide;
+}
+
+fn main() {
+    let bounds = [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX];
+    assert_eq!(demo_kernel_repeat_return(), 7);
+    assert_eq!(demo_kernel_repeat_return(), cairn_demo_kernel__repeat_return());
+
+    for x in bounds {
+        assert_eq!(demo_kernel_wrap_math(x), cairn_demo_kernel__wrap_math(x), "wrap_math({x})");
+    }
+
+    for m in 0..3 {
+        let mode = DemoKernelMode::from_i32(m).unwrap();
+        for count in bounds {
+            for bump in [false, true] {
+                for clamp in [false, true] {
+                    let rs = demo_kernel_step_mid(DemoKernelMid { mode, count, bump, clamp });
+                    let ll = cairn_demo_kernel__step_mid(CMid { mode: m, count, bump, clamp });
+                    assert_eq!(
+                        DemoKernelTiny { ok: ll.ok, code: ll.code },
+                        rs,
+                        "step_mid({m}, {count}, {bump}, {clamp})"
+                    );
+                }
+            }
+            let rs_w = demo_kernel_shift_wide(DemoKernelWide {
+                mode,
+                a: count,
+                b: i32::MIN,
+                c: count,
+                d: i32::MAX,
+            });
+            let ll_w = cairn_demo_kernel__shift_wide(CWide {
+                mode: m,
+                a: count,
+                b: i32::MIN,
+                c: count,
+                d: i32::MAX,
+            });
+            assert_eq!(rs_w.mode.as_i32(), ll_w.mode);
+            assert_eq!((rs_w.a, rs_w.b, rs_w.c, rs_w.d), (ll_w.a, ll_w.b, ll_w.c, ll_w.d));
+        }
+    }
+}
+"#;
+    run_parity_harness(tmp.path(), &out_dir, &rlib, harness);
+}
+
+#[test]
+fn proof_verify_and_lock_fail_closed_on_tampered_or_missing_rust() {
+    let tmp = TempDir::new("proof_tamper");
+    let src = tmp.path().join("approval.ca");
+    let out_dir = tmp.path().join("out");
+    let lock_path = tmp.path().join("cairn.lock.json");
+    let fake_bin = tmp.path().join("fake_bin");
+    let fake_log = tmp.path().join("fake.log");
+    fs::copy(repo_root().join("examples/pa/approval.ca"), &src).unwrap();
+    install_failing_toolchain_shims(&fake_bin);
+
+    // 1. Build with --emit-rust --lock.
+    let build = run_cairnc(
+        tmp.path(),
+        &["build", "approval.ca", "--out", "out", "--lock", "cairn.lock.json", "--emit-rust", "--json"],
+        None,
+        None,
+    );
+    assert_ok(&build, "build with --emit-rust --lock");
+    let rust_path = out_dir.join("cairn_verified.rs");
+    let orig_rust = fs::read(&rust_path).unwrap();
+    let proof_path = out_dir.join("cairn.proof.json");
+    let orig_proof = fs::read_to_string(&proof_path).unwrap();
+    let lock_text = fs::read_to_string(&lock_path).unwrap();
+    assert!(lock_text.contains("\"rust_sha256\""));
+
+    // 2. Cache hit without invoking compilers.
+    let hit = run_cairnc(
+        tmp.path(),
+        &["build", "approval.ca", "--out", "out", "--lock", "cairn.lock.json", "--emit-rust", "--json"],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    assert_ok(&hit, "lock cache hit");
+    assert_eq!(parse_single_json_line(&hit).get("cache_hit"), Some(&Json::Bool(true)));
+    let v_ok = run_cairnc(
+        tmp.path(),
+        &["verify", "approval.ca", "--out", "out", "--lock", "cairn.lock.json", "--json"],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    assert_ok(&v_ok, "verify --lock");
+    assert!(!fake_log.exists() || fs::read_to_string(&fake_log).unwrap().is_empty());
+
+    // 3. Tamper out/cairn_verified.rs => proof verify exits 5 (proof), verify --lock exits 5 (lock).
+    let mut bad_rust = orig_rust.clone();
+    bad_rust.extend_from_slice(b"\n// tampered\n");
+    fs::write(&rust_path, &bad_rust).unwrap();
+
+    assert!(matches!(
+        verify_proof(&proof_path, &out_dir, tmp.path()).unwrap(),
+        ProofStatus::DigestMismatch { field: ProofField::RustModule, .. }
+    ));
+    let pv_tamper = run_cairnc(
+        tmp.path(),
+        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--source-root", ".", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(pv_tamper.status.code(), Some(5));
+    let jt = parse_single_json_line(&pv_tamper);
+    assert_eq!(jt.get("ok"), Some(&Json::Bool(false)));
+    assert_eq!(jt.get("kind").and_then(Json::as_str), Some("proof"));
+
+    let v_tamper = run_cairnc(
+        tmp.path(),
+        &["verify", "approval.ca", "--out", "out", "--lock", "cairn.lock.json", "--json"],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    assert_eq!(v_tamper.status.code(), Some(5));
+    assert_eq!(parse_single_json_line(&v_tamper).get("kind").and_then(Json::as_str), Some("lock"));
+
+    // 4. Delete out/cairn_verified.rs => MissingArtifact and exit 5 (proof).
+    fs::remove_file(&rust_path).unwrap();
+    assert!(matches!(
+        verify_proof(&proof_path, &out_dir, tmp.path()).unwrap(),
+        ProofStatus::MissingArtifact { .. }
+    ));
+    let pv_missing = run_cairnc(
+        tmp.path(),
+        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--source-root", ".", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(pv_missing.status.code(), Some(5));
+    assert_eq!(parse_single_json_line(&pv_missing).get("kind").and_then(Json::as_str), Some("proof"));
+
+    // 5. Forged rust_sha256 matching tampered file is still caught by regeneration.
+    fs::write(&rust_path, &bad_rust).unwrap();
+    let bad_sha = sha256_hex(&bad_rust);
+    let mut entries = parse_json(&orig_proof).unwrap().as_object().unwrap().to_vec();
+    for (k, v) in &mut entries {
+        if k == "rust_sha256" {
+            *v = Json::String(bad_sha.clone());
+        }
+    }
+    fs::write(&proof_path, Json::Object(entries).to_json()).unwrap();
+    let pv_forged = run_cairnc(
+        tmp.path(),
+        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--source-root", ".", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(pv_forged.status.code(), Some(5));
+    assert_eq!(parse_single_json_line(&pv_forged).get("kind").and_then(Json::as_str), Some("proof"));
+
+    // 6. Backwards compatibility without --emit-rust, then lock upgrades when --emit-rust is requested.
+    let no_rust_out = tmp.path().join("no_rust_out");
+    let no_rust_lock = tmp.path().join("no_rust.lock.json");
+    let build_no_rust = run_cairnc(
+        tmp.path(),
+        &["build", "approval.ca", "--out", no_rust_out.to_str().unwrap(), "--lock", no_rust_lock.to_str().unwrap(), "--json"],
+        None,
+        None,
+    );
+    assert_ok(&build_no_rust, "build without --emit-rust");
+    assert!(!no_rust_out.join("cairn_verified.rs").exists());
+    assert!(!fs::read_to_string(no_rust_out.join("cairn.proof.json")).unwrap().contains("rust_sha256"));
+    assert!(!fs::read_to_string(&no_rust_lock).unwrap().contains("rust_sha256"));
+    let pv_no_rust = run_cairnc(
+        tmp.path(),
+        &["proof", "verify", no_rust_out.join("cairn.proof.json").to_str().unwrap(), "--out", no_rust_out.to_str().unwrap(), "--source-root", ".", "--json"],
+        None,
+        None,
+    );
+    assert_ok(&pv_no_rust, "proof verify without rust_sha256");
+
+    let upgrade = run_cairnc(
+        tmp.path(),
+        &["build", "approval.ca", "--out", no_rust_out.to_str().unwrap(), "--lock", no_rust_lock.to_str().unwrap(), "--emit-rust", "--json"],
+        None,
+        None,
+    );
+    assert_ok(&upgrade, "upgrade lock with --emit-rust");
+    let up_json = parse_single_json_line(&upgrade);
+    assert_eq!(up_json.get("cache_hit"), Some(&Json::Bool(false)));
+    assert!(no_rust_out.join("cairn_verified.rs").exists());
+    assert!(fs::read_to_string(&no_rust_lock).unwrap().contains("\"rust_sha256\""));
+}
+
+#[test]
+fn rejects_extern_ops_and_failed_verification_writes_no_rust() {
+    let ext_c_prog = check_program(vec![
+        parse_unit(
+            r#"
+unit extc v1
+op extern "c" ext_fn as "c_ext_fn"(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+"#,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let err_c = emit_rust_module(&ext_c_prog).expect_err("extern c must fail");
+    assert!(err_c.contains("extern \"c\"") && err_c.contains("c_ext_fn"), "got: {err_c}");
+
+    let ext_exec_prog = check_program(vec![
+        parse_unit(
+            r#"
+unit extx v1
+op extern "exec" run_true as "/bin/true"() -> i32
+  budget mem <= 0B, steps <= 4
+"#,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let err_exec = emit_rust_module(&ext_exec_prog).expect_err("extern exec must fail");
+    assert!(err_exec.contains("extern \"exec\"") && err_exec.contains("/bin/true"), "got: {err_exec}");
+
+    let tmp = TempDir::new("fail_closed");
+    let ext_ca = tmp.path().join("extc.ca");
+    let ext_out = tmp.path().join("ext_out");
+    fs::write(
+        &ext_ca,
+        r#"
+unit extc v1
+op extern "c" ext_fn as "c_ext_fn"(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+"#,
+    )
+    .unwrap();
+    let ext_cli = run_cairnc(
+        tmp.path(),
+        &["build", "extc.ca", "--out", ext_out.to_str().unwrap(), "--allow-extern-stubs", "--emit-rust", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(ext_cli.status.code(), Some(4));
+    assert_eq!(parse_single_json_line(&ext_cli).get("kind").and_then(Json::as_str), Some("verify"));
+    assert!(!ext_out.join("cairn_verified.rs").exists());
+    assert!(!ext_out.join("cairn.proof.json").exists());
+
+    // Failing rule removes pre-existing stale cairn_verified.rs and writes neither artifact.
+    let bad_ca = tmp.path().join("bad.ca");
+    let bad_out = tmp.path().join("bad_out");
+    fs::create_dir_all(&bad_out).unwrap();
+    fs::write(bad_out.join("cairn_verified.rs"), "// stale\n").unwrap();
+    fs::write(
+        &bad_ca,
+        r#"
+unit bad v1
+op always_bad(x: bool) -> bool
+  budget mem <= 0B, steps <= 4
+  rule when x == true => out == false
+{
+  return x;
+}
+"#,
+    )
+    .unwrap();
+    let bad_cli = run_cairnc(
+        tmp.path(),
+        &["build", "bad.ca", "--out", bad_out.to_str().unwrap(), "--emit-rust", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(bad_cli.status.code(), Some(4));
+    assert!(!bad_out.join("cairn_verified.rs").exists());
+    assert!(!bad_out.join("cairn.proof.json").exists());
+}
