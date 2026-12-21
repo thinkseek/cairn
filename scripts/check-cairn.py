@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -74,6 +75,53 @@ def check_feature_registry() -> None:
         fail(f"unregistered wild files not in docs/feature-map/registry.json: {wild[:10]}")
 
 
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def check_self_bootstrap(root: Path = ROOT) -> None:
+    intent_dir = root / "spec/intent"
+    proof_path = intent_dir / "cairn.proof.json"
+    if not proof_path.is_file():
+        fail(f"missing self-bootstrap proof: {proof_path}")
+    try:
+        proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"malformed self-bootstrap proof {proof_path}: {exc}")
+    if not isinstance(proof, dict):
+        fail("self-bootstrap proof root must be a JSON object")
+    if proof.get("schema") != "cairn.proof.v1":
+        fail(f"unexpected self-bootstrap proof schema: {proof.get('schema')!r}")
+    if proof.get("extern_policy") != "require_real":
+        fail(f"self-bootstrap proof extern_policy must be 'require_real', got {proof.get('extern_policy')!r}")
+    if proof.get("extern_stubbed") != []:
+        fail(f"self-bootstrap proof extern_stubbed must be empty, got {proof.get('extern_stubbed')!r}")
+
+    sources = proof.get("sources")
+    if not isinstance(sources, list):
+        fail("self-bootstrap proof missing 'sources' list")
+    kernel_sha = None
+    for entry in sources:
+        if isinstance(entry, dict) and entry.get("path") == "kernel.ca":
+            kernel_sha = entry.get("sha256")
+            break
+    checks = [
+        ("kernel.ca", kernel_sha),
+        ("cairn_verified.rs", proof.get("rust_sha256")),
+        ("cairn.h", proof.get("header_sha256")),
+        ("cairn.release.ll", proof.get("release_llvm_ir_sha256")),
+    ]
+    for filename, expected in checks:
+        if not _is_sha256_hex(expected):
+            fail(f"self-bootstrap proof missing valid sha256 for {filename}")
+        artifact = intent_dir / filename
+        if not artifact.is_file():
+            fail(f"missing self-bootstrap artifact: {artifact}")
+        actual = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        if actual != expected:
+            fail(f"self-bootstrap SHA-256 mismatch for {filename}: expected {expected}, actual {actual}")
+
+
 def run_rust_gates() -> None:
     env = os.environ.copy()
     env.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
@@ -86,6 +134,29 @@ def run_rust_gates() -> None:
             sys.stderr.write(proc.stdout)
             sys.stderr.write(proc.stderr)
             fail(f"command failed: {' '.join(args)}")
+
+    sv_args = ["cargo", "run", "--offline", "--quiet", "--bin", "cairnc", "--", "self-verify", "--json"]
+    proc = subprocess.run(sv_args, cwd=ROOT, env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        fail("cairnc self-verify --json failed")
+    if proc.stderr:
+        fail(f"cairnc self-verify --json wrote unexpected stderr: {proc.stderr}")
+    lines = proc.stdout.splitlines()
+    if len(lines) != 1:
+        fail(f"cairnc self-verify --json expected 1 JSON line, got {len(lines)}")
+    try:
+        payload = json.loads(lines[0])
+    except json.JSONDecodeError as exc:
+        fail(f"cairnc self-verify --json emitted invalid JSON: {exc}")
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema") != "cairn.cli.v1"
+        or payload.get("ok") is not True
+        or payload.get("command") != "self-verify"
+    ):
+        fail(f"cairnc self-verify --json unexpected payload: {payload!r}")
 
 
 def detect_backend_label() -> str:
@@ -104,8 +175,9 @@ def detect_backend_label() -> str:
 def main() -> None:
     check_hygiene()
     check_feature_registry()
+    check_self_bootstrap()
     run_rust_gates()
-    print(f"check-cairn: OK (backend={detect_backend_label()}, hygiene + feature-registry + rust test/clippy)")
+    print(f"check-cairn: OK (backend={detect_backend_label()}, hygiene + feature-registry + self-bootstrap + rust test/clippy)")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 //!   cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
 //!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]
 //!   cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
+//!   cairnc self-verify [--json]
 //!   cairnc --help | -h
 
 use std::env;
@@ -15,7 +16,10 @@ use cairn::ast::OpBody;
 use cairn::check::{ResolvedProgram, check_program};
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
-use cairn::proof::{PROOF_SCHEMA, ProofStatus, ProofSummary, summarize_proof, verify_proof_with_policy};
+use cairn::proof::{
+    PROOF_SCHEMA, ProofStatus, ProofSummary, summarize_proof, verify_proof_with_policy,
+    verify_self_bootstrap,
+};
 use cairn::sha256::sha256_hex;
 use cairn::verify::{
     BuildOptions, BuildReport, ExternPolicy, LockSpec, LockStatus, evaluate_lock_spec,
@@ -99,6 +103,7 @@ pub enum Command {
     },
     ProofVerify { proof_path: PathBuf, out_dir: PathBuf, source_root: PathBuf, require_real_externs: bool, json: bool },
     ProofSummary { proof_path: PathBuf, out_dir: PathBuf, source_root: PathBuf, require_real_externs: bool, json: bool },
+    SelfVerify { json: bool },
     Help { json: bool },
 }
 
@@ -110,6 +115,7 @@ impl Command {
             Self::Verify { .. } => "verify",
             Self::ProofVerify { .. } => "proof verify",
             Self::ProofSummary { .. } => "proof summary",
+            Self::SelfVerify { .. } => "self-verify",
             Self::Help { .. } => "help",
         }
     }
@@ -117,7 +123,8 @@ impl Command {
     pub const fn is_json(&self) -> bool {
         match self {
             Self::Check { json, .. } | Self::Build { json, .. } | Self::Verify { json, .. }
-            | Self::ProofVerify { json, .. } | Self::ProofSummary { json, .. } | Self::Help { json } => *json,
+            | Self::ProofVerify { json, .. } | Self::ProofSummary { json, .. }
+            | Self::SelfVerify { json } | Self::Help { json } => *json,
         }
     }
 }
@@ -292,7 +299,7 @@ fn detect_command_name(args: &[String]) -> String {
                     _ => "proof",
                 }.to_owned();
             }
-            a @ ("check" | "build" | "verify") => return a.to_owned(),
+            a @ ("check" | "build" | "verify" | "self-verify") => return a.to_owned(),
             _ => break,
         }
     }
@@ -333,9 +340,22 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
     let rest = &args[i + 1..];
     match cmd {
         "proof" => parse_proof_args(rest, json),
+        "self-verify" => parse_self_verify_args(rest, json),
         "check" | "build" | "verify" => parse_unit_command(cmd, rest, json),
         _ => Err(CliError::usage(format!("unknown subcommand `{cmd}`\n{}", usage()))),
     }
+}
+
+fn parse_self_verify_args(args: &[String], mut json: bool) -> Result<Command, CliError> {
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--help" | "-h" => return Ok(Command::Help { json }),
+            other if other.starts_with('-') => return Err(unknown_flag_error(other)),
+            other => return Err(CliError::usage(format!("unexpected argument `{other}`\n{}", usage()))),
+        }
+    }
+    Ok(Command::SelfVerify { json })
 }
 
 fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Command, CliError> {
@@ -558,11 +578,28 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             let policy = if require_real_externs { ExternPolicy::RequireReal } else { ExternPolicy::AllowStubs };
             Ok(ExecOutcome::ProofSummary(summarize_proof(&proof_path, &out_dir, &source_root, policy)))
         }
+        Command::SelfVerify { .. } => {
+            let report = verify_self_bootstrap(Path::new("spec/intent"))
+                .map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
+            let line = format!(
+                "cairnc self-verify: VERIFIED ({} kernel invariants, ir={}, rust={}, header={}, release_ll={})",
+                report.verified_cases,
+                &report.canonical_ir_sha256[..12],
+                &report.rust_sha256[..12],
+                &report.header_sha256[..12],
+                &report.release_llvm_ir_sha256[..12],
+            );
+            Ok(ExecOutcome::Standard(
+                CliOutcome::ok("self-verify", line, Some(report.verified_cases), Some(report.canonical_ir_sha256))
+                    .with_rust_sha256(Some(report.rust_sha256))
+                    .with_telemetry(Some(report.backend), Some(ExternPolicy::RequireReal.as_str().to_owned()), None),
+            ))
+        }
     }
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -618,19 +655,24 @@ mod tests {
             parse_args(&args(&["proof", "summary", "p.json"])).unwrap(),
             Command::ProofSummary { proof_path: "p.json".into(), out_dir: ".".into(), source_root: ".".into(), require_real_externs: false, json: false }
         );
-        for (a, json) in [(&["--help"][..], false), (&["-h"][..], false), (&["--json", "--help"][..], true), (&["check", "--help"][..], false), (&["proof", "-h"][..], false), (&["proof", "verify", "--help"][..], false), (&["proof", "summary", "--help"][..], false)] {
+        assert!(usage().contains("self-verify"));
+        assert_eq!(parse_args(&args(&["self-verify"])).unwrap(), Command::SelfVerify { json: false });
+        assert_eq!(parse_args(&args(&["self-verify", "--json"])).unwrap(), Command::SelfVerify { json: true });
+        assert_eq!(parse_args(&args(&["--json", "self-verify"])).unwrap(), Command::SelfVerify { json: true });
+        for (a, json) in [(&["--help"][..], false), (&["-h"][..], false), (&["--json", "--help"][..], true), (&["check", "--help"][..], false), (&["proof", "-h"][..], false), (&["proof", "verify", "--help"][..], false), (&["proof", "summary", "--help"][..], false), (&["self-verify", "--help"][..], false)] {
             assert_eq!(parse_args(&args(a)).unwrap(), Command::Help { json });
         }
     }
 
     #[test]
     fn parse_args_rejects_usage_errors() {
-        let cases: [&[&str]; 21] = [
+        let cases: [&[&str]; 23] = [
             &[], &["--json"], &["bogus"], &["--unknown"], &["-x"], &["check"], &["check", "--out", "out", "a.ca"],
             &["check", "--emit-rust", "a.ca"], &["verify", "--emit-rust", "a.ca"],
             &["build", "a.ca", "--out"], &["build", "a.ca", "--out="], &["build", "a.ca", "--lock"], &["build", "a.ca", "--extern"],
             &["verify", "--unknown", "a.ca"], &["proof", "nope"], &["proof", "verify", "p.json"], &["proof", "verify", "p.json", "extra.json", "--out", "out"],
             &["proof", "summary"], &["proof", "summary", "p.json", "extra.json"], &["proof", "summary", "p.json", "--out"], &["proof", "summary", "p.json", "--bogus"],
+            &["self-verify", "--bogus"], &["self-verify", "extra"],
         ];
         for case in cases {
             let err = parse_args(&args(case)).expect_err(&format!("expected error for {case:?}"));

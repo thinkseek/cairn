@@ -13,6 +13,10 @@ use crate::json::{Json, parse as parse_json};
 use crate::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
 use crate::rust_emit::emit_rust_module;
 use crate::sha256::sha256_hex;
+use crate::verified_kernel::{
+    CairnKernelPolicyMode, CairnKernelProofStatus, cairn_kernel_check_extern_policy,
+    cairn_kernel_decide_proof_verdict, embedded_kernel_sha256, verify_kernel_invariants,
+};
 use crate::verify::{Domain, ExternPolicy, load_units_from_paths, op_param_domains};
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
@@ -280,6 +284,33 @@ fn check_file_digest(path: &Path, field: ProofField, expected: &str) -> Result<O
     }
 }
 
+fn record_file_digest(
+    path: &Path,
+    field: ProofField,
+    expected: &str,
+    slot: &mut Option<ProofStatus>,
+) -> Result<Option<ProofStatus>, String> {
+    match check_file_digest(path, field, expected)? {
+        Some(missing @ ProofStatus::MissingArtifact { .. }) => Ok(Some(missing)),
+        Some(mismatch) => {
+            slot.get_or_insert(mismatch);
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+fn format_proof_status_error(status: ProofStatus, prefix: &str) -> String {
+    match status {
+        ProofStatus::MissingArtifact { path } => format!("{prefix} missing artifact `{path}`"),
+        ProofStatus::DigestMismatch { field, expected, actual } => {
+            format!("{prefix} digest mismatch on {field}: expected {expected}, actual {actual}")
+        }
+        ProofStatus::Malformed { reason } => format!("{prefix} malformed: {reason}"),
+        ProofStatus::Valid { .. } => unreachable!("valid status is not an error"),
+    }
+}
+
 pub fn verify_proof(proof_path: &Path, out_dir: &Path, source_root: &Path) -> Result<ProofStatus, String> {
     verify_proof_with_policy(proof_path, out_dir, source_root, ExternPolicy::AllowStubs)
 }
@@ -314,12 +345,20 @@ pub fn verify_proof_with_policy(
 
     let (units, _) = load_units_from_paths(&source_paths)?;
     let prog = check_program(units)?;
+    let (mut ir_mismatch, mut header_mismatch, mut rust_mismatch, mut archive_mismatch) =
+        (None, None, None, None);
+
     let (_, actual_ir) = emit_canonical_ir(&prog);
     if let Some(mismatch) = check_digest(ProofField::CanonicalIr, &chain.canonical_ir_sha256, actual_ir) {
-        return Ok(mismatch);
+        ir_mismatch.get_or_insert(mismatch);
     }
-    if let Some(s) = check_file_digest(&out_dir.join("cairn.ir.json"), ProofField::CanonicalIr, &chain.canonical_ir_sha256)? {
-        return Ok(s);
+    if let Some(missing) = record_file_digest(
+        &out_dir.join("cairn.ir.json"),
+        ProofField::CanonicalIr,
+        &chain.canonical_ir_sha256,
+        &mut ir_mismatch,
+    )? {
+        return Ok(missing);
     }
 
     let regen_header = emit_c_header(&prog);
@@ -327,11 +366,16 @@ pub fn verify_proof_with_policy(
     if let Some(expected_header) = &chain.header_sha256
         && let Some(mismatch) = check_digest(ProofField::Header, expected_header, regen_header_sha.clone())
     {
-        return Ok(mismatch);
+        header_mismatch.get_or_insert(mismatch);
     }
     let expected_header_disk = chain.header_sha256.as_deref().unwrap_or(&regen_header_sha);
-    if let Some(s) = check_file_digest(&out_dir.join("cairn.h"), ProofField::Header, expected_header_disk)? {
-        return Ok(s);
+    if let Some(missing) = record_file_digest(
+        &out_dir.join("cairn.h"),
+        ProofField::Header,
+        expected_header_disk,
+        &mut header_mismatch,
+    )? {
+        return Ok(missing);
     }
     if let Some(expected_rust) = &chain.rust_sha256 {
         let regen_rust = match emit_rust_module(&prog) {
@@ -339,18 +383,33 @@ pub fn verify_proof_with_policy(
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
         if let Some(mismatch) = check_digest(ProofField::RustModule, expected_rust, sha256_hex(regen_rust.as_bytes())) {
-            return Ok(mismatch);
+            rust_mismatch.get_or_insert(mismatch);
         }
-        if let Some(s) = check_file_digest(&out_dir.join("cairn_verified.rs"), ProofField::RustModule, expected_rust)? {
-            return Ok(s);
+        if let Some(missing) = record_file_digest(
+            &out_dir.join("cairn_verified.rs"),
+            ProofField::RustModule,
+            expected_rust,
+            &mut rust_mismatch,
+        )? {
+            return Ok(missing);
         }
     }
 
-    if let Some(s) = check_file_digest(&out_dir.join("verify.ll"), ProofField::VerifyLlvmIr, &chain.verify_llvm_ir_sha256)? {
-        return Ok(s);
+    if let Some(missing) = record_file_digest(
+        &out_dir.join("verify.ll"),
+        ProofField::VerifyLlvmIr,
+        &chain.verify_llvm_ir_sha256,
+        &mut ir_mismatch,
+    )? {
+        return Ok(missing);
     }
-    if let Some(s) = check_file_digest(&out_dir.join("release.ll"), ProofField::ReleaseLlvmIr, &chain.release_llvm_ir_sha256)? {
-        return Ok(s);
+    if let Some(missing) = record_file_digest(
+        &out_dir.join("release.ll"),
+        ProofField::ReleaseLlvmIr,
+        &chain.release_llvm_ir_sha256,
+        &mut ir_mismatch,
+    )? {
+        return Ok(missing);
     }
     for (mode, field, expected) in [
         (EmitMode::Verify, ProofField::VerifyLlvmIr, &chain.verify_llvm_ir_sha256),
@@ -358,11 +417,16 @@ pub fn verify_proof_with_policy(
     ] {
         let regen = emit_llvm_ir(&prog, mode);
         if let Some(mismatch) = check_digest(field, expected, sha256_hex(regen.as_bytes())) {
-            return Ok(mismatch);
+            ir_mismatch.get_or_insert(mismatch);
         }
     }
-    if let Some(s) = check_file_digest(&out_dir.join("libcairn.a"), ProofField::NativeArchive, &chain.native_archive_sha256)? {
-        return Ok(s);
+    if let Some(missing) = record_file_digest(
+        &out_dir.join("libcairn.a"),
+        ProofField::NativeArchive,
+        &chain.native_archive_sha256,
+        &mut archive_mismatch,
+    )? {
+        return Ok(missing);
     }
 
     let Some(expected_cases) = try_expected_verified_cases(&prog) else {
@@ -370,13 +434,7 @@ pub fn verify_proof_with_policy(
             reason: "expected verified case count overflowed u64".to_owned(),
         });
     };
-    if chain.verified_cases != expected_cases {
-        return Ok(ProofStatus::DigestMismatch {
-            field: ProofField::VerifiedCases,
-            expected: chain.verified_cases.to_string(),
-            actual: expected_cases.to_string(),
-        });
-    }
+    let cases_ok = chain.verified_cases == expected_cases;
 
     let mut declared_externs: BTreeSet<&str> = BTreeSet::new();
     for unit in &prog.units {
@@ -396,20 +454,216 @@ pub fn verify_proof_with_policy(
         }
     }
 
-    if policy == ExternPolicy::RequireReal
-        && (chain.extern_policy == Some(ExternPolicy::AllowStubs) || !chain.extern_stubbed.is_empty())
-    {
-        return Ok(ProofStatus::DigestMismatch {
+    let kernel_policy = match policy {
+        ExternPolicy::RequireReal => CairnKernelPolicyMode::RequireReal,
+        ExternPolicy::AllowStubs => CairnKernelPolicyMode::AllowStubs,
+    };
+    let has_stubs =
+        chain.extern_policy == Some(ExternPolicy::AllowStubs) || !chain.extern_stubbed.is_empty();
+    let extern_ok =
+        cairn_kernel_check_extern_policy(kernel_policy, !declared_externs.is_empty(), has_stubs);
+
+    match cairn_kernel_decide_proof_verdict(
+        ir_mismatch.is_none(),
+        archive_mismatch.is_none(),
+        header_mismatch.is_none(),
+        rust_mismatch.is_none(),
+        extern_ok,
+        cases_ok,
+    ) {
+        CairnKernelProofStatus::Verified => Ok(ProofStatus::Valid {
+            verified_cases: chain.verified_cases,
+            canonical_ir_sha256: chain.canonical_ir_sha256,
+        }),
+        CairnKernelProofStatus::TamperedHash => Ok(ir_mismatch
+            .or(header_mismatch)
+            .or(rust_mismatch)
+            .or(archive_mismatch)
+            .unwrap_or_else(|| ProofStatus::Malformed {
+                reason: "verified kernel reported tampered hash without mismatch detail".to_owned(),
+            })),
+        CairnKernelProofStatus::MissingArtifact => Ok(ProofStatus::MissingArtifact {
+            path: proof_path.display().to_string(),
+        }),
+        CairnKernelProofStatus::ExternPolicyViolation => Ok(ProofStatus::DigestMismatch {
             field: ProofField::ExternPolicy,
             expected: ExternPolicy::RequireReal.as_str().to_owned(),
             actual: ExternPolicy::AllowStubs.as_str().to_owned(),
-        });
+        }),
+        CairnKernelProofStatus::CaseCountMismatch => Ok(ProofStatus::DigestMismatch {
+            field: ProofField::VerifiedCases,
+            expected: chain.verified_cases.to_string(),
+            actual: expected_cases.to_string(),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfVerifyReport {
+    pub verified_cases: u64,
+    pub backend: String,
+    pub canonical_ir_sha256: String,
+    pub header_sha256: String,
+    pub release_llvm_ir_sha256: String,
+    pub rust_sha256: String,
+}
+
+pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String> {
+    let proof_path = spec_dir.join("cairn.proof.json");
+    let proof_bytes = match read_bytes(&proof_path)? {
+        Ok(bytes) => bytes,
+        Err(missing) => return Err(format_proof_status_error(missing, "self-verify")),
+    };
+    let proof_text = String::from_utf8(proof_bytes)
+        .map_err(|e| format!("self-verify malformed: proof file is not valid UTF-8: {e}"))?;
+    let chain = parse_proof(&proof_text)
+        .map_err(|reason| format!("self-verify malformed: {reason}"))?;
+
+    let expected_header = chain
+        .header_sha256
+        .clone()
+        .ok_or_else(|| format!("self-verify malformed: missing `{}`", ProofField::Header.as_str()))?;
+    let expected_rust = chain
+        .rust_sha256
+        .clone()
+        .ok_or_else(|| format!("self-verify malformed: missing `{}`", ProofField::RustModule.as_str()))?;
+    if !chain.sources.iter().any(|(p, _)| p == "kernel.ca") {
+        return Err("self-verify malformed: `sources` must include `kernel.ca`".to_owned());
     }
 
-    Ok(ProofStatus::Valid {
-        verified_cases: chain.verified_cases,
-        canonical_ir_sha256: chain.canonical_ir_sha256,
-    })
+    let mut source_paths = Vec::with_capacity(chain.sources.len());
+    for (rel_path, expected_sha) in &chain.sources {
+        let full = spec_dir.join(rel_path);
+        if let Some(status) = check_file_digest(&full, ProofField::Sources, expected_sha)? {
+            return Err(format_proof_status_error(status, "self-verify"));
+        }
+        source_paths.push(full);
+    }
+
+    let (units, _) = load_units_from_paths(&source_paths)?;
+    let prog = check_program(units)?;
+    let (mut ir_mismatch, mut header_mismatch, mut rust_mismatch) = (None, None, None);
+
+    let (_, actual_ir) = emit_canonical_ir(&prog);
+    if let Some(mismatch) = check_digest(ProofField::CanonicalIr, &chain.canonical_ir_sha256, actual_ir) {
+        ir_mismatch.get_or_insert(mismatch);
+    }
+    for (mode, field, expected) in [
+        (EmitMode::Verify, ProofField::VerifyLlvmIr, &chain.verify_llvm_ir_sha256),
+        (EmitMode::Release, ProofField::ReleaseLlvmIr, &chain.release_llvm_ir_sha256),
+    ] {
+        let regen = emit_llvm_ir(&prog, mode);
+        if let Some(mismatch) = check_digest(field, expected, sha256_hex(regen.as_bytes())) {
+            ir_mismatch.get_or_insert(mismatch);
+        }
+    }
+    if let Some(missing) = record_file_digest(
+        &spec_dir.join("cairn.release.ll"),
+        ProofField::ReleaseLlvmIr,
+        &chain.release_llvm_ir_sha256,
+        &mut ir_mismatch,
+    )? {
+        return Err(format_proof_status_error(missing, "self-verify"));
+    }
+
+    let regen_header = emit_c_header(&prog);
+    if let Some(mismatch) = check_digest(ProofField::Header, &expected_header, sha256_hex(regen_header.as_bytes())) {
+        header_mismatch.get_or_insert(mismatch);
+    }
+    if let Some(missing) = record_file_digest(
+        &spec_dir.join("cairn.h"),
+        ProofField::Header,
+        &expected_header,
+        &mut header_mismatch,
+    )? {
+        return Err(format_proof_status_error(missing, "self-verify"));
+    }
+
+    let regen_rust = emit_rust_module(&prog)?;
+    if let Some(mismatch) = check_digest(ProofField::RustModule, &expected_rust, sha256_hex(regen_rust.as_bytes())) {
+        rust_mismatch.get_or_insert(mismatch);
+    }
+    if let Some(missing) = record_file_digest(
+        &spec_dir.join("cairn_verified.rs"),
+        ProofField::RustModule,
+        &expected_rust,
+        &mut rust_mismatch,
+    )? {
+        return Err(format_proof_status_error(missing, "self-verify"));
+    }
+    if let Some(mismatch) = check_digest(ProofField::RustModule, &expected_rust, embedded_kernel_sha256()) {
+        rust_mismatch.get_or_insert(mismatch);
+    }
+
+    let invariant_cases = verify_kernel_invariants()?;
+    let expected_cases = try_expected_verified_cases(&prog)
+        .ok_or_else(|| "self-verify malformed: expected verified case count overflowed u64".to_owned())?;
+    let cases_ok = chain.verified_cases == expected_cases && chain.verified_cases == invariant_cases;
+
+    let mut declared_externs: BTreeSet<&str> = BTreeSet::new();
+    for unit in &prog.units {
+        for op in &unit.ops {
+            if let OpBody::ExternC { symbol } = &op.body {
+                declared_externs.insert(symbol.as_str());
+            }
+        }
+    }
+    for sym in &chain.extern_stubbed {
+        if !declared_externs.contains(sym.as_str()) {
+            return Err(format!(
+                "self-verify malformed: unknown stubbed symbol `{sym}` in `extern_stubbed`"
+            ));
+        }
+    }
+    let has_stubs =
+        chain.extern_policy == Some(ExternPolicy::AllowStubs) || !chain.extern_stubbed.is_empty();
+    let extern_ok = cairn_kernel_check_extern_policy(
+        CairnKernelPolicyMode::RequireReal,
+        !declared_externs.is_empty(),
+        has_stubs,
+    );
+
+    match cairn_kernel_decide_proof_verdict(
+        ir_mismatch.is_none(),
+        true,
+        header_mismatch.is_none(),
+        rust_mismatch.is_none(),
+        extern_ok,
+        cases_ok,
+    ) {
+        CairnKernelProofStatus::Verified => Ok(SelfVerifyReport {
+            verified_cases: chain.verified_cases,
+            backend: chain.backend,
+            canonical_ir_sha256: chain.canonical_ir_sha256,
+            header_sha256: expected_header,
+            release_llvm_ir_sha256: chain.release_llvm_ir_sha256,
+            rust_sha256: expected_rust,
+        }),
+        CairnKernelProofStatus::TamperedHash => Err(format_proof_status_error(
+            ir_mismatch
+                .or(header_mismatch)
+                .or(rust_mismatch)
+                .unwrap_or_else(|| ProofStatus::Malformed {
+                    reason: "verified kernel reported tampered hash without mismatch detail".to_owned(),
+                }),
+            "self-verify",
+        )),
+        CairnKernelProofStatus::MissingArtifact => {
+            Err(format!("self-verify missing artifact under `{}`", spec_dir.display()))
+        }
+        CairnKernelProofStatus::ExternPolicyViolation => Err(format!(
+            "self-verify digest mismatch on {}: expected {}, actual {}",
+            ProofField::ExternPolicy,
+            ExternPolicy::RequireReal.as_str(),
+            ExternPolicy::AllowStubs.as_str(),
+        )),
+        CairnKernelProofStatus::CaseCountMismatch => Err(format!(
+            "self-verify digest mismatch on {}: expected {}, actual {} (kernel invariants={invariant_cases})",
+            ProofField::VerifiedCases,
+            chain.verified_cases,
+            expected_cases,
+        )),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
