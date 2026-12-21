@@ -1,23 +1,40 @@
 # Cairn 唯一设计手册 (SSOT · 5-Primitive Intent & LLVM Compile==Verify Language)
 
-> 结论：`thinkseek/cairn` 用零外部依赖纯 Rust 编译器 `cairnc` 将 `.ca` 意图源码直接下沉为规范 IR 与文本 LLVM IR (`.ll`)，在编译期对原生机器码执行穷举 `rule`/`trace`/`budget` 与跨语言黑盒 `extern` 边界验证，100% 通过后才产出 `libcairn.a`、`cairn.h` 与 `cairn.proof.json`。
+> 结论：`thinkseek/cairn` 用零外部依赖纯 Rust 编译器 `cairnc` 将 `.ca` 意图源码直接下沉为全语义规范 IR (`cairn.ir.v2`) 与文本 LLVM IR (`.ll`)，经双后端 (`clang-llvm` / `zig-cc-llvm` / `c99-fallback`) 编译后，在编译期对原生机器码执行 `bool`/封闭和类型穷举 + `i32` 边界完备代表域（非全 `2^32` 穷举）的 `rule`/`trace`/`budget` 与 fail-closed `extern "c"` / 无 shell POSIX `extern "exec"` 边界验证；100% 通过后才产出字节可复现的 `libcairn.a`、`cairn.h` 与可独立校验的 `cairn.proof.json` (`cairn.proof.v1`)，并支持可选 `cairn.lock.json` (`cairn.lock.v1`) 漂移锁。
 
 ```text
 thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零外部 Crate · Compile == Verify]
 ├── 0_Five_Atomic_Primitives (如无必要，勿增实体)
 │   ├── `type`   ──> 封闭和类型 (Sum) `A | B | C` 与积类型 (Product) `N = { f: T, ... }`，消除无效态与 bool 笛卡尔积
-│   │             └── 积类型已全链路落地：`N { f: e }` 字面量、`a.f` 投影（op 体与 rule/trace 谓词）；字段仅 `bool`/`i32`/封闭 enum，规范 IR 输出有序 `fields`；`cairn.h` 发确定性 C99 `typedef struct`，`llvm.rs` 发命名 `%struct.*` + `insertvalue`/`extractvalue`，按 clang SysV 整数聚合约定做 ≤8B 单整数 / 9–16B chunk 元组 / >16B `sret`+`byval` 合法化，`verify.rs` 逐字段穷举并校验
-│   ├── `op`     ──> 有界局部计算单元：原生体下沉 LLVM IR，或 `extern "c"|"exec"` 收敛外部黑盒
-│   ├── `rule`   ──> 逻辑契约 `when <cond> => <assert>` (统一前置/后置/不变量)
-│   ├── `trace`  ──> 有序路径与效果约束 (`forbid` / `require` / `a -> b` / 条件路径)
-│   └── `budget` ──> 单调可加资源上界 (`mem <= ...`, `steps <= ...`)，跨 `uses` DAG 静态守恒
+│   │             └── 积类型已全链路落地：`N { f: e }` 字面量、`a.f` 投影（op 体与 rule/trace 谓词）；字段仅 `bool`/`i32`/封闭 enum，规范 IR 输出有序 `fields`；`cairn.h` 发确定性 C99 `typedef struct`，`llvm.rs` 发命名 `%struct.*` + `insertvalue`/`extractvalue`，按 clang SysV 整数聚合约定做 ≤8B 单整数 / 9–16B chunk 元组 / >16B `sret`+`byval` 合法化，`verify.rs` 按字段域校验（`bool`/封闭 enum 穷举，`i32` 边界完备代表域）
+│   ├── `op`     ──> 有界局部计算单元：
+│   │             ├── 原生体：下沉 LLVM IR / C99 fallback；支持 `let`、局部/参数重赋值 (`name = expr;`)、`if`/`else`、`return` 及静态有界循环 `repeat N { ... }`（`N: u32` 常量，循环体词法作用域隔离，`N > 0` 且全路径返回满足确定返回分析）
+│   │             ├── `extern "c"`：默认 fail-closed 策略 (`ExternPolicy::RequireReal`)，缺少 `--extern <file.c|file.o>` 拒绝验证与产出；仅 `--allow-extern-stubs` (`ExternPolicy::AllowStubs`) 显式放行合成零值桩，并将 `extern_policy` 与 `extern_stubbed` 写入 `cairn.proof.json`
+│   │             └── `extern "exec"`：无 shell POSIX `fork`/`execv`/`waitpid` 进程黑盒 (`cairn_rt_exec`，无参返回 `i32` 退出码；具副作用不可声明 `trace forbid io`、不可被纯 op 调用，永不合成桩)
+│   ├── `rule`   ──> 逻辑契约 `when <cond> => <assert>` (统一前置/后置 via `out`/不变量，支持积类型字段投影)
+│   ├── `trace`  ──> 有序路径与效果约束 (`forbid` / `require` / `a -> b` / `when <cond> => (...)`)
+│   └── `budget` ──> 单调可加资源上界 (`mem <= ...`, `steps <= ...`)，溢出安全受检 `u64` 代数 (`BudgetCost` / `BudgetDimension` / `BudgetError::{Overflow, UnderDeclared}`：`checked_add`、`repeat N` 用 `checked_mul` + 1 头部步、分支取 `max`，跨 `uses` DAG 静态守恒且永不静默回绕)
 │
-├── 1_Compiler_Pipeline (确定性四阶段 · 零重型 libLLVM 绑定)
+├── 1_Compiler_Pipeline (确定性五阶段 · 零重型 libLLVM 绑定)
 │   ├── Frontend    ──> `lexer.rs` + `parser.rs` + `ast.rs`
-│   ├── StaticCheck ──> `check.rs` (DAG 无环 / 类型 / 效果封闭 / 预算单调可加)
-│   ├── IR_And_LLVM ──> `ir.rs` (SHA-256 规范 IR) + `llvm.rs` (`verify.ll` / `release.ll` / `cairn.h`)
-│   └── VerifyBuild ──> `verify.rs` (clang 编原生码 -> 跑穷举与 FFI 边界校验 -> 100% 通过才产 `libcairn.a` + `cairn.proof.json`)
+│   ├── StaticCheck ──> `check.rs` (`uses` DAG 无环 / 类型与积类型 / `forbid io` 效果封闭 / 溢出安全可加预算代数 `BudgetCost` + `BudgetError`)
+│   ├── IR_And_LLVM ──> `ir.rs` (`cairn.ir.v2` 全语义规范 IR，覆盖全部 5 原语及原生体/规则/追踪/预算 + SHA-256) + `llvm.rs` (`verify.ll` / `release.ll` / `cairn.h`) + `sha256.rs`
+│   ├── VerifyBuild ──> `verify.rs`
+│   │             ├── 诚实校验域：`bool`/封闭 enum 穷举 (`Domain::Exhaustive`)，`i32` 参数与字段采用边界完备代表域 (`Domain::Representatives`：必含 `i32::MIN`/`-1`/`0`/`1`/`i32::MAX` 及 op 内观测字面量 `L` 的防溢出 `L-1`/`L`/`L+1`，非全 `2^32` 穷举)；反例输出 `domain: exhaustive` 或 `domain: representatives[<n>]`
+│   │             ├── 双后端选择：`clang-llvm` (`clang`) / `zig-cc-llvm` (`zig cc`) / `c99-fallback` (`cc`/`gcc`)，支持环境变量 `CAIRN_REQUIRE_LLVM=1`、`CAIRN_FORCE_C99_FALLBACK=1`
+│   │             └── 字节可复现产物：`cairn.ir.json`、`verify.ll`、`release.ll`、`cairn.h`、`libcairn.a` (`-ffile-prefix-map`、`-frandom-seed=cairn`、`ar rcsD` / `ZERO_AR_DATE=1 ar rcs`) 及 `sources` 按 `(path, sha256)` 规范排序的 `cairn.proof.json` (`cairn.proof.v1`)；100% 通过后才落盘
+│   └── ProofVerify ──> `json.rs` (纯标准库严格 JSON 解析/序列化) + `proof.rs` (`cairnc proof verify` 独立可证伪证明校验：零编译器/归档器子进程，校验 `cairn.proof.v1`、源码 SHA-256、重算 `cairn.ir.v2` 与 `verify.ll`/`release.ll` 摘要并核对磁盘 `verify.ll`/`release.ll`/`libcairn.a`)
 │
-└── 2_Verification_Gate (离线确定性门禁 · <5s)
+├── 2_CLI_And_Lock_Contract (`src/main.rs`)
+│   ├── Commands    ──> `check` / `build` / `verify` / `proof verify` / `--help|-h`；标志 `--out`、`--extern`、`--allow-extern-stubs`、`--lock`、`--source-root`、`--json`
+│   ├── ExitCodes   ──> `0` (Ok) / `2` (Usage: `usage`) / `3` (Check: `input`|`check`) / `4` (Verify: `verify`) / `5` (Drift: `lock`|`proof`)
+│   ├── JsonSchema  ──> `--json` 单行 stdout 输出 `cairn.cli.v1` (`schema`/`ok`/`command` + 非空 `kind`/`message`/`verified_cases`/`ir_sha256`)
+│   └── ContentLock ──> `--lock <cairn.lock.json>` (`cairn.lock.v1`，`sources` 按路径排序；`build` 命中 `CacheHit` 免重编，`verify --lock` 零编译器漂移门禁，缺失或篡改返回退出码 `5`)
+│
+├── 3_Cross_Language_FFI_Golden_Corpus
+│   ├── Corpus      ──> `examples/pa/golden_vectors.json` (`cairn.golden.v1`，32 组共享向量覆盖 `pa.approval.evaluate`/`decide`、`pa.guard.step`、`pa.tools.dispatch`)
+│   └── Consumers   ──> 同源验证产物 `libcairn.a`/`release.o` + `examples/pa/extern_impl.c` 跨 5 消费层互验：C (`tests/ffi_golden.rs`)、Rust (`examples/pa/rust_consumer.rs`)、Python/ctypes CLI (`examples/pa/golden_cli.py`)、Swift (`examples/pa/swift_consumer.swift`)、Kotlin/JNI (`examples/pa/kotlin/CairnFfi.kt` + `examples/pa/kotlin/cairn_jni.c`)
+│
+└── 4_Verification_Gate (离线确定性门禁 · <5s)
     └── `scripts/check-cairn.py` ──> 卫生检查 + `docs/feature-map/registry.json` 零野文件 + `cargo test --offline` + `cargo clippy --offline --all-targets -- -D warnings`
 ```
