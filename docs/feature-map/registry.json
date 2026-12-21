@@ -179,6 +179,7 @@
         "tests/loop_units.rs",
         "tests/proof_chain.rs",
         "tests/reproducibility.rs",
+        "tests/static_soundness.rs",
         "tests/struct_llvm_abi.rs",
         "tests/verification_domain.rs"
       ],
@@ -203,6 +204,7 @@
           "tests/loop_units.rs",
           "tests/proof_chain.rs",
           "tests/reproducibility.rs",
+          "tests/static_soundness.rs",
           "tests/struct_llvm_abi.rs",
           "tests/verification_domain.rs"
         ],

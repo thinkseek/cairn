@@ -147,6 +147,142 @@ impl fmt::Display for BudgetError {
 
 impl std::error::Error for BudgetError {}
 
+/// Canonical nominal type identity across multi-unit programs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResolvedType {
+    Bool,
+    I32,
+    Enum { unit: String, name: String },
+    Struct { unit: String, name: String },
+}
+
+impl ResolvedType {
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Bool => "bool".to_string(),
+            Self::I32 => "i32".to_string(),
+            Self::Enum { unit, name } | Self::Struct { unit, name } => format!("{unit}.{name}"),
+        }
+    }
+}
+
+impl fmt::Display for ResolvedType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_name())
+    }
+}
+
+/// Format a [`ResolvedType`] for diagnostics while keeping `Bool`/`I32`
+/// spellings expected by existing tests and qualifying nominal types.
+fn diag_type(ty: &ResolvedType) -> String {
+    match ty {
+        ResolvedType::Bool => "Bool".to_string(),
+        ResolvedType::I32 => "I32".to_string(),
+        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
+            format!("{unit}.{name}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeResolveError {
+    Unknown {
+        unit: String,
+        name: String,
+    },
+    Ambiguous {
+        unit: String,
+        name: String,
+        candidates: Vec<String>,
+    },
+}
+
+impl TypeResolveError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unknown { unit, name } => format!("unknown type `{name}` in unit `{unit}`"),
+            Self::Ambiguous {
+                unit,
+                name,
+                candidates,
+            } => format!(
+                "ambiguous type `{name}` in unit `{unit}`: declared in multiple `uses` units ({})",
+                candidates.join(", ")
+            ),
+        }
+    }
+}
+
+impl fmt::Display for TypeResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for TypeResolveError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallCycle {
+    pub cycle: Vec<String>,
+}
+
+impl CallCycle {
+    pub fn message(&self) -> String {
+        format!("cyclic op call graph: {}", self.cycle.join(" -> "))
+    }
+}
+
+impl fmt::Display for CallCycle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for CallCycle {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceConsistencyError {
+    Contradictory {
+        unit: String,
+        op: String,
+        target: String,
+    },
+    SelfOrder {
+        unit: String,
+        op: String,
+        target: String,
+    },
+    UnsupportedOnExtern {
+        unit: String,
+        op: String,
+        clause: String,
+    },
+}
+
+impl TraceConsistencyError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Contradictory { unit, op, target } => format!(
+                "contradictory trace clauses in `{unit}.{op}`: cannot both unconditionally `forbid {target}` and `require {target}`"
+            ),
+            Self::SelfOrder { unit, op, target } => {
+                format!("invalid self-order trace clause in `{unit}.{op}`: `{target} -> {target}`")
+            }
+            Self::UnsupportedOnExtern { unit, op, clause } => {
+                format!("unsupported trace `{clause}` clause on extern op `{unit}.{op}`")
+            }
+        }
+    }
+}
+
+impl fmt::Display for TraceConsistencyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for TraceConsistencyError {}
+
 pub fn check_op_budget(
     prog: &ResolvedProgram,
     unit: &Unit,
@@ -223,83 +359,221 @@ impl ResolvedProgram {
             .and_then(|u| u.ops.get(*idx))
     }
 
-    pub fn enum_variants(&self, unit: &Unit, ty_name: &str) -> Option<&Vec<String>> {
-        if let Some(vs) = self.enums.get(&(unit.name.clone(), ty_name.to_string())) {
-            return Some(vs);
-        }
-        for dep in &unit.uses {
-            if let Some(vs) = self.enums.get(&(dep.clone(), ty_name.to_string())) {
-                return Some(vs);
-            }
-        }
-        None
+    fn find_unit(&self, name: &str) -> Option<&Unit> {
+        self.units.iter().find(|u| u.name == name)
     }
 
-    /// Struct fields visible from `unit` (declared locally or in a `uses` unit).
-    pub fn struct_fields(&self, unit: &Unit, ty_name: &str) -> Option<&Vec<FieldDecl>> {
-        if let Some(fs) = self.structs.get(&(unit.name.clone(), ty_name.to_string())) {
-            return Some(fs);
-        }
-        for dep in &unit.uses {
-            if let Some(fs) = self.structs.get(&(dep.clone(), ty_name.to_string())) {
-                return Some(fs);
+    pub fn resolve_type(&self, unit: &Unit, ty: &TypeRef) -> Result<ResolvedType, TypeResolveError> {
+        match ty {
+            TypeRef::Bool => Ok(ResolvedType::Bool),
+            TypeRef::I32 => Ok(ResolvedType::I32),
+            TypeRef::Named(name) => {
+                let local_key = (unit.name.clone(), name.clone());
+                if self.enums.contains_key(&local_key) {
+                    return Ok(ResolvedType::Enum {
+                        unit: unit.name.clone(),
+                        name: name.clone(),
+                    });
+                }
+                if self.structs.contains_key(&local_key) {
+                    return Ok(ResolvedType::Struct {
+                        unit: unit.name.clone(),
+                        name: name.clone(),
+                    });
+                }
+                let mut matches: BTreeMap<String, ResolvedType> = BTreeMap::new();
+                for dep in &unit.uses {
+                    if dep == &unit.name {
+                        continue;
+                    }
+                    let key = (dep.clone(), name.clone());
+                    if self.enums.contains_key(&key) {
+                        matches.insert(
+                            dep.clone(),
+                            ResolvedType::Enum {
+                                unit: dep.clone(),
+                                name: name.clone(),
+                            },
+                        );
+                    } else if self.structs.contains_key(&key) {
+                        matches.insert(
+                            dep.clone(),
+                            ResolvedType::Struct {
+                                unit: dep.clone(),
+                                name: name.clone(),
+                            },
+                        );
+                    }
+                }
+                match matches.len() {
+                    0 => Err(TypeResolveError::Unknown {
+                        unit: unit.name.clone(),
+                        name: name.clone(),
+                    }),
+                    1 => Ok(matches.into_values().next().unwrap()),
+                    _ => Err(TypeResolveError::Ambiguous {
+                        unit: unit.name.clone(),
+                        name: name.clone(),
+                        candidates: matches.into_keys().collect(),
+                    }),
+                }
             }
         }
-        None
+    }
+
+    pub fn enum_variants(&self, unit: &Unit, ty_name: &str) -> Option<&Vec<String>> {
+        match self.resolve_type(unit, &TypeRef::Named(ty_name.to_string())) {
+            Ok(ResolvedType::Enum { unit: owner, name }) => self.enums.get(&(owner, name)),
+            _ => None,
+        }
+    }
+
+    /// Struct fields visible from `unit` (declared locally or unambiguously in a `uses` unit).
+    pub fn struct_fields(&self, unit: &Unit, ty_name: &str) -> Option<&Vec<FieldDecl>> {
+        match self.resolve_type(unit, &TypeRef::Named(ty_name.to_string())) {
+            Ok(ResolvedType::Struct { unit: owner, name }) => self.structs.get(&(owner, name)),
+            _ => None,
+        }
     }
 
     /// `true` when `ty` names a product struct visible from `unit`.
     pub fn is_struct_type(&self, unit: &Unit, ty: &TypeRef) -> bool {
-        matches!(ty, TypeRef::Named(n) if self.struct_fields(unit, n).is_some())
+        matches!(self.resolve_type(unit, ty), Ok(ResolvedType::Struct { .. }))
     }
 
-    /// Owning unit name of a visible struct type (`unit` itself or a `uses`
-    /// dependency), used for deterministic C/LLVM type naming across units.
+    /// Owning unit name of a visible struct type (`unit` itself or an unambiguous
+    /// `uses` dependency), used for deterministic C/LLVM type naming across units.
     pub fn struct_owner<'a>(&'a self, unit: &'a Unit, ty_name: &str) -> Option<&'a str> {
-        if self
-            .structs
-            .contains_key(&(unit.name.clone(), ty_name.to_string()))
-        {
-            return Some(unit.name.as_str());
-        }
-        for dep in &unit.uses {
-            if self
+        match self.resolve_type(unit, &TypeRef::Named(ty_name.to_string())) {
+            Ok(ResolvedType::Struct { unit: owner, name }) => self
                 .structs
-                .contains_key(&(dep.clone(), ty_name.to_string()))
+                .get_key_value(&(owner, name))
+                .map(|((u, _), _)| u.as_str()),
+            _ => None,
+        }
+    }
+
+    fn resolve_variant_resolved(&self, unit: &Unit, ident: &str) -> Option<(ResolvedType, i32)> {
+        // Qualified `TypeName.VariantName` form.
+        if let Some((tname, vname)) = ident.split_once('.') {
+            return match self.resolve_type(unit, &TypeRef::Named(tname.to_string())) {
+                Ok(ResolvedType::Enum { unit: owner, name }) => {
+                    let vs = self.enums.get(&(owner.clone(), name.clone()))?;
+                    let pos = vs.iter().position(|v| v == vname)?;
+                    Some((ResolvedType::Enum { unit: owner, name }, pos as i32))
+                }
+                _ => None,
+            };
+        }
+        // Unqualified `VariantName` form (accepted iff unique across visible non-shadowed types).
+        let local_types: BTreeSet<&str> = self
+            .enums
+            .keys()
+            .chain(self.structs.keys())
+            .filter(|(u, _)| u == &unit.name)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        let mut matches: Vec<(ResolvedType, i32)> = Vec::new();
+        for ((u, tname), vs) in &self.enums {
+            if u == &unit.name
+                && let Some(pos) = vs.iter().position(|v| v == ident)
             {
-                return Some(dep.as_str());
+                matches.push((
+                    ResolvedType::Enum {
+                        unit: u.clone(),
+                        name: tname.clone(),
+                    },
+                    pos as i32,
+                ));
             }
         }
-        None
-    }
-
-    pub fn resolve_variant(&self, unit: &Unit, ident: &str) -> Option<(String, i32)> {
-        // Qualified `TypeName.VariantName` form (always unambiguous).
-        if let Some((tname, vname)) = ident.split_once('.') {
-            let vs = self.enum_variants(unit, tname)?;
-            let pos = vs.iter().position(|v| v == vname)?;
-            return Some((tname.to_string(), pos as i32));
-        }
-        // Unqualified `VariantName` form (accepted iff unique across visible types).
-        let mut matches: Vec<(String, i32)> = Vec::new();
-        let mut search_unit = |uname: &str| {
+        let unique_deps: BTreeSet<&str> = unit
+            .uses
+            .iter()
+            .map(String::as_str)
+            .filter(|dep| *dep != unit.name)
+            .collect();
+        for dep in unique_deps {
             for ((u, tname), vs) in &self.enums {
-                if u == uname
+                if u == dep
+                    && !local_types.contains(tname.as_str())
                     && let Some(pos) = vs.iter().position(|v| v == ident)
                 {
-                    matches.push((tname.clone(), pos as i32));
+                    matches.push((
+                        ResolvedType::Enum {
+                            unit: u.clone(),
+                            name: tname.clone(),
+                        },
+                        pos as i32,
+                    ));
                 }
             }
-        };
-        search_unit(&unit.name);
-        for dep in &unit.uses {
-            search_unit(dep);
         }
         if matches.len() == 1 {
             Some(matches.remove(0))
         } else {
             None
         }
+    }
+
+    pub fn resolve_variant(&self, unit: &Unit, ident: &str) -> Option<(String, i32)> {
+        match self.resolve_variant_resolved(unit, ident)? {
+            (ResolvedType::Enum { name, .. }, disc) => Some((name, disc)),
+            _ => None,
+        }
+    }
+
+    pub fn check_call_graph_dag(&self) -> Result<(), CallCycle> {
+        let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for unit in &self.units {
+            for op in &unit.ops {
+                let qname = format!("{}.{}", unit.name, op.name);
+                let mut edges = BTreeSet::new();
+                if let OpBody::Native(stmts) = &op.body {
+                    collect_stmt_callees(self, unit, stmts, &mut edges);
+                }
+                graph.insert(qname, edges);
+            }
+        }
+
+        // 0 = unvisited, 1 = visiting, 2 = done.
+        let mut state: BTreeMap<String, u8> = BTreeMap::new();
+        let mut stack: Vec<String> = Vec::new();
+        fn dfs(
+            node: &str,
+            graph: &BTreeMap<String, BTreeSet<String>>,
+            state: &mut BTreeMap<String, u8>,
+            stack: &mut Vec<String>,
+        ) -> Result<(), CallCycle> {
+            match state.get(node).copied().unwrap_or(0) {
+                2 => return Ok(()),
+                1 => {
+                    let pos = stack
+                        .iter()
+                        .position(|n| n == node)
+                        .unwrap_or(stack.len());
+                    let mut cycle = stack[pos..].to_vec();
+                    cycle.push(node.to_string());
+                    return Err(CallCycle { cycle });
+                }
+                _ => {}
+            }
+            state.insert(node.to_string(), 1);
+            stack.push(node.to_string());
+            if let Some(callees) = graph.get(node) {
+                for callee in callees {
+                    dfs(callee, graph, state, stack)?;
+                }
+            }
+            stack.pop();
+            state.insert(node.to_string(), 2);
+            Ok(())
+        }
+
+        for node in graph.keys() {
+            dfs(node, &graph, &mut state, &mut stack)?;
+        }
+        Ok(())
     }
 
     pub fn resolve_callee(&self, unit: &Unit, raw: &str) -> Option<String> {
@@ -348,9 +622,19 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         by_name.insert(u.name.clone(), u);
     }
 
-    // 1. Validate `uses` references and topological sort (reject cycles).
+    // 1. Validate `uses` references and topological sort (reject self/duplicate/cycles).
     for u in by_name.values() {
+        let mut seen_uses: BTreeSet<&str> = BTreeSet::new();
         for dep in &u.uses {
+            if dep == &u.name {
+                return Err(format!("unit `{}` cannot `uses` itself", u.name));
+            }
+            if !seen_uses.insert(dep.as_str()) {
+                return Err(format!(
+                    "duplicate `uses` entry `{dep}` in unit `{}`",
+                    u.name
+                ));
+            }
             if !by_name.contains_key(dep) {
                 return Err(format!("unit `{}` uses unknown unit `{dep}`", u.name));
             }
@@ -446,20 +730,34 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         for td in &u.types {
             let Some(fields) = td.fields() else { continue };
             for f in fields {
-                match &f.ty {
-                    TypeRef::Bool | TypeRef::I32 => {}
-                    TypeRef::Named(n) if prog.enum_variants(u, n).is_some() => {}
-                    TypeRef::Named(n) => {
+                match prog.resolve_type(u, &f.ty) {
+                    Ok(ResolvedType::Bool | ResolvedType::I32 | ResolvedType::Enum { .. }) => {}
+                    Ok(ResolvedType::Struct { .. }) => {
+                        let n = type_ref_name(&f.ty);
                         return Err(format!(
                             "{}:{}: struct field `{}.{}` has unsupported type `{n}`; \
                              fields may be `bool`, `i32`, or a closed enum",
                             td.span.line, td.span.col, td.name, f.name
                         ));
                     }
+                    Err(err) => {
+                        return Err(format!(
+                            "{}:{}: struct field `{}.{}`: {}",
+                            td.span.line,
+                            td.span.col,
+                            td.name,
+                            f.name,
+                            err.message()
+                        ));
+                    }
                 }
             }
         }
     }
+
+    // 2c. Reject intra-unit/cross-unit op call cycles (including inside `repeat 0`)
+    // before budget checks can mask recursion as an under-declared budget.
+    prog.check_call_graph_dag().map_err(|cycle| cycle.message())?;
 
     // 3. Validate types, bodies, rules, traces, effect containment, and budget conservation.
     for u in &prog.units {
@@ -499,21 +797,152 @@ fn topo_sort(by_name: &BTreeMap<String, Unit>) -> Result<Vec<String>, String> {
     Ok(order)
 }
 
+fn collect_stmt_callees(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    stmts: &[Stmt],
+    edges: &mut BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                collect_expr_callees(prog, unit, expr, edges);
+            }
+            Stmt::Repeat { body, .. } => {
+                collect_stmt_callees(prog, unit, body, edges);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_expr_callees(prog, unit, cond, edges);
+                collect_stmt_callees(prog, unit, then_body, edges);
+                collect_stmt_callees(prog, unit, else_body, edges);
+            }
+        }
+    }
+}
+
+fn collect_expr_callees(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    expr: &Expr,
+    edges: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => {}
+        Expr::Unary { expr, .. } => collect_expr_callees(prog, unit, expr, edges),
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_callees(prog, unit, lhs, edges);
+            collect_expr_callees(prog, unit, rhs, edges);
+        }
+        Expr::Field { base, .. } => collect_expr_callees(prog, unit, base, edges),
+        Expr::StructLit { fields, .. } => {
+            for (_, value) in fields {
+                collect_expr_callees(prog, unit, value, edges);
+            }
+        }
+        Expr::Call { callee, args } => {
+            if let Some(q) = prog.resolve_callee(unit, callee) {
+                edges.insert(q);
+            }
+            for arg in args {
+                collect_expr_callees(prog, unit, arg, edges);
+            }
+        }
+    }
+}
+
 fn validate_type_ref(
     prog: &ResolvedProgram,
     unit: &Unit,
     ty: &TypeRef,
     span: Span,
-) -> Result<(), String> {
-    if let TypeRef::Named(n) = ty {
-        let known_enum = prog.enum_variants(unit, n).is_some();
-        let known_struct = prog.struct_fields(unit, n).is_some();
-        if !known_enum && !known_struct {
-            return Err(format!(
-                "{}:{}: unknown type `{n}` in unit `{}`",
-                span.line, span.col, unit.name
-            ));
+) -> Result<ResolvedType, String> {
+    prog.resolve_type(unit, ty)
+        .map_err(|err| format!("{}:{}: {}", span.line, span.col, err.message()))
+}
+
+pub fn check_trace_consistency(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+) -> Result<(), TraceConsistencyError> {
+    let is_extern = matches!(op.body, OpBody::ExternC { .. } | OpBody::ExternExec { .. });
+    let canon = |t: &str| {
+        prog.resolve_callee(unit, t)
+            .unwrap_or_else(|| t.to_string())
+    };
+
+    fn check_clause(
+        unit: &Unit,
+        op: &OpDecl,
+        is_extern: bool,
+        canon: &dyn Fn(&str) -> String,
+        tr: &TraceClause,
+    ) -> Result<(), TraceConsistencyError> {
+        match tr {
+            TraceClause::Forbid { .. } => Ok(()),
+            TraceClause::Require { target, .. } => {
+                if is_extern {
+                    return Err(TraceConsistencyError::UnsupportedOnExtern {
+                        unit: unit.name.clone(),
+                        op: op.name.clone(),
+                        clause: format!("require {target}"),
+                    });
+                }
+                Ok(())
+            }
+            TraceClause::Order { first, second, .. } => {
+                if is_extern {
+                    return Err(TraceConsistencyError::UnsupportedOnExtern {
+                        unit: unit.name.clone(),
+                        op: op.name.clone(),
+                        clause: format!("{first} -> {second}"),
+                    });
+                }
+                let q1 = canon(first);
+                let q2 = canon(second);
+                if q1 == q2 {
+                    return Err(TraceConsistencyError::SelfOrder {
+                        unit: unit.name.clone(),
+                        op: op.name.clone(),
+                        target: q1,
+                    });
+                }
+                Ok(())
+            }
+            TraceClause::When { clauses, .. } => {
+                for c in clauses {
+                    check_clause(unit, op, is_extern, canon, c)?;
+                }
+                Ok(())
+            }
         }
+    }
+
+    let mut forbidden: BTreeSet<String> = BTreeSet::new();
+    let mut required: BTreeSet<String> = BTreeSet::new();
+    for tr in &op.traces {
+        check_clause(unit, op, is_extern, &canon, tr)?;
+        match tr {
+            TraceClause::Forbid { target, .. } if target != "io" => {
+                forbidden.insert(canon(target));
+            }
+            TraceClause::Require { target, .. } => {
+                required.insert(canon(target));
+            }
+            _ => {}
+        }
+    }
+    if let Some(target) = forbidden.intersection(&required).next() {
+        return Err(TraceConsistencyError::Contradictory {
+            unit: unit.name.clone(),
+            op: op.name.clone(),
+            target: target.clone(),
+        });
     }
     Ok(())
 }
@@ -537,37 +966,43 @@ fn op_has_any_forbid_io(op: &OpDecl) -> bool {
 }
 
 fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), String> {
+    let mut param_types: Vec<(String, ResolvedType)> = Vec::with_capacity(op.params.len());
     for p in &op.params {
-        validate_type_ref(prog, unit, &p.ty, op.span)?;
+        let resolved = validate_type_ref(prog, unit, &p.ty, op.span)?;
+        param_types.push((p.name.clone(), resolved));
     }
-    validate_type_ref(prog, unit, &op.ret, op.span)?;
+    let ret_ty = validate_type_ref(prog, unit, &op.ret, op.span)?;
 
-    let mut env: BTreeMap<String, TypeRef> = BTreeMap::new();
-    for p in &op.params {
-        if env.insert(p.name.clone(), p.ty.clone()).is_some() {
+    let mut env: BTreeMap<String, ResolvedType> = BTreeMap::new();
+    for (pname, pty) in param_types {
+        if env.insert(pname.clone(), pty).is_some() {
             return Err(format!(
-                "{}:{}: duplicate parameter `{}` in op `{}`",
-                op.span.line, op.span.col, p.name, op.name
+                "{}:{}: duplicate parameter `{pname}` in op `{}`",
+                op.span.line, op.span.col, op.name
             ));
         }
     }
 
     // Rule checks (with `out` bound to return type).
     let mut rule_env = env.clone();
-    rule_env.insert("out".to_string(), op.ret.clone());
+    rule_env.insert("out".to_string(), ret_ty.clone());
     for r in &op.rules {
         let wt = check_expr(prog, unit, &rule_env, &r.when, false)?;
-        if wt != TypeRef::Bool {
+        if wt != ResolvedType::Bool {
             return Err(format!(
-                "{}:{}: rule `when` condition must be `bool`, got `{wt:?}`",
-                r.span.line, r.span.col
+                "{}:{}: rule `when` condition must be `bool`, got `{}`",
+                r.span.line,
+                r.span.col,
+                diag_type(&wt)
             ));
         }
         let at = check_expr(prog, unit, &rule_env, &r.assert, false)?;
-        if at != TypeRef::Bool {
+        if at != ResolvedType::Bool {
             return Err(format!(
-                "{}:{}: rule assertion must be `bool`, got `{at:?}`",
-                r.span.line, r.span.col
+                "{}:{}: rule assertion must be `bool`, got `{}`",
+                r.span.line,
+                r.span.col,
+                diag_type(&at)
             ));
         }
     }
@@ -576,6 +1011,8 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
     for tr in &op.traces {
         check_trace_clause(prog, unit, &rule_env, tr)?;
     }
+    check_trace_consistency(prog, unit, op)
+        .map_err(|err| format!("{}:{}: {}", op.span.line, op.span.col, err.message()))?;
 
     // Body + compositional checks.
     if let OpBody::ExternExec { command } = &op.body {
@@ -588,7 +1025,7 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
                 op.params.len()
             ));
         }
-        if op.ret != TypeRef::I32 {
+        if ret_ty != ResolvedType::I32 {
             return Err(format!(
                 "{}:{}: extern \"exec\" op `{}` must return `i32`, got `{:?}`",
                 op.span.line, op.span.col, op.name, op.ret
@@ -600,10 +1037,17 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
                 op.span.line, op.span.col, op.name
             ));
         }
-        if split_exec_command(command).is_empty() {
+        let argv = split_exec_command(command);
+        if argv.is_empty() {
             return Err(format!(
                 "{}:{}: extern \"exec\" op `{}` command must not be empty",
                 op.span.line, op.span.col, op.name
+            ));
+        }
+        if !argv[0].starts_with('/') {
+            return Err(format!(
+                "{}:{}: extern \"exec\" op `{}` command `{}` must use an absolute path starting with `/`",
+                op.span.line, op.span.col, op.name, argv[0]
             ));
         }
         if op_has_any_forbid_io(op) {
@@ -615,7 +1059,8 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
     } else if let OpBody::Native(stmts) = &op.body {
         let mut local_env = env;
         let mut callees = Vec::new();
-        let always_returns = check_stmts(prog, unit, op, &mut local_env, stmts, &mut callees)?;
+        let always_returns =
+            check_stmts(prog, unit, &ret_ty, &mut local_env, stmts, &mut callees)?;
         if !always_returns {
             return Err(format!(
                 "{}:{}: op `{}` does not return on all control-flow paths",
@@ -648,7 +1093,7 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
 fn check_trace_clause(
     prog: &ResolvedProgram,
     unit: &Unit,
-    rule_env: &BTreeMap<String, TypeRef>,
+    rule_env: &BTreeMap<String, ResolvedType>,
     tr: &TraceClause,
 ) -> Result<(), String> {
     match tr {
@@ -692,10 +1137,12 @@ fn check_trace_clause(
             span,
         } => {
             let ct = check_expr(prog, unit, rule_env, cond, false)?;
-            if ct != TypeRef::Bool {
+            if ct != ResolvedType::Bool {
                 return Err(format!(
-                    "{}:{}: trace `when` condition must be `bool`, got `{ct:?}`",
-                    span.line, span.col
+                    "{}:{}: trace `when` condition must be `bool`, got `{}`",
+                    span.line,
+                    span.col,
+                    diag_type(&ct)
                 ));
             }
             for c in clauses {
@@ -709,8 +1156,8 @@ fn check_trace_clause(
 fn check_stmts(
     prog: &ResolvedProgram,
     unit: &Unit,
-    op: &OpDecl,
-    env: &mut BTreeMap<String, TypeRef>,
+    ret_ty: &ResolvedType,
+    env: &mut BTreeMap<String, ResolvedType>,
     stmts: &[Stmt],
     callees: &mut Vec<String>,
 ) -> Result<bool, String> {
@@ -723,15 +1170,18 @@ fn check_stmts(
                 expr,
                 span,
             } => {
-                validate_type_ref(prog, unit, ty, *span)?;
+                let declared = validate_type_ref(prog, unit, ty, *span)?;
                 let et = check_expr_collecting(prog, unit, env, expr, callees)?;
-                if &et != ty {
+                if et != declared {
                     return Err(format!(
-                        "{}:{}: `let {name}` declared `{ty:?}`, got `{et:?}`",
-                        span.line, span.col
+                        "{}:{}: `let {name}` declared `{}`, got `{}`",
+                        span.line,
+                        span.col,
+                        diag_type(&declared),
+                        diag_type(&et)
                     ));
                 }
-                env.insert(name.clone(), ty.clone());
+                env.insert(name.clone(), declared);
             }
             Stmt::Assign { name, expr, span } => {
                 // Reassignment targets an already-declared local or parameter;
@@ -745,8 +1195,11 @@ fn check_stmts(
                 let et = check_expr_collecting(prog, unit, env, expr, callees)?;
                 if &et != expected {
                     return Err(format!(
-                        "{}:{}: assignment to `{name}` expects `{expected:?}`, got `{et:?}`",
-                        span.line, span.col
+                        "{}:{}: assignment to `{name}` expects `{}`, got `{}`",
+                        span.line,
+                        span.col,
+                        diag_type(expected),
+                        diag_type(&et)
                     ));
                 }
             }
@@ -756,7 +1209,7 @@ fn check_stmts(
                 // outer locals is still visible through the clone.
                 let mut body_env = env.clone();
                 let body_always_returns =
-                    check_stmts(prog, unit, op, &mut body_env, body, callees)?;
+                    check_stmts(prog, unit, ret_ty, &mut body_env, body, callees)?;
                 // A positive bound executes the body at least once; if every body
                 // path returns, the loop itself always returns. `count == 0`
                 // never executes the body, so it cannot guarantee a return.
@@ -771,26 +1224,31 @@ fn check_stmts(
                 span,
             } => {
                 let ct = check_expr_collecting(prog, unit, env, cond, callees)?;
-                if ct != TypeRef::Bool {
+                if ct != ResolvedType::Bool {
                     return Err(format!(
-                        "{}:{}: `if` condition must be `bool`, got `{ct:?}`",
-                        span.line, span.col
+                        "{}:{}: `if` condition must be `bool`, got `{}`",
+                        span.line,
+                        span.col,
+                        diag_type(&ct)
                     ));
                 }
                 let mut then_env = env.clone();
                 let mut else_env = env.clone();
-                let tr = check_stmts(prog, unit, op, &mut then_env, then_body, callees)?;
-                let er = check_stmts(prog, unit, op, &mut else_env, else_body, callees)?;
+                let tr = check_stmts(prog, unit, ret_ty, &mut then_env, then_body, callees)?;
+                let er = check_stmts(prog, unit, ret_ty, &mut else_env, else_body, callees)?;
                 if tr && er {
                     returned = true;
                 }
             }
             Stmt::Return { expr, span } => {
                 let et = check_expr_collecting(prog, unit, env, expr, callees)?;
-                if et != op.ret {
+                if &et != ret_ty {
                     return Err(format!(
-                        "{}:{}: `return` expected `{:?}`, got `{et:?}`",
-                        span.line, span.col, op.ret
+                        "{}:{}: `return` expected `{}`, got `{}`",
+                        span.line,
+                        span.col,
+                        diag_type(ret_ty),
+                        diag_type(&et)
                     ));
                 }
                 returned = true;
@@ -803,10 +1261,10 @@ fn check_stmts(
 fn check_expr(
     prog: &ResolvedProgram,
     unit: &Unit,
-    env: &BTreeMap<String, TypeRef>,
+    env: &BTreeMap<String, ResolvedType>,
     expr: &Expr,
     allow_calls: bool,
-) -> Result<TypeRef, String> {
+) -> Result<ResolvedType, String> {
     let mut dummy = Vec::new();
     let ty = check_expr_collecting(prog, unit, env, expr, &mut dummy)?;
     if !allow_calls && !dummy.is_empty() {
@@ -818,22 +1276,28 @@ fn check_expr(
 fn check_expr_collecting(
     prog: &ResolvedProgram,
     unit: &Unit,
-    env: &BTreeMap<String, TypeRef>,
+    env: &BTreeMap<String, ResolvedType>,
     expr: &Expr,
     callees: &mut Vec<String>,
-) -> Result<TypeRef, String> {
+) -> Result<ResolvedType, String> {
     match expr {
-        Expr::Bool(_) => Ok(TypeRef::Bool),
-        Expr::Int(_) => Ok(TypeRef::I32),
+        Expr::Bool(_) => Ok(ResolvedType::Bool),
+        Expr::Int(_) => Ok(ResolvedType::I32),
         Expr::Ident(name) => {
             if let Some(ty) = env.get(name) {
                 return Ok(ty.clone());
             }
-            if let Some((tname, _)) = prog.resolve_variant(unit, name) {
-                return Ok(TypeRef::Named(tname));
+            if let Some((ty, _)) = prog.resolve_variant_resolved(unit, name) {
+                return Ok(ty);
             }
             // The lexer folds `base.field[.field]` into one dotted identifier.
-            if name.contains('.') {
+            if let Some((prefix, _)) = name.split_once('.') {
+                if !env.contains_key(prefix)
+                    && let Err(err @ TypeResolveError::Ambiguous { .. }) =
+                        prog.resolve_type(unit, &TypeRef::Named(prefix.to_string()))
+                {
+                    return Err(err.message());
+                }
                 return resolve_field_projection(prog, unit, env, name);
             }
             Err(format!(
@@ -844,9 +1308,9 @@ fn check_expr_collecting(
         Expr::Unary { op, expr } => {
             let t = check_expr_collecting(prog, unit, env, expr, callees)?;
             match op {
-                UnOp::Not if t == TypeRef::Bool => Ok(TypeRef::Bool),
-                UnOp::Neg if t == TypeRef::I32 => Ok(TypeRef::I32),
-                _ => Err(format!("invalid unary op `{op:?}` on `{t:?}`")),
+                UnOp::Not if t == ResolvedType::Bool => Ok(ResolvedType::Bool),
+                UnOp::Neg if t == ResolvedType::I32 => Ok(ResolvedType::I32),
+                _ => Err(format!("invalid unary op `{op:?}` on `{}`", diag_type(&t))),
             }
         }
         Expr::Binary { op, lhs, rhs } => {
@@ -854,17 +1318,22 @@ fn check_expr_collecting(
             let rt = check_expr_collecting(prog, unit, env, rhs, callees)?;
             if lt != rt {
                 return Err(format!(
-                    "type mismatch in binary `{op:?}`: `{lt:?}` vs `{rt:?}`"
+                    "type mismatch in binary `{op:?}`: `{}` vs `{}`",
+                    diag_type(&lt),
+                    diag_type(&rt)
                 ));
             }
             match op {
-                BinOp::Eq | BinOp::Ne => Ok(TypeRef::Bool),
-                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge if lt == TypeRef::I32 => {
-                    Ok(TypeRef::Bool)
+                BinOp::Eq | BinOp::Ne => Ok(ResolvedType::Bool),
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge if lt == ResolvedType::I32 => {
+                    Ok(ResolvedType::Bool)
                 }
-                BinOp::Add | BinOp::Sub if lt == TypeRef::I32 => Ok(TypeRef::I32),
-                BinOp::And | BinOp::Or if lt == TypeRef::Bool => Ok(TypeRef::Bool),
-                _ => Err(format!("invalid binary op `{op:?}` on `{lt:?}`")),
+                BinOp::Add | BinOp::Sub if lt == ResolvedType::I32 => Ok(ResolvedType::I32),
+                BinOp::And | BinOp::Or if lt == ResolvedType::Bool => Ok(ResolvedType::Bool),
+                _ => Err(format!(
+                    "invalid binary op `{op:?}` on `{}`",
+                    diag_type(&lt)
+                )),
             }
         }
         Expr::StructLit { name, fields } => {
@@ -873,35 +1342,63 @@ fn check_expr_collecting(
         Expr::Field { base, field } => {
             // Qualified closed-enum variant `TypeName.VariantName`.
             if let Expr::Ident(tname) = base.as_ref()
-                && let Some((enum_name, _)) =
-                    prog.resolve_variant(unit, &format!("{tname}.{field}"))
+                && !env.contains_key(tname)
             {
-                return Ok(TypeRef::Named(enum_name));
+                match prog.resolve_type(unit, &TypeRef::Named(tname.clone())) {
+                    Ok(ResolvedType::Enum { unit: owner, name }) => {
+                        let vs = prog.enums.get(&(owner.clone(), name.clone())).unwrap();
+                        if vs.iter().any(|v| v == field) {
+                            return Ok(ResolvedType::Enum { unit: owner, name });
+                        }
+                        return Err(format!(
+                            "unknown variant `{field}` on enum `{owner}.{name}` in unit `{}`",
+                            unit.name
+                        ));
+                    }
+                    Err(err @ TypeResolveError::Ambiguous { .. }) => {
+                        return Err(err.message());
+                    }
+                    Ok(_) | Err(TypeResolveError::Unknown { .. }) => {}
+                }
             }
             let base_ty = check_expr_collecting(prog, unit, env, base, callees)?;
-            let TypeRef::Named(struct_name) = base_ty else {
+            let ResolvedType::Struct {
+                unit: struct_unit,
+                name: struct_name,
+            } = base_ty
+            else {
                 return Err(format!(
-                    "field projection `.{field}` requires a struct, got `{base_ty:?}`"
+                    "field projection `.{field}` requires a struct, got `{}`",
+                    diag_type(&base_ty)
                 ));
             };
-            let Some(fields) = prog.struct_fields(unit, &struct_name) else {
-                return Err(format!(
-                    "field projection `.{field}` requires a struct, got `TypeRef::Named({struct_name})`"
-                ));
-            };
+            let fields = prog
+                .structs
+                .get(&(struct_unit.clone(), struct_name.clone()))
+                .ok_or_else(|| {
+                    format!("field projection `.{field}` requires a struct, got `{struct_unit}.{struct_name}`")
+                })?;
             let decl = fields.iter().find(|f| &f.name == field).ok_or_else(|| {
                 format!(
                     "unknown field `{field}` on struct `{struct_name}` in unit `{}`",
                     unit.name
                 )
             })?;
-            Ok(decl.ty.clone())
+            let owner_unit = prog
+                .find_unit(&struct_unit)
+                .expect("checked struct owner unit");
+            prog.resolve_type(owner_unit, &decl.ty)
+                .map_err(|err| err.message())
         }
         Expr::Call { callee, args } => {
             let q = prog
                 .resolve_callee(unit, callee)
                 .ok_or_else(|| format!("unknown callee `{callee}` in unit `{}`", unit.name))?;
-            let target = prog.find_op(&q).unwrap();
+            let (callee_unit_name, op_idx) = &prog.op_index[&q];
+            let callee_unit = prog
+                .find_unit(callee_unit_name)
+                .expect("checked callee unit");
+            let target = &callee_unit.ops[*op_idx];
             if args.len() != target.params.len() {
                 return Err(format!(
                     "call to `{q}` expected {} args, got {}",
@@ -911,15 +1408,21 @@ fn check_expr_collecting(
             }
             for (arg, param) in args.iter().zip(&target.params) {
                 let at = check_expr_collecting(prog, unit, env, arg, callees)?;
-                if at != param.ty {
+                let expected = prog
+                    .resolve_type(callee_unit, &param.ty)
+                    .map_err(|err| err.message())?;
+                if at != expected {
                     return Err(format!(
-                        "arg `{}` of `{q}` expected `{:?}`, got `{at:?}`",
-                        param.name, param.ty
+                        "arg `{}` of `{q}` expected `{}`, got `{}`",
+                        param.name,
+                        diag_type(&expected),
+                        diag_type(&at)
                     ));
                 }
             }
             callees.push(q);
-            Ok(target.ret.clone())
+            prog.resolve_type(callee_unit, &target.ret)
+                .map_err(|err| err.message())
         }
     }
 }
@@ -930,9 +1433,9 @@ fn check_expr_collecting(
 fn resolve_field_projection(
     prog: &ResolvedProgram,
     unit: &Unit,
-    env: &BTreeMap<String, TypeRef>,
+    env: &BTreeMap<String, ResolvedType>,
     dotted: &str,
-) -> Result<TypeRef, String> {
+) -> Result<ResolvedType, String> {
     let mut segments = dotted.split('.');
     let root = segments.next().unwrap_or("");
     let root_ty = env.get(root).ok_or_else(|| {
@@ -944,23 +1447,37 @@ fn resolve_field_projection(
     let mut current = root_ty.clone();
     let mut field = segments.next().unwrap_or("").to_string();
     loop {
-        let TypeRef::Named(struct_name) = &current else {
+        let ResolvedType::Struct {
+            unit: struct_unit,
+            name: struct_name,
+        } = &current
+        else {
             return Err(format!(
-                "field projection `.{field}` requires a struct, got `{current:?}`"
+                "field projection `.{field}` requires a struct, got `{}`",
+                diag_type(&current)
             ));
         };
-        let Some(fields) = prog.struct_fields(unit, struct_name) else {
-            return Err(format!(
-                "field projection `.{field}` requires a struct, got `{current:?}`"
-            ));
-        };
+        let fields = prog
+            .structs
+            .get(&(struct_unit.clone(), struct_name.clone()))
+            .ok_or_else(|| {
+                format!(
+                    "field projection `.{field}` requires a struct, got `{}`",
+                    diag_type(&current)
+                )
+            })?;
         let Some(decl) = fields.iter().find(|f| f.name == field) else {
             return Err(format!(
                 "unknown field `{field}` on struct `{struct_name}` in unit `{}`",
                 unit.name
             ));
         };
-        current = decl.ty.clone();
+        let owner_unit = prog
+            .find_unit(struct_unit)
+            .expect("checked struct owner unit");
+        current = prog
+            .resolve_type(owner_unit, &decl.ty)
+            .map_err(|err| err.message())?;
         match segments.next() {
             Some(next) => field = next.to_string(),
             None => break,
@@ -975,14 +1492,26 @@ fn resolve_field_projection(
 fn check_struct_literal(
     prog: &ResolvedProgram,
     unit: &Unit,
-    env: &BTreeMap<String, TypeRef>,
+    env: &BTreeMap<String, ResolvedType>,
     name: &str,
     fields: &[(String, Expr)],
     callees: &mut Vec<String>,
-) -> Result<TypeRef, String> {
+) -> Result<ResolvedType, String> {
+    let (struct_unit, struct_name) = match prog.resolve_type(unit, &TypeRef::Named(name.to_string()))
+    {
+        Ok(ResolvedType::Struct { unit, name }) => (unit, name),
+        Err(err @ TypeResolveError::Ambiguous { .. }) => return Err(err.message()),
+        Ok(_) | Err(TypeResolveError::Unknown { .. }) => {
+            return Err(format!("unknown struct type `{name}` in unit `{}`", unit.name));
+        }
+    };
     let decls = prog
-        .struct_fields(unit, name)
+        .structs
+        .get(&(struct_unit.clone(), struct_name.clone()))
         .ok_or_else(|| format!("unknown struct type `{name}` in unit `{}`", unit.name))?;
+    let owner_unit = prog
+        .find_unit(&struct_unit)
+        .expect("checked struct owner unit");
     let mut provided = BTreeSet::new();
     for (fname, value) in fields {
         if !provided.insert(fname.clone()) {
@@ -994,11 +1523,15 @@ fn check_struct_literal(
             .iter()
             .find(|f| &f.name == fname)
             .ok_or_else(|| format!("unknown field `{fname}` in struct `{name}`"))?;
+        let declared_ty = prog
+            .resolve_type(owner_unit, &declared.ty)
+            .map_err(|err| err.message())?;
         let value_ty = check_expr_collecting(prog, unit, env, value, callees)?;
-        if value_ty != declared.ty {
+        if value_ty != declared_ty {
             return Err(format!(
-                "struct literal `{name}` field `{fname}` expected `{:?}`, got `{value_ty:?}`",
-                declared.ty
+                "struct literal `{name}` field `{fname}` expected `{}`, got `{}`",
+                diag_type(&declared_ty),
+                diag_type(&value_ty)
             ));
         }
     }
@@ -1010,7 +1543,10 @@ fn check_struct_literal(
             ));
         }
     }
-    Ok(TypeRef::Named(name.to_string()))
+    Ok(ResolvedType::Struct {
+        unit: struct_unit,
+        name: struct_name,
+    })
 }
 
 pub fn worst_case_path_budget(
