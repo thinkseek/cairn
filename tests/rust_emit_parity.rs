@@ -145,6 +145,7 @@ fn run_parity_harness(tmp: &Path, lib_dir: &Path, rlib: &Path, harness_src: &str
 
 fn assert_clean_zero_unsafe_header(src: &str) {
     assert!(src.starts_with("#![forbid(unsafe_code)]\n"), "missing forbid(unsafe_code):\n{src}");
+    assert!(!src.contains("#![allow("), "must not relax crate-level lints:\n{src}");
     for line in src.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("//") || trimmed == "#![forbid(unsafe_code)]" {
@@ -430,6 +431,7 @@ op shift_wide(w: Wide) -> Wide
     assert_clean_zero_unsafe_header(&rust_src);
     assert!(rust_src.contains("for _ in 0..3u32 {"));
     assert!(rust_src.contains("for _ in 0..0u32 {"));
+    assert!(rust_src.contains("} else if "));
     assert!(rust_src.contains("r#in: DemoKernelMid"));
     assert!(rust_src.contains(".wrapping_add(") && rust_src.contains(".wrapping_sub("));
     assert!(rust_src.contains(".wrapping_neg()"));

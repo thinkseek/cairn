@@ -1,0 +1,70 @@
+// Cairn Trusted Computing Base (TCB) Self-Verification Decision Kernel.
+// 5 atomic primitives only: type, op, rule, trace, budget.
+
+unit cairn.kernel v1
+
+type PolicyMode    = RequireReal | AllowStubs
+type ProofStatus   = Verified | TamperedHash | MissingArtifact | ExternPolicyViolation | CaseCountMismatch
+type BudgetVerdict = WithinBudget | MemExceeded | StepsExceeded | Overflow
+
+op check_budget_envelope(used_mem: i32, max_mem: i32, used_steps: i32, max_steps: i32) -> BudgetVerdict
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when used_mem < 0 || max_mem < 0 || used_steps < 0 || max_steps < 0 => out == Overflow
+  rule   when used_mem >= 0 && max_mem >= 0 && used_steps >= 0 && max_steps >= 0 && used_mem > max_mem => out == MemExceeded
+  rule   when used_mem >= 0 && max_mem >= 0 && used_steps >= 0 && max_steps >= 0 && used_mem <= max_mem && used_steps > max_steps => out == StepsExceeded
+  rule   when used_mem >= 0 && max_mem >= 0 && used_steps >= 0 && max_steps >= 0 && used_mem <= max_mem && used_steps <= max_steps => out == WithinBudget
+  rule   when out == WithinBudget => used_mem >= 0 && max_mem >= 0 && used_steps >= 0 && max_steps >= 0 && used_mem <= max_mem && used_steps <= max_steps
+{
+  if used_mem < 0 || max_mem < 0 || used_steps < 0 || max_steps < 0 {
+    return Overflow;
+  }
+  if used_mem > max_mem {
+    return MemExceeded;
+  }
+  if used_steps > max_steps {
+    return StepsExceeded;
+  }
+  return WithinBudget;
+}
+
+op check_extern_policy(policy: PolicyMode, has_extern_c: bool, has_stubs: bool) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when has_stubs == false => out == true
+  rule   when policy == RequireReal && has_stubs == true => out == false
+  rule   when policy == AllowStubs => out == true
+  rule   when has_extern_c == false && has_stubs == false => out == true
+  rule   when out == false => policy == RequireReal && has_stubs == true
+{
+  return policy != RequireReal || !has_stubs;
+}
+
+op decide_proof_verdict(
+  ir_ok: bool,
+  archive_ok: bool,
+  header_ok: bool,
+  rust_ok: bool,
+  extern_ok: bool,
+  cases_ok: bool
+) -> ProofStatus
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when !ir_ok || !archive_ok || !header_ok || !rust_ok => out == TamperedHash
+  rule   when !ir_ok || !archive_ok || !header_ok || !rust_ok => out != Verified
+  rule   when ir_ok && archive_ok && header_ok && rust_ok && !extern_ok => out == ExternPolicyViolation
+  rule   when ir_ok && archive_ok && header_ok && rust_ok && extern_ok && !cases_ok => out == CaseCountMismatch
+  rule   when ir_ok && archive_ok && header_ok && rust_ok && extern_ok && cases_ok => out == Verified
+  rule   when out == Verified => ir_ok && archive_ok && header_ok && rust_ok && extern_ok && cases_ok
+{
+  if !ir_ok || !archive_ok || !header_ok || !rust_ok {
+    return TamperedHash;
+  }
+  if !extern_ok {
+    return ExternPolicyViolation;
+  }
+  if !cases_ok {
+    return CaseCountMismatch;
+  }
+  return Verified;
+}
