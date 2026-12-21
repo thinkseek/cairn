@@ -174,10 +174,12 @@
         "tests/canonical_ir.rs",
         "tests/cli_contract.rs",
         "tests/end_to_end.rs",
+        "tests/extern_exec_edges.rs",
         "tests/extern_fail_closed.rs",
         "tests/loop_units.rs",
         "tests/proof_chain.rs",
         "tests/reproducibility.rs",
+        "tests/struct_llvm_abi.rs",
         "tests/verification_domain.rs"
       ],
       "relations": [
@@ -196,10 +198,12 @@
           "tests/canonical_ir.rs",
           "tests/cli_contract.rs",
           "tests/end_to_end.rs",
+          "tests/extern_exec_edges.rs",
           "tests/extern_fail_closed.rs",
           "tests/loop_units.rs",
           "tests/proof_chain.rs",
           "tests/reproducibility.rs",
+          "tests/struct_llvm_abi.rs",
           "tests/verification_domain.rs"
         ],
         "deploys": [],

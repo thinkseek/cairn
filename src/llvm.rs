@@ -216,6 +216,16 @@ fn param_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> ParamAbi {
     }
 }
 
+/// True when `op` crosses the C/LLVM ABI with an indirect (`>16B`) product
+/// struct — either an `sret` return or at least one `byval` parameter.
+pub fn op_has_indirect_struct_abi(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
+    matches!(ret_abi(prog, unit, &op.ret), RetAbi::Sret(_))
+        || op
+            .params
+            .iter()
+            .any(|p| matches!(param_abi(prog, unit, &p.ty), ParamAbi::ByValStruct(_)))
+}
+
 /// Type-only LLVM parameter tokens for an `declare` (no SSA names), including the
 /// leading `sret` token for an indirect-struct return.
 fn declare_abi(
@@ -640,6 +650,7 @@ fn emit_native_op(
             .traces
             .iter()
             .any(|t| matches!(t, TraceClause::Forbid { target, .. } if target == "io"))
+        && !op_has_indirect_struct_abi(prog, unit, op)
     {
         " nounwind readnone"
     } else {
@@ -746,6 +757,21 @@ impl<'a> FnCodegen<'a> {
         self.locals.insert(p.name.clone(), (slot, p.ty.clone()));
     }
 
+    /// Zero-initialize every integer ABI chunk on `pack` before storing the
+    /// aggregate value so internal and tail padding bytes are deterministically 0
+    /// without emitting libc calls or intrinsics.
+    fn zero_init_pack_chunks(&mut self, pack: &str, abi: &StructAbi) {
+        for ch in &abi.chunks {
+            let zp = self.fresh();
+            let _ = writeln!(
+                self.body,
+                "  {zp} = getelementptr i8, ptr {pack}, i64 {}",
+                ch.offset
+            );
+            let _ = writeln!(self.body, "  store {} 0, ptr {zp}", ch.ll_ty);
+        }
+    }
+
     /// Emit the function `ret` for a computed value of Cairn type `ty`,
     /// performing struct chunk packing or `sret` storage as required.
     fn emit_return_value(&mut self, val: &str, ty: &TypeRef) {
@@ -761,6 +787,7 @@ impl<'a> FnCodegen<'a> {
             }
             let pack = self.fresh();
             let _ = writeln!(self.body, "  {pack} = alloca {}", abi.ll_ty);
+            self.zero_init_pack_chunks(&pack, &abi);
             let _ = writeln!(self.body, "  store {} {val}, ptr {pack}", abi.ll_ty);
             let mut chunks: Vec<(String, String)> = Vec::new();
             for ch in &abi.chunks {
@@ -817,6 +844,7 @@ impl<'a> FnCodegen<'a> {
             ParamAbi::DirectStruct(abi) => {
                 let pack = self.fresh();
                 let _ = writeln!(self.body, "  {pack} = alloca {}", abi.ll_ty);
+                self.zero_init_pack_chunks(&pack, &abi);
                 let _ = writeln!(self.body, "  store {} {val}, ptr {pack}", abi.ll_ty);
                 for ch in &abi.chunks {
                     let bp = self.fresh();
@@ -1015,6 +1043,45 @@ impl<'a> FnCodegen<'a> {
         }
     }
 
+    /// Lower structural equality on a product struct by extracting every field
+    /// in declaration order, comparing with `icmp eq <field_ll_ty>`, and folding
+    /// the `i1` comparisons with `and i1`.
+    fn emit_struct_eq(&mut self, struct_name: &str, lhs: &str, rhs: &str) -> String {
+        let prog = self.prog;
+        let unit = self.unit;
+        let owner = prog
+            .struct_owner(unit, struct_name)
+            .expect("checked struct owner");
+        let owner_unit = prog
+            .units
+            .iter()
+            .find(|u| u.name == owner)
+            .expect("checked struct owner unit");
+        let fields = prog
+            .struct_fields(unit, struct_name)
+            .expect("checked struct fields");
+        let struct_ty = llvm_struct_type(owner, struct_name);
+        let mut acc: Option<String> = None;
+        for (idx, field) in fields.iter().enumerate() {
+            let fty = llvm_value_ty(prog, owner_unit, &field.ty);
+            let lf = self.fresh();
+            let rf = self.fresh();
+            let cmp = self.fresh();
+            let _ = writeln!(self.body, "  {lf} = extractvalue {struct_ty} {lhs}, {idx}");
+            let _ = writeln!(self.body, "  {rf} = extractvalue {struct_ty} {rhs}, {idx}");
+            let _ = writeln!(self.body, "  {cmp} = icmp eq {fty} {lf}, {rf}");
+            acc = Some(match acc {
+                None => cmp,
+                Some(prev) => {
+                    let combined = self.fresh();
+                    let _ = writeln!(self.body, "  {combined} = and i1 {prev}, {cmp}");
+                    combined
+                }
+            });
+        }
+        acc.unwrap_or_else(|| "true".to_string())
+    }
+
     fn emit_expr(&mut self, expr: &Expr) -> (String, TypeRef) {
         match expr {
             Expr::Bool(b) => (if *b { "true" } else { "false" }.to_string(), TypeRef::Bool),
@@ -1052,6 +1119,18 @@ impl<'a> FnCodegen<'a> {
             Expr::Binary { op, lhs, rhs } => {
                 let (lv, lty) = self.emit_expr(lhs);
                 let (rv, _) = self.emit_expr(rhs);
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && let TypeRef::Named(struct_name) = &lty
+                    && self.prog.struct_owner(self.unit, struct_name).is_some()
+                {
+                    let eq = self.emit_struct_eq(struct_name, &lv, &rv);
+                    if matches!(op, BinOp::Ne) {
+                        let tmp = self.fresh();
+                        let _ = writeln!(self.body, "  {tmp} = xor i1 {eq}, true");
+                        return (tmp, TypeRef::Bool);
+                    }
+                    return (eq, TypeRef::Bool);
+                }
                 let tmp = self.fresh();
                 let lt = llvm_value_ty(self.prog, self.unit, &lty);
                 match op {
