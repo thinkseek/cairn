@@ -1,0 +1,35 @@
+{
+  "id": 22,
+  "title": "Author Cairn TCB self-verification kernel (spec/intent/kernel.ca) and seal LLVM + zero-unsafe Rust proof artifacts",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "spec/intent/kernel.ca",
+    "spec/intent/cairn.h",
+    "spec/intent/cairn.release.ll",
+    "spec/intent/cairn_verified.rs",
+    "spec/intent/cairn.proof.json",
+    "tests/self_bootstrap_kernel.rs"
+  ],
+  "after": [
+    21
+  ],
+  "adt_contract": {
+    "summary": "Specify Cairn's own Trusted Computing Base decision kernel in `spec/intent/kernel.ca` (checked budget envelope verdict, fail-closed `ExternPolicy` gate, and proof-chain integrity verdict) and compile/verify/seal it with `cairnc build --emit-rust --out spec/intent`.",
+    "types": [
+      "unit cairn.kernel in spec/intent/kernel.ca",
+      "type PolicyMode = RequireReal | AllowStubs",
+      "type ProofStatus = Verified | TamperedHash | MissingArtifact | ExternPolicyViolation | CaseCountMismatch",
+      "type BudgetVerdict = WithinBudget | MemExceeded | StepsExceeded | Overflow",
+      "op check_budget_envelope(used_mem: i32, max_mem: i32, used_steps: i32, max_steps: i32) -> BudgetVerdict",
+      "op check_extern_policy(policy: PolicyMode, has_extern_c: bool, has_stubs: bool) -> bool",
+      "op decide_proof_verdict(ir_ok: bool, archive_ok: bool, header_ok: bool, rust_ok: bool, extern_ok: bool, cases_ok: bool) -> ProofStatus"
+    ],
+    "invariants": [
+      "Exhaustive verification proves: if any of `ir_ok`, `archive_ok`, `header_ok`, `rust_ok` is `false`, `decide_proof_verdict` NEVER returns `Verified`",
+      "Exhaustive verification proves: when `policy == RequireReal` and `has_stubs == true`, `check_extern_policy` ALWAYS returns `false`",
+      "Boundary-complete verification proves: negative `used_mem`, `used_steps`, `max_mem`, `max_steps` return `Overflow`, and `used_mem > max_mem` returns `MemExceeded`, `used_steps > max_steps` returns `StepsExceeded`",
+      "All artifacts under `spec/intent/` (`cairn.h`, `cairn.release.ll`, `cairn_verified.rs`, `cairn.proof.json`) pass `cairnc proof verify --require-real-externs spec/intent/cairn.proof.json`"
+    ]
+  },
+  "prompt": "Bootstrap Cairn's own Trusted Computing Base (TCB) decision kernel in `spec/intent/kernel.ca` and seal its LLVM IR, C header, zero-unsafe Rust module, and proof manifest.\n\nFiles (exclusive scope): new `spec/intent/kernel.ca`, generated `spec/intent/cairn.h`, `spec/intent/cairn.release.ll`, `spec/intent/cairn_verified.rs`, `spec/intent/cairn.proof.json`, new `tests/self_bootstrap_kernel.rs`, and `docs/feature-map/registry.json`.\n\nRequirements:\n1. Write `spec/intent/kernel.ca` (`unit cairn.kernel`) containing pure (`trace forbid io`) bounded ops:\n   - `check_budget_envelope(used_mem: i32, max_mem: i32, used_steps: i32, max_steps: i32) -> BudgetVerdict` with rules covering negative inputs (`Overflow`), `used_mem > max_mem` (`MemExceeded`), `used_steps > max_steps` (`StepsExceeded`), and valid envelopes (`WithinBudget`).\n   - `check_extern_policy(policy: PolicyMode, has_extern_c: bool, has_stubs: bool) -> bool` with rules proving `RequireReal` + `has_stubs == true` => `false` and `has_stubs == false` => `true`.\n   - `decide_proof_verdict(ir_ok: bool, archive_ok: bool, header_ok: bool, rust_ok: bool, extern_ok: bool, cases_ok: bool) -> ProofStatus` with exhaustive rules proving `Verified` is returned iff ALL 6 flags are `true`, and prioritizing `TamperedHash` > `ExternPolicyViolation` > `CaseCountMismatch`.\n2. Build and verify `spec/intent/kernel.ca` using `cargo run -- build --emit-rust --out spec/intent spec/intent/kernel.ca` (keep `spec/intent/cairn.h`, `cairn.release.ll`, `cairn_verified.rs`, `cairn.proof.json`; do not commit binary `libcairn.a` if excluded, or verify `cairn.proof.json` matches how `cairnc proof verify` checks artifacts—check `src/proof.rs` and keep the committed files clean and verifiable!).\n   - Note: if `cairnc proof verify` requires `libcairn.a` or `cairn.ir.json`, ensure the test regenerates or checks `spec/intent/` cleanly and verifies `cairn_verified.rs` SHA-256 matches `cairn.proof.json`.\n3. Add `tests/self_bootstrap_kernel.rs` that:\n   - Runs `cairnc build --emit-rust` on `spec/intent/kernel.ca` into a temp dir and asserts `cairn_verified.rs` and `cairn.h` match the committed files under `spec/intent/` byte-for-byte (zero drift!).\n   - Runs `cairnc proof verify --require-real-externs` on the built proof and asserts exit 0.\n4. Register all new files in `docs/feature-map/registry.json` under `cap-cairn-compiler`.\n\nGuardrails: zero external crates, `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, and finish with `python3 -I scripts/check-cairn.py` green."
+}

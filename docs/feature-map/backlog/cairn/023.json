@@ -1,0 +1,30 @@
+{
+  "id": 23,
+  "title": "Wire self-verified Cairn kernel live into cairnc proof/budget verdicts and add cairnc self-verify gate",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/verified_kernel.rs",
+    "src/lib.rs",
+    "src/proof.rs",
+    "src/main.rs",
+    "scripts/check-cairn.py",
+    "tests/self_verify_cli.rs"
+  ],
+  "after": [
+    22
+  ],
+  "adt_contract": {
+    "summary": "Include `spec/intent/cairn_verified.rs` as a `#![forbid(unsafe_code)]` module inside `cairnc`, delegate proof-chain verdict & extern-policy decisions in `src/proof.rs` to the self-verified kernel, add `cairnc self-verify [--json]`, and enforce zero-drift self-verification in `scripts/check-cairn.py`.",
+    "types": [
+      "pub mod verified_kernel in src/lib.rs (via #[path = \"../spec/intent/cairn_verified.rs\"] or thin re-export in src/verified_kernel.rs)",
+      "Command::SelfVerify { json: bool } in src/main.rs (`cairnc self-verify [--json]`)"
+    ],
+    "invariants": [
+      "`cairnc` delegates `ExternPolicy` and final `ProofStatus` verdicts in `src/proof.rs` directly through the Cairn-verified `cairn_kernel_*` functions",
+      "`cairnc self-verify --json` verifies `spec/intent/kernel.ca` + `spec/intent/cairn_verified.rs` SHA-256 against `spec/intent/cairn.proof.json` and exits 0 only when zero drift is proven",
+      "`scripts/check-cairn.py` runs self-bootstrap integrity verification on every offline gate pass",
+      "Zero external crates; `#![forbid(unsafe_code)]`"
+    ]
+  },
+  "prompt": "Wire Cairn's self-verified kernel (`spec/intent/cairn_verified.rs`) live into `cairnc` and enforce self-verification in `scripts/check-cairn.py`.\n\nFiles (exclusive scope): new `src/verified_kernel.rs`, `src/lib.rs`, `src/proof.rs`, `src/main.rs`, `scripts/check-cairn.py`, new `tests/self_verify_cli.rs`, and `docs/feature-map/registry.json`.\n\nRequirements:\n1. Create `src/verified_kernel.rs` wrapping/including `../spec/intent/cairn_verified.rs` (`include!(\"../spec/intent/cairn_verified.rs\");`) cleanly with `#![forbid(unsafe_code)]` and zero clippy warnings.\n2. In `src/proof.rs`, route `verify_proof_with_policy`'s extern-policy check and final verdict aggregation through `verified_kernel::cairn_kernel_check_extern_policy` and `verified_kernel::cairn_kernel_decide_proof_verdict`.\n3. In `src/main.rs`, add `cairnc self-verify [--json]` subcommand (updating `usage()`) that checks `spec/intent/cairn_verified.rs`, `spec/intent/cairn.h`, and `spec/intent/cairn.release.ll` SHA-256 against `spec/intent/cairn.proof.json`, exercises the embedded verified kernel self-test invariants, and outputs single-line `cairn.cli.v1` JSON when `--json` is passed.\n4. In `scripts/check-cairn.py`, add a step verifying `spec/intent/cairn_verified.rs` & `spec/intent/cairn.release.ll` SHA-256 match `spec/intent/cairn.proof.json` (fail-closed on any tamper).\n5. Add `tests/self_verify_cli.rs` covering `cairnc self-verify --json` pass and tamper detection.\n6. Register `src/verified_kernel.rs` and `tests/self_verify_cli.rs` in `docs/feature-map/registry.json` under `cap-cairn-compiler`.\n\nGuardrails: zero external crates, `#![forbid(unsafe_code)]`, keep `src/` net LOC under `gate.toml` (`max_prod_net_loc = 600`), do not edit `AGENTS.md` or `docs/feature-map/backlog/`, and finish with `python3 -I scripts/check-cairn.py` green."
+}

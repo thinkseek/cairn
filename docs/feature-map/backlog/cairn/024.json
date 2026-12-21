@@ -1,0 +1,27 @@
+{
+  "id": 24,
+  "title": "Add standardized cross-repo proof summary command (cairnc proof summary --json) for Spawn telemetry",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/proof.rs",
+    "src/main.rs",
+    "tests/proof_summary_contract.rs"
+  ],
+  "after": [
+    21
+  ],
+  "adt_contract": {
+    "summary": "Add `cairnc proof summary <proof-manifest> [--json]` emitting a compact, stable `cairn.proof-summary.v1` JSON object (schema, verified_ok, units, ops_count, exhaustive_ops, representative_ops, extern_policy, ir_sha256, header_sha256, rust_sha256) so Spawn and CI can ingest proof status uniformly across Cairn, PA, and Spawn.",
+    "types": [
+      "pub struct ProofSummary in src/proof.rs",
+      "pub fn summarize_proof(proof_path: &Path, out_dir: &Path, source_root: &Path, policy: ExternPolicy) -> ProofSummary",
+      "Command::ProofSummary in src/main.rs"
+    ],
+    "invariants": [
+      "Output JSON is single-line, contains zero null fields, and sets `verified_ok: false` with structured `error_kind` when verification fails (exit code 5)",
+      "Works identically on `cairn.proof.json` (Cairn/Spawn) and `cairn.proof-manifest.json` (PA)",
+      "Zero external crates; `#![forbid(unsafe_code)]`"
+    ]
+  },
+  "prompt": "Add `cairnc proof summary <proof-file> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]` so Spawn and multi-repo CI pipelines can collect uniform machine-readable proof telemetry across Cairn, PA, and Spawn.\n\nFiles (exclusive scope): `src/proof.rs`, `src/main.rs`, new `tests/proof_summary_contract.rs`, and `docs/feature-map/registry.json`.\n\nRequirements:\n1. In `src/proof.rs`, implement `ProofSummary` and `summarize_proof(...)` reusing `verify_proof_with_policy`, extracting units, op count, exhaustive vs representative domain counts, extern policy, and SHA-256 digests (`ir_sha256`, optional `header_sha256`, optional `rust_sha256`), plus `to_json()` with `\"schema\":\"cairn.proof-summary.v1\"` and zero `null` fields.\n2. In `src/main.rs`, wire `cairnc proof summary ...` (updating `usage()`): exit `0` when `verified_ok == true`, exit `5` when verification fails (still emitting the structured summary JSON on stdout when `--json` is passed).\n3. Add `tests/proof_summary_contract.rs` testing valid proof summary, tampered proof summary (exit `5` with `verified_ok: false`), and `--require-real-externs` rejection of stubbed proofs.\n4. Register `tests/proof_summary_contract.rs` in `docs/feature-map/registry.json` under `cap-cairn-compiler`.\n\nGuardrails: zero external crates, `#![forbid(unsafe_code)]`, do not edit `AGENTS.md` or `docs/feature-map/backlog/`, and finish with `python3 -I scripts/check-cairn.py` green."
+}

@@ -123,6 +123,10 @@
         "docs/feature-map/backlog/cairn/018.json",
         "docs/feature-map/backlog/cairn/019.json",
         "docs/feature-map/backlog/cairn/020.json",
+        "docs/feature-map/backlog/cairn/021.json",
+        "docs/feature-map/backlog/cairn/022.json",
+        "docs/feature-map/backlog/cairn/023.json",
+        "docs/feature-map/backlog/cairn/024.json",
         "docs/feature-map/registry.json",
         "gate.toml",
         "scripts/check-cairn.py"

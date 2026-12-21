@@ -1,0 +1,31 @@
+{
+  "id": 21,
+  "title": "Add zero-unsafe Rust codegen emitter (--emit-rust) sealed in cairn.proof.json and verified against LLVM",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/rust_emit.rs",
+    "src/lib.rs",
+    "src/verify.rs",
+    "src/proof.rs",
+    "src/main.rs",
+    "tests/rust_emit_parity.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Emit a standalone `#![forbid(unsafe_code)]` Rust module (`cairn_verified.rs`) directly from the verified canonical IR alongside LLVM IR (`cairn.release.ll`), seal `rust_sha256` inside `cairn.proof.json` and `cairn.lock.json`, verify it in `cairnc proof verify`, and prove 100% behavioral equivalence with LLVM `libcairn.a`.",
+    "types": [
+      "pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> in src/rust_emit.rs",
+      "BuildOptions / Command::Build extended with emit_rust: bool (`--emit-rust`)",
+      "ProofChain / LockFile / LockSpec extended with optional rust_sha256: Option<String>"
+    ],
+    "invariants": [
+      "Generated `cairn_verified.rs` begins with `#![forbid(unsafe_code)]`, contains zero `unsafe` blocks, and compiles cleanly with `rustc --edition 2021` or `rustc --edition 2024` with `-D warnings`",
+      "Supports all native Cairn primitives: closed sum `type` (Rust `#[repr(i32)]` enum), product struct `type`, `let`, reassignment, `if`/`else`, `return`, and bounded `repeat N { ... }`",
+      "When `--emit-rust` is passed to `cairnc build`, `out/cairn_verified.rs` is written ONLY after verification succeeds, and `cairn.proof.json` seals `\"rust_sha256\"`",
+      "`cairnc proof verify` fails closed if `rust_sha256` is recorded in `cairn.proof.json` and `out/cairn_verified.rs` is missing or modified",
+      "Cross-backend parity test compiles BOTH LLVM `libcairn.a` and `cairn_verified.rs` for enum, struct, and `repeat N` programs and verifies bit-for-bit identical outputs over every test vector",
+      "Zero external crates; `#![forbid(unsafe_code)]`; `python3 -I scripts/check-cairn.py` passes"
+    ]
+  },
+  "prompt": "Add a deterministic, zero-unsafe Rust emitter (`--emit-rust`) to `cairnc` so `#![forbid(unsafe_code)]` Rust projects (`cairn` itself and `spawn`) can consume Cairn-verified kernels without `unsafe extern \"C\"` FFI.\n\nFiles (exclusive scope): new `src/rust_emit.rs`, `src/lib.rs`, `src/verify.rs`, `src/proof.rs`, `src/main.rs`, new `tests/rust_emit_parity.rs`, and `docs/feature-map/registry.json`.\n\nRequirements:\n1. Create `src/rust_emit.rs` exposing `pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String>`:\n   - Emit a deterministic `#![forbid(unsafe_code)]` Rust module with header banner noting the canonical source units.\n   - Lower every unit's closed sum `type` to `#[derive(Debug, Clone, Copy, PartialEq, Eq)] #[repr(i32)] pub enum <UnitPrefix><Name> { ... }` plus `pub const fn from_i32(v: i32) -> Option<Self>` and `pub const fn as_i32(self) -> i32`.\n   - Lower every product `type` to `#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct <UnitPrefix><Name> { pub <field>: <Type>, ... }`.\n   - Lower every native `op` (pure or effect-free native body; reject emitting Rust bodies for `extern \"c\"`/`extern \"exec\"` ops with a clear error message) to `pub fn <unit>_<op>(...) -> <Ret>` using wrapping `i32` semantics matching LLVM/C99 (`wrapping_add`, `wrapping_sub`, `wrapping_mul`, safe div/rem guards) and `for _ in 0..<N>u32` for `repeat N`.\n2. In `src/verify.rs`, `src/proof.rs`, and `src/main.rs`:\n   - Add `--emit-rust` flag to `cairnc build` (and update `usage()`).\n   - When `--emit-rust` is active, write `out_dir/cairn_verified.rs` only after all verification checks pass, compute `rust_sha256`, seal `\"rust_sha256\"` in `cairn.proof.json` and `cairn.lock.json` (optional field, backwards-compatible when `--emit-rust` is not set).\n   - In `src/proof.rs`, verify `out_dir/cairn_verified.rs` SHA-256 whenever `rust_sha256` is present in `cairn.proof.json` (fail closed on missing or tampered file).\n3. In `tests/rust_emit_parity.rs`:\n   - Compile `examples/pa/approval.ca`, `examples/pa/guard.ca`, and a unit exercising product structs + `repeat N` + reassignment with `cairnc build --emit-rust`.\n   - Compile the emitted `cairn_verified.rs` with `rustc --crate-type lib -D warnings` and run a test harness comparing its outputs against expected/LLVM-verified results across exhaustive enum domains.\n   - Verify tampering `out/cairn_verified.rs` causes `cairnc proof verify` to exit `5` (`kind: \"proof\"`).\n4. Register `src/rust_emit.rs` and `tests/rust_emit_parity.rs` in `docs/feature-map/registry.json` under `cap-cairn-compiler` (`files` and `provenance.tests`).\n\nGuardrails: zero external crates, `#![forbid(unsafe_code)]`, keep `src/` net LOC under `gate.toml` (`max_prod_net_loc = 600`), do not edit `AGENTS.md` or `docs/feature-map/backlog/`, and finish with `python3 -I scripts/check-cairn.py` green."
+}
