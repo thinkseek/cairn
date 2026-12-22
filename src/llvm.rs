@@ -202,18 +202,36 @@ enum RetAbi {
     Sret(StructAbi),
 }
 
+/// True on AArch64 targets (macOS, iOS, Android, Linux arm64) where AAPCS64
+/// passes <=8B integer structs in `i64`, 9..=16B structs in `[2 x i64]`, and
+/// >16B structs via an indirect pointer without x86_64 `byval`.
+const IS_AAPCS64: bool = cfg!(target_arch = "aarch64");
+
+fn direct_ret_token(abi: &StructAbi) -> String {
+    if abi.chunks.len() == 1 {
+        abi.chunks[0].ll_ty.clone()
+    } else if IS_AAPCS64 {
+        "[2 x i64]".to_string()
+    } else {
+        let parts: Vec<String> = abi.chunks.iter().map(|c| c.ll_ty.clone()).collect();
+        format!("{{ {} }}", parts.join(", "))
+    }
+}
+
+fn indirect_param_decl(abi: &StructAbi) -> String {
+    if IS_AAPCS64 {
+        "ptr".to_string()
+    } else {
+        format!("ptr byval({}) align {}", abi.ll_ty, abi.layout.align)
+    }
+}
+
 fn ret_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> RetAbi {
     if let Some(abi) = struct_abi_for_ty(prog, unit, ty) {
         if abi.indirect {
             return RetAbi::Sret(abi);
         }
-        let token = if abi.chunks.len() == 1 {
-            abi.chunks[0].ll_ty.clone()
-        } else {
-            let parts: Vec<String> = abi.chunks.iter().map(|c| c.ll_ty.clone()).collect();
-            format!("{{ {} }}", parts.join(", "))
-        };
-        return RetAbi::Direct(token);
+        return RetAbi::Direct(direct_ret_token(&abi));
     }
     match ty {
         TypeRef::Bool => RetAbi::Direct("zeroext i1".to_string()),
@@ -278,14 +296,19 @@ fn declare_abi(
         match param_abi(prog, unit, &p.ty) {
             ParamAbi::Scalar(t) => decls.push(t),
             ParamAbi::DirectStruct(abi) => {
-                for c in &abi.chunks {
-                    decls.push(c.ll_ty.clone());
+                if IS_AAPCS64 {
+                    decls.push(if abi.chunks.len() == 1 {
+                        "i64".to_string()
+                    } else {
+                        "[2 x i64]".to_string()
+                    });
+                } else {
+                    for c in &abi.chunks {
+                        decls.push(c.ll_ty.clone());
+                    }
                 }
             }
-            ParamAbi::ByValStruct(abi) => decls.push(format!(
-                "ptr byval({}) align {}",
-                abi.ll_ty, abi.layout.align
-            )),
+            ParamAbi::ByValStruct(abi) => decls.push(indirect_param_decl(&abi)),
         }
     }
     (ret_token, decls)
@@ -327,20 +350,24 @@ fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
                 args.push(vec![name]);
             }
             ParamAbi::DirectStruct(abi) => {
-                let mut names = Vec::new();
-                for (k, c) in abi.chunks.iter().enumerate() {
-                    let name = format!("%{base}_c{k}");
-                    decls.push(format!("{} {name}", c.ll_ty));
-                    names.push(name);
+                if IS_AAPCS64 {
+                    let name = format!("%{base}_c0");
+                    let ty_tok = if abi.chunks.len() == 1 { "i64" } else { "[2 x i64]" };
+                    decls.push(format!("{ty_tok} {name}"));
+                    args.push(vec![name]);
+                } else {
+                    let mut names = Vec::new();
+                    for (k, c) in abi.chunks.iter().enumerate() {
+                        let name = format!("%{base}_c{k}");
+                        decls.push(format!("{} {name}", c.ll_ty));
+                        names.push(name);
+                    }
+                    args.push(names);
                 }
-                args.push(names);
             }
             ParamAbi::ByValStruct(abi) => {
                 let name = format!("%{base}");
-                decls.push(format!(
-                    "ptr byval({}) align {} {name}",
-                    abi.ll_ty, abi.layout.align
-                ));
+                decls.push(format!("{} {name}", indirect_param_decl(&abi)));
                 args.push(vec![name]);
             }
         }
@@ -768,6 +795,14 @@ impl<'a> FnCodegen<'a> {
                 let ptr = &incoming[0];
                 let _ = writeln!(self.body, "  {tmp} = load {lty}, ptr {ptr}");
                 let _ = writeln!(self.body, "  store {lty} {tmp}, ptr {slot}");
+            } else if IS_AAPCS64 {
+                let raw_ty = if abi.chunks.len() == 1 { "i64" } else { "[2 x i64]" };
+                let buf = self.fresh();
+                let tmp = self.fresh();
+                let _ = writeln!(self.body, "  {buf} = alloca {raw_ty}");
+                let _ = writeln!(self.body, "  store {raw_ty} {}, ptr {buf}", incoming[0]);
+                let _ = writeln!(self.body, "  {tmp} = load {lty}, ptr {buf}");
+                let _ = writeln!(self.body, "  store {lty} {tmp}, ptr {slot}");
             } else {
                 for (k, ch) in abi.chunks.iter().enumerate() {
                     let arg = &incoming[k];
@@ -818,6 +853,16 @@ impl<'a> FnCodegen<'a> {
                     .expect("sret slot required for indirect struct return");
                 let _ = writeln!(self.body, "  store {} {val}, ptr {sret}", abi.ll_ty);
                 let _ = writeln!(self.body, "  ret void");
+                return;
+            }
+            if IS_AAPCS64 && abi.chunks.len() == 2 {
+                let pack = self.fresh();
+                let raw = self.fresh();
+                let _ = writeln!(self.body, "  {pack} = alloca [2 x i64]");
+                let _ = writeln!(self.body, "  store [2 x i64] zeroinitializer, ptr {pack}");
+                let _ = writeln!(self.body, "  store {} {val}, ptr {pack}", abi.ll_ty);
+                let _ = writeln!(self.body, "  {raw} = load [2 x i64], ptr {pack}");
+                let _ = writeln!(self.body, "  ret [2 x i64] {raw}");
                 return;
             }
             let pack = self.fresh();
@@ -877,30 +922,39 @@ impl<'a> FnCodegen<'a> {
         match param_abi(self.prog, callee_unit, ty) {
             ParamAbi::Scalar(tok) => args.push(format!("{tok} {val}")),
             ParamAbi::DirectStruct(abi) => {
-                let pack = self.fresh();
-                let _ = writeln!(self.body, "  {pack} = alloca {}", abi.ll_ty);
-                self.zero_init_pack_chunks(&pack, &abi);
-                let _ = writeln!(self.body, "  store {} {val}, ptr {pack}", abi.ll_ty);
-                for ch in &abi.chunks {
-                    let bp = self.fresh();
+                if IS_AAPCS64 {
+                    let raw_ty = if abi.chunks.len() == 1 { "i64" } else { "[2 x i64]" };
+                    let zero = if abi.chunks.len() == 1 { "0" } else { "zeroinitializer" };
+                    let pack = self.fresh();
                     let cv = self.fresh();
-                    let _ = writeln!(
-                        self.body,
-                        "  {bp} = getelementptr i8, ptr {pack}, i64 {}",
-                        ch.offset
-                    );
-                    let _ = writeln!(self.body, "  {cv} = load {}, ptr {bp}", ch.ll_ty);
-                    args.push(format!("{} {cv}", ch.ll_ty));
+                    let _ = writeln!(self.body, "  {pack} = alloca {raw_ty}");
+                    let _ = writeln!(self.body, "  store {raw_ty} {zero}, ptr {pack}");
+                    let _ = writeln!(self.body, "  store {} {val}, ptr {pack}", abi.ll_ty);
+                    let _ = writeln!(self.body, "  {cv} = load {raw_ty}, ptr {pack}");
+                    args.push(format!("{raw_ty} {cv}"));
+                } else {
+                    let pack = self.fresh();
+                    let _ = writeln!(self.body, "  {pack} = alloca {}", abi.ll_ty);
+                    self.zero_init_pack_chunks(&pack, &abi);
+                    let _ = writeln!(self.body, "  store {} {val}, ptr {pack}", abi.ll_ty);
+                    for ch in &abi.chunks {
+                        let bp = self.fresh();
+                        let cv = self.fresh();
+                        let _ = writeln!(
+                            self.body,
+                            "  {bp} = getelementptr i8, ptr {pack}, i64 {}",
+                            ch.offset
+                        );
+                        let _ = writeln!(self.body, "  {cv} = load {}, ptr {bp}", ch.ll_ty);
+                        args.push(format!("{} {cv}", ch.ll_ty));
+                    }
                 }
             }
             ParamAbi::ByValStruct(abi) => {
                 let slot = self.fresh();
                 let _ = writeln!(self.body, "  {slot} = alloca {}", abi.ll_ty);
                 let _ = writeln!(self.body, "  store {} {val}, ptr {slot}", abi.ll_ty);
-                args.push(format!(
-                    "ptr byval({}) align {} {slot}",
-                    abi.ll_ty, abi.layout.align
-                ));
+                args.push(format!("{} {slot}", indirect_param_decl(&abi)));
             }
         }
     }
@@ -909,6 +963,14 @@ impl<'a> FnCodegen<'a> {
     /// aggregate SSA value.
     fn unpack_direct_result(&mut self, callee_unit: &Unit, ty: &TypeRef, raw: &str) -> String {
         let abi = struct_abi_for_ty(self.prog, callee_unit, ty).expect("struct result");
+        if IS_AAPCS64 && abi.chunks.len() == 2 {
+            let buf = self.fresh();
+            let agg = self.fresh();
+            let _ = writeln!(self.body, "  {buf} = alloca [2 x i64]");
+            let _ = writeln!(self.body, "  store [2 x i64] {raw}, ptr {buf}");
+            let _ = writeln!(self.body, "  {agg} = load {}, ptr {buf}", abi.ll_ty);
+            return agg;
+        }
         let slot = self.fresh();
         let _ = writeln!(self.body, "  {slot} = alloca {}", abi.ll_ty);
         if abi.chunks.len() == 1 {

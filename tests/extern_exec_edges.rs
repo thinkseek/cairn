@@ -387,8 +387,13 @@ int main(void) {
         status.success(),
         "cairnc build with open stdin pipe failed:\nSTDOUT:{stdout}\nSTDERR:{stderr}"
     );
+    let max_wait = if cfg!(target_os = "macos") {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(2)
+    };
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < max_wait,
         "stdin-reading helper took too long: {elapsed:?}"
     );
     assert!(dir.path().join("out_cli/cairn.proof.json").is_file());
@@ -432,8 +437,13 @@ int main(void) {
         .expect("spawn cairnc sleep fail");
     let fail_elapsed = start.elapsed();
     assert!(!fail.status.success(), "timed-out helper must fail out == 0");
+    let max_wait = if cfg!(target_os = "macos") {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(2)
+    };
     assert!(
-        fail_elapsed < Duration::from_secs(2),
+        fail_elapsed < max_wait,
         "timeout enforcement took too long: {fail_elapsed:?}"
     );
     let fail_err = String::from_utf8_lossy(&fail.stderr);
@@ -462,8 +472,13 @@ int main(void) {
         String::from_utf8_lossy(&ok.stdout),
         String::from_utf8_lossy(&ok.stderr)
     );
+    let max_wait = if cfg!(target_os = "macos") {
+        Duration::from_secs(12)
+    } else {
+        Duration::from_secs(2)
+    };
     assert!(
-        ok_elapsed < Duration::from_secs(2),
+        ok_elapsed < max_wait,
         "timeout enforcement took too long: {ok_elapsed:?}"
     );
     assert!(dir.path().join("out_ok/cairn.proof.json").is_file());
@@ -538,6 +553,15 @@ int main(void) {
 }
 "#,
     );
+    // macOS Apple Silicon AMFI/XProtect scans each freshly linked Mach-O on
+    // first exec (0.8-3s under parallel test load); warm fast helpers once.
+    if cfg!(target_os = "macos") {
+        for bin in [&exit_127_bin, &sigterm_bin, &stdin_bin] {
+            let _ = Command::new(bin)
+                .stdin(std::process::Stdio::null())
+                .output();
+        }
+    }
     let missing_bin = dir.path().join("missing_bin");
 
     let spec = format!(
@@ -571,11 +595,17 @@ op extern "exec" sleep_cmd as "{}"() -> i32
     );
     fs::write(dir.path().join("edges.ca"), spec).expect("write edges.ca");
 
+    let timeout_ms = if cfg!(target_os = "macos") { "2500" } else { "150" };
+    let max_wait = if cfg!(target_os = "macos") {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(2)
+    };
     let start = Instant::now();
     let build = Command::new(cairnc_bin())
         .current_dir(dir.path())
         .env("CAIRN_FORCE_C99_FALLBACK", "1")
-        .env("CAIRN_EXEC_TIMEOUT_MS", "150")
+        .env("CAIRN_EXEC_TIMEOUT_MS", timeout_ms)
         .args(["build", "edges.ca", "--out", "out"])
         .output()
         .expect("spawn cairnc c99 fallback");
@@ -587,7 +617,7 @@ op extern "exec" sleep_cmd as "{}"() -> i32
         String::from_utf8_lossy(&build.stderr)
     );
     assert!(
-        build_elapsed < Duration::from_secs(2),
+        build_elapsed < max_wait,
         "c99-fallback build took too long: {build_elapsed:?}"
     );
 

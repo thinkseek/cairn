@@ -292,31 +292,50 @@ fn release_ir_omits_readnone_for_indirect_struct_ops_and_keeps_it_for_direct() {
 }
 
 fn assert_pack_zero_initialized(body: &str, struct_ty: &str, chunks: &[(usize, &str)]) {
-    let alloca_needle = format!(" = alloca {struct_ty}");
-    let alloca_line_idx = body
-        .lines()
-        .position(|l| l.trim_end().ends_with(&alloca_needle))
-        .unwrap_or_else(|| panic!("missing `{alloca_needle}` in:\n{body}"));
     let lines: Vec<&str> = body.lines().collect();
-    let pack = lines[alloca_line_idx]
-        .trim()
-        .split(" = alloca ")
-        .next()
-        .unwrap()
-        .to_string();
-
     let agg_store_needle = format!("store {struct_ty} ");
-    let agg_store_suffix = format!(", ptr {pack}");
-    let agg_store_idx = lines
+    let (agg_store_idx, pack) = lines
         .iter()
         .enumerate()
-        .skip(alloca_line_idx + 1)
-        .find(|(_, l)| l.contains(&agg_store_needle) && l.trim_end().ends_with(&agg_store_suffix))
-        .map(|(i, _)| i)
-        .unwrap_or_else(|| panic!("missing aggregate store into {pack} in:\n{body}"));
+        .find_map(|(i, l)| {
+            if !l.contains(&agg_store_needle) {
+                return None;
+            }
+            let ptr = l.trim_end().rsplit(", ptr ").next()?;
+            if ptr.starts_with("%slot_") || ptr == "%__cairn_sret" {
+                return None;
+            }
+            Some((i, ptr.to_string()))
+        })
+        .unwrap_or_else(|| panic!("missing aggregate pack store of {struct_ty} in:\n{body}"));
+
+    let alloca_prefix = format!("{pack} = alloca ");
+    let alloca_line_idx = lines[..agg_store_idx]
+        .iter()
+        .position(|l| l.trim_start().starts_with(&alloca_prefix))
+        .unwrap_or_else(|| panic!("missing `{alloca_prefix}` in:\n{body}"));
+    let alloca_ty = lines[alloca_line_idx]
+        .trim()
+        .strip_prefix(&alloca_prefix)
+        .unwrap();
 
     let pre_store = &lines[alloca_line_idx + 1..agg_store_idx];
     let post_store = &lines[agg_store_idx + 1..];
+
+    if cfg!(target_arch = "aarch64") && (alloca_ty == "i64" || alloca_ty == "[2 x i64]") {
+        let zero_val = if alloca_ty == "i64" { "0" } else { "zeroinitializer" };
+        let zero_needle = format!("store {alloca_ty} {zero_val}, ptr {pack}");
+        assert!(
+            pre_store.iter().any(|l| l.contains(&zero_needle)),
+            "missing AAPCS64 pre-store zero-init `{zero_needle}` in:\n{body}"
+        );
+        let load_needle = format!("load {alloca_ty}, ptr {pack}");
+        assert!(
+            post_store.iter().any(|l| l.contains(&load_needle)),
+            "missing AAPCS64 post-store load `{load_needle}` in:\n{body}"
+        );
+        return;
+    }
 
     for (offset, ll_ty) in chunks {
         let gep_needle = format!(" = getelementptr i8, ptr {pack}, i64 {offset}");

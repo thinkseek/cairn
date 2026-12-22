@@ -1039,10 +1039,15 @@ op build_low(n: i32) -> Box
 
     let ll = fs::read_to_string(out.join("release.ll")).unwrap();
     assert!(ll.contains("%struct.cairn_cstruct_base_Box = type { i32, i32, i1 }"));
-    // 12-byte Box crosses as the { i64, i32 } two-chunk ABI on the parameter.
-    assert!(ll.contains("define i32 @cairn_cstruct_app__inspect(i64 %p_b_c0, i32 %p_b_c1)"));
-    // The cross-unit call uses the owner symbol and tuple return ABI.
-    assert!(ll.contains("call { i64, i32 } @cairn_cstruct_base__make_box("));
+    if cfg!(target_arch = "aarch64") {
+        // 12-byte Box crosses as [2 x i64] under AAPCS64.
+        assert!(ll.contains("define i32 @cairn_cstruct_app__inspect([2 x i64] %p_b_c0)"));
+        assert!(ll.contains("call [2 x i64] @cairn_cstruct_base__make_box("));
+    } else {
+        // 12-byte Box crosses as the { i64, i32 } two-chunk ABI on x86_64 SysV.
+        assert!(ll.contains("define i32 @cairn_cstruct_app__inspect(i64 %p_b_c0, i32 %p_b_c1)"));
+        assert!(ll.contains("call { i64, i32 } @cairn_cstruct_base__make_box("));
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
