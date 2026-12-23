@@ -255,16 +255,22 @@ impl SmtVal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SmtLogic {
-    QfLia,
-    QfBv,
+    Lia,
+    Nia,
+    Bv,
 }
 
 impl SmtLogic {
     const fn label(self) -> &'static str {
         match self {
-            Self::QfLia => "QF_LIA",
-            Self::QfBv => "QF_BV",
+            Self::Lia => "QF_LIA",
+            Self::Nia => "QF_NIA",
+            Self::Bv => "QF_BV",
         }
+    }
+
+    const fn is_int(self) -> bool {
+        matches!(self, Self::Lia | Self::Nia)
     }
 }
 
@@ -385,24 +391,24 @@ impl<'a> SmtBuilder<'a> {
 
     fn def_i32(&mut self, expr: &str) -> String {
         let n = self.fresh("v");
-        let sort = match self.logic {
-            SmtLogic::QfLia => "Int",
-            SmtLogic::QfBv => "(_ BitVec 32)",
+        let sort = if self.logic.is_int() {
+            "Int"
+        } else {
+            "(_ BitVec 32)"
         };
         let _ = writeln!(self.decls, "(define-fun {n} () {sort} {expr})");
         n
     }
 
     fn i32_const(&self, v: i32) -> String {
-        match self.logic {
-            SmtLogic::QfBv => format!("#x{:08x}", v as u32),
-            SmtLogic::QfLia => {
-                if v < 0 {
-                    format!("(- {})", -(v as i64))
-                } else {
-                    v.to_string()
-                }
+        if self.logic.is_int() {
+            if v < 0 {
+                format!("(- {})", -(v as i64))
+            } else {
+                v.to_string()
             }
+        } else {
+            format!("#x{:08x}", v as u32)
         }
     }
 
@@ -538,9 +544,10 @@ impl<'a> SmtBuilder<'a> {
             }
             Expr::Unary { op: UnOp::Neg, expr } => {
                 let v = self.eval_expr(unit, env, expr);
-                let op_str = match self.logic {
-                    SmtLogic::QfBv => format!("(bvneg {})", v.as_scalar()),
-                    SmtLogic::QfLia => format!("(_neg32 {})", v.as_scalar()),
+                let op_str = if self.logic.is_int() {
+                    format!("(_neg32 {})", v.as_scalar())
+                } else {
+                    format!("(bvneg {})", v.as_scalar())
                 };
                 SmtVal::I32(self.def_i32(&op_str))
             }
@@ -557,41 +564,41 @@ impl<'a> SmtBuilder<'a> {
                 let (l, r) = (lv.as_scalar(), rv.as_scalar());
                 match (self.logic, op) {
                     (_, BinOp::Eq | BinOp::Ne) => unreachable!(),
-                    (SmtLogic::QfBv, BinOp::Lt) => SmtVal::Bool(self.def_bool(&format!("(bvslt {l} {r})"))),
-                    (SmtLogic::QfBv, BinOp::Le) => SmtVal::Bool(self.def_bool(&format!("(bvsle {l} {r})"))),
-                    (SmtLogic::QfBv, BinOp::Gt) => SmtVal::Bool(self.def_bool(&format!("(bvsgt {l} {r})"))),
-                    (SmtLogic::QfBv, BinOp::Ge) => SmtVal::Bool(self.def_bool(&format!("(bvsge {l} {r})"))),
-                    (SmtLogic::QfLia, BinOp::Lt) => SmtVal::Bool(self.def_bool(&format!("(< {l} {r})"))),
-                    (SmtLogic::QfLia, BinOp::Le) => SmtVal::Bool(self.def_bool(&format!("(<= {l} {r})"))),
-                    (SmtLogic::QfLia, BinOp::Gt) => SmtVal::Bool(self.def_bool(&format!("(> {l} {r})"))),
-                    (SmtLogic::QfLia, BinOp::Ge) => SmtVal::Bool(self.def_bool(&format!("(>= {l} {r})"))),
+                    (SmtLogic::Bv, BinOp::Lt) => SmtVal::Bool(self.def_bool(&format!("(bvslt {l} {r})"))),
+                    (SmtLogic::Bv, BinOp::Le) => SmtVal::Bool(self.def_bool(&format!("(bvsle {l} {r})"))),
+                    (SmtLogic::Bv, BinOp::Gt) => SmtVal::Bool(self.def_bool(&format!("(bvsgt {l} {r})"))),
+                    (SmtLogic::Bv, BinOp::Ge) => SmtVal::Bool(self.def_bool(&format!("(bvsge {l} {r})"))),
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Lt) => SmtVal::Bool(self.def_bool(&format!("(< {l} {r})"))),
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Le) => SmtVal::Bool(self.def_bool(&format!("(<= {l} {r})"))),
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Gt) => SmtVal::Bool(self.def_bool(&format!("(> {l} {r})"))),
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Ge) => SmtVal::Bool(self.def_bool(&format!("(>= {l} {r})"))),
                     (_, BinOp::And) => SmtVal::Bool(self.def_bool(&format!("(and {l} {r})"))),
                     (_, BinOp::Or) => SmtVal::Bool(self.def_bool(&format!("(or {l} {r})"))),
-                    (SmtLogic::QfBv, BinOp::Add) => SmtVal::I32(self.def_i32(&format!("(bvadd {l} {r})"))),
-                    (SmtLogic::QfBv, BinOp::Sub) => SmtVal::I32(self.def_i32(&format!("(bvsub {l} {r})"))),
-                    (SmtLogic::QfBv, BinOp::Mul) => SmtVal::I32(self.def_i32(&format!("(bvmul {l} {r})"))),
-                    (SmtLogic::QfBv, BinOp::Div) => SmtVal::I32(self.def_i32(&format!(
+                    (SmtLogic::Bv, BinOp::Add) => SmtVal::I32(self.def_i32(&format!("(bvadd {l} {r})"))),
+                    (SmtLogic::Bv, BinOp::Sub) => SmtVal::I32(self.def_i32(&format!("(bvsub {l} {r})"))),
+                    (SmtLogic::Bv, BinOp::Mul) => SmtVal::I32(self.def_i32(&format!("(bvmul {l} {r})"))),
+                    (SmtLogic::Bv, BinOp::Div) => SmtVal::I32(self.def_i32(&format!(
                         "(ite (= {r} #x00000000) #x00000000 (ite (and (= {l} #x80000000) (= {r} #xffffffff)) #x80000000 (bvsdiv {l} {r})))"
                     ))),
-                    (SmtLogic::QfBv, BinOp::Rem) => SmtVal::I32(self.def_i32(&format!(
+                    (SmtLogic::Bv, BinOp::Rem) => SmtVal::I32(self.def_i32(&format!(
                         "(ite (or (= {r} #x00000000) (and (= {l} #x80000000) (= {r} #xffffffff))) #x00000000 (bvsrem {l} {r}))"
                     ))),
-                    (SmtLogic::QfLia, BinOp::Add) => SmtVal::I32(self.def_i32(&format!("(_add32 {l} {r})"))),
-                    (SmtLogic::QfLia, BinOp::Sub) => SmtVal::I32(self.def_i32(&format!("(_sub32 {l} {r})"))),
-                    (SmtLogic::QfLia, BinOp::Mul) => {
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Add) => SmtVal::I32(self.def_i32(&format!("(_add32 {l} {r})"))),
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Sub) => SmtVal::I32(self.def_i32(&format!("(_sub32 {l} {r})"))),
+                    (SmtLogic::Lia, BinOp::Mul) => {
                         let prod = if let Some(k) = const_i32(rhs) {
                             format!("(* {l} {})", self.i32_const(k))
                         } else if let Some(k) = const_i32(lhs) {
                             format!("(* {} {r})", self.i32_const(k))
                         } else {
-                            unreachable!("non-constant mul uses QfBv")
+                            unreachable!("non-constant mul uses Nia/Bv")
                         };
                         SmtVal::I32(self.def_i32(&format!(
                             "(- (mod (+ {prod} 2147483648) 4294967296) 2147483648)"
                         )))
                     }
-                    (SmtLogic::QfLia, BinOp::Div) => {
-                        let c = const_i32(rhs).expect("non-constant div uses QfBv");
+                    (SmtLogic::Lia, BinOp::Div) => {
+                        let c = const_i32(rhs).expect("non-constant div uses Nia/Bv");
                         let expr = if c == 0 {
                             "0".to_string()
                         } else if c == -1 {
@@ -604,8 +611,8 @@ impl<'a> SmtBuilder<'a> {
                         };
                         SmtVal::I32(self.def_i32(&expr))
                     }
-                    (SmtLogic::QfLia, BinOp::Rem) => {
-                        let c = const_i32(rhs).expect("non-constant rem uses QfBv");
+                    (SmtLogic::Lia, BinOp::Rem) => {
+                        let c = const_i32(rhs).expect("non-constant rem uses Nia/Bv");
                         let expr = if c == 0 || c == -1 {
                             "0".to_string()
                         } else {
@@ -614,6 +621,9 @@ impl<'a> SmtBuilder<'a> {
                         };
                         SmtVal::I32(self.def_i32(&expr))
                     }
+                    (SmtLogic::Nia, BinOp::Mul) => SmtVal::I32(self.def_i32(&format!("(_mul32 {l} {r})"))),
+                    (SmtLogic::Nia, BinOp::Div) => SmtVal::I32(self.def_i32(&format!("(_sdiv32 {l} {r})"))),
+                    (SmtLogic::Nia, BinOp::Rem) => SmtVal::I32(self.def_i32(&format!("(_srem32 {l} {r})"))),
                 }
             }
             Expr::Call { callee, args } => {
@@ -800,14 +810,11 @@ fn declare_param(
         }
         ResolvedType::I32 => {
             let sym = format!("p_{prefix}");
-            match logic {
-                SmtLogic::QfBv => {
-                    let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 32))");
-                }
-                SmtLogic::QfLia => {
-                    let _ = writeln!(decls, "(declare-const {sym} Int)");
-                    let _ = writeln!(decls, "(assert (_in32 {sym}))");
-                }
+            if logic.is_int() {
+                let _ = writeln!(decls, "(declare-const {sym} Int)");
+                let _ = writeln!(decls, "(assert (_in32 {sym}))");
+            } else {
+                let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 32))");
             }
             leaves.push((prefix.to_string(), sym.clone(), ResolvedType::I32));
             SmtVal::I32(sym)
@@ -819,19 +826,16 @@ fn declare_param(
             let sym = format!("p_{prefix}");
             let u = prog.units.iter().find(|u| &u.name == eunit).unwrap_or(unit);
             let vs = prog.enum_variants(u, ename).expect("enum variants");
-            match logic {
-                SmtLogic::QfBv => {
-                    let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 32))");
-                    let _ = writeln!(
-                        decls,
-                        "(assert (and (bvsge {sym} #x00000000) (bvslt {sym} #x{:08x})))",
-                        vs.len() as u32
-                    );
-                }
-                SmtLogic::QfLia => {
-                    let _ = writeln!(decls, "(declare-const {sym} Int)");
-                    let _ = writeln!(decls, "(assert (and (>= {sym} 0) (< {sym} {})))", vs.len());
-                }
+            if logic.is_int() {
+                let _ = writeln!(decls, "(declare-const {sym} Int)");
+                let _ = writeln!(decls, "(assert (and (>= {sym} 0) (< {sym} {})))", vs.len());
+            } else {
+                let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 32))");
+                let _ = writeln!(
+                    decls,
+                    "(assert (and (bvsge {sym} #x00000000) (bvslt {sym} #x{:08x})))",
+                    vs.len() as u32
+                );
             }
             leaves.push((prefix.to_string(), sym.clone(), ty.clone()));
             SmtVal::Enum {
@@ -881,19 +885,31 @@ fn verify_op_smt(
     op: &OpDecl,
     solver: &SmtSolver,
 ) -> Result<(), String> {
-    let logic = if solver.name == "z3"
-        && op_is_lia_eligible(prog, unit, op, &mut BTreeSet::new())
-    {
-        SmtLogic::QfLia
-    } else {
-        SmtLogic::QfBv
-    };
+    if solver.name != "z3" {
+        return verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv);
+    }
+    if op_is_lia_eligible(prog, unit, op, &mut BTreeSet::new()) {
+        return verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Lia);
+    }
+    match verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Nia) {
+        Ok(()) => Ok(()),
+        Err(e) if e.contains("COUNTEREXAMPLE:") => Err(e),
+        Err(_) => verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv),
+    }
+}
 
+fn verify_op_smt_with_logic(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Result<(), String> {
     let mut header = match logic {
-        SmtLogic::QfBv => {
+        SmtLogic::Bv => {
             String::from("(set-logic QF_BV)\n(set-option :produce-models true)\n")
         }
-        SmtLogic::QfLia => String::from(
+        SmtLogic::Lia => String::from(
             "(set-logic QF_LIA)\n\
              (set-option :produce-models true)\n\
              (define-fun _in32 ((x Int)) Bool (and (>= x (- 2147483648)) (<= x 2147483647)))\n\
@@ -901,6 +917,18 @@ fn verify_op_smt(
              (define-fun _add32 ((a Int) (b Int)) Int (_wrap32 (+ a b)))\n\
              (define-fun _sub32 ((a Int) (b Int)) Int (_wrap32 (- a b)))\n\
              (define-fun _neg32 ((a Int)) Int (ite (= a (- 2147483648)) (- 2147483648) (- a)))\n",
+        ),
+        SmtLogic::Nia => String::from(
+            "(set-logic QF_NIA)\n\
+             (set-option :produce-models true)\n\
+             (define-fun _in32 ((x Int)) Bool (and (>= x (- 2147483648)) (<= x 2147483647)))\n\
+             (define-fun _wrap32 ((x Int)) Int (ite (>= x 2147483648) (- x 4294967296) (ite (< x (- 2147483648)) (+ x 4294967296) x)))\n\
+             (define-fun _add32 ((a Int) (b Int)) Int (_wrap32 (+ a b)))\n\
+             (define-fun _sub32 ((a Int) (b Int)) Int (_wrap32 (- a b)))\n\
+             (define-fun _neg32 ((a Int)) Int (ite (= a (- 2147483648)) (- 2147483648) (- a)))\n\
+             (define-fun _mul32 ((a Int) (b Int)) Int (- (mod (+ (* a b) 2147483648) 4294967296) 2147483648))\n\
+             (define-fun _sdiv32 ((a Int) (b Int)) Int (ite (= b 0) 0 (ite (and (= a (- 2147483648)) (= b (- 1))) (- 2147483648) (ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) (ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))))\n\
+             (define-fun _srem32 ((a Int) (b Int)) Int (ite (or (= b 0) (and (= a (- 2147483648)) (= b (- 1)))) 0 (let ((ab (ite (> b 0) b (- b)))) (ite (>= a 0) (mod a ab) (- (mod (- a) ab))))))\n",
         ),
     };
     let mut param_leaves = Vec::new();
