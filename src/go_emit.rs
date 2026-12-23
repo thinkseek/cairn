@@ -20,10 +20,11 @@ const PREC_TOP: u8 = 0;
 const PREC_OR: u8 = 1;
 const PREC_AND: u8 = 2;
 const PREC_CMP: u8 = 3;
-const PREC_ADD: u8 = 4;
-const PREC_MUL: u8 = 5;
-const PREC_UNARY: u8 = 6;
-const PREC_ATOM: u8 = 7;
+const PREC_CMP_RHS: u8 = 4;
+const PREC_ADD: u8 = 5;
+const PREC_MUL: u8 = 6;
+const PREC_UNARY: u8 = 7;
+const PREC_ATOM: u8 = 8;
 
 const GO_KEYWORDS: &[&str] = &[
     "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",
@@ -259,14 +260,20 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                         let _ = writeln!(out, "type {tname} struct{{}}\n");
                         continue;
                     }
+                    let max_len = fields
+                        .iter()
+                        .map(|f| go_field_name(&f.name).len())
+                        .max()
+                        .unwrap_or(0);
                     let _ = writeln!(out, "type {tname} struct {{");
                     for f in fields {
                         let rty = prog.resolve_type(u, &f.ty).expect("checked field type");
+                        let fname = go_field_name(&f.name);
                         let _ = writeln!(
                             out,
-                            "\t{} {}",
-                            go_field_name(&f.name),
-                            go_type_for_resolved(&rty)
+                            "\t{fname:<width$} {}",
+                            go_type_for_resolved(&rty),
+                            width = max_len
                         );
                     }
                     let _ = writeln!(out, "}}\n");
@@ -310,6 +317,9 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
             }
             out.push_str("}\n\n");
         }
+    }
+    while out.ends_with("\n\n") {
+        out.pop();
     }
     Ok(out)
 }
@@ -474,11 +484,17 @@ impl GoFnGen<'_> {
                 };
                 let wrap = own < parent_prec;
                 let cc = !wrap && in_if_cond;
-                let s = format!(
-                    "{} {sym} {}",
-                    self.emit_expr(lhs, locals, lp, cc),
-                    self.emit_expr(rhs, locals, rp, cc)
-                );
+                let lhs_s = self.emit_expr(lhs, locals, lp, cc);
+                let rhs_s = self.emit_expr(rhs, locals, rp, cc);
+                let tight = !wrap
+                    && (matches!(op, BinOp::Mul)
+                        || (matches!(op, BinOp::Add | BinOp::Sub)
+                            && matches!(parent_prec, PREC_CMP | PREC_CMP_RHS)));
+                let s = if tight {
+                    format!("{lhs_s}{sym}{rhs_s}")
+                } else {
+                    format!("{lhs_s} {sym} {rhs_s}")
+                };
                 if wrap { format!("({s})") } else { s }
             }
             Expr::Call { callee, args } => {
