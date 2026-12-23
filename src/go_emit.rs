@@ -1,0 +1,530 @@
+//! Deterministic zero-FFI pure-Go (`CGO_ENABLED=0`) codegen emitter (`--emit-go`).
+//!
+//! Lowers a checked pure/native [`ResolvedProgram`] into a standalone Go module
+//! matching LLVM `i32` wrapping semantics without any foreign bindings.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use crate::ast::*;
+use crate::check::{ResolvedProgram, ResolvedType};
+use crate::rust_emit::{
+    compute_stmts_liveness, ensure_native_only, max_live_writes, reachable_prefix, rust_unit_prefix,
+    stmts_rust_always_return, to_pascal_case,
+};
+
+/// Default package clause used by `--emit-go` when no package name is given.
+pub const DEFAULT_GO_PACKAGE: &str = "cairn";
+
+const PREC_TOP: u8 = 0;
+const PREC_OR: u8 = 1;
+const PREC_AND: u8 = 2;
+const PREC_CMP: u8 = 3;
+const PREC_ADD: u8 = 4;
+const PREC_MUL: u8 = 5;
+const PREC_UNARY: u8 = 6;
+const PREC_ATOM: u8 = 7;
+
+const GO_KEYWORDS: &[&str] = &[
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",
+    "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range",
+    "return", "select", "struct", "switch", "type", "var",
+];
+const GO_PREDECLARED: &[&str] = &[
+    "any", "append", "bool", "byte", "cap", "clear", "close", "comparable", "complex",
+    "complex64", "complex128", "copy", "delete", "error", "false", "float32", "float64", "imag",
+    "int", "int8", "int16", "int32", "int64", "iota", "len", "make", "max", "min", "new", "nil",
+    "panic", "print", "println", "real", "recover", "rune", "string", "true", "uint", "uint8",
+    "uint16", "uint32", "uint64", "uintptr",
+];
+
+/// Validate an emitted Go package identifier.
+pub fn validate_go_package_name(pkg: &str) -> Result<(), String> {
+    let mut bytes = pkg.bytes();
+    let Some(first) = bytes.next() else {
+        return Err("invalid Go package name ``: must not be empty".to_string());
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!(
+            "invalid Go package name `{pkg}`: must match [a-zA-Z_][a-zA-Z0-9_]*"
+        ));
+    }
+    if pkg == "_" || GO_KEYWORDS.contains(&pkg) {
+        return Err(format!(
+            "invalid Go package name `{pkg}`: reserved Go keyword or blank identifier"
+        ));
+    }
+    Ok(())
+}
+
+/// Deterministic Go enum/struct type name for a nominal Cairn type.
+pub fn go_type_name(unit_name: &str, type_name: &str) -> String {
+    format!("{}{}", rust_unit_prefix(unit_name), type_name)
+}
+
+/// Deterministic exported Go function name for a native Cairn op.
+pub fn go_op_name(unit_name: &str, op_name: &str) -> String {
+    format!("{}{}", rust_unit_prefix(unit_name), to_pascal_case(op_name))
+}
+
+/// Exported Go struct field name for a Cairn product field.
+pub fn go_field_name(field_name: &str) -> String {
+    to_pascal_case(field_name)
+}
+
+/// Exported Go enum constant name for a Cairn variant.
+pub fn go_variant_name(unit_name: &str, type_name: &str, variant: &str) -> String {
+    format!("{}{}", go_type_name(unit_name, type_name), to_pascal_case(variant))
+}
+
+fn go_local_ident(name: &str) -> String {
+    if name == "_"
+        || GO_KEYWORDS.contains(&name)
+        || GO_PREDECLARED.contains(&name)
+        || name.starts_with("_cairnI")
+    {
+        format!("cairn_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn alloc_go_name(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let base = go_local_ident(raw);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{base}__{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn rename_go_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
+    match expr {
+        Expr::Bool(b) => Expr::Bool(*b),
+        Expr::Int(n) => Expr::Int(*n),
+        Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
+        Expr::Unary { op, expr } => Expr::Unary { op: *op, expr: Box::new(rename_go_expr(expr, env)) },
+        Expr::Binary { op, lhs, rhs } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(rename_go_expr(lhs, env)),
+            rhs: Box::new(rename_go_expr(rhs, env)),
+        },
+        Expr::Call { callee, args } => Expr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| rename_go_expr(a, env)).collect(),
+        },
+        Expr::StructLit { name, fields } => Expr::StructLit {
+            name: name.clone(),
+            fields: fields.iter().map(|(k, v)| (k.clone(), rename_go_expr(v, env))).collect(),
+        },
+        Expr::Field { base, field } => {
+            if let Expr::Ident(tname) = base.as_ref() && !env.contains_key(tname) {
+                return Expr::Field { base: base.clone(), field: field.clone() };
+            }
+            Expr::Field { base: Box::new(rename_go_expr(base, env)), field: field.clone() }
+        }
+    }
+}
+
+/// Alpha-rename every `let` binding to a function-unique Go identifier so
+/// same-block / parameter shadowing never triggers Go `redeclared in this block`
+/// and liveness stays exact across shadows.
+fn rename_go_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mut BTreeSet<String>) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, ty, expr, span } => {
+                let expr = rename_go_expr(expr, env);
+                let fresh = alloc_go_name(name, used);
+                env.insert(name.clone(), fresh.clone());
+                out.push(Stmt::Let { name: fresh, ty: ty.clone(), expr, span: *span });
+            }
+            Stmt::Assign { name, expr, span } => {
+                let target = env.get(name).cloned().unwrap_or_else(|| go_local_ident(name));
+                out.push(Stmt::Assign { name: target, expr: rename_go_expr(expr, env), span: *span });
+            }
+            Stmt::Repeat { count, body, span } => {
+                out.push(Stmt::Repeat { count: *count, body: rename_go_stmts(body, &mut env.clone(), used), span: *span });
+            }
+            Stmt::If { cond, then_body, else_body, span } => {
+                let cond = rename_go_expr(cond, env);
+                out.push(Stmt::If {
+                    cond,
+                    then_body: rename_go_stmts(then_body, &mut env.clone(), used),
+                    else_body: rename_go_stmts(else_body, &mut env.clone(), used),
+                    span: *span,
+                });
+            }
+            Stmt::Return { expr, span } => out.push(Stmt::Return { expr: rename_go_expr(expr, env), span: *span }),
+        }
+    }
+    out
+}
+
+fn go_type_for_resolved(ty: &ResolvedType) -> String {
+    match ty {
+        ResolvedType::Bool => "bool".to_string(),
+        ResolvedType::I32 => "int32".to_string(),
+        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
+            go_type_name(unit, name)
+        }
+    }
+}
+
+/// Fold all-constant i32 expressions with exact wrapping/div/rem semantics so
+/// Go never rejects an overflowing constant expression at compile time.
+fn const_i32(expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::Int(n) => Some(*n),
+        Expr::Unary { op: UnOp::Neg, expr } => Some(const_i32(expr)?.wrapping_neg()),
+        Expr::Binary { op, lhs, rhs } => {
+            let (a, b) = (const_i32(lhs)?, const_i32(rhs)?);
+            Some(match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                BinOp::Mul => a.wrapping_mul(b),
+                BinOp::Div if b == 0 => 0,
+                BinOp::Div if a == i32::MIN && b == -1 => i32::MIN,
+                BinOp::Div => a / b,
+                BinOp::Rem if b == 0 || (a == i32::MIN && b == -1) => 0,
+                BinOp::Rem => a % b,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Emit a standalone pure-Go (`CGO_ENABLED=0`) module for `prog`.
+///
+/// Fails closed on invalid package names and on any `extern` op.
+pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<String, String> {
+    validate_go_package_name(package_name)?;
+    ensure_native_only(prog, "Go")?;
+
+    let mut out = String::from(
+        "// Code generated by cairnc --emit-go — verified pure-Go (CGO_ENABLED=0) module; DO NOT EDIT.\n",
+    );
+    let units: Vec<String> = prog
+        .units
+        .iter()
+        .map(|u| format!("{} (v{})", u.name, u.version))
+        .collect();
+    let _ = writeln!(out, "// Canonical units: {}\n\npackage {package_name}\n", units.join(", "));
+
+    let mut global_names = BTreeSet::new();
+    let (uses_div, uses_rem) = crate::check::program_bodies_use_div_rem(prog);
+    if uses_div {
+        global_names.insert("cairnI32Div".to_string());
+        out.push_str("func cairnI32Div(a, b int32) int32 {\n\tif b == 0 {\n\t\treturn 0\n\t}\n\tif a == -2147483648 && b == -1 {\n\t\treturn -2147483648\n\t}\n\treturn a / b\n}\n\n");
+    }
+    if uses_rem {
+        global_names.insert("cairnI32Rem".to_string());
+        out.push_str("func cairnI32Rem(a, b int32) int32 {\n\tif b == 0 || (a == -2147483648 && b == -1) {\n\t\treturn 0\n\t}\n\treturn a % b\n}\n\n");
+    }
+
+    for u in &prog.units {
+        for td in &u.types {
+            let tname = go_type_name(&u.name, &td.name);
+            global_names.insert(tname.clone());
+            match &td.kind {
+                TypeKind::Enum { variants } => {
+                    let _ = writeln!(out, "type {tname} int32\n\nconst (");
+                    for (idx, v) in variants.iter().enumerate() {
+                        let vname = go_variant_name(&u.name, &td.name, v);
+                        global_names.insert(vname.clone());
+                        let _ = writeln!(out, "\t{vname} {tname} = {idx}");
+                    }
+                    global_names.insert(format!("{tname}FromI32"));
+                    let _ = writeln!(out, ")\n\nfunc {tname}FromI32(v int32) ({tname}, bool) {{\n\tswitch v {{");
+                    for (idx, v) in variants.iter().enumerate() {
+                        let _ = writeln!(
+                            out,
+                            "\tcase {idx}:\n\t\treturn {}, true",
+                            go_variant_name(&u.name, &td.name, v)
+                        );
+                    }
+                    let _ = writeln!(out, "\tdefault:\n\t\treturn 0, false\n\t}}\n}}\n");
+                }
+                TypeKind::Struct { fields } => {
+                    if fields.is_empty() {
+                        let _ = writeln!(out, "type {tname} struct{{}}\n");
+                        continue;
+                    }
+                    let _ = writeln!(out, "type {tname} struct {{");
+                    for f in fields {
+                        let rty = prog.resolve_type(u, &f.ty).expect("checked field type");
+                        let _ = writeln!(
+                            out,
+                            "\t{} {}",
+                            go_field_name(&f.name),
+                            go_type_for_resolved(&rty)
+                        );
+                    }
+                    let _ = writeln!(out, "}}\n");
+                }
+            }
+        }
+        for op in &u.ops {
+            if matches!(op.body, OpBody::Native(_)) {
+                global_names.insert(go_op_name(&u.name, &op.name));
+            }
+        }
+    }
+
+    for u in &prog.units {
+        for op in &u.ops {
+            let OpBody::Native(raw_stmts) = &op.body else { continue };
+            let mut used = global_names.clone();
+            let mut env = BTreeMap::new();
+            let mut locals = BTreeMap::new();
+            let mut params = Vec::with_capacity(op.params.len());
+            for p in &op.params {
+                let rty = prog.resolve_type(u, &p.ty).expect("checked param type");
+                let pname = alloc_go_name(&p.name, &mut used);
+                env.insert(p.name.clone(), pname.clone());
+                params.push(format!("{pname} {}", go_type_for_resolved(&rty)));
+                locals.insert(pname, rty);
+            }
+            let stmts = rename_go_stmts(raw_stmts, &mut env, &mut used);
+            let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
+            let _ = writeln!(
+                out,
+                "func {}({}) {} {{",
+                go_op_name(&u.name, &op.name),
+                params.join(", "),
+                go_type_for_resolved(&ret_rty)
+            );
+            let empty_live = BTreeSet::new();
+            GoFnGen { prog, unit: u }.emit_stmts(&mut out, &stmts, &mut locals, 1, &empty_live, 0);
+            if !stmts_rust_always_return(&stmts) {
+                out.push_str("\tpanic(\"unreachable\")\n");
+            }
+            out.push_str("}\n\n");
+        }
+    }
+    Ok(out)
+}
+
+struct GoFnGen<'a> {
+    prog: &'a ResolvedProgram,
+    unit: &'a Unit,
+}
+
+impl GoFnGen<'_> {
+    fn emit_stmts(
+        &self,
+        out: &mut String,
+        stmts: &[Stmt],
+        locals: &mut BTreeMap<String, ResolvedType>,
+        indent: usize,
+        live_out: &BTreeSet<String>,
+        repeat_depth: usize,
+    ) {
+        let pad = "\t".repeat(indent);
+        let prefix = reachable_prefix(stmts);
+        let (_, live_after) = compute_stmts_liveness(prefix, live_out);
+        for (idx, stmt) in prefix.iter().enumerate() {
+            let after = &live_after[idx];
+            match stmt {
+                Stmt::Let { name, ty, expr, .. } => {
+                    let rty = self.prog.resolve_type(self.unit, ty).expect("checked let type");
+                    let rest = &prefix[idx + 1..];
+                    let init_live = after.contains(name);
+                    let writes_in_rest = max_live_writes(name, rest, live_out);
+                    locals.insert(name.clone(), rty.clone());
+                    if !init_live && writes_in_rest == 0 {
+                        continue;
+                    }
+                    let lname = name;
+                    let gotype = go_type_for_resolved(&rty);
+                    if init_live {
+                        let val = self.emit_expr(expr, locals, PREC_TOP, false);
+                        let _ = writeln!(out, "{pad}var {lname} {gotype} = {val}");
+                    } else {
+                        let _ = writeln!(out, "{pad}var {lname} {gotype}");
+                    }
+                }
+                Stmt::Assign { name, expr, .. } => {
+                    if !after.contains(name) || matches!(expr, Expr::Ident(rhs) if rhs == name) {
+                        continue;
+                    }
+                    let val = self.emit_expr(expr, locals, PREC_TOP, false);
+                    let _ = writeln!(out, "{pad}{name} = {val}");
+                }
+                Stmt::Repeat { count, body, .. } => {
+                    let mut loop_live = after.clone();
+                    loop {
+                        let (b_in, _) = compute_stmts_liveness(body, &loop_live);
+                        let before = loop_live.len();
+                        loop_live.extend(b_in);
+                        if loop_live.len() == before {
+                            break;
+                        }
+                    }
+                    let iv = format!("_cairnI{repeat_depth}");
+                    let _ = writeln!(out, "{pad}for {iv} := 0; {iv} < {count}; {iv}++ {{");
+                    self.emit_stmts(out, body, &mut locals.clone(), indent + 1, &loop_live, repeat_depth + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    let mut cur_cond = cond;
+                    let mut cur_then = then_body;
+                    let mut cur_else = else_body;
+                    let mut first = true;
+                    loop {
+                        let c = self.emit_expr(cur_cond, locals, PREC_TOP, true);
+                        if first {
+                            let _ = writeln!(out, "{pad}if {c} {{");
+                            first = false;
+                        } else {
+                            let _ = writeln!(out, "{pad}}} else if {c} {{");
+                        }
+                        self.emit_stmts(out, cur_then, &mut locals.clone(), indent + 1, after, repeat_depth);
+                        if cur_else.is_empty() {
+                            let _ = writeln!(out, "{pad}}}");
+                            break;
+                        }
+                        if let [Stmt::If { cond: nc, then_body: nt, else_body: ne, .. }] = cur_else.as_slice() {
+                            cur_cond = nc;
+                            cur_then = nt;
+                            cur_else = ne;
+                            continue;
+                        }
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_stmts(out, cur_else, &mut locals.clone(), indent + 1, after, repeat_depth);
+                        let _ = writeln!(out, "{pad}}}");
+                        break;
+                    }
+                }
+                Stmt::Return { expr, .. } => {
+                    let val = self.emit_expr(expr, locals, PREC_TOP, false);
+                    let _ = writeln!(out, "{pad}return {val}");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn emit_enum_variant(&self, tname: &str, variant: &str) -> String {
+        match self.prog.resolve_type(self.unit, &TypeRef::Named(tname.to_string())) {
+            Ok(ResolvedType::Enum { unit, name }) => go_variant_name(&unit, &name, variant),
+            _ => panic!("checked enum variant `{tname}.{variant}`"),
+        }
+    }
+
+    fn emit_expr(
+        &self,
+        expr: &Expr,
+        locals: &BTreeMap<String, ResolvedType>,
+        parent_prec: u8,
+        in_if_cond: bool,
+    ) -> String {
+        if let Some(n) = const_i32(expr) {
+            return format!("int32({n})");
+        }
+        match expr {
+            Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Expr::Int(n) => format!("int32({n})"),
+            Expr::Ident(name) if locals.contains_key(name) => name.clone(),
+            Expr::Ident(name) => {
+                let (tname, _) = self.prog.resolve_variant(self.unit, name).expect("checked variant");
+                self.emit_enum_variant(&tname, name)
+            }
+            Expr::Unary { op: UnOp::Not, expr } => {
+                let wrap = PREC_UNARY < parent_prec;
+                let s = format!("!{}", self.emit_expr(expr, locals, PREC_ATOM, !wrap && in_if_cond));
+                if wrap { format!("({s})") } else { s }
+            }
+            Expr::Unary { op: UnOp::Neg, expr } => {
+                let wrap = PREC_UNARY < parent_prec;
+                let s = format!("-{}", self.emit_expr(expr, locals, PREC_ATOM, false));
+                if wrap { format!("({s})") } else { s }
+            }
+            Expr::Binary { op: op @ (BinOp::Div | BinOp::Rem), lhs, rhs } => {
+                let f = if *op == BinOp::Div { "cairnI32Div" } else { "cairnI32Rem" };
+                format!(
+                    "{f}({}, {})",
+                    self.emit_expr(lhs, locals, PREC_TOP, false),
+                    self.emit_expr(rhs, locals, PREC_TOP, false)
+                )
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let (own, lp, rp, sym) = match op {
+                    BinOp::Add => (PREC_ADD, PREC_ADD, PREC_MUL, "+"),
+                    BinOp::Sub => (PREC_ADD, PREC_ADD, PREC_MUL, "-"),
+                    BinOp::Mul => (PREC_MUL, PREC_MUL, PREC_UNARY, "*"),
+                    BinOp::Or => (PREC_OR, PREC_OR, PREC_AND, "||"),
+                    BinOp::And => (PREC_AND, PREC_AND, PREC_CMP, "&&"),
+                    BinOp::Eq => (PREC_CMP, PREC_CMP, PREC_CMP + 1, "=="),
+                    BinOp::Ne => (PREC_CMP, PREC_CMP, PREC_CMP + 1, "!="),
+                    BinOp::Lt => (PREC_CMP, PREC_CMP, PREC_CMP + 1, "<"),
+                    BinOp::Le => (PREC_CMP, PREC_CMP, PREC_CMP + 1, "<="),
+                    BinOp::Gt => (PREC_CMP, PREC_CMP, PREC_CMP + 1, ">"),
+                    BinOp::Ge => (PREC_CMP, PREC_CMP, PREC_CMP + 1, ">="),
+                    BinOp::Div | BinOp::Rem => unreachable!(),
+                };
+                let wrap = own < parent_prec;
+                let cc = !wrap && in_if_cond;
+                let s = format!(
+                    "{} {sym} {}",
+                    self.emit_expr(lhs, locals, lp, cc),
+                    self.emit_expr(rhs, locals, rp, cc)
+                );
+                if wrap { format!("({s})") } else { s }
+            }
+            Expr::Call { callee, args } => {
+                let q = self.prog.resolve_callee(self.unit, callee).expect("checked callee");
+                let (owner, idx) = &self.prog.op_index[&q];
+                let target = self
+                    .prog
+                    .units
+                    .iter()
+                    .find(|u| &u.name == owner)
+                    .and_then(|u| u.ops.get(*idx))
+                    .expect("checked op");
+                let rendered: Vec<String> =
+                    args.iter().map(|a| self.emit_expr(a, locals, PREC_TOP, false)).collect();
+                format!("{}({})", go_op_name(owner, &target.name), rendered.join(", "))
+            }
+            Expr::StructLit { name, fields } => {
+                let owner = self.prog.struct_owner(self.unit, name).expect("checked struct");
+                let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
+                let inits: Vec<String> = decls
+                    .iter()
+                    .map(|fd| {
+                        let fe = fields
+                            .iter()
+                            .find(|(n, _)| n == &fd.name)
+                            .map(|(_, e)| e)
+                            .expect("checked field");
+                        format!("{}: {}", go_field_name(&fd.name), self.emit_expr(fe, locals, PREC_TOP, false))
+                    })
+                    .collect();
+                let lit = format!("{}{{{}}}", go_type_name(owner, name), inits.join(", "));
+                if in_if_cond || parent_prec >= PREC_ATOM { format!("({lit})") } else { lit }
+            }
+            Expr::Field { base, field } => {
+                if let Expr::Ident(tname) = base.as_ref()
+                    && !locals.contains_key(tname)
+                    && let Some((resolved_t, _)) = self.prog.resolve_variant(self.unit, &format!("{tname}.{field}"))
+                {
+                    return self.emit_enum_variant(&resolved_t, field);
+                }
+                format!(
+                    "{}.{}",
+                    self.emit_expr(base, locals, PREC_ATOM, in_if_cond),
+                    go_field_name(field)
+                )
+            }
+        }
+    }
+}

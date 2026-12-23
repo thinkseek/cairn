@@ -8,11 +8,14 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::ast::OpBody;
 use crate::check::{ResolvedProgram, check_program};
+use crate::go_emit::{DEFAULT_GO_PACKAGE, emit_go_module, validate_go_package_name};
 use crate::ir::emit_canonical_ir;
 use crate::json::{Json, parse as parse_json};
 use crate::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
+use crate::py_emit::emit_py_module;
 use crate::rust_emit::emit_rust_module;
 use crate::sha256::sha256_hex;
+use crate::ts_emit::emit_ts_module;
 use crate::verified_kernel::{
     CairnKernelPolicyMode, CairnKernelProofStatus, cairn_kernel_check_extern_policy,
     cairn_kernel_decide_proof_verdict, embedded_kernel_sha256, verify_kernel_invariants,
@@ -35,6 +38,10 @@ pub struct ProofChain {
     pub verified_cases: u64,
     pub header_sha256: Option<String>,
     pub rust_sha256: Option<String>,
+    pub go_package: Option<String>,
+    pub go_sha256: Option<String>,
+    pub ts_sha256: Option<String>,
+    pub py_sha256: Option<String>,
     pub extern_policy: Option<ExternPolicy>,
     pub extern_stubbed: Vec<String>,
 }
@@ -51,6 +58,9 @@ pub enum ProofField {
     VerifiedCases,
     Header,
     RustModule,
+    GoModule,
+    TsModule,
+    PyModule,
     ExternPolicy,
 }
 
@@ -67,6 +77,9 @@ impl ProofField {
             Self::VerifiedCases => "verified_cases",
             Self::Header => "header_sha256",
             Self::RustModule => "rust_sha256",
+            Self::GoModule => "go_sha256",
+            Self::TsModule => "ts_sha256",
+            Self::PyModule => "py_sha256",
             Self::ExternPolicy => "extern_policy",
         }
     }
@@ -163,16 +176,24 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     let verified_cases = root.get(ProofField::VerifiedCases.as_str()).and_then(Json::as_u64)
         .filter(|&n| n > 0)
         .ok_or_else(|| format!("missing, zero, or non-integer field {}", ProofField::VerifiedCases))?;
-    let header_sha256 = match root.get(ProofField::Header.as_str()) {
-        None => None,
-        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(_) => return Err(format!("invalid or empty string field {}", ProofField::Header)),
+    let opt_field = |f: ProofField| match root.get(f.as_str()) {
+        None => Ok(None),
+        Some(Json::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(format!("invalid or empty string field {f}")),
     };
-    let rust_sha256 = match root.get(ProofField::RustModule.as_str()) {
+    let header_sha256 = opt_field(ProofField::Header)?;
+    let rust_sha256 = opt_field(ProofField::RustModule)?;
+    let go_package = match root.get("go_package") {
         None => None,
-        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(_) => return Err(format!("invalid or empty string field {}", ProofField::RustModule)),
+        Some(Json::String(s)) => {
+            validate_go_package_name(s)?;
+            Some(s.clone())
+        }
+        Some(_) => return Err("invalid or non-string field `go_package`".to_string()),
     };
+    let go_sha256 = opt_field(ProofField::GoModule)?;
+    let ts_sha256 = opt_field(ProofField::TsModule)?;
+    let py_sha256 = opt_field(ProofField::PyModule)?;
     let extern_policy = match root.get(ProofField::ExternPolicy.as_str()) {
         None => None,
         Some(Json::String(s)) if s == ExternPolicy::RequireReal.as_str() => {
@@ -227,6 +248,10 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         verified_cases,
         header_sha256,
         rust_sha256,
+        go_package,
+        go_sha256,
+        ts_sha256,
+        py_sha256,
         extern_policy,
         extern_stubbed,
     })
@@ -347,6 +372,7 @@ pub fn verify_proof_with_policy(
     let prog = check_program(units)?;
     let (mut ir_mismatch, mut header_mismatch, mut rust_mismatch, mut archive_mismatch) =
         (None, None, None, None);
+    let (mut go_mismatch, mut ts_mismatch, mut py_mismatch) = (None, None, None);
 
     let (_, actual_ir) = emit_canonical_ir(&prog);
     if let Some(mismatch) = check_digest(ProofField::CanonicalIr, &chain.canonical_ir_sha256, actual_ir) {
@@ -390,6 +416,58 @@ pub fn verify_proof_with_policy(
             ProofField::RustModule,
             expected_rust,
             &mut rust_mismatch,
+        )? {
+            return Ok(missing);
+        }
+    }
+    if let Some(expected_go) = &chain.go_sha256 {
+        let pkg = chain.go_package.as_deref().unwrap_or(DEFAULT_GO_PACKAGE);
+        let regen_go = match emit_go_module(&prog, pkg) {
+            Ok(src) => src,
+            Err(reason) => return Ok(ProofStatus::Malformed { reason }),
+        };
+        if let Some(mismatch) = check_digest(ProofField::GoModule, expected_go, sha256_hex(regen_go.as_bytes())) {
+            go_mismatch.get_or_insert(mismatch);
+        }
+        if let Some(missing) = record_file_digest(
+            &out_dir.join("cairn_verified.go"),
+            ProofField::GoModule,
+            expected_go,
+            &mut go_mismatch,
+        )? {
+            return Ok(missing);
+        }
+    }
+    if let Some(expected_ts) = &chain.ts_sha256 {
+        let regen_ts = match emit_ts_module(&prog) {
+            Ok(src) => src,
+            Err(reason) => return Ok(ProofStatus::Malformed { reason }),
+        };
+        if let Some(mismatch) = check_digest(ProofField::TsModule, expected_ts, sha256_hex(regen_ts.as_bytes())) {
+            ts_mismatch.get_or_insert(mismatch);
+        }
+        if let Some(missing) = record_file_digest(
+            &out_dir.join("cairn_verified.ts"),
+            ProofField::TsModule,
+            expected_ts,
+            &mut ts_mismatch,
+        )? {
+            return Ok(missing);
+        }
+    }
+    if let Some(expected_py) = &chain.py_sha256 {
+        let regen_py = match emit_py_module(&prog) {
+            Ok(src) => src,
+            Err(reason) => return Ok(ProofStatus::Malformed { reason }),
+        };
+        if let Some(mismatch) = check_digest(ProofField::PyModule, expected_py, sha256_hex(regen_py.as_bytes())) {
+            py_mismatch.get_or_insert(mismatch);
+        }
+        if let Some(missing) = record_file_digest(
+            &out_dir.join("cairn_verified.py"),
+            ProofField::PyModule,
+            expected_py,
+            &mut py_mismatch,
         )? {
             return Ok(missing);
         }
@@ -463,11 +541,16 @@ pub fn verify_proof_with_policy(
     let extern_ok =
         cairn_kernel_check_extern_policy(kernel_policy, !declared_externs.is_empty(), has_stubs);
 
+    let emitted_sources_ok = rust_mismatch.is_none()
+        && go_mismatch.is_none()
+        && ts_mismatch.is_none()
+        && py_mismatch.is_none();
+
     match cairn_kernel_decide_proof_verdict(
         ir_mismatch.is_none(),
         archive_mismatch.is_none(),
         header_mismatch.is_none(),
-        rust_mismatch.is_none(),
+        emitted_sources_ok,
         extern_ok,
         cases_ok,
     ) {
@@ -478,6 +561,9 @@ pub fn verify_proof_with_policy(
         CairnKernelProofStatus::TamperedHash => Ok(ir_mismatch
             .or(header_mismatch)
             .or(rust_mismatch)
+            .or(go_mismatch)
+            .or(ts_mismatch)
+            .or(py_mismatch)
             .or(archive_mismatch)
             .unwrap_or_else(|| ProofStatus::Malformed {
                 reason: "verified kernel reported tampered hash without mismatch detail".to_owned(),
@@ -681,6 +767,9 @@ pub struct ProofSummary {
     pub ir_sha256: Option<String>,
     pub header_sha256: Option<String>,
     pub rust_sha256: Option<String>,
+    pub go_sha256: Option<String>,
+    pub ts_sha256: Option<String>,
+    pub py_sha256: Option<String>,
     pub error_kind: Option<String>,
     pub error_field: Option<String>,
     pub error_message: Option<String>,
@@ -734,6 +823,15 @@ impl ProofSummary {
         }
         if let Some(r) = &self.rust_sha256 {
             entries.push(("rust_sha256".to_owned(), Json::String(r.clone())));
+        }
+        if let Some(g) = &self.go_sha256 {
+            entries.push(("go_sha256".to_owned(), Json::String(g.clone())));
+        }
+        if let Some(t) = &self.ts_sha256 {
+            entries.push(("ts_sha256".to_owned(), Json::String(t.clone())));
+        }
+        if let Some(p) = &self.py_sha256 {
+            entries.push(("py_sha256".to_owned(), Json::String(p.clone())));
         }
         if let Some(k) = &self.error_kind {
             entries.push(("error_kind".to_owned(), Json::String(k.clone())));
@@ -860,6 +958,9 @@ pub fn summarize_proof(
     let ir_sha256 = chain.as_ref().map(|c| c.canonical_ir_sha256.clone());
     let header_sha256 = chain.as_ref().and_then(|c| c.header_sha256.clone());
     let rust_sha256 = chain.as_ref().and_then(|c| c.rust_sha256.clone());
+    let go_sha256 = chain.as_ref().and_then(|c| c.go_sha256.clone());
+    let ts_sha256 = chain.as_ref().and_then(|c| c.ts_sha256.clone());
+    let py_sha256 = chain.as_ref().and_then(|c| c.py_sha256.clone());
 
     ProofSummary {
         schema: PROOF_SUMMARY_SCHEMA,
@@ -875,6 +976,9 @@ pub fn summarize_proof(
         ir_sha256,
         header_sha256,
         rust_sha256,
+        go_sha256,
+        ts_sha256,
+        py_sha256,
         error_kind,
         error_field,
         error_message,

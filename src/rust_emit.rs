@@ -17,10 +17,10 @@ const PREC_CMP: u8 = 3;
 const PREC_UNARY: u8 = 4;
 const PREC_ATOM: u8 = 5;
 
-/// CamelCase prefix for a unit name (e.g. `pa.policy_struct` -> `PaPolicyStruct`).
-pub fn rust_unit_prefix(unit_name: &str) -> String {
-    let mut out = String::with_capacity(unit_name.len());
-    for seg in unit_name.split(|c: char| !c.is_ascii_alphanumeric()) {
+/// Convert snake_case / dotted / mixed identifier into PascalCase (ASCII).
+pub(crate) fn to_pascal_case(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for seg in raw.split(|c: char| !c.is_ascii_alphanumeric()) {
         let mut chars = seg.chars();
         if let Some(first) = chars.next() {
             out.push(first.to_ascii_uppercase());
@@ -28,6 +28,35 @@ pub fn rust_unit_prefix(unit_name: &str) -> String {
         }
     }
     out
+}
+
+/// Fail closed if any unit contains an `extern "c"` or `extern "exec"` op.
+pub(crate) fn ensure_native_only(prog: &ResolvedProgram, target_label: &str) -> Result<(), String> {
+    for u in &prog.units {
+        for op in &u.ops {
+            match &op.body {
+                OpBody::Native(_) => {}
+                OpBody::ExternC { symbol } => {
+                    return Err(format!(
+                        "cannot emit zero-FFI {target_label} for `extern \"c\"` op `{}.{}` (symbol `{symbol}`): foreign C bindings require FFI",
+                        u.name, op.name
+                    ));
+                }
+                OpBody::ExternExec { command } => {
+                    return Err(format!(
+                        "cannot emit zero-FFI {target_label} for `extern \"exec\"` op `{}.{}` (command `{command}`): process exec bindings are not supported in zero-FFI {target_label} emission",
+                        u.name, op.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// CamelCase prefix for a unit name (e.g. `pa.policy_struct` -> `PaPolicyStruct`).
+pub fn rust_unit_prefix(unit_name: &str) -> String {
+    to_pascal_case(unit_name)
 }
 
 /// Deterministic Rust enum/struct name for a nominal Cairn type.
@@ -189,7 +218,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
     Ok(out)
 }
 
-fn stmts_rust_always_return(stmts: &[Stmt]) -> bool {
+pub(crate) fn stmts_rust_always_return(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match s {
         Stmt::Return { .. } => true,
         Stmt::If { then_body, else_body, .. } => {
@@ -201,7 +230,7 @@ fn stmts_rust_always_return(stmts: &[Stmt]) -> bool {
     })
 }
 
-fn reachable_prefix(stmts: &[Stmt]) -> &[Stmt] {
+pub(crate) fn reachable_prefix(stmts: &[Stmt]) -> &[Stmt] {
     for (idx, stmt) in stmts.iter().enumerate() {
         match stmt {
             Stmt::Return { .. } => return &stmts[..=idx],
@@ -245,15 +274,29 @@ fn collect_expr_uses(expr: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Exact backward liveness over a pure native statement slice.
+/// Exact backward liveness over a pure native lexical block.
 /// Returns `(live_in, live_after_each_stmt)` for the reachable prefix.
-fn compute_stmts_liveness(
+///
+/// Any `let` binding declared directly in `stmts` goes out of scope at the end
+/// of `stmts`, so it never kills an outer binding of the same name that is in
+/// `live_out` along a falling-through path.
+pub(crate) fn compute_stmts_liveness(
     stmts: &[Stmt],
     live_out: &BTreeSet<String>,
 ) -> (BTreeSet<String>, Vec<BTreeSet<String>>) {
     let prefix = reachable_prefix(stmts);
+    let mut first_let: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, stmt) in prefix.iter().enumerate() {
+        if let Stmt::Let { name, .. } = stmt {
+            first_let.entry(name.as_str()).or_insert(idx);
+        }
+    }
     let mut live_after = vec![BTreeSet::new(); prefix.len()];
-    let mut live = live_out.clone();
+    let mut live: BTreeSet<String> = live_out
+        .iter()
+        .filter(|name| !first_let.contains_key(name.as_str()))
+        .cloned()
+        .collect();
     for (idx, stmt) in prefix.iter().enumerate().rev() {
         live_after[idx] = live.clone();
         match stmt {
@@ -270,6 +313,12 @@ fn compute_stmts_liveness(
             Stmt::Let { name, expr, .. } => {
                 if live.remove(name) {
                     collect_expr_uses(expr, &mut live);
+                }
+                if first_let.get(name.as_str()) == Some(&idx)
+                    && live_out.contains(name)
+                    && !stmts_rust_always_return(&prefix[idx + 1..])
+                {
+                    live.insert(name.clone());
                 }
             }
             Stmt::If {
@@ -304,7 +353,7 @@ fn compute_stmts_liveness(
 /// Maximum number of live assignments to `target` along any path (capped at 2).
 /// Matches `rustc`'s `unused_mut` rule so single-init locals omit `mut` while
 /// multi-write or loop-assigned locals keep `mut`.
-fn max_live_writes(target: &str, stmts: &[Stmt], live_out: &BTreeSet<String>) -> u8 {
+pub(crate) fn max_live_writes(target: &str, stmts: &[Stmt], live_out: &BTreeSet<String>) -> u8 {
     let prefix = reachable_prefix(stmts);
     let (_, live_after) = compute_stmts_liveness(prefix, live_out);
     let mut total = 0u8;

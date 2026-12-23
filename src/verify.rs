@@ -19,14 +19,17 @@ use std::process::Command;
 
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
+use crate::go_emit::{DEFAULT_GO_PACKAGE, emit_go_module};
 use crate::ir::{emit_canonical_ir, esc};
 use crate::json::{Json, parse as parse_json};
 use crate::llvm::{
-    EmitMode, c_type_name, cairn_type_base, emit_c_header, emit_llvm_ir, extern_wrapper_name,
-    has_extern_exec,
+    EmitMode, c_ident, c_type_name, cairn_type_base, emit_c_header, emit_llvm_ir,
+    extern_wrapper_name, has_extern_exec,
 };
+use crate::py_emit::emit_py_module;
 use crate::rust_emit::emit_rust_module;
 use crate::sha256::sha256_hex;
+use crate::ts_emit::emit_ts_module;
 
 /// Maximum trace events buffered per verified op invocation before failing closed.
 pub const TRACE_CAPACITY: usize = 4096;
@@ -75,6 +78,42 @@ pub struct LockSource {
     pub sha256: String,
 }
 
+/// Zero-FFI source codegen targets requested during `cairnc build`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmitTargets {
+    pub rust: bool,
+    pub go: bool,
+    pub go_package: Option<String>,
+    pub ts: bool,
+    pub py: bool,
+}
+
+impl EmitTargets {
+    pub fn all() -> Self {
+        Self {
+            rust: true,
+            go: true,
+            go_package: None,
+            ts: true,
+            py: true,
+        }
+    }
+
+    pub fn effective_go_package(&self) -> &str {
+        self.go_package.as_deref().unwrap_or(DEFAULT_GO_PACKAGE)
+    }
+}
+
+/// Optional digests of emitted zero-FFI source artifacts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EmittedSourceDigests<'a> {
+    pub rust_sha256: Option<&'a str>,
+    pub go_package: Option<&'a str>,
+    pub go_sha256: Option<&'a str>,
+    pub ts_sha256: Option<&'a str>,
+    pub py_sha256: Option<&'a str>,
+}
+
 /// Parsed `cairn.lock.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockFile {
@@ -84,6 +123,10 @@ pub struct LockFile {
     pub sources: Vec<LockSource>,
     pub header_sha256: Option<String>,
     pub rust_sha256: Option<String>,
+    pub go_package: Option<String>,
+    pub go_sha256: Option<String>,
+    pub ts_sha256: Option<String>,
+    pub py_sha256: Option<String>,
     pub extern_policy: Option<ExternPolicy>,
     pub extern_inputs: Vec<LockSource>,
 }
@@ -178,6 +221,13 @@ pub struct BuildReport {
     pub header_path: PathBuf,
     pub rust_path: Option<PathBuf>,
     pub rust_sha256: Option<String>,
+    pub go_path: Option<PathBuf>,
+    pub go_package: Option<String>,
+    pub go_sha256: Option<String>,
+    pub ts_path: Option<PathBuf>,
+    pub ts_sha256: Option<String>,
+    pub py_path: Option<PathBuf>,
+    pub py_sha256: Option<String>,
     pub extern_coverage: ExternCoverage,
 }
 
@@ -287,14 +337,33 @@ pub fn verify_and_build_with_options(
     policy: ExternPolicy,
     emit_rust: bool,
 ) -> Result<BuildReport, String> {
-    // Remove any stale proof/archive/rust output up front (fail-closed!).
+    let targets = EmitTargets {
+        rust: emit_rust,
+        ..EmitTargets::default()
+    };
+    verify_and_build_with_targets(prog, opts, policy, &targets)
+}
+
+pub fn verify_and_build_with_targets(
+    prog: &ResolvedProgram,
+    opts: &BuildOptions,
+    policy: ExternPolicy,
+    targets: &EmitTargets,
+) -> Result<BuildReport, String> {
+    // Remove any stale proof/archive/emitted source output up front (fail-closed!).
     let proof_path = opts.out_dir.join("cairn.proof.json");
     let archive_path = opts.out_dir.join("libcairn.a");
     let header_path = opts.out_dir.join("cairn.h");
     let rust_out_path = opts.out_dir.join("cairn_verified.rs");
+    let go_out_path = opts.out_dir.join("cairn_verified.go");
+    let ts_out_path = opts.out_dir.join("cairn_verified.ts");
+    let py_out_path = opts.out_dir.join("cairn_verified.py");
     let _ = fs::remove_file(&proof_path);
     let _ = fs::remove_file(&archive_path);
     let _ = fs::remove_file(&rust_out_path);
+    let _ = fs::remove_file(&go_out_path);
+    let _ = fs::remove_file(&ts_out_path);
+    let _ = fs::remove_file(&py_out_path);
 
     let extern_coverage = evaluate_extern_coverage(prog, &opts.extern_inputs, policy)
         .map_err(|refusals| format_extern_refusals(&refusals))?;
@@ -519,8 +588,30 @@ pub fn verify_and_build_with_options(
     }
 
     // Stage 4: Only AFTER 100% verification pass -> emit release -O2 LLVM IR + static lib + proof!
-    let rust_artifact = if emit_rust {
+    let rust_artifact = if targets.rust {
         let src = emit_rust_module(prog)?;
+        let sha = sha256_hex(src.as_bytes());
+        Some((src, sha))
+    } else {
+        None
+    };
+    let go_artifact = if targets.go {
+        let pkg = targets.effective_go_package().to_owned();
+        let src = emit_go_module(prog, &pkg)?;
+        let sha = sha256_hex(src.as_bytes());
+        Some((pkg, src, sha))
+    } else {
+        None
+    };
+    let ts_artifact = if targets.ts {
+        let src = emit_ts_module(prog)?;
+        let sha = sha256_hex(src.as_bytes());
+        Some((src, sha))
+    } else {
+        None
+    };
+    let py_artifact = if targets.py {
+        let src = emit_py_module(prog)?;
         let sha = sha256_hex(src.as_bytes());
         Some((src, sha))
     } else {
@@ -611,7 +702,32 @@ pub fn verify_and_build_with_options(
     } else {
         (None, None)
     };
+    let (go_path, go_package, go_sha256) = if let Some((pkg, src, sha)) = go_artifact {
+        fs::write(&go_out_path, src).map_err(|e| format!("write cairn_verified.go: {e}"))?;
+        (Some(go_out_path), Some(pkg), Some(sha))
+    } else {
+        (None, None, None)
+    };
+    let (ts_path, ts_sha256) = if let Some((src, sha)) = ts_artifact {
+        fs::write(&ts_out_path, src).map_err(|e| format!("write cairn_verified.ts: {e}"))?;
+        (Some(ts_out_path), Some(sha))
+    } else {
+        (None, None)
+    };
+    let (py_path, py_sha256) = if let Some((src, sha)) = py_artifact {
+        fs::write(&py_out_path, src).map_err(|e| format!("write cairn_verified.py: {e}"))?;
+        (Some(py_out_path), Some(sha))
+    } else {
+        (None, None)
+    };
 
+    let emitted = EmittedSourceDigests {
+        rust_sha256: rust_sha256.as_deref(),
+        go_package: go_package.as_deref(),
+        go_sha256: go_sha256.as_deref(),
+        ts_sha256: ts_sha256.as_deref(),
+        py_sha256: py_sha256.as_deref(),
+    };
     let proof_json = build_proof_json(
         prog,
         opts,
@@ -621,7 +737,7 @@ pub fn verify_and_build_with_options(
         &verify_ll_sha256,
         &release_ll_sha256,
         &header_sha256,
-        rust_sha256.as_deref(),
+        &emitted,
         &archive_sha256,
         verified_cases,
         &extern_coverage,
@@ -640,6 +756,13 @@ pub fn verify_and_build_with_options(
         header_path,
         rust_path,
         rust_sha256,
+        go_path,
+        go_package,
+        go_sha256,
+        ts_path,
+        ts_sha256,
+        py_path,
+        py_sha256,
         extern_coverage,
     })
 }
@@ -1510,7 +1633,7 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
 fn c_param_decls(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<String> {
     op.params
         .iter()
-        .map(|p| format!("{} {}", c_type_name(prog, unit, &p.ty), p.name))
+        .map(|p| format!("{} {}", c_type_name(prog, unit, &p.ty), c_ident(&p.name)))
         .collect()
 }
 
@@ -1614,7 +1737,7 @@ fn emit_native_op_c(
         .iter()
         .map(|p| {
             let rty = prog.resolve_type(unit, &p.ty).expect("checked param type");
-            (p.name.clone(), (p.name.clone(), rty))
+            (p.name.clone(), (c_ident(&p.name), rty))
         })
         .collect();
     cg.emit_stmts(out, stmts, &mut env, 1, mode);
@@ -1649,7 +1772,7 @@ fn emit_extern_wrapper_c(
     let call_args = op
         .params
         .iter()
-        .map(|p| p.name.as_str())
+        .map(|p| c_ident(&p.name))
         .collect::<Vec<_>>()
         .join(", ");
     let _ = writeln!(out, "  {ret_c} out = {symbol}({call_args});");
@@ -2175,7 +2298,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                     out,
                     "{ind}for (int _b_{pi} = 0; _b_{pi} <= 1; _b_{pi}++) {{"
                 );
-                let _ = writeln!(out, "{ind}  bool {} = (_b_{pi} != 0);", p.name);
+                let _ = writeln!(out, "{ind}  bool {} = (_b_{pi} != 0);", c_ident(&p.name));
                 header_indents.push(level);
                 level += 1;
             }
@@ -2245,17 +2368,18 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                 // Assemble the struct at the innermost field-loop leaf.
                 let pad = "  ".repeat(level);
                 let cty = c_type_name(prog, unit, &p.ty);
-                let _ = writeln!(out, "{pad}{cty} {};", p.name);
+                let cname = c_ident(&p.name);
+                let _ = writeln!(out, "{pad}{cty} {cname};");
                 for (fname, fval) in &field_values {
-                    let _ = writeln!(out, "{pad}{}.{fname} = {fval};", p.name);
+                    let _ = writeln!(out, "{pad}{cname}.{fname} = {fval};");
                 }
             }
             (TypeRef::Named(_), Domain::Exhaustive { variants }) => {
                 let ind = "  ".repeat(level);
+                let cname = c_ident(&p.name);
                 let _ = writeln!(
                     out,
-                    "{ind}for (int32_t {} = 0; {} < {variants}; {}++) {{",
-                    p.name, p.name, p.name
+                    "{ind}for (int32_t {cname} = 0; {cname} < {variants}; {cname}++) {{"
                 );
                 header_indents.push(level);
                 level += 1;
@@ -2273,7 +2397,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                     out,
                     "{ind}for (int _vi_{pi} = 0; _vi_{pi} < {len}; _vi_{pi}++) {{"
                 );
-                let _ = writeln!(out, "{ind}  int32_t {} = _vals_{pi}[_vi_{pi}];", p.name);
+                let _ = writeln!(out, "{ind}  int32_t {} = _vals_{pi}[_vi_{pi}];", c_ident(&p.name));
                 header_indents.push(level);
                 level += 1;
             }
@@ -2284,7 +2408,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
     let pad = "  ".repeat(level);
     let _ = writeln!(out, "{pad}cairn_rt_reset();");
     let ret_c = c_type_name(prog, unit, &op.ret);
-    let call_args: Vec<&str> = op.params.iter().map(|p| p.name.as_str()).collect();
+    let call_args: Vec<String> = op.params.iter().map(|p| c_ident(&p.name)).collect();
     let _ = writeln!(out, "{pad}{ret_c} out = {sym}({});", call_args.join(", "));
     let _ = writeln!(out, "{pad}total_cases++;");
 
@@ -2376,14 +2500,14 @@ fn dump_counterexample_inputs(
         let _ = writeln!(out, "{pad}  fprintf(stderr, \"  domain: exhaustive\\n\");");
     }
     for p in &op.params {
+        let cname = c_ident(&p.name);
         if let TypeRef::Named(tname) = &p.ty
             && let Some(fields) = prog.struct_fields(unit, tname)
         {
             for f in fields {
                 let _ = writeln!(
                     out,
-                    "{pad}  fprintf(stderr, \"  param {}.{name} = %ld\\n\", (long){}.{name});",
-                    p.name,
+                    "{pad}  fprintf(stderr, \"  param {}.{name} = %ld\\n\", (long){cname}.{name});",
                     p.name,
                     name = f.name
                 );
@@ -2391,8 +2515,8 @@ fn dump_counterexample_inputs(
         } else {
             let _ = writeln!(
                 out,
-                "{pad}  fprintf(stderr, \"  param {} = %ld\\n\", (long){});",
-                p.name, p.name
+                "{pad}  fprintf(stderr, \"  param {} = %ld\\n\", (long){cname});",
+                p.name
             );
         }
     }
@@ -2527,7 +2651,7 @@ fn expr_to_c_typed(
         Expr::Int(n) => (format!("((int32_t){})", c_i32_literal(*n)), ResolvedType::I32),
         Expr::Ident(name) => {
             if let Some(rty) = env.get(name) {
-                return (name.clone(), rty.clone());
+                return (c_ident(name), rty.clone());
             }
             if let Some((tname, disc)) = prog.resolve_variant(unit, name) {
                 return (
@@ -2667,7 +2791,7 @@ fn build_proof_json(
     verify_ll_sha: &str,
     release_ll_sha: &str,
     header_sha: &str,
-    rust_sha: Option<&str>,
+    emitted: &EmittedSourceDigests<'_>,
     archive_sha: &str,
     verified_cases: u64,
     extern_coverage: &ExternCoverage,
@@ -2697,8 +2821,20 @@ fn build_proof_json(
     let _ = writeln!(out, "  \"verify_llvm_ir_sha256\": \"{verify_ll_sha}\",");
     let _ = writeln!(out, "  \"release_llvm_ir_sha256\": \"{release_ll_sha}\",");
     let _ = writeln!(out, "  \"header_sha256\": \"{header_sha}\",");
-    if let Some(rs) = rust_sha {
+    if let Some(rs) = emitted.rust_sha256 {
         let _ = writeln!(out, "  \"rust_sha256\": \"{rs}\",");
+    }
+    if let Some(go_pkg) = emitted.go_package {
+        let _ = writeln!(out, "  \"go_package\": \"{}\",", esc(go_pkg));
+    }
+    if let Some(gs) = emitted.go_sha256 {
+        let _ = writeln!(out, "  \"go_sha256\": \"{gs}\",");
+    }
+    if let Some(ts) = emitted.ts_sha256 {
+        let _ = writeln!(out, "  \"ts_sha256\": \"{ts}\",");
+    }
+    if let Some(ps) = emitted.py_sha256 {
+        let _ = writeln!(out, "  \"py_sha256\": \"{ps}\",");
     }
     let _ = writeln!(out, "  \"native_archive_sha256\": \"{archive_sha}\",");
     let _ = writeln!(out, "  \"verified_cases\": {verified_cases},");
@@ -2865,12 +3001,45 @@ pub fn write_lock_spec_with_rust(
     header_sha256: &str,
     rust_sha256: Option<&str>,
 ) -> Result<(), String> {
+    write_lock_spec_with_targets(
+        lock_path,
+        spec,
+        archive_sha256,
+        header_sha256,
+        &EmittedSourceDigests {
+            rust_sha256,
+            ..EmittedSourceDigests::default()
+        },
+    )
+}
+
+/// Write a hardened `cairn.lock.json`, sealing any emitted zero-FFI source digests.
+pub fn write_lock_spec_with_targets(
+    lock_path: &Path,
+    spec: &LockSpec<'_>,
+    archive_sha256: &str,
+    header_sha256: &str,
+    emitted: &EmittedSourceDigests<'_>,
+) -> Result<(), String> {
     ensure_lock_parent(lock_path)?;
-    let rust_line = rust_sha256
-        .map(|s| format!("  \"rust_sha256\": \"{}\",\n", esc(s)))
-        .unwrap_or_default();
+    let mut extra = String::new();
+    if let Some(s) = emitted.rust_sha256 {
+        let _ = writeln!(extra, "  \"rust_sha256\": \"{}\",", esc(s));
+    }
+    if let Some(s) = emitted.go_package {
+        let _ = writeln!(extra, "  \"go_package\": \"{}\",", esc(s));
+    }
+    if let Some(s) = emitted.go_sha256 {
+        let _ = writeln!(extra, "  \"go_sha256\": \"{}\",", esc(s));
+    }
+    if let Some(s) = emitted.ts_sha256 {
+        let _ = writeln!(extra, "  \"ts_sha256\": \"{}\",", esc(s));
+    }
+    if let Some(s) = emitted.py_sha256 {
+        let _ = writeln!(extra, "  \"py_sha256\": \"{}\",", esc(s));
+    }
     let out = format!(
-        "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{}\",\n  \"archive_sha256\": \"{}\",\n  \"header_sha256\": \"{}\",\n{rust_line}  \"extern_policy\": \"{}\",\n  \"sources\": {},\n  \"extern_inputs\": {}\n}}\n",
+        "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{}\",\n  \"archive_sha256\": \"{}\",\n  \"header_sha256\": \"{}\",\n{extra}  \"extern_policy\": \"{}\",\n  \"sources\": {},\n  \"extern_inputs\": {}\n}}\n",
         esc(spec.ir_sha256),
         esc(archive_sha256),
         esc(header_sha256),
@@ -2945,26 +3114,22 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
         Some(val) => parse_lock_sources(val, "sources")?,
         None => return Err(format!("lock `{}` missing `sources`", lock_path.display())),
     };
-    let header_sha256 = match root.get("header_sha256") {
-        None => None,
-        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(_) => {
-            return Err(format!(
-                "lock `{}` has invalid or empty string field `header_sha256`",
+    let opt_str = |key: &str| -> Result<Option<String>, String> {
+        match root.get(key) {
+            None => Ok(None),
+            Some(Json::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+            Some(_) => Err(format!(
+                "lock `{}` has invalid or empty string field `{key}`",
                 lock_path.display()
-            ));
+            )),
         }
     };
-    let rust_sha256 = match root.get("rust_sha256") {
-        None => None,
-        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(_) => {
-            return Err(format!(
-                "lock `{}` has invalid or empty string field `rust_sha256`",
-                lock_path.display()
-            ));
-        }
-    };
+    let header_sha256 = opt_str("header_sha256")?;
+    let rust_sha256 = opt_str("rust_sha256")?;
+    let go_package = opt_str("go_package")?;
+    let go_sha256 = opt_str("go_sha256")?;
+    let ts_sha256 = opt_str("ts_sha256")?;
+    let py_sha256 = opt_str("py_sha256")?;
     let extern_policy = match root.get("extern_policy") {
         None => None,
         Some(Json::String(s)) if s == ExternPolicy::RequireReal.as_str() => {
@@ -2991,6 +3156,10 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
         sources,
         header_sha256,
         rust_sha256,
+        go_package,
+        go_sha256,
+        ts_sha256,
+        py_sha256,
         extern_policy,
         extern_inputs,
     })
@@ -3115,6 +3284,56 @@ pub fn evaluate_lock_spec_with_rust(
     spec: &LockSpec<'_>,
     require_rust: bool,
 ) -> LockStatus {
+    evaluate_lock_spec_with_targets(
+        lock_path,
+        spec,
+        &EmitTargets {
+            rust: require_rust,
+            ..EmitTargets::default()
+        },
+    )
+}
+
+fn check_locked_emitted_file(
+    out_dir: &Path,
+    filename: &str,
+    label: &str,
+    field: &str,
+    flag: &str,
+    expected: Option<&str>,
+    required: bool,
+) -> Option<LockStatus> {
+    if let Some(expected_sha) = expected {
+        let path = out_dir.join(filename);
+        if !path.is_file() {
+            return Some(cache_miss(format!("{label} `{}` is missing", path.display())));
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Some(cache_miss(format!(
+                    "cannot read {label} `{}`: {e}",
+                    path.display()
+                )));
+            }
+        };
+        if sha256_hex(&bytes) != expected_sha {
+            return Some(tampered(filename));
+        }
+    } else if required {
+        return Some(cache_miss(format!(
+            "lock is missing `{field}` for `{flag}`"
+        )));
+    }
+    None
+}
+
+/// Evaluate `lock_path` against `spec` and requested zero-FFI emit targets.
+pub fn evaluate_lock_spec_with_targets(
+    lock_path: &Path,
+    spec: &LockSpec<'_>,
+    targets: &EmitTargets,
+) -> LockStatus {
     let lock = match read_lock_file(lock_path) {
         Ok(lock) => lock,
         Err(reason) => return cache_miss(reason),
@@ -3141,30 +3360,59 @@ pub fn evaluate_lock_spec_with_rust(
             return tampered("cairn.h");
         }
     }
-    if let Some(expected_rust) = &lock.rust_sha256 {
-        let out_dir = spec
-            .archive_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let rust_path = out_dir.join("cairn_verified.rs");
-        if !rust_path.is_file() {
-            return cache_miss(format!("rust module `{}` is missing", rust_path.display()));
+    let out_dir = spec
+        .archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for (filename, label, field, flag, expected, required) in [
+        (
+            "cairn_verified.rs",
+            "rust module",
+            "rust_sha256",
+            "--emit-rust",
+            lock.rust_sha256.as_deref(),
+            targets.rust,
+        ),
+        (
+            "cairn_verified.go",
+            "go module",
+            "go_sha256",
+            "--emit-go",
+            lock.go_sha256.as_deref(),
+            targets.go,
+        ),
+        (
+            "cairn_verified.ts",
+            "typescript module",
+            "ts_sha256",
+            "--emit-ts",
+            lock.ts_sha256.as_deref(),
+            targets.ts,
+        ),
+        (
+            "cairn_verified.py",
+            "python module",
+            "py_sha256",
+            "--emit-py",
+            lock.py_sha256.as_deref(),
+            targets.py,
+        ),
+    ] {
+        if let Some(status) =
+            check_locked_emitted_file(out_dir, filename, label, field, flag, expected, required)
+        {
+            return status;
         }
-        let bytes = match fs::read(&rust_path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return cache_miss(format!(
-                    "cannot read rust module `{}`: {e}",
-                    rust_path.display()
-                ));
-            }
-        };
-        if sha256_hex(&bytes) != *expected_rust {
-            return tampered("cairn_verified.rs");
+    }
+    if targets.go {
+        let locked_pkg = lock.go_package.as_deref().unwrap_or(DEFAULT_GO_PACKAGE);
+        if locked_pkg != targets.effective_go_package() {
+            return cache_miss(format!(
+                "go_package changed: lock records `{locked_pkg}`, requested `{}`",
+                targets.effective_go_package()
+            ));
         }
-    } else if require_rust {
-        return cache_miss("lock is missing `rust_sha256` for `--emit-rust`");
     }
     if spec.has_extern_c || !spec.extern_inputs.is_empty() {
         if lock.extern_policy.is_none() {

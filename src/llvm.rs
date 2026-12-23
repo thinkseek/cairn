@@ -1111,7 +1111,9 @@ impl<'a> FnCodegen<'a> {
 
                     let _ = writeln!(self.body, "{body_lbl}:");
                     self.terminated = false;
+                    let saved_locals = self.locals.clone();
                     self.emit_stmts(body);
+                    self.locals = saved_locals;
                     if !self.terminated {
                         let cur2 = self.fresh();
                         let next = self.fresh();
@@ -1146,7 +1148,9 @@ impl<'a> FnCodegen<'a> {
                         );
                         let _ = writeln!(self.body, "{then_lbl}:");
                         self.terminated = false;
+                        let saved_locals = self.locals.clone();
                         self.emit_stmts(then_body);
+                        self.locals = saved_locals;
                         if !self.terminated {
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
                         }
@@ -1159,7 +1163,9 @@ impl<'a> FnCodegen<'a> {
                         );
                         let _ = writeln!(self.body, "{then_lbl}:");
                         self.terminated = false;
+                        let saved_locals = self.locals.clone();
                         self.emit_stmts(then_body);
+                        self.locals = saved_locals.clone();
                         let then_term = self.terminated;
                         if !then_term {
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
@@ -1168,6 +1174,7 @@ impl<'a> FnCodegen<'a> {
                         let _ = writeln!(self.body, "{else_lbl}:");
                         self.terminated = false;
                         self.emit_stmts(else_body);
+                        self.locals = saved_locals;
                         let else_term = self.terminated;
                         if !else_term {
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
@@ -1537,6 +1544,18 @@ impl<'a> FnCodegen<'a> {
     }
 }
 
+/// Escape C99/C11 keywords so generated `cairn.h` and C harnesses stay valid C99.
+pub(crate) fn c_ident(name: &str) -> String {
+    match name {
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do"
+        | "double" | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline"
+        | "int" | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
+        | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
+        | "volatile" | "while" => format!("cairn_{name}"),
+        _ => name.to_string(),
+    }
+}
+
 /// Emits a clean C99 header usable directly by C, Rust FFI, Swift bridging, and JNI.
 pub fn emit_c_header(prog: &ResolvedProgram) -> String {
     let mut out = String::new();
@@ -1583,7 +1602,7 @@ pub fn emit_c_header(prog: &ResolvedProgram) -> String {
             let params_c: Vec<String> = op
                 .params
                 .iter()
-                .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), p.name))
+                .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), c_ident(&p.name)))
                 .collect();
             let sig = if params_c.is_empty() {
                 "void".to_string()
