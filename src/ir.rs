@@ -118,6 +118,7 @@ pub fn ir_expr(expr: &Expr) -> IrExpr {
                 BinOp::Eq => "==", BinOp::Ne => "!=", BinOp::Lt => "<", BinOp::Le => "<=",
                 BinOp::Gt => ">", BinOp::Ge => ">=", BinOp::And => "&&", BinOp::Or => "||",
                 BinOp::Add => "+", BinOp::Sub => "-",
+                BinOp::Mul => "*", BinOp::Div => "/", BinOp::Rem => "%",
             }.to_string(),
             lhs: Box::new(ir_expr(lhs)),
             rhs: Box::new(ir_expr(rhs)),

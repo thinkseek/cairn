@@ -168,8 +168,10 @@ Backend selection runs in order:
 Environment variables:
 - `CAIRN_REQUIRE_LLVM=1` — fail closed instead of falling back to `c99-fallback` when no LLVM-capable driver (`clang` or `zig cc`) is selected.
 - `CAIRN_FORCE_C99_FALLBACK=1` — bypass `clang`/`zig cc` and force the `c99-fallback` backend for dual-path testing.
+- `CAIRN_REQUIRE_SMT=1` — fail closed if neither `z3` nor `bitwuzla` is available for full `2^32` `QF_BV` SMT proof of pure native ops.
+- `CAIRN_DISABLE_SMT=1` / `CAIRN_SMT_BIN=<path>` — disable SMT probing or point to an explicit `z3`/`bitwuzla` binary.
 
-*(Both flags recognize `1`, `true`, `TRUE`, and `yes`.)*
+*(All boolean flags recognize `1`, `true`, `TRUE`, and `yes`.)*
 
 ## Cross-Language FFI Golden Suite (`cairn.golden.v1`)
 

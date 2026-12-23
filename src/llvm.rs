@@ -425,6 +425,47 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
     if has_extern_exec(prog) {
         let _ = writeln!(out, "declare i32 @cairn_rt_exec(ptr, ptr)");
     }
+    let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
+    if uses_div {
+        out.push_str(
+            "\ndefine internal i32 @__cairn_sdiv(i32 %a, i32 %b) {\n\
+             entry:\n\
+               %z = icmp eq i32 %b, 0\n\
+               br i1 %z, label %ret_zero, label %chk_min\n\
+             ret_zero:\n\
+               ret i32 0\n\
+             chk_min:\n\
+               %is_min = icmp eq i32 %a, -2147483648\n\
+               %is_neg1 = icmp eq i32 %b, -1\n\
+               %ov = and i1 %is_min, %is_neg1\n\
+               br i1 %ov, label %ret_min, label %do_div\n\
+             ret_min:\n\
+               ret i32 -2147483648\n\
+             do_div:\n\
+               %q = sdiv i32 %a, %b\n\
+               ret i32 %q\n\
+             }\n",
+        );
+    }
+    if uses_rem {
+        out.push_str(
+            "\ndefine internal i32 @__cairn_srem(i32 %a, i32 %b) {\n\
+             entry:\n\
+               %z = icmp eq i32 %b, 0\n\
+               br i1 %z, label %ret_zero, label %chk_min\n\
+             ret_zero:\n\
+               ret i32 0\n\
+             chk_min:\n\
+               %is_min = icmp eq i32 %a, -2147483648\n\
+               %is_neg1 = icmp eq i32 %b, -1\n\
+               %ov = and i1 %is_min, %is_neg1\n\
+               br i1 %ov, label %ret_zero, label %do_rem\n\
+             do_rem:\n\
+               %r = srem i32 %a, %b\n\
+               ret i32 %r\n\
+             }\n",
+        );
+    }
     let _ = writeln!(out);
 
     // 0. Named product-struct layout types, one deterministic definition per
@@ -1311,6 +1352,24 @@ impl<'a> FnCodegen<'a> {
                     }
                     BinOp::Sub => {
                         let _ = writeln!(self.body, "  {tmp} = sub i32 {lv}, {rv}");
+                        (tmp, ResolvedType::I32)
+                    }
+                    BinOp::Mul => {
+                        let _ = writeln!(self.body, "  {tmp} = mul i32 {lv}, {rv}");
+                        (tmp, ResolvedType::I32)
+                    }
+                    BinOp::Div => {
+                        let _ = writeln!(
+                            self.body,
+                            "  {tmp} = call i32 @__cairn_sdiv(i32 {lv}, i32 {rv})"
+                        );
+                        (tmp, ResolvedType::I32)
+                    }
+                    BinOp::Rem => {
+                        let _ = writeln!(
+                            self.body,
+                            "  {tmp} = call i32 @__cairn_srem(i32 {lv}, i32 {rv})"
+                        );
                         (tmp, ResolvedType::I32)
                     }
                 }

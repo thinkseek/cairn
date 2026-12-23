@@ -8,10 +8,10 @@ thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零�
 │   ├── `type`   ──> 封闭和类型 (Sum) `A | B | C` 与积类型 (Product) `N = { f: T, ... }`，消除无效态与 bool 笛卡尔积
 │   │             └── 积类型已全链路落地：`N { f: e }` 字面量、`a.f` 投影（op 体与 rule/trace 谓词）；字段仅 `bool`/`i32`/封闭 enum，规范 IR 输出有序 `fields`；`cairn.h` 发确定性 C99 `typedef struct`，`llvm.rs` 发命名 `%struct.*` + `insertvalue`/`extractvalue`，按 clang SysV 整数聚合约定做 ≤8B 单整数 / 9–16B chunk 元组 / >16B `sret`+`byval` 合法化，`verify.rs` 按字段域校验（`bool`/封闭 enum 穷举，`i32` 边界完备代表域）
 │   ├── `op`     ──> 有界局部计算单元：
-│   │             ├── 原生体：下沉 LLVM IR / C99 fallback；支持 `let`、局部/参数重赋值 (`name = expr;`)、`if`/`else`、`return` 及静态有界循环 `repeat N { ... }`（`N: u32` 常量，循环体词法作用域隔离，`N > 0` 且全路径返回满足确定返回分析）
+│   │             ├── 原生体：下沉 LLVM IR / C99 fallback / 零 unsafe Rust (`--emit-rust`, 内置精确后向活跃性与死存储/死初值消除，保持零 `#![allow]` 且 `-D warnings` 零告警)；支持 `let`、局部/参数重赋值 (`name = expr;`)、`if`/`else`、`return`、静态有界循环 `repeat N { ... }`，以及全 32-bit 确定性无 UB 算术 `+`/`-`/`*`/`/`/`%`（`/ 0` 与 `% 0` 返回 `0`，`i32::MIN / -1 == i32::MIN`，`i32::MIN % -1 == 0`，4 后端与 SMT 位级一致）
 │   │             ├── `extern "c"`：默认 fail-closed 策略 (`ExternPolicy::RequireReal`)，缺少 `--extern <file.c|file.o>` 拒绝验证与产出；仅 `--allow-extern-stubs` (`ExternPolicy::AllowStubs`) 显式放行合成零值桩，并将 `extern_policy` 与 `extern_stubbed` 写入 `cairn.proof.json`
 │   │             └── `extern "exec"`：无 shell POSIX `fork`/`execv`/`waitpid` 进程黑盒 (`cairn_rt_exec`，无参返回 `i32` 退出码；具副作用不可声明 `trace forbid io`、不可被纯 op 调用，永不合成桩)
-│   ├── `rule`   ──> 逻辑契约 `when <cond> => <assert>` (统一前置/后置 via `out`/不变量，支持积类型字段投影)
+│   ├── `rule`   ──> 逻辑契约 `when <cond> => <assert>` (统一前置/后置 via `out`/不变量，支持积类型字段投影；静态拒绝不引用 `out` 的空洞契约；头部子句兼容可选尾分号 `;`)
 │   ├── `trace`  ──> 有序路径与效果约束 (`forbid` / `require` / `a -> b` / `when <cond> => (...)`)
 │   └── `budget` ──> 单调可加资源上界 (`mem <= ...`, `steps <= ...`)，溢出安全受检 `u64` 代数 (`BudgetCost` / `BudgetDimension` / `BudgetError::{Overflow, UnderDeclared}`：`checked_add`、`repeat N` 用 `checked_mul` + 1 头部步、分支取 `max`，跨 `uses` DAG 静态守恒且永不静默回绕)
 │
@@ -19,9 +19,11 @@ thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零�
 │   ├── Frontend    ──> `lexer.rs` + `parser.rs` + `ast.rs`
 │   ├── StaticCheck ──> `check.rs` (`uses` DAG 无环 / 类型与积类型 / `forbid io` 效果封闭 / 溢出安全可加预算代数 `BudgetCost` + `BudgetError`)
 │   ├── IR_And_LLVM ──> `ir.rs` (`cairn.ir.v2` 全语义规范 IR，覆盖全部 5 原语及原生体/规则/追踪/预算 + SHA-256) + `llvm.rs` (`verify.ll` / `release.ll` / `cairn.h`) + `sha256.rs`
-│   ├── VerifyBuild ──> `verify.rs`
-│   │             ├── 诚实校验域：`bool`/封闭 enum 穷举 (`Domain::Exhaustive`)，`i32` 参数与字段采用边界完备代表域 (`Domain::Representatives`：必含 `i32::MIN`/`-1`/`0`/`1`/`i32::MAX` 及 op 内观测字面量 `L` 的防溢出 `L-1`/`L`/`L+1`，非全 `2^32` 穷举)；反例输出 `domain: exhaustive` 或 `domain: representatives[<n>]`
+│   ├── VerifyBuild ──> `smt.rs` + `verify.rs`
+│   │             ├── 全 `2^32` QF_BV SMT 证明 (`smt.rs`)：当主机存在 `z3` 或 `bitwuzla` 时，对全部纯原生 op 自动进行全 `2^32` 32-bit 位向量 `QF_BV` 形式化证明（捕获跨参数关系型反例），并把超大笛卡尔积 op (`> 1_000_000` 例) 的原生 C 驱动收敛到受界冒烟锚点集 (`<= 65_536` 例)，彻底消除“写强规则反而超时”的反严谨惩罚；无 SMT 求解器且超限时 fail-closed 拒绝（支持 `CAIRN_REQUIRE_SMT=1` / `CAIRN_DISABLE_SMT=1` / `CAIRN_SMT_BIN`）
+│   │             ├── 诚实校验域：`bool`/封闭 enum 穷举 (`Domain::Exhaustive`)，中小规模 op (`<= 1_000_000`) 保持精确边界完备代表域 (`Domain::Representatives`)；反例输出 `domain: exhaustive`、`domain: representatives[<n>]` 或 `COUNTEREXAMPLE (SMT QF_BV / z3)`
 │   │             ├── 双后端选择：`clang-llvm` (`clang`) / `zig-cc-llvm` (`zig cc`) / `c99-fallback` (`cc`/`gcc`)，支持环境变量 `CAIRN_REQUIRE_LLVM=1`、`CAIRN_FORCE_C99_FALLBACK=1`
+│   │             ├── 四后端差分模糊验证 (`tests/smt_and_arith.rs`)：200 组确定性随机 op 覆盖 Reference Interpreter / LLVM `-O2` / C99 / `--emit-rust` (`-D warnings`) 全位级一致
 │   │             └── 字节可复现产物：`cairn.ir.json`、`verify.ll`、`release.ll`、`cairn.h`、`libcairn.a` (`-ffile-prefix-map`、`-frandom-seed=cairn`、`ar rcsD` / `ZERO_AR_DATE=1 ar rcs`) 及 `sources` 按 `(path, sha256)` 规范排序的 `cairn.proof.json` (`cairn.proof.v1`)；100% 通过后才落盘
 │   └── ProofVerify ──> `json.rs` (纯标准库严格 JSON 解析/序列化) + `proof.rs` (`cairnc proof verify` 独立可证伪证明校验：零编译器/归档器子进程，校验 `cairn.proof.v1`、源码 SHA-256、重算 `cairn.ir.v2` 与 `verify.ll`/`release.ll` 摘要并核对磁盘 `verify.ll`/`release.ll`/`libcairn.a`)
 │

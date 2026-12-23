@@ -1005,6 +1005,12 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
                 diag_type(&at)
             ));
         }
+        if !expr_references_ident(&r.assert, "out") && !expr_references_ident(&r.when, "out") {
+            return Err(format!(
+                "{}:{}: vacuous rule in op `{}`: rule must reference `out`",
+                r.span.line, r.span.col, op.name
+            ));
+        }
     }
 
     // Trace checks.
@@ -1328,7 +1334,11 @@ fn check_expr_collecting(
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge if lt == ResolvedType::I32 => {
                     Ok(ResolvedType::Bool)
                 }
-                BinOp::Add | BinOp::Sub if lt == ResolvedType::I32 => Ok(ResolvedType::I32),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                    if lt == ResolvedType::I32 =>
+                {
+                    Ok(ResolvedType::I32)
+                }
                 BinOp::And | BinOp::Or if lt == ResolvedType::Bool => Ok(ResolvedType::Bool),
                 _ => Err(format!(
                     "invalid binary op `{op:?}` on `{}`",
@@ -1648,6 +1658,96 @@ pub fn expr_budget(
             Ok(total)
         }
     }
+}
+
+fn expr_references_ident(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Bool(_) | Expr::Int(_) => false,
+        Expr::Ident(name) => name == target,
+        Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => {
+            expr_references_ident(expr, target)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_references_ident(lhs, target) || expr_references_ident(rhs, target)
+        }
+        Expr::Call { args, .. } => args.iter().any(|a| expr_references_ident(a, target)),
+        Expr::StructLit { fields, .. } => {
+            fields.iter().any(|(_, e)| expr_references_ident(e, target))
+        }
+    }
+}
+
+/// Returns `(uses_div, uses_rem)` across all native bodies, rules, and trace
+/// predicates in `prog`, so code emitters only emit division/remainder helpers
+/// when needed (preserving exact IR/Rust hashes for programs without them).
+pub fn program_uses_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
+    fn scan_expr(expr: &Expr, div: &mut bool, rem: &mut bool) {
+        match expr {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => {}
+            Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => scan_expr(expr, div, rem),
+            Expr::Binary { op, lhs, rhs } => {
+                if *op == BinOp::Div {
+                    *div = true;
+                } else if *op == BinOp::Rem {
+                    *rem = true;
+                }
+                scan_expr(lhs, div, rem);
+                scan_expr(rhs, div, rem);
+            }
+            Expr::Call { args, .. } => {
+                for a in args {
+                    scan_expr(a, div, rem);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e) in fields {
+                    scan_expr(e, div, rem);
+                }
+            }
+        }
+    }
+    fn scan_stmts(stmts: &[Stmt], div: &mut bool, rem: &mut bool) {
+        for s in stmts {
+            match s {
+                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                    scan_expr(expr, div, rem);
+                }
+                Stmt::Repeat { body, .. } => scan_stmts(body, div, rem),
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    scan_expr(cond, div, rem);
+                    scan_stmts(then_body, div, rem);
+                    scan_stmts(else_body, div, rem);
+                }
+            }
+        }
+    }
+    fn scan_traces(clauses: &[TraceClause], div: &mut bool, rem: &mut bool) {
+        for c in clauses {
+            if let TraceClause::When { cond, clauses, .. } = c {
+                scan_expr(cond, div, rem);
+                scan_traces(clauses, div, rem);
+            }
+        }
+    }
+    let (mut div, mut rem) = (false, false);
+    for u in &prog.units {
+        for op in &u.ops {
+            if let OpBody::Native(stmts) = &op.body {
+                scan_stmts(stmts, &mut div, &mut rem);
+            }
+            for r in &op.rules {
+                scan_expr(&r.when, &mut div, &mut rem);
+                scan_expr(&r.assert, &mut div, &mut rem);
+            }
+            scan_traces(&op.traces, &mut div, &mut rem);
+        }
+    }
+    (div, rem)
 }
 
 #[cfg(test)]

@@ -182,6 +182,9 @@ pub enum BinOp {
     Or,
     Add,
     Sub,
+    Mul,
+    Div,
+    Rem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
