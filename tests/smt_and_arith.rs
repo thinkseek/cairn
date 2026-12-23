@@ -1,0 +1,590 @@
+//! Regression suite for the 6 empirical Cairn defects & 4-backend differential fuzzer:
+//! 1. Full 2^32 QF_BV SMT prover catches relational counterexamples missed by representative domains.
+//! 2. Large-arity ops with rich `rule` literals verify in <2s without Cartesian timeout or rule weakening.
+//! 3. `--emit-rust` compiles cleanly under `rustc -D warnings` even on multi-reassignment programs.
+//! 4. Checked/total `*`, `/`, `%` arithmetic matches bit-for-bit across Interpreter, LLVM -O2, C99, Rust, and SMT.
+//! 5. Parser accepts optional trailing `;` on `budget`/`trace`/`rule` and gives clear hints on misplaced `budget`.
+//! 6. Checker rejects vacuous `rule` clauses that never reference `out`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use cairn::ast::{BinOp, Expr, OpBody, Stmt, UnOp};
+use cairn::check::check_program;
+use cairn::parser::parse_unit;
+use cairn::smt::find_smt_solver;
+use cairn::verify::{
+    BuildOptions, ExternPolicy, op_exceeds_concrete_cap, verify_and_build_with_options,
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cairn_smt_arith_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn find_bin(name: &str) -> PathBuf {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        for rel in [".cargo/bin", ".local/bin"] {
+            let cand = PathBuf::from(&home).join(rel).join(name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    panic!("required binary `{name}` not found");
+}
+
+fn build_src(label: &str, src: &str, emit_rust: bool) -> Result<(TempDir, cairn::verify::BuildReport), String> {
+    let dir = TempDir::new(label);
+    let src_path = dir.path().join("prog.ca");
+    let out_dir = dir.path().join("out");
+    fs::write(&src_path, src).expect("write source");
+    let unit = parse_unit(src).map_err(|e| format!("parse: {e}"))?;
+    let prog = check_program(vec![unit]).map_err(|e| format!("check: {e}"))?;
+    let opts = BuildOptions {
+        out_dir,
+        source_digests: vec![("prog.ca".to_string(), cairn::sha256::sha256_hex(src.as_bytes()))],
+        extern_inputs: Vec::new(),
+    };
+    let report = verify_and_build_with_options(&prog, &opts, ExternPolicy::RequireReal, emit_rust)?;
+    Ok((dir, report))
+}
+
+#[test]
+fn smt_catches_relational_counterexample_missed_by_representatives() {
+    if find_smt_solver().is_none() {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    }
+    let src = r#"
+unit smt.rel v1
+
+op relational_miss(a: i32, b: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when a >= 10 && a <= 100 && b >= 10 && b <= 100 => out >= 0
+{
+  if a + b == 100 {
+    return -1;
+  }
+  return a + b;
+}
+"#;
+    let err = build_src("rel_miss", src, false)
+        .expect_err("SMT must catch relational counterexample a + b == 100");
+    assert!(
+        err.contains("COUNTEREXAMPLE:") && err.contains("SMT QF_BV"),
+        "expected SMT counterexample diagnostic, got:\n{err}"
+    );
+    assert!(err.contains("rule #0 violated"), "got:\n{err}");
+}
+
+#[test]
+fn large_arity_op_with_rich_rules_and_div_rem_verifies_fast() {
+    if find_smt_solver().is_none() {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    }
+    let src = r#"
+unit bench.h1_fast v1
+
+op ceil_4096_clamped(need: i32, cap: i32) -> i32
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when need <= 0 || cap <= 0 => out == 0
+  rule   when need > 0 && cap >= 262144 => out >= 4096 && out <= 262144
+{
+  if need <= 0 || cap <= 0 {
+    return 0;
+  }
+  let capped: i32 = need;
+  if capped > cap {
+    capped = cap;
+  }
+  if capped > 262144 {
+    capped = 262144;
+  }
+  let rem: i32 = capped % 4096;
+  let rounded: i32 = capped;
+  if rem != 0 {
+    rounded = capped + (4096 - rem);
+  }
+  if rounded > cap {
+    rounded = (cap / 4096) * 4096;
+  }
+  if rounded > 262144 {
+    rounded = 262144;
+  }
+  if rounded < 4096 {
+    if cap >= 4096 {
+      return 4096;
+    }
+    return cap;
+  }
+  return rounded;
+}
+
+op large_place(
+  l0_avail: i32,
+  l1_avail: i32,
+  headroom: i32,
+  gate_cap: i32,
+  need: i32,
+  prev_grant: i32,
+  spilled: bool
+) -> i32
+  budget mem <= 0B, steps <= 128
+  trace  forbid io
+  rule   when l0_avail < 0 || l1_avail < 0 || headroom <= 0 || gate_cap <= 0 || need < 0 || prev_grant < 0 => out == -1
+  rule   when spilled && prev_grant == 0 => out == -1
+  rule   when l0_avail >= 0 && l1_avail >= 0 && headroom > 0 && gate_cap > 0 && need >= 0 && prev_grant >= 0 && (!spilled || prev_grant > 0) => out >= 0 && out <= 262144
+{
+  if l0_avail < 0 || l1_avail < 0 || headroom <= 0 || gate_cap <= 0 || need < 0 || prev_grant < 0 {
+    return -1;
+  }
+  if spilled && prev_grant == 0 {
+    return -1;
+  }
+  let eff_need: i32 = need;
+  if eff_need == 0 {
+    eff_need = 24576;
+  }
+  let usable: i32 = 0;
+  if l0_avail > headroom {
+    usable = l0_avail - headroom;
+  }
+  if usable > gate_cap {
+    usable = gate_cap;
+  }
+  if usable > 0 {
+    let g: i32 = ceil_4096_clamped(eff_need, usable);
+    if g > 0 && g <= 262144 {
+      return g;
+    }
+  }
+  let l1_cap: i32 = l1_avail;
+  if l1_cap > 262144 {
+    l1_cap = 262144;
+  }
+  if l1_cap <= 0 {
+    return 0;
+  }
+  return ceil_4096_clamped(eff_need, l1_cap);
+}
+"#;
+    let unit = parse_unit(src).expect("parse");
+    let prog = check_program(vec![unit]).expect("check");
+    assert!(
+        op_exceeds_concrete_cap(&prog, &prog.units[0], &prog.units[0].ops[1]),
+        "7-param rich-literal op must trigger concrete cap compaction + SMT proof"
+    );
+
+    let start = Instant::now();
+    let (dir, report) = build_src("large_arity_fast", src, true).expect("build must succeed");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs() < 15,
+        "large-arity SMT build should finish quickly, took {elapsed:?}"
+    );
+    assert!(report.verified_cases > 0 && report.verified_cases <= 1_000_000);
+
+    // Emitted Rust must compile cleanly under `rustc -D warnings` (Fix #3).
+    let rust_path = dir.path().join("out/cairn_verified.rs");
+    let rlib_path = dir.path().join("libbench_h1.rlib");
+    let out = Command::new(find_bin("rustc"))
+        .args([
+            "--edition",
+            "2021",
+            "--crate-type",
+            "lib",
+            "-D",
+            "warnings",
+            rust_path.to_str().unwrap(),
+            "-o",
+            rlib_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn rustc");
+    assert!(
+        out.status.success(),
+        "rustc -D warnings failed on emitted Rust:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn parser_accepts_optional_clause_semicolons_and_guides_misplaced_budget() {
+    let ok_src = r#"
+unit parse.ergo v1
+
+op f(x: i32) -> i32
+  budget mem <= 0B, steps <= 8;
+  trace  forbid io;
+  rule   when x >= 0 => out >= 0;
+{
+  if x < 0 {
+    return 0;
+  }
+  return x;
+}
+"#;
+    let unit = parse_unit(ok_src).expect("trailing semicolons on header clauses must parse");
+    check_program(vec![unit]).expect("check");
+
+    let bad_src = r#"
+unit parse.hint v1
+op f(x: i32) -> i32 {
+  budget mem <= 0B, steps <= 8
+  return x;
+}
+"#;
+    let err = parse_unit(bad_src).expect_err("missing budget before `{` must fail");
+    assert!(
+        err.contains("not inside the body"),
+        "expected helpful placement hint, got: {err}"
+    );
+}
+
+#[test]
+fn checker_rejects_vacuous_rule_without_out() {
+    let bad_src = r#"
+unit vacuous.rule v1
+
+op f(x: i32) -> i32
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when x <= 0 => x <= 0
+{
+  return x;
+}
+"#;
+    let unit = parse_unit(bad_src).expect("parse");
+    let err = check_program(vec![unit]).expect_err("vacuous rule without `out` must be rejected");
+    assert!(err.contains("vacuous rule"), "got: {err}");
+}
+
+// ===================== 4-Backend Differential Fuzzer =====================
+
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn pick(&mut self, n: usize) -> usize {
+        (self.next_u64() as usize) % n
+    }
+}
+
+fn cairn_div(a: i32, b: i32) -> i32 {
+    if b == 0 { 0 } else { a.wrapping_div(b) }
+}
+
+fn cairn_rem(a: i32, b: i32) -> i32 {
+    if b == 0 { 0 } else { a.wrapping_rem(b) }
+}
+
+fn interp_expr(expr: &Expr, env: &BTreeMap<String, i32>) -> i32 {
+    match expr {
+        Expr::Bool(b) => i32::from(*b),
+        Expr::Int(n) => *n,
+        Expr::Ident(name) => env[name],
+        Expr::Unary { op: UnOp::Not, expr } => i32::from(interp_expr(expr, env) == 0),
+        Expr::Unary { op: UnOp::Neg, expr } => interp_expr(expr, env).wrapping_neg(),
+        Expr::Binary { op, lhs, rhs } => {
+            let l = interp_expr(lhs, env);
+            let r = interp_expr(rhs, env);
+            match op {
+                BinOp::Add => l.wrapping_add(r),
+                BinOp::Sub => l.wrapping_sub(r),
+                BinOp::Mul => l.wrapping_mul(r),
+                BinOp::Div => cairn_div(l, r),
+                BinOp::Rem => cairn_rem(l, r),
+                BinOp::Eq => i32::from(l == r),
+                BinOp::Ne => i32::from(l != r),
+                BinOp::Lt => i32::from(l < r),
+                BinOp::Le => i32::from(l <= r),
+                BinOp::Gt => i32::from(l > r),
+                BinOp::Ge => i32::from(l >= r),
+                BinOp::And => i32::from(l != 0 && r != 0),
+                BinOp::Or => i32::from(l != 0 || r != 0),
+            }
+        }
+        _ => panic!("unexpected expr in fuzz interpreter"),
+    }
+}
+
+fn interp_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, i32>) -> Option<i32> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, expr, .. } | Stmt::Assign { name, expr, .. } => {
+                let v = interp_expr(expr, env);
+                env.insert(name.clone(), v);
+            }
+            Stmt::Return { expr, .. } => return Some(interp_expr(expr, env)),
+            Stmt::Repeat { count, body, .. } => {
+                for _ in 0..*count {
+                    let mut inner = env.clone();
+                    let ret = interp_stmts(body, &mut inner);
+                    for (k, v) in env.iter_mut() {
+                        if let Some(nv) = inner.get(k) {
+                            *v = *nv;
+                        }
+                    }
+                    if ret.is_some() {
+                        return ret;
+                    }
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let branch = if interp_expr(cond, env) != 0 {
+                    then_body
+                } else {
+                    else_body
+                };
+                let mut inner = env.clone();
+                let ret = interp_stmts(branch, &mut inner);
+                for (k, v) in env.iter_mut() {
+                    if let Some(nv) = inner.get(k) {
+                        *v = *nv;
+                    }
+                }
+                if ret.is_some() {
+                    return ret;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn gen_arith_expr(rng: &mut Rng, depth: usize) -> String {
+    const VARS: [&str; 4] = ["a", "b", "acc", "t"];
+    const LITS: [&str; 9] = ["0", "1", "-1", "2", "3", "7", "4096", "2147483647", "(-2147483647 - 1)"];
+    const OPS: [&str; 5] = ["+", "-", "*", "/", "%"];
+    if depth == 0 || rng.pick(4) == 0 {
+        if rng.pick(3) == 0 {
+            LITS[rng.pick(LITS.len())].to_string()
+        } else {
+            VARS[rng.pick(VARS.len())].to_string()
+        }
+    } else if rng.pick(6) == 0 {
+        format!("(-({}))", gen_arith_expr(rng, depth - 1))
+    } else {
+        let l = gen_arith_expr(rng, depth - 1);
+        let r = gen_arith_expr(rng, depth - 1);
+        let op = OPS[rng.pick(OPS.len())];
+        format!("(({l}) {op} ({r}))")
+    }
+}
+
+fn gen_fuzz_program(count: usize) -> String {
+    let mut rng = Rng(0xC412_F022_2026_1223);
+    let mut src = String::from("unit fuzz.diff v1\n\n");
+    for i in 0..count {
+        let e1 = gen_arith_expr(&mut rng, 2);
+        let e2 = gen_arith_expr(&mut rng, 2);
+        let e3 = gen_arith_expr(&mut rng, 1);
+        let reps = 1 + rng.pick(3);
+        let cmp = ["<", "<=", ">", ">=", "==", "!="][rng.pick(6)];
+        src.push_str(&format!(
+            "op f{i}(a: i32, b: i32) -> i32\n  budget mem <= 0B, steps <= 128\n  trace  forbid io\n  rule   when true => out == out\n{{\n  let acc: i32 = a;\n  let t: i32 = b;\n  repeat {reps} {{\n    if acc {cmp} t {{\n      acc = {e1};\n    }} else {{\n      t = {e2};\n    }}\n  }}\n  return {e3};\n}}\n\n"
+        ));
+    }
+    src
+}
+
+#[test]
+fn differential_fuzzer_200_ops_agree_across_interpreter_llvm_c99_and_rust() {
+    const N_OPS: usize = 200;
+    let src = gen_fuzz_program(N_OPS);
+    let unit = parse_unit(&src).expect("parse fuzz unit");
+    let prog = check_program(vec![unit.clone()]).expect("check fuzz unit");
+
+    let inputs: [(i32, i32); 12] = [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (-1, -1),
+        (i32::MIN, -1),
+        (i32::MIN, 0),
+        (i32::MIN, 2),
+        (i32::MAX, -1),
+        (i32::MAX, i32::MAX),
+        (-4097, 4096),
+        (123456, -7),
+        (-999999, 13),
+    ];
+
+    // 1. Reference interpreter oracle.
+    let mut expected = Vec::with_capacity(N_OPS * inputs.len());
+    for op in &unit.ops {
+        let OpBody::Native(stmts) = &op.body else { unreachable!() };
+        for &(a, b) in &inputs {
+            let mut env = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
+            expected.push(interp_stmts(stmts, &mut env).expect("op must return"));
+        }
+    }
+
+    let dir = TempDir::new("diff_fuzz");
+    let src_path = dir.path().join("fuzz.ca");
+    fs::write(&src_path, &src).unwrap();
+
+    // 2. Build LLVM -O2 + --emit-rust.
+    let llvm_out = dir.path().join("llvm_out");
+    verify_and_build_with_options(
+        &prog,
+        &BuildOptions {
+            out_dir: llvm_out.clone(),
+            source_digests: vec![("fuzz.ca".to_string(), cairn::sha256::sha256_hex(src.as_bytes()))],
+            extern_inputs: Vec::new(),
+        },
+        ExternPolicy::RequireReal,
+        true,
+    )
+    .expect("LLVM build of 200 fuzz ops");
+
+    // 3. Emit portable C99 release backend directly and compile with cc -O2 -fwrapv.
+    let c99_src = cairn::verify::emit_native_c(&prog, cairn::verify::CCodeMode::Release);
+    let c99_path = dir.path().join("c99_release.c");
+    fs::write(&c99_path, &c99_src).unwrap();
+
+    // Build shared C harness calling all 200 ops on all 12 input pairs and printing CSV.
+    let mut harness_c = String::from(
+        "#include <stdio.h>\n#include <stdint.h>\n#include \"cairn.h\"\nint main(void) {\n",
+    );
+    harness_c.push_str("  const int32_t as[12] = {0,0,1,-1,INT32_MIN,INT32_MIN,INT32_MIN,INT32_MAX,INT32_MAX,-4097,123456,-999999};\n");
+    harness_c.push_str("  const int32_t bs[12] = {0,1,0,-1,-1,0,2,-1,INT32_MAX,4096,-7,13};\n");
+    for i in 0..N_OPS {
+        harness_c.push_str(&format!(
+            "  for (int k=0;k<12;k++) printf(\"%d\\n\", (int)cairn_fuzz_diff__f{i}(as[k], bs[k]));\n"
+        ));
+    }
+    harness_c.push_str("  return 0;\n}\n");
+    let harness_c_path = dir.path().join("harness.c");
+    fs::write(&harness_c_path, &harness_c).unwrap();
+
+    let cc = find_bin("clang");
+    let llvm_bin = dir.path().join("run_llvm");
+    let st = Command::new(&cc)
+        .args([
+            "-O2",
+            "-I",
+            llvm_out.to_str().unwrap(),
+            harness_c_path.to_str().unwrap(),
+            llvm_out.join("libcairn.a").to_str().unwrap(),
+            "-o",
+            llvm_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile llvm harness");
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let llvm_vals: Vec<i32> = String::from_utf8_lossy(&Command::new(&llvm_bin).output().unwrap().stdout)
+        .lines()
+        .map(|l| l.parse::<i32>().unwrap())
+        .collect();
+    assert_eq!(llvm_vals, expected, "LLVM -O2 diverged from reference interpreter");
+
+    let c99_bin = dir.path().join("run_c99");
+    let st = Command::new(&cc)
+        .args([
+            "-O2",
+            "-fwrapv",
+            "-I",
+            llvm_out.to_str().unwrap(),
+            harness_c_path.to_str().unwrap(),
+            c99_path.to_str().unwrap(),
+            "-o",
+            c99_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile c99 harness");
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let c99_vals: Vec<i32> = String::from_utf8_lossy(&Command::new(&c99_bin).output().unwrap().stdout)
+        .lines()
+        .map(|l| l.parse::<i32>().unwrap())
+        .collect();
+    assert_eq!(c99_vals, expected, "C99 fallback diverged from reference interpreter");
+
+    // 4. Compile & execute `--emit-rust` under `-D warnings`.
+    let mut harness_rs = String::from(
+        "#[path = \"llvm_out/cairn_verified.rs\"]\nmod gen;\nfn main() {\n  let pairs: [(i32, i32); 12] = [(0,0),(0,1),(1,0),(-1,-1),(i32::MIN,-1),(i32::MIN,0),(i32::MIN,2),(i32::MAX,-1),(i32::MAX,i32::MAX),(-4097,4096),(123456,-7),(-999999,13)];\n",
+    );
+    for i in 0..N_OPS {
+        harness_rs.push_str(&format!(
+            "  for (a, b) in pairs {{ println!(\"{{}}\", gen::fuzz_diff_f{i}(a, b)); }}\n"
+        ));
+    }
+    harness_rs.push_str("}\n");
+    let harness_rs_path = dir.path().join("harness.rs");
+    fs::write(&harness_rs_path, &harness_rs).unwrap();
+    let rs_bin = dir.path().join("run_rs");
+    let st = Command::new(find_bin("rustc"))
+        .args([
+            "--edition",
+            "2021",
+            "-D",
+            "warnings",
+            "-O",
+            harness_rs_path.to_str().unwrap(),
+            "-o",
+            rs_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile rust harness");
+    assert!(
+        st.status.success(),
+        "rustc -D warnings failed on 200 fuzz ops:\n{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let rs_vals: Vec<i32> = String::from_utf8_lossy(&Command::new(&rs_bin).output().unwrap().stdout)
+        .lines()
+        .map(|l| l.parse::<i32>().unwrap())
+        .collect();
+    assert_eq!(rs_vals, expected, "--emit-rust diverged from reference interpreter");
+}

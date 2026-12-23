@@ -261,20 +261,36 @@ impl Parser {
                     return Err(self.err("duplicate `budget` clause on op"));
                 }
                 budget = Some(self.parse_budget()?);
+                if self.peek_kind() == &TokenKind::Semi {
+                    self.next();
+                }
             } else if self.eat_kw("trace") {
                 traces.extend(self.parse_trace_list()?);
+                if self.peek_kind() == &TokenKind::Semi {
+                    self.next();
+                }
             } else if self.eat_kw("rule") {
                 rules.push(self.parse_rule()?);
+                if self.peek_kind() == &TokenKind::Semi {
+                    self.next();
+                }
             } else {
                 break;
             }
         }
 
         let budget = budget.ok_or_else(|| {
-            format!(
-                "{}:{}: op `{name}` must declare `budget mem <= ..., steps <= ...`",
-                span.line, span.col
-            )
+            if self.peek_kind() == &TokenKind::LBrace {
+                format!(
+                    "{}:{}: op `{name}` must declare `budget mem <= ..., steps <= ...` before `{{` (place `budget`, `trace`, and `rule` clauses in the header before the opening `{{`, not inside the body)",
+                    span.line, span.col
+                )
+            } else {
+                format!(
+                    "{}:{}: op `{name}` must declare `budget mem <= ..., steps <= ...`",
+                    span.line, span.col
+                )
+            }
         })?;
 
         let body = match extern_abi.as_deref() {
@@ -563,11 +579,31 @@ impl Parser {
     }
 
     fn parse_add(&mut self) -> Result<Expr, String> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_mul()?;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::Plus => BinOp::Add,
                 TokenKind::Minus => BinOp::Sub,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_mul()?;
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Star => BinOp::Mul,
+                TokenKind::Slash => BinOp::Div,
+                TokenKind::Percent => BinOp::Rem,
                 _ => break,
             };
             self.next();

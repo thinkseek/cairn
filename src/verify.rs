@@ -299,6 +299,41 @@ pub fn verify_and_build_with_options(
     let extern_coverage = evaluate_extern_coverage(prog, &opts.extern_inputs, policy)
         .map_err(|refusals| format_extern_refusals(&refusals))?;
 
+    // Stage 0: Full 2^32 QF_BV SMT proof for pure native ops (closes relational
+    // soundness gaps and enables bounded concrete smoke checking on large-arity ops).
+    let smt_solver = crate::smt::find_smt_solver();
+    let require_smt = env_flag_enabled("CAIRN_REQUIRE_SMT");
+    if require_smt && smt_solver.is_none() {
+        return Err(
+            "CAIRN_REQUIRE_SMT=1: no SMT solver (`z3` or `bitwuzla`) found on PATH".to_string(),
+        );
+    }
+    let mut any_compacted = false;
+    for u in &prog.units {
+        for op in &u.ops {
+            if op_exceeds_concrete_cap(prog, u, op) {
+                any_compacted = true;
+                if smt_solver.is_none() {
+                    return Err(format!(
+                        "op `{}.{}` exceeds concrete enumeration cap ({CONCRETE_EXHAUSTIVE_CAP} cases) and no SMT solver (`z3`/`bitwuzla`) was found; install `z3` to formally verify large-arity ops",
+                        u.name, op.name
+                    ));
+                }
+                if !crate::smt::op_is_smt_eligible(prog, u, op) {
+                    return Err(format!(
+                        "op `{}.{}` exceeds concrete enumeration cap ({CONCRETE_EXHAUSTIVE_CAP} cases) and cannot be proved via SMT (uses extern or runtime trace clauses)",
+                        u.name, op.name
+                    ));
+                }
+            }
+        }
+    }
+    if any_compacted
+        && let Some(solver) = &smt_solver
+    {
+        crate::smt::verify_program_smt(prog, solver)?;
+    }
+
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("failed to create out dir `{}`: {e}", opts.out_dir.display()))?;
 
@@ -474,6 +509,14 @@ pub fn verify_and_build_with_options(
         .find_map(|l| l.strip_prefix("CAIRN_VERIFY_OK cases="))
         .and_then(|n| n.trim().parse::<u64>().ok())
         .ok_or_else(|| format!("unexpected verifier output: {stdout}"))?;
+
+    // Stage 3b: Full 2^32 QF_BV SMT proof for non-compacted programs (catches
+    // relational counterexamples missed by representative grids before Stage 4).
+    if !any_compacted
+        && let Some(solver) = &smt_solver
+    {
+        crate::smt::verify_program_smt(prog, solver)?;
+    }
 
     // Stage 4: Only AFTER 100% verification pass -> emit release -O2 LLVM IR + static lib + proof!
     let rust_artifact = if emit_rust {
@@ -1234,16 +1277,79 @@ fn collect_expr_i32_literals(expr: &Expr, out: &mut BTreeSet<i32>) {
 ///
 /// The `i32` representative domain is **boundary-complete over the literals
 /// that appear in the op**, not a proof over all `2^32` values.
-pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
-    let lits: Vec<i32> = collect_i32_literals(prog, unit, op).into_iter().collect();
-    let i32_reps = i32_domain_representatives(&lits);
+/// Maximum concrete Cartesian cases per op before compacting the concrete
+/// smoke grid and delegating full `2^32` rule soundness to the `QF_BV` SMT
+/// prover (`src/smt.rs`). Small/medium ops (`<= 1_000_000`) keep their exact
+/// full literal-derived representative grid unchanged.
+pub const CONCRETE_EXHAUSTIVE_CAP: u64 = 1_000_000;
+const COMPACT_SMOKE_CAP: u64 = 65_536;
+
+fn domain_cardinality(domain: &Domain) -> Option<u64> {
+    match domain {
+        Domain::Exhaustive { variants } => Some(*variants as u64),
+        Domain::Representatives { values } => Some(values.len() as u64),
+        Domain::Product { fields } => {
+            let mut prod: u64 = 1;
+            for (_, d) in fields {
+                prod = prod.checked_mul(domain_cardinality(d)?)?;
+            }
+            Some(prod)
+        }
+    }
+}
+
+fn params_cardinality(domains: &[ParamDomain]) -> Option<u64> {
+    let mut prod: u64 = 1;
+    for pd in domains {
+        prod = prod.checked_mul(domain_cardinality(&pd.domain)?)?;
+    }
+    Some(prod)
+}
+
+fn build_param_domains_with_reps(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    i32_reps: &[i32],
+) -> Vec<ParamDomain> {
     op.params
         .iter()
         .map(|p| ParamDomain {
             param: p.name.clone(),
-            domain: domain_for_type(prog, unit, &p.ty, &i32_reps, &mut BTreeSet::new()),
+            domain: domain_for_type(prog, unit, &p.ty, i32_reps, &mut BTreeSet::new()),
         })
         .collect()
+}
+
+/// True when `op`'s uncompacted concrete Cartesian domain exceeds
+/// [`CONCRETE_EXHAUSTIVE_CAP`] (requiring SMT verification).
+pub fn op_exceeds_concrete_cap(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
+    let lits: Vec<i32> = collect_i32_literals(prog, unit, op).into_iter().collect();
+    let i32_reps = i32_domain_representatives(&lits);
+    let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps);
+    !params_cardinality(&raw).is_some_and(|n| n <= CONCRETE_EXHAUSTIVE_CAP)
+}
+
+pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
+    let lits: Vec<i32> = collect_i32_literals(prog, unit, op).into_iter().collect();
+    let i32_reps = i32_domain_representatives(&lits);
+    let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps);
+    if params_cardinality(&raw).is_some_and(|n| n <= CONCRETE_EXHAUSTIVE_CAP) {
+        return raw;
+    }
+    const COMPACT_ANCHORS: &[&[i32]] = &[
+        &[i32::MIN, -1, 0, 1, i32::MAX],
+        &[-1, 0, 1],
+        &[0, 1],
+        &[0],
+    ];
+    for anchors in COMPACT_ANCHORS {
+        let compact = build_param_domains_with_reps(prog, unit, op, anchors);
+        if params_cardinality(&compact).is_some_and(|n| n <= COMPACT_SMOKE_CAP) {
+            return compact;
+        }
+    }
+    build_param_domains_with_reps(prog, unit, op, &[0])
 }
 
 fn domain_for_type(
@@ -1344,6 +1450,20 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
     let _ = writeln!(out, "#include <stdint.h>");
     let _ = writeln!(out, "#include <stdlib.h>");
     let _ = writeln!(out, "#include \"cairn.h\"\n");
+    let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
+    if uses_div {
+        out.push_str(
+            "static inline int32_t cairn_i32_div(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return INT32_MIN;\n  return a / b;\n}\n",
+        );
+    }
+    if uses_rem {
+        out.push_str(
+            "static inline int32_t cairn_i32_rem(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return 0;\n  return a % b;\n}\n",
+        );
+    }
+    if uses_div || uses_rem {
+        out.push('\n');
+    }
     emit_struct_eq_helpers(&mut out, prog);
 
     if mode == CCodeMode::Verify {
@@ -1748,6 +1868,18 @@ impl<'a> CGen<'a> {
                         ResolvedType::Bool,
                     );
                 }
+                if matches!(op, BinOp::Mul) {
+                    return (
+                        format!("((int32_t)((uint32_t)({l}) * (uint32_t)({r})))"),
+                        ResolvedType::I32,
+                    );
+                }
+                if matches!(op, BinOp::Div) {
+                    return (format!("cairn_i32_div(({l}), ({r}))"), ResolvedType::I32);
+                }
+                if matches!(op, BinOp::Rem) {
+                    return (format!("cairn_i32_rem(({l}), ({r}))"), ResolvedType::I32);
+                }
                 let sym = match op {
                     BinOp::Eq => "==",
                     BinOp::Ne => "!=",
@@ -1759,6 +1891,7 @@ impl<'a> CGen<'a> {
                     BinOp::Or => "||",
                     BinOp::Add => "+",
                     BinOp::Sub => "-",
+                    BinOp::Mul | BinOp::Div | BinOp::Rem => unreachable!(),
                 };
                 let out_ty = if matches!(op, BinOp::Add | BinOp::Sub) {
                     ResolvedType::I32
@@ -1857,6 +1990,20 @@ fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) 
     let _ = writeln!(out, "#include <stdio.h>");
     let _ = writeln!(out, "#include <stdlib.h>");
     let _ = writeln!(out, "#include \"cairn.h\"\n");
+    let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
+    if uses_div {
+        out.push_str(
+            "static inline int32_t cairn_i32_div(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return INT32_MIN;\n  return a / b;\n}\n",
+        );
+    }
+    if uses_rem {
+        out.push_str(
+            "static inline int32_t cairn_i32_rem(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return 0;\n  return a % b;\n}\n",
+        );
+    }
+    if uses_div || uses_rem {
+        out.push('\n');
+    }
     emit_struct_eq_helpers(&mut out, prog);
 
     // Trace name and IO-effect tables for human-readable counterexamples.
@@ -2416,6 +2563,18 @@ fn expr_to_c_typed(
                         ResolvedType::I32,
                     );
                 }
+                BinOp::Mul => {
+                    return (
+                        format!("((int32_t)((uint32_t)({l}) * (uint32_t)({r})))"),
+                        ResolvedType::I32,
+                    );
+                }
+                BinOp::Div => {
+                    return (format!("cairn_i32_div(({l}), ({r}))"), ResolvedType::I32);
+                }
+                BinOp::Rem => {
+                    return (format!("cairn_i32_rem(({l}), ({r}))"), ResolvedType::I32);
+                }
                 BinOp::Eq | BinOp::Ne => {
                     if let ResolvedType::Struct { unit: owner, name } = &lty {
                         let helper = struct_eq_helper_name(owner, name);
@@ -2441,7 +2600,9 @@ fn expr_to_c_typed(
                 BinOp::Ge => ">=",
                 BinOp::And => "&&",
                 BinOp::Or => "||",
-                BinOp::Add | BinOp::Sub => unreachable!("handled above"),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    unreachable!("handled above")
+                }
             };
             (format!("(({l}) {sym} ({r}))"), ResolvedType::Bool)
         }

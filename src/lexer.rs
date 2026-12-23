@@ -29,6 +29,9 @@ pub enum TokenKind {
     FatArrow,
     Plus,
     Minus,
+    Star,
+    Slash,
+    Percent,
     Eof,
 }
 
@@ -101,6 +104,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             b'>' => Some(TokenKind::Gt),
             b'+' => Some(TokenKind::Plus),
             b'-' => Some(TokenKind::Minus),
+            b'*' => Some(TokenKind::Star),
+            b'/' => Some(TokenKind::Slash),
+            b'%' => Some(TokenKind::Percent),
             _ => None,
         } {
             out.push(Token { kind, span });
