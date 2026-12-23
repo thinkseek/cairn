@@ -108,10 +108,74 @@ op relational_miss(a: i32, b: i32) -> i32
     let err = build_src("rel_miss", src, false)
         .expect_err("SMT must catch relational counterexample a + b == 100");
     assert!(
-        err.contains("COUNTEREXAMPLE:") && err.contains("SMT QF_BV"),
+        err.contains("COUNTEREXAMPLE:") && err.contains("SMT QF_"),
         "expected SMT counterexample diagnostic, got:\n{err}"
     );
     assert!(err.contains("rule #0 violated"), "got:\n{err}");
+}
+
+#[test]
+fn smt_qflia_proves_h4_chained_subtraction_and_qfbv_handles_nonlinear_mul() {
+    if find_smt_solver().is_none() {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    }
+    // 1. Chained-subtraction 4-bucket repeat-4 rule (previously 15s QF_BV timeout -> <1s in QF_LIA).
+    let h4_src = r#"
+unit smt.h4_fast v1
+
+op h4_check(b0: i32, b1: i32, b2: i32, b3: i32, adv: i32, ref: i32, cap: i32) -> bool
+  budget mem <= 0B, steps <= 128
+  trace  forbid io
+  rule   when b0 >= 0 && b1 >= 0 && b2 >= 0 && b3 >= 0 && adv == 0 && ref >= 0 && cap > 0
+              && b0 <= cap && b1 <= cap - b0 && b2 <= cap - b0 - b1 && b3 <= cap - b0 - b1 - b2
+              => out == false
+{
+  if b0 < 0 || b1 < 0 || b2 < 0 || b3 < 0 || adv < 0 || ref < 0 || cap <= 0 {
+    return true;
+  }
+  let c0: i32 = b0;
+  let c1: i32 = b1;
+  let c2: i32 = b2;
+  let c3: i32 = b3;
+  let rem: i32 = adv;
+  if rem > 4 { rem = 4; }
+  let clref: i32 = ref;
+  if clref > cap { clref = cap; }
+  let og: bool = rem > 0 && ref > cap;
+  repeat 4 {
+    if rem > 0 {
+      c3 = c2; c2 = c1; c1 = c0; c0 = clref;
+      rem = rem - 1;
+    }
+  }
+  if c0 > cap { c0 = cap; og = true; }
+  if c1 > cap { c1 = cap; og = true; }
+  if c2 > cap { c2 = cap; og = true; }
+  if c3 > cap { c3 = cap; og = true; }
+  let acc: i32 = c0;
+  if acc > cap - c1 { acc = cap; og = true; } else { acc = acc + c1; }
+  if acc > cap - c2 { acc = cap; og = true; } else { acc = acc + c2; }
+  if acc > cap - c3 { og = true; }
+  return og;
+}
+
+op nonlin_ok(x: i32, y: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when x >= 0 && x <= 100 && y >= 0 && y <= 100 => out >= 0 && out <= 10000
+{
+  return x * y;
+}
+"#;
+    let t0 = Instant::now();
+    let _ = build_src("h4_qflia_and_nonlin", h4_src, true)
+        .expect("QF_LIA h4 + QF_BV non-linear must verify fast");
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "QF_LIA h4 + QF_BV non-linear took {:?}",
+        t0.elapsed()
+    );
 }
 
 #[test]

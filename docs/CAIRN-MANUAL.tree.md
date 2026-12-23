@@ -20,7 +20,7 @@ thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零�
 │   ├── StaticCheck ──> `check.rs` (`uses` DAG 无环 / 类型与积类型 / `forbid io` 效果封闭 / 溢出安全可加预算代数 `BudgetCost` + `BudgetError`)
 │   ├── IR_And_LLVM ──> `ir.rs` (`cairn.ir.v2` 全语义规范 IR，覆盖全部 5 原语及原生体/规则/追踪/预算 + SHA-256) + `llvm.rs` (`verify.ll` / `release.ll` / `cairn.h`) + `sha256.rs`
 │   ├── VerifyBuild ──> `smt.rs` + `verify.rs`
-│   │             ├── 全 `2^32` QF_BV SMT 证明 (`smt.rs`)：当主机存在 `z3` 或 `bitwuzla` 时，对全部纯原生 op 自动进行全 `2^32` 32-bit 位向量 `QF_BV` 形式化证明（捕获跨参数关系型反例），并把超大笛卡尔积 op (`> 1_000_000` 例) 的原生 C 驱动收敛到受界冒烟锚点集 (`<= 65_536` 例)，彻底消除“写强规则反而超时”的反严谨惩罚；无 SMT 求解器且超限时 fail-closed 拒绝（支持 `CAIRN_REQUIRE_SMT=1` / `CAIRN_DISABLE_SMT=1` / `CAIRN_SMT_BIN`）
+│   │             ├── 全 `2^32` 精确 SMT 证明 (`smt.rs`)：当主机存在 `z3` 或 `bitwuzla` 时，对纯原生 op 自动做全 `2^32` 精确形式化证明——线性/常量乘除模 op 在 `z3` 上走精确 32-bit 回绕 `QF_LIA` 编码 + 单 op 增量 `(push 1)/(pop 1)` 批验（毫秒级，消除 `repeat` 多桶求和位爆超时），非线性变量乘除模自动切 `QF_BV`；超大笛卡尔积 op (`> 1_000_000` 例) 的原生 C 驱动收敛到受界冒烟锚点集 (`<= 65_536` 例)，无 SMT 求解器且超限时 fail-closed 拒绝（支持 `CAIRN_REQUIRE_SMT=1` / `CAIRN_DISABLE_SMT=1` / `CAIRN_SMT_BIN`）
 │   │             ├── 诚实校验域：`bool`/封闭 enum 穷举 (`Domain::Exhaustive`)，中小规模 op (`<= 1_000_000`) 保持精确边界完备代表域 (`Domain::Representatives`)；反例输出 `domain: exhaustive`、`domain: representatives[<n>]` 或 `COUNTEREXAMPLE (SMT QF_BV / z3)`
 │   │             ├── 双后端选择：`clang-llvm` (`clang`) / `zig-cc-llvm` (`zig cc`) / `c99-fallback` (`cc`/`gcc`)，支持环境变量 `CAIRN_REQUIRE_LLVM=1`、`CAIRN_FORCE_C99_FALLBACK=1`
 │   │             ├── 四后端差分模糊验证 (`tests/smt_and_arith.rs`)：200 组确定性随机 op 覆盖 Reference Interpreter / LLVM `-O2` / C99 / `--emit-rust` (`-D warnings`) 全位级一致
