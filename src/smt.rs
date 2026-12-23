@@ -762,7 +762,12 @@ fn verify_op_smt(
         if !get_syms.is_empty() {
             let _ = writeln!(script, "(get-value ({}))", get_syms.join(" "));
         }
-        let output = run_smt_solver(solver, &script)?;
+        let output = run_smt_solver(solver, &script).map_err(|e| {
+            format!(
+                "{e} (while verifying `{}.{}` rule #{idx} at line {line})",
+                unit.name, op.name
+            )
+        })?;
         let first_line = output.lines().next().unwrap_or("").trim();
         match first_line {
             "unsat" => {}

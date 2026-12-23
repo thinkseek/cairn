@@ -1750,6 +1750,66 @@ pub fn program_uses_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
     (div, rem)
 }
 
+/// Returns `(uses_div, uses_rem)` across native op bodies only (excluding
+/// `rule`/`trace` predicates), used by `--emit-rust` so helper functions are
+/// never emitted as `dead_code` when `/` or `%` appears only in rules.
+pub fn program_bodies_use_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
+    fn scan_expr(expr: &Expr, div: &mut bool, rem: &mut bool) {
+        match expr {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => {}
+            Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => scan_expr(expr, div, rem),
+            Expr::Binary { op, lhs, rhs } => {
+                if *op == BinOp::Div {
+                    *div = true;
+                } else if *op == BinOp::Rem {
+                    *rem = true;
+                }
+                scan_expr(lhs, div, rem);
+                scan_expr(rhs, div, rem);
+            }
+            Expr::Call { args, .. } => {
+                for a in args {
+                    scan_expr(a, div, rem);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e) in fields {
+                    scan_expr(e, div, rem);
+                }
+            }
+        }
+    }
+    fn scan_stmts(stmts: &[Stmt], div: &mut bool, rem: &mut bool) {
+        for s in stmts {
+            match s {
+                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                    scan_expr(expr, div, rem);
+                }
+                Stmt::Repeat { body, .. } => scan_stmts(body, div, rem),
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    scan_expr(cond, div, rem);
+                    scan_stmts(then_body, div, rem);
+                    scan_stmts(else_body, div, rem);
+                }
+            }
+        }
+    }
+    let (mut div, mut rem) = (false, false);
+    for u in &prog.units {
+        for op in &u.ops {
+            if let OpBody::Native(stmts) = &op.body {
+                scan_stmts(stmts, &mut div, &mut rem);
+            }
+        }
+    }
+    (div, rem)
+}
+
 #[cfg(test)]
 mod struct_frontend_tests {
     use super::*;
