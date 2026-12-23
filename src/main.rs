@@ -1,6 +1,6 @@
 //! `cairnc` CLI:
 //!   cairnc check <file.ca...> [--json]
-//!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--json]
+//!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]
 //!   cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
 //!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]
 //!   cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use cairn::ast::OpBody;
 use cairn::check::{ResolvedProgram, check_program};
+use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
 use cairn::proof::{
@@ -22,9 +23,10 @@ use cairn::proof::{
 };
 use cairn::sha256::sha256_hex;
 use cairn::verify::{
-    BuildOptions, BuildReport, ExternPolicy, LockSpec, LockStatus, evaluate_lock_spec,
-    evaluate_lock_spec_with_rust, hash_extern_inputs, load_units_from_paths, lock_status_message,
-    verify_and_build_with_options, verify_and_build_with_policy, write_lock_spec_with_rust,
+    BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
+    LockStatus, evaluate_lock_spec, evaluate_lock_spec_with_targets, hash_extern_inputs,
+    load_units_from_paths, lock_status_message, verify_and_build_with_policy,
+    verify_and_build_with_targets, write_lock_spec_with_targets,
 };
 
 pub const CLI_SCHEMA: &str = "cairn.cli.v1";
@@ -90,7 +92,7 @@ pub enum Command {
         extern_inputs: Vec<PathBuf>,
         extern_policy: ExternPolicy,
         lock_path: Option<PathBuf>,
-        emit_rust: bool,
+        emit_targets: EmitTargets,
         json: bool,
     },
     Verify {
@@ -139,6 +141,9 @@ pub struct CliReport {
     pub verified_cases: Option<u64>,
     pub ir_sha256: Option<String>,
     pub rust_sha256: Option<String>,
+    pub go_sha256: Option<String>,
+    pub ts_sha256: Option<String>,
+    pub py_sha256: Option<String>,
     pub backend: Option<String>,
     pub extern_policy: Option<String>,
     pub cache_hit: Option<bool>,
@@ -148,7 +153,8 @@ impl CliReport {
     pub fn ok(command: &str, message: Option<String>, verified_cases: Option<u64>, ir_sha256: Option<String>) -> Self {
         Self {
             schema: CLI_SCHEMA, ok: true, command: command.to_owned(), kind: None, message,
-            verified_cases, ir_sha256, rust_sha256: None, backend: None, extern_policy: None, cache_hit: None,
+            verified_cases, ir_sha256, rust_sha256: None, go_sha256: None, ts_sha256: None,
+            py_sha256: None, backend: None, extern_policy: None, cache_hit: None,
         }
     }
 
@@ -156,7 +162,8 @@ impl CliReport {
         Self {
             schema: CLI_SCHEMA, ok: false, command: command.to_owned(), kind: Some(err.kind),
             message: Some(err.message.clone()), verified_cases: None, ir_sha256: None,
-            rust_sha256: None, backend: None, extern_policy: None, cache_hit: None,
+            rust_sha256: None, go_sha256: None, ts_sha256: None, py_sha256: None,
+            backend: None, extern_policy: None, cache_hit: None,
         }
     }
 
@@ -178,6 +185,9 @@ impl CliReport {
         if let Some(n) = self.verified_cases { entries.push(("verified_cases".to_owned(), Json::Number(i64::try_from(n).unwrap_or(i64::MAX)))); }
         if let Some(ir) = &self.ir_sha256 { entries.push(("ir_sha256".to_owned(), Json::String(ir.clone()))); }
         if let Some(rs) = &self.rust_sha256 { entries.push(("rust_sha256".to_owned(), Json::String(rs.clone()))); }
+        if let Some(gs) = &self.go_sha256 { entries.push(("go_sha256".to_owned(), Json::String(gs.clone()))); }
+        if let Some(ts) = &self.ts_sha256 { entries.push(("ts_sha256".to_owned(), Json::String(ts.clone()))); }
+        if let Some(ps) = &self.py_sha256 { entries.push(("py_sha256".to_owned(), Json::String(ps.clone()))); }
         if let Some(b) = &self.backend { entries.push(("backend".to_owned(), Json::String(b.clone()))); }
         if let Some(ep) = &self.extern_policy { entries.push(("extern_policy".to_owned(), Json::String(ep.clone()))); }
         if let Some(hit) = self.cache_hit { entries.push(("cache_hit".to_owned(), Json::Bool(hit))); }
@@ -200,6 +210,14 @@ impl CliOutcome {
 
     fn with_rust_sha256(mut self, rust_sha256: Option<String>) -> Self {
         self.report.rust_sha256 = rust_sha256;
+        self
+    }
+
+    fn with_emitted_digests(mut self, rust: Option<String>, go: Option<String>, ts: Option<String>, py: Option<String>) -> Self {
+        self.report.rust_sha256 = rust;
+        self.report.go_sha256 = go;
+        self.report.ts_sha256 = ts;
+        self.report.py_sha256 = py;
         self
     }
 }
@@ -270,7 +288,7 @@ fn emit_error(command: &str, err: &CliError, json: bool) {
 }
 
 fn is_value_flag(arg: &str) -> bool {
-    matches!(arg, "--out" | "--lock" | "--extern" | "--source-root")
+    matches!(arg, "--out" | "--lock" | "--extern" | "--source-root" | "--go-package")
 }
 
 fn detect_json_flag(args: &[String]) -> bool {
@@ -362,7 +380,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let (mut files, mut extern_inputs) = (Vec::new(), Vec::new());
     let (mut out_dir, mut lock_path) = (None, None);
     let mut extern_policy = ExternPolicy::RequireReal;
-    let mut emit_rust = false;
+    let mut emit_targets = EmitTargets::default();
     let build_flags = cmd != "check";
     let mut i = 0;
     while i < args.len() {
@@ -373,7 +391,22 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--lock", "a lock file path")? { lock_path = Some(v); }
         else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--extern", "a file path")? { extern_inputs.push(v); }
         else if build_flags && arg == "--allow-extern-stubs" { extern_policy = ExternPolicy::AllowStubs; }
-        else if cmd == "build" && arg == "--emit-rust" { emit_rust = true; }
+        else if cmd == "build" && arg == "--emit-rust" { emit_targets.rust = true; }
+        else if cmd == "build" && arg == "--emit-go" { emit_targets.go = true; }
+        else if cmd == "build" && let Some(v) = take_or_eq(args, &mut i, "--go-package", "a Go package name")? {
+            let pkg = v.to_string_lossy().into_owned();
+            validate_go_package_name(&pkg).map_err(CliError::usage)?;
+            emit_targets.go = true;
+            emit_targets.go_package = Some(pkg);
+        }
+        else if cmd == "build" && arg == "--emit-ts" { emit_targets.ts = true; }
+        else if cmd == "build" && arg == "--emit-py" { emit_targets.py = true; }
+        else if cmd == "build" && arg == "--emit-all" {
+            emit_targets.rust = true;
+            emit_targets.go = true;
+            emit_targets.ts = true;
+            emit_targets.py = true;
+        }
         else if arg.starts_with('-') { return Err(unknown_flag_error(arg)); }
         else { files.push(PathBuf::from(arg)); }
         i += 1;
@@ -382,7 +415,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
     Ok(match cmd {
         "check" => Command::Check { files, json },
-        "build" => Command::Build { files, out_dir, extern_inputs, extern_policy, lock_path, emit_rust, json },
+        "build" => Command::Build { files, out_dir, extern_inputs, extern_policy, lock_path, emit_targets, json },
         _ => Command::Verify { files, out_dir, extern_inputs, extern_policy, lock_path, json },
     })
 }
@@ -464,9 +497,19 @@ fn load_and_check(files: &[PathBuf]) -> Result<CheckedProgram, CliError> {
 }
 
 fn format_verified_line(subcmd: &str, report: &BuildReport, lock: Option<&Path>) -> String {
-    let rust_part = report.rust_path.as_ref().map(|p| format!(", rust={}", p.display())).unwrap_or_default();
+    let mut extra = String::new();
+    for (label, path) in [
+        ("rust", &report.rust_path),
+        ("go", &report.go_path),
+        ("ts", &report.ts_path),
+        ("py", &report.py_path),
+    ] {
+        if let Some(p) = path {
+            extra.push_str(&format!(", {label}={}", p.display()));
+        }
+    }
     let base = format!(
-        "cairnc {subcmd}: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={}{rust_part})",
+        "cairnc {subcmd}: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={}{extra})",
         report.verified_cases, report.backend.as_str(), &report.ir_sha256[..12],
         report.archive_path.display(), report.proof_path.display()
     );
@@ -481,7 +524,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             let line = format!("cairnc check: OK ({} unit(s), ir_sha256={ir_sha256})", prog.units.len());
             Ok(ExecOutcome::Standard(CliOutcome::ok("check", line, None, Some(ir_sha256))))
         }
-        Command::Build { files, out_dir, extern_inputs, extern_policy, lock_path, emit_rust, json } => {
+        Command::Build { files, out_dir, extern_inputs, extern_policy, lock_path, emit_targets, json } => {
             let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
             let archive_path = out_dir.join("libcairn.a");
             let header_path = out_dir.join("cairn.h");
@@ -497,7 +540,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     extern_inputs: &digests,
                     has_extern_c,
                 };
-                let status = evaluate_lock_spec_with_rust(lock, &spec, emit_rust);
+                let status = evaluate_lock_spec_with_targets(lock, &spec, &emit_targets);
                 if matches!(status, LockStatus::CacheHit {}) {
                     let line = format!(
                         "cairnc build: CACHE HIT (lock={}, {} source(s), ir={}, archive={}) — no rebuild",
@@ -514,7 +557,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 None
             };
             let opts = BuildOptions { out_dir, extern_inputs, source_digests: source_digests.clone() };
-            let report = verify_and_build_with_options(&prog, &opts, extern_policy, emit_rust).map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
+            let report = verify_and_build_with_targets(&prog, &opts, extern_policy, &emit_targets).map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
             if let (Some(lock), Some(digests)) = (&lock_path, &extern_digests) {
                 let header_bytes = fs::read(&report.header_path)
                     .map_err(|e| CliError::new(CliErrorKind::Lock, format!("read header `{}`: {e}", report.header_path.display())))?;
@@ -528,13 +571,20 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     extern_inputs: digests,
                     has_extern_c,
                 };
-                write_lock_spec_with_rust(lock, &spec, &report.archive_sha256, &header_sha256, report.rust_sha256.as_deref())
+                let emitted = EmittedSourceDigests {
+                    rust_sha256: report.rust_sha256.as_deref(),
+                    go_package: report.go_package.as_deref(),
+                    go_sha256: report.go_sha256.as_deref(),
+                    ts_sha256: report.ts_sha256.as_deref(),
+                    py_sha256: report.py_sha256.as_deref(),
+                };
+                write_lock_spec_with_targets(lock, &spec, &report.archive_sha256, &header_sha256, &emitted)
                     .map_err(|e| CliError::new(CliErrorKind::Lock, e))?;
             }
             let line = format_verified_line("build", &report, lock_path.as_deref());
             Ok(ExecOutcome::Standard(
                 CliOutcome::ok("build", line, Some(report.verified_cases), Some(report.ir_sha256))
-                    .with_rust_sha256(report.rust_sha256)
+                    .with_emitted_digests(report.rust_sha256, report.go_sha256, report.ts_sha256, report.py_sha256)
                     .with_telemetry(Some(report.backend.as_str().to_owned()), Some(report.extern_coverage.policy.as_str().to_owned()), Some(false)),
             ))
         }
@@ -599,7 +649,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -629,9 +679,33 @@ mod tests {
         assert_eq!(parse_args(&args(&["--json", "check", "a.ca"])).unwrap(), Command::Check { files: vec!["a.ca".into()], json: true });
         assert_eq!(
             parse_args(&args(&["build", "a.ca", "--out=out_dir", "--extern=ext.c", "--lock=cairn.lock.json", "--allow-extern-stubs", "--emit-rust", "--json"])).unwrap(),
-            Command::Build { files: vec!["a.ca".into()], out_dir: "out_dir".into(), extern_inputs: vec!["ext.c".into()], extern_policy: ExternPolicy::AllowStubs, lock_path: Some("cairn.lock.json".into()), emit_rust: true, json: true }
+            Command::Build {
+                files: vec!["a.ca".into()],
+                out_dir: "out_dir".into(),
+                extern_inputs: vec!["ext.c".into()],
+                extern_policy: ExternPolicy::AllowStubs,
+                lock_path: Some("cairn.lock.json".into()),
+                emit_targets: EmitTargets { rust: true, ..EmitTargets::default() },
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["build", "a.ca", "--emit-all", "--go-package=policy"])).unwrap(),
+            Command::Build {
+                files: vec!["a.ca".into()],
+                out_dir: "cairn-out".into(),
+                extern_inputs: vec![],
+                extern_policy: ExternPolicy::RequireReal,
+                lock_path: None,
+                emit_targets: EmitTargets { rust: true, go: true, go_package: Some("policy".into()), ts: true, py: true },
+                json: false,
+            }
         );
         assert!(usage().contains("--emit-rust"));
+        assert!(usage().contains("--emit-go"));
+        assert!(usage().contains("--emit-ts"));
+        assert!(usage().contains("--emit-py"));
+        assert!(usage().contains("--emit-all"));
         assert_eq!(parse_args(&args(&["verify", "a.ca"])).unwrap(), Command::Verify { files: vec!["a.ca".into()], out_dir: "cairn-out".into(), extern_inputs: vec![], extern_policy: ExternPolicy::RequireReal, lock_path: None, json: false });
         assert_eq!(
             parse_args(&args(&["proof", "--json", "verify", "p.json", "--out", "out", "--source-root=src_root"])).unwrap(),
