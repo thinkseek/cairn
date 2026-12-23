@@ -90,6 +90,29 @@ fn rust_unused_ident(name: &str) -> String {
     }
 }
 
+fn format_rust_i32(n: i32) -> String {
+    if n == i32::MIN {
+        return "i32::MIN".to_string();
+    }
+    let abs = n.unsigned_abs();
+    if abs < 100_000 {
+        return format!("{n}i32");
+    }
+    let digits = abs.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3 + 5);
+    if n < 0 {
+        grouped.push('-');
+    }
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push('_');
+        }
+        grouped.push(ch);
+    }
+    grouped.push_str("_i32");
+    grouped
+}
+
 fn rust_type_for_resolved(ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "bool".to_string(),
@@ -547,8 +570,8 @@ impl<'a> RustFnGen<'a> {
         match expr {
             Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Expr::Int(n) if *n == i32::MIN => "i32::MIN".to_string(),
-            Expr::Int(n) if *n < 0 && parent_prec >= PREC_ATOM => format!("({n}i32)"),
-            Expr::Int(n) => format!("{n}i32"),
+            Expr::Int(n) if *n < 0 && parent_prec >= PREC_ATOM => format!("({})", format_rust_i32(*n)),
+            Expr::Int(n) => format_rust_i32(*n),
             Expr::Ident(name) if locals.contains_key(name) => rust_ident(name),
             Expr::Ident(name) => {
                 let (tname, _) = self.prog.resolve_variant(self.unit, name).expect("checked variant");
