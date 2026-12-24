@@ -283,6 +283,9 @@ pub(crate) fn stmts_rust_always_return(stmts: &[Stmt]) -> bool {
                 && stmts_rust_always_return(then_body)
                 && stmts_rust_always_return(else_body)
         }
+        Stmt::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| stmts_rust_always_return(&a.body))
+        }
         _ => false,
     })
 }
@@ -301,6 +304,12 @@ pub(crate) fn reachable_prefix(stmts: &[Stmt]) -> &[Stmt] {
             {
                 return &stmts[..=idx];
             }
+            Stmt::Match { arms, .. }
+                if !arms.is_empty()
+                    && arms.iter().all(|a| stmts_rust_always_return(&a.body)) =>
+            {
+                return &stmts[..=idx];
+            }
             _ => {}
         }
     }
@@ -313,7 +322,9 @@ fn collect_expr_uses(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Ident(name) => {
             out.insert(name.clone());
         }
-        Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => collect_expr_uses(expr, out),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            collect_expr_uses(expr, out)
+        }
         Expr::Binary { lhs, rhs, .. } => {
             collect_expr_uses(lhs, out);
             collect_expr_uses(rhs, out);
@@ -390,6 +401,17 @@ pub(crate) fn compute_stmts_liveness(
                 live.extend(e_in);
                 collect_expr_uses(cond, &mut live);
             }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let mut merged = BTreeSet::new();
+                for arm in arms {
+                    let (a_in, _) = compute_stmts_liveness(&arm.body, &live);
+                    merged.extend(a_in);
+                }
+                live = merged;
+                collect_expr_uses(scrutinee, &mut live);
+            }
             Stmt::Repeat { body, .. } => {
                 let mut loop_live = live.clone();
                 loop {
@@ -448,6 +470,14 @@ pub(crate) fn max_live_writes(target: &str, stmts: &[Stmt], live_out: &BTreeSet<
                 let tw = max_live_writes(target, then_body, after);
                 let ew = max_live_writes(target, else_body, after);
                 total = total.saturating_add(tw.max(ew)).min(2);
+            }
+            Stmt::Match { arms, .. } => {
+                let mw = arms
+                    .iter()
+                    .map(|a| max_live_writes(target, &a.body, after))
+                    .max()
+                    .unwrap_or(0);
+                total = total.saturating_add(mw).min(2);
             }
             Stmt::Return { .. } => break,
             _ => {}
@@ -578,6 +608,49 @@ impl<'a> RustFnGen<'a> {
                         break;
                     }
                 }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    let (enum_unit, enum_name) =
+                        crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
+                            .expect("checked match scrutinee is enum");
+                    let r_enum = rust_type_name(&enum_unit, &enum_name);
+                    let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false);
+                    let all_return = !arms.is_empty()
+                        && arms.iter().all(|a| stmts_rust_always_return(&a.body));
+                    let arm_tail = is_tail && all_return;
+                    let _ = writeln!(out, "{pad}match {sc} {{");
+                    for arm in arms {
+                        let pats: Vec<String> = arm
+                            .patterns
+                            .iter()
+                            .map(|pat| match self.prog.resolve_match_pattern(
+                                self.unit,
+                                &enum_unit,
+                                &enum_name,
+                                pat,
+                            ) {
+                                Ok(None) => "_".to_string(),
+                                Ok(Some((_, vname))) => format!("{r_enum}::{}", rust_ident(&vname)),
+                                Err(_) => panic!("checked match pattern"),
+                            })
+                            .collect();
+                        let _ = writeln!(out, "{pad}    {} => {{", pats.join(" | "));
+                        self.emit_stmts(
+                            out,
+                            &arm.body,
+                            &mut locals.clone(),
+                            indent + 2,
+                            arm_tail,
+                            after,
+                        );
+                        let _ = writeln!(out, "{pad}    }}");
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                    if all_return {
+                        break;
+                    }
+                }
                 Stmt::Return { expr, .. } => {
                     let val = self.emit_expr(expr, locals, PREC_TOP, false);
                     if is_tail {
@@ -621,6 +694,17 @@ impl<'a> RustFnGen<'a> {
             }
             Expr::Unary { op: UnOp::Neg, expr } => {
                 format!("{}.wrapping_neg()", self.emit_expr(expr, locals, PREC_ATOM, false))
+            }
+            Expr::Cast { target, expr } => {
+                let src_i64 = crate::check::expr_is_i64(self.prog, self.unit, expr, locals);
+                let inner = self.emit_expr(expr, locals, PREC_TOP, false);
+                match (target, src_i64) {
+                    (CastTarget::I64, false) => format!("i64::from({inner})"),
+                    (CastTarget::I32, true) => format!(
+                        "{{ let _b = ({inner}).to_le_bytes(); i32::from_le_bytes([_b[0], _b[1], _b[2], _b[3]]) }}"
+                    ),
+                    _ => inner,
+                }
             }
             Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), lhs, rhs } => {
                 let m = match op {

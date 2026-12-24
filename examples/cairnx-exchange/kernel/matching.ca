@@ -163,29 +163,7 @@ op execute_fill_step(req: MatchStepInput) -> MatchStepOut
       fee_cents: 0i64
     };
   }
-  // Convert bounded filled qty (1..=1_000_000) into i64 via exact binary powers-of-two decomposition (20 steps).
-  let qty64: i64 = 0i64;
-  let tmp_q: i32 = filled;
-  if tmp_q >= 524288 { qty64 = qty64 + 524288i64; tmp_q = tmp_q - 524288; }
-  if tmp_q >= 262144 { qty64 = qty64 + 262144i64; tmp_q = tmp_q - 262144; }
-  if tmp_q >= 131072 { qty64 = qty64 + 131072i64; tmp_q = tmp_q - 131072; }
-  if tmp_q >= 65536 { qty64 = qty64 + 65536i64; tmp_q = tmp_q - 65536; }
-  if tmp_q >= 32768 { qty64 = qty64 + 32768i64; tmp_q = tmp_q - 32768; }
-  if tmp_q >= 16384 { qty64 = qty64 + 16384i64; tmp_q = tmp_q - 16384; }
-  if tmp_q >= 8192 { qty64 = qty64 + 8192i64; tmp_q = tmp_q - 8192; }
-  if tmp_q >= 4096 { qty64 = qty64 + 4096i64; tmp_q = tmp_q - 4096; }
-  if tmp_q >= 2048 { qty64 = qty64 + 2048i64; tmp_q = tmp_q - 2048; }
-  if tmp_q >= 1024 { qty64 = qty64 + 1024i64; tmp_q = tmp_q - 1024; }
-  if tmp_q >= 512 { qty64 = qty64 + 512i64; tmp_q = tmp_q - 512; }
-  if tmp_q >= 256 { qty64 = qty64 + 256i64; tmp_q = tmp_q - 256; }
-  if tmp_q >= 128 { qty64 = qty64 + 128i64; tmp_q = tmp_q - 128; }
-  if tmp_q >= 64 { qty64 = qty64 + 64i64; tmp_q = tmp_q - 64; }
-  if tmp_q >= 32 { qty64 = qty64 + 32i64; tmp_q = tmp_q - 32; }
-  if tmp_q >= 16 { qty64 = qty64 + 16i64; tmp_q = tmp_q - 16; }
-  if tmp_q >= 8 { qty64 = qty64 + 8i64; tmp_q = tmp_q - 8; }
-  if tmp_q >= 4 { qty64 = qty64 + 4i64; tmp_q = tmp_q - 4; }
-  if tmp_q >= 2 { qty64 = qty64 + 2i64; tmp_q = tmp_q - 2; }
-  if tmp_q >= 1 { qty64 = qty64 + 1i64; tmp_q = tmp_q - 1; }
+  let qty64: i64 = i64(filled);
   let gross: i64 = px * qty64;
   let fee_split: FeeSplit = cairnx.fees.calc_fee_split(FeeInput {
     gross_cents: gross,
@@ -221,37 +199,41 @@ op step_order_lifecycle(req: OrderTransitionInput) -> OrderTransitionOut
   rule   when (req.current == OrderStatus.New || req.current == OrderStatus.Open || req.current == OrderStatus.PartialFill) && req.liquidate_requested == true => out.code == RejectCode.Ok && out.next_status == OrderStatus.Liquidated && out.remaining_qty == 0
   rule   when (req.current == OrderStatus.New || req.current == OrderStatus.Open || req.current == OrderStatus.PartialFill) && req.liquidate_requested == false && req.cancel_requested == true => out.code == RejectCode.Ok && out.next_status == OrderStatus.Cancelled && out.remaining_qty == 0
 {
-  if req.current == OrderStatus.Filled || req.current == OrderStatus.Cancelled || req.current == OrderStatus.Rejected || req.current == OrderStatus.Liquidated {
-    return OrderTransitionOut {
-      code: RejectCode.InvalidTransition,
-      next_status: req.current,
-      remaining_qty: req.remaining_qty
-    };
+  match req.current {
+    OrderStatus.Filled | OrderStatus.Cancelled | OrderStatus.Rejected | OrderStatus.Liquidated => {
+      return OrderTransitionOut {
+        code: RejectCode.InvalidTransition,
+        next_status: req.current,
+        remaining_qty: req.remaining_qty
+      };
+    }
+    OrderStatus.New | OrderStatus.Open | OrderStatus.PartialFill => {
+      if req.liquidate_requested {
+        return OrderTransitionOut {
+          code: RejectCode.Ok,
+          next_status: OrderStatus.Liquidated,
+          remaining_qty: 0
+        };
+      }
+      if req.cancel_requested {
+        return OrderTransitionOut {
+          code: RejectCode.Ok,
+          next_status: OrderStatus.Cancelled,
+          remaining_qty: 0
+        };
+      }
+      if req.remaining_qty <= 0 {
+        return OrderTransitionOut {
+          code: RejectCode.Ok,
+          next_status: OrderStatus.Filled,
+          remaining_qty: 0
+        };
+      }
+      return OrderTransitionOut {
+        code: RejectCode.Ok,
+        next_status: OrderStatus.Open,
+        remaining_qty: req.remaining_qty
+      };
+    }
   }
-  if req.liquidate_requested {
-    return OrderTransitionOut {
-      code: RejectCode.Ok,
-      next_status: OrderStatus.Liquidated,
-      remaining_qty: 0
-    };
-  }
-  if req.cancel_requested {
-    return OrderTransitionOut {
-      code: RejectCode.Ok,
-      next_status: OrderStatus.Cancelled,
-      remaining_qty: 0
-    };
-  }
-  if req.remaining_qty <= 0 {
-    return OrderTransitionOut {
-      code: RejectCode.Ok,
-      next_status: OrderStatus.Filled,
-      remaining_qty: 0
-    };
-  }
-  return OrderTransitionOut {
-    code: RejectCode.Ok,
-    next_status: OrderStatus.Open,
-    remaining_qty: req.remaining_qty
-  };
 }

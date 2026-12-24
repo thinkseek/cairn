@@ -479,6 +479,62 @@ impl Parser {
                 span,
             });
         }
+        if self.eat_kw("match") {
+            let scrutinee = self.parse_expr()?;
+            self.expect(&TokenKind::LBrace)?;
+            let mut arms = Vec::new();
+            while self.peek_kind() != &TokenKind::RBrace {
+                let arm_span = self.peek().span;
+                let mut patterns = Vec::new();
+                loop {
+                    let pat_span = self.peek().span;
+                    let (raw, _) = self.expect_ident()?;
+                    let pat = if raw == "_" {
+                        MatchPat::Wildcard { span: pat_span }
+                    } else if let Some((ty, var)) = raw.split_once('.') {
+                        if var.contains('.') {
+                            return Err(format!(
+                                "{}:{}: invalid match pattern `{raw}` (expected `Variant` or `Enum.Variant`)",
+                                pat_span.line, pat_span.col
+                            ));
+                        }
+                        MatchPat::Variant {
+                            type_name: Some(ty.to_string()),
+                            variant: var.to_string(),
+                            span: pat_span,
+                        }
+                    } else {
+                        MatchPat::Variant {
+                            type_name: None,
+                            variant: raw,
+                            span: pat_span,
+                        }
+                    };
+                    patterns.push(pat);
+                    if self.peek_kind() == &TokenKind::Pipe {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::FatArrow)?;
+                let body = self.parse_block()?;
+                if self.peek_kind() == &TokenKind::Comma {
+                    self.next();
+                }
+                arms.push(MatchArm {
+                    patterns,
+                    body,
+                    span: arm_span,
+                });
+            }
+            self.expect(&TokenKind::RBrace)?;
+            return Ok(Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            });
+        }
         if self.eat_kw("return") {
             let expr = self.parse_expr()?;
             self.expect(&TokenKind::Semi)?;
@@ -750,7 +806,27 @@ impl Parser {
                             }
                         }
                         self.expect(&TokenKind::RParen)?;
-                        Ok(Expr::Call { callee: s, args })
+                        if s == "i64" || s == "i32" {
+                            if args.len() != 1 {
+                                return Err(format!(
+                                    "{}:{}: `{s}(...)` cast expects exactly 1 argument, got {}",
+                                    tok.span.line,
+                                    tok.span.col,
+                                    args.len()
+                                ));
+                            }
+                            let target = if s == "i64" {
+                                CastTarget::I64
+                            } else {
+                                CastTarget::I32
+                            };
+                            Ok(Expr::Cast {
+                                target,
+                                expr: Box::new(args.into_iter().next().unwrap()),
+                            })
+                        } else {
+                            Ok(Expr::Call { callee: s, args })
+                        }
                     } else if self.at_struct_literal_brace() {
                         self.parse_struct_literal(s)
                     } else {

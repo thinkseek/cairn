@@ -6,26 +6,30 @@ uses cairnx.types
 
 // Returns fee rate in basis points (1 bps = 0.01%). Makers always pay strictly less than takers.
 op fee_rate_bps(vip: VipTier, is_maker: bool) -> i32
-  budget mem <= 0B, steps <= 32
+  budget mem <= 0B, steps <= 16
   trace  forbid io
   rule   when true => out >= 0 && out <= 100
   rule   when is_maker == true => out <= 20
   rule   when is_maker == false => out >= 15 && out <= 50
 {
   if is_maker {
-    if vip == VipTier.Vip0 { return 20; }
-    if vip == VipTier.Vip1 { return 16; }
-    if vip == VipTier.Vip2 { return 12; }
-    if vip == VipTier.Vip3 { return 8; }
-    if vip == VipTier.Vip4 { return 4; }
-    return 0;
+    match vip {
+      VipTier.Vip0 => { return 20; }
+      VipTier.Vip1 => { return 16; }
+      VipTier.Vip2 => { return 12; }
+      VipTier.Vip3 => { return 8; }
+      VipTier.Vip4 => { return 4; }
+      VipTier.Vip5 => { return 0; }
+    }
   }
-  if vip == VipTier.Vip0 { return 50; }
-  if vip == VipTier.Vip1 { return 42; }
-  if vip == VipTier.Vip2 { return 35; }
-  if vip == VipTier.Vip3 { return 28; }
-  if vip == VipTier.Vip4 { return 22; }
-  return 15;
+  match vip {
+    VipTier.Vip0 => { return 50; }
+    VipTier.Vip1 => { return 42; }
+    VipTier.Vip2 => { return 35; }
+    VipTier.Vip3 => { return 28; }
+    VipTier.Vip4 => { return 22; }
+    VipTier.Vip5 => { return 15; }
+  }
 }
 
 // Overflow-free 64-bit fee split up to i64::MAX cents ($92 quadrillion) with 20% referral share.
@@ -48,18 +52,7 @@ op calc_fee_split(req: FeeInput) -> FeeSplit
     };
   }
   let bps: i32 = fee_rate_bps(req.vip, req.is_maker);
-  let bps64: i64 = 0i64;
-  if bps == 50 { bps64 = 50i64; }
-  if bps == 42 { bps64 = 42i64; }
-  if bps == 35 { bps64 = 35i64; }
-  if bps == 28 { bps64 = 28i64; }
-  if bps == 22 { bps64 = 22i64; }
-  if bps == 20 { bps64 = 20i64; }
-  if bps == 16 { bps64 = 16i64; }
-  if bps == 15 { bps64 = 15i64; }
-  if bps == 12 { bps64 = 12i64; }
-  if bps == 8 { bps64 = 8i64; }
-  if bps == 4 { bps64 = 4i64; }
+  let bps64: i64 = i64(bps);
   let q: i64 = req.gross_cents / 10000i64;
   let r: i64 = req.gross_cents % 10000i64;
   let total: i64 = q * bps64 + (r * bps64) / 10000i64;
@@ -98,15 +91,7 @@ op calc_funding_payment(req: FundingInput) -> i64
   if neg_rate {
     abs_rate = -clamped;
   }
-  let rate64: i64 = 0i64;
-  let rem_rate: i32 = abs_rate;
-  if rem_rate >= 64 { rate64 = rate64 + 64i64; rem_rate = rem_rate - 64; }
-  if rem_rate >= 32 { rate64 = rate64 + 32i64; rem_rate = rem_rate - 32; }
-  if rem_rate >= 16 { rate64 = rate64 + 16i64; rem_rate = rem_rate - 16; }
-  if rem_rate >= 8 { rate64 = rate64 + 8i64; rem_rate = rem_rate - 8; }
-  if rem_rate >= 4 { rate64 = rate64 + 4i64; rem_rate = rem_rate - 4; }
-  if rem_rate >= 2 { rate64 = rate64 + 2i64; rem_rate = rem_rate - 2; }
-  if rem_rate >= 1 { rate64 = rate64 + 1i64; rem_rate = rem_rate - 1; }
+  let rate64: i64 = i64(abs_rate);
   let q: i64 = req.position_notional_cents / 10000i64;
   let r: i64 = req.position_notional_cents % 10000i64;
   let mag: i64 = q * rate64 + (r * rate64) / 10000i64;

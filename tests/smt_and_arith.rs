@@ -462,6 +462,7 @@ fn interp_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, i32>) -> Option<i32> 
                     return ret;
                 }
             }
+            Stmt::Match { .. } => panic!("unexpected match in i32 fuzz interpreter"),
         }
     }
     None

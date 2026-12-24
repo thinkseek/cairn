@@ -1337,7 +1337,9 @@ fn collect_i64_literals(_prog: &ResolvedProgram, _unit: &Unit, op: &OpDecl) -> B
                     scan_expr(expr, out);
                 }
             }
-            Expr::Unary { op: UnOp::Not, expr } | Expr::Field { base: expr, .. } => {
+            Expr::Unary { op: UnOp::Not, expr }
+            | Expr::Cast { expr, .. }
+            | Expr::Field { base: expr, .. } => {
                 scan_expr(expr, out);
             }
             Expr::Binary { lhs, rhs, .. } => {
@@ -1372,6 +1374,14 @@ fn collect_i64_literals(_prog: &ResolvedProgram, _unit: &Unit, op: &OpDecl) -> B
                     scan_expr(cond, out);
                     scan_stmts(then_body, out);
                     scan_stmts(else_body, out);
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    scan_expr(scrutinee, out);
+                    for arm in arms {
+                        scan_stmts(&arm.body, out);
+                    }
                 }
             }
         }
@@ -1444,6 +1454,14 @@ fn collect_stmts_i32_literals(stmts: &[Stmt], out: &mut BTreeSet<i32>) {
                 collect_stmts_i32_literals(then_body, out);
                 collect_stmts_i32_literals(else_body, out);
             }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                collect_expr_i32_literals(scrutinee, out);
+                for arm in arms {
+                    collect_stmts_i32_literals(&arm.body, out);
+                }
+            }
         }
     }
 }
@@ -1467,7 +1485,8 @@ fn collect_expr_i32_literals(expr: &Expr, out: &mut BTreeSet<i32>) {
         Expr::Unary {
             op: UnOp::Not,
             expr,
-        } => {
+        }
+        | Expr::Cast { expr, .. } => {
             collect_expr_i32_literals(expr, out);
         }
         Expr::Binary { lhs, rhs, .. } => {
@@ -2060,6 +2079,42 @@ impl<'a> CGen<'a> {
                         let _ = writeln!(out, "{pad}}}");
                     }
                 }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    let (scrut_c, st) = self.expr_to_c(scrutinee, env);
+                    let (enum_unit, enum_name) = match st {
+                        ResolvedType::Enum { unit, name } => (unit, name),
+                        _ => panic!("checked match scrutinee is enum"),
+                    };
+                    let _ = writeln!(out, "{pad}switch ({scrut_c}) {{");
+                    for arm in arms {
+                        if arm
+                            .patterns
+                            .iter()
+                            .any(|p| matches!(p, MatchPat::Wildcard { .. }))
+                        {
+                            let _ = writeln!(out, "{pad}default: {{");
+                        } else {
+                            for pat in &arm.patterns {
+                                if let Ok(Some((disc, _))) = self.prog.resolve_match_pattern(
+                                    self.unit,
+                                    &enum_unit,
+                                    &enum_name,
+                                    pat,
+                                ) {
+                                    let _ = writeln!(out, "{pad}case {disc}:");
+                                }
+                            }
+                            let _ = writeln!(out, "{pad}{{");
+                        }
+                        let mut arm_env = env.clone();
+                        self.emit_stmts(out, &arm.body, &mut arm_env, indent + 1, mode);
+                        let _ = writeln!(out, "{pad}  break;");
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
             }
         }
     }
@@ -2080,14 +2135,8 @@ impl<'a> CGen<'a> {
                 if let Some((cname, rty)) = env.get(name) {
                     return (cname.clone(), rty.clone());
                 }
-                if let Some((tname, disc)) = self.prog.resolve_variant(self.unit, name) {
-                    return (
-                        format!("((int32_t){disc})"),
-                        ResolvedType::Enum {
-                            unit: String::new(),
-                            name: tname,
-                        },
-                    );
+                if let Some((rty, disc)) = self.prog.resolve_variant_resolved(self.unit, name) {
+                    return (format!("((int32_t){disc})"), rty);
                 }
                 (name.clone(), ResolvedType::I32)
             }
@@ -2099,6 +2148,16 @@ impl<'a> CGen<'a> {
                         (format!("((int64_t)(0ULL - (uint64_t)({inner})))"), ty)
                     }
                     UnOp::Neg => (format!("(-({inner}))"), ty),
+                }
+            }
+            Expr::Cast { target, expr } => {
+                let (inner, _) = self.expr_to_c(expr, env);
+                match target {
+                    CastTarget::I64 => (format!("((int64_t)({inner}))"), ResolvedType::I64),
+                    CastTarget::I32 => (
+                        format!("((int32_t)(uint32_t)(uint64_t)({inner}))"),
+                        ResolvedType::I32,
+                    ),
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
@@ -2876,6 +2935,16 @@ fn expr_to_c_typed(
                     (format!("((int64_t)(0ULL - (uint64_t)({inner})))"), ty)
                 }
                 UnOp::Neg => (format!("((int32_t)(0U - (uint32_t)({inner})))"), ty),
+            }
+        }
+        Expr::Cast { target, expr } => {
+            let (inner, _) = expr_to_c_typed(prog, unit, env, expr);
+            match target {
+                CastTarget::I64 => (format!("((int64_t)({inner}))"), ResolvedType::I64),
+                CastTarget::I32 => (
+                    format!("((int32_t)(uint32_t)(uint64_t)({inner}))"),
+                    ResolvedType::I32,
+                ),
             }
         }
         Expr::Binary { op, lhs, rhs } => {

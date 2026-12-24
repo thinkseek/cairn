@@ -2,7 +2,10 @@
 
 use std::fmt::Write as _;
 
-use crate::ast::{BinOp, Expr, OpBody, Stmt, TraceClause, TypeDecl, TypeKind, TypeRef, UnOp};
+use crate::ast::{
+    BinOp, CastTarget, Expr, MatchPat, OpBody, Stmt, TraceClause, TypeDecl, TypeKind, TypeRef,
+    UnOp,
+};
 use crate::check::{ResolvedProgram, c_symbol_for};
 use crate::sha256::sha256_hex;
 
@@ -34,6 +37,7 @@ pub enum IrExpr {
     Int64(i64),
     Var(String),
     Unary { op: String, expr: Box<IrExpr> },
+    Cast { target: String, expr: Box<IrExpr> },
     Binary { op: String, lhs: Box<IrExpr>, rhs: Box<IrExpr> },
     Call { callee: String, args: Vec<IrExpr> },
     StructLit { name: String, fields: Vec<(String, IrExpr)> },
@@ -45,6 +49,7 @@ pub enum IrStmt {
     Let { name: String, ty: IrTypeRef, expr: IrExpr },
     Assign { name: String, expr: IrExpr },
     If { cond: IrExpr, then_body: Vec<IrStmt>, else_body: Vec<IrStmt> },
+    Match { scrutinee: IrExpr, arms: Vec<(Vec<String>, Vec<IrStmt>)> },
     Return { expr: IrExpr },
     Repeat { count: u32, body: Vec<IrStmt> },
 }
@@ -118,6 +123,10 @@ pub fn ir_expr(expr: &Expr) -> IrExpr {
             op: match op { UnOp::Not => "!", UnOp::Neg => "-" }.to_string(),
             expr: Box::new(ir_expr(expr)),
         },
+        Expr::Cast { target, expr } => IrExpr::Cast {
+            target: match target { CastTarget::I32 => "i32", CastTarget::I64 => "i64" }.to_string(),
+            expr: Box::new(ir_expr(expr)),
+        },
         Expr::Binary { op, lhs, rhs } => IrExpr::Binary {
             op: match op {
                 BinOp::Eq => "==", BinOp::Ne => "!=", BinOp::Lt => "<", BinOp::Le => "<=",
@@ -155,6 +164,32 @@ pub fn ir_stmt(stmt: &Stmt) -> IrStmt {
             cond: ir_expr(cond),
             then_body: then_body.iter().map(ir_stmt).collect(),
             else_body: else_body.iter().map(ir_stmt).collect(),
+        },
+        Stmt::Match { scrutinee, arms, .. } => IrStmt::Match {
+            scrutinee: ir_expr(scrutinee),
+            arms: arms
+                .iter()
+                .map(|arm| {
+                    let pats = arm
+                        .patterns
+                        .iter()
+                        .map(|p| match p {
+                            MatchPat::Wildcard { .. } => "_".to_string(),
+                            MatchPat::Variant {
+                                type_name: Some(t),
+                                variant,
+                                ..
+                            } => format!("{t}.{variant}"),
+                            MatchPat::Variant {
+                                type_name: None,
+                                variant,
+                                ..
+                            } => variant.clone(),
+                        })
+                        .collect();
+                    (pats, arm.body.iter().map(ir_stmt).collect())
+                })
+                .collect(),
         },
         Stmt::Return { expr, .. } => IrStmt::Return { expr: ir_expr(expr) },
         Stmt::Repeat { count, body, .. } => IrStmt::Repeat {
@@ -376,6 +411,13 @@ impl JsonWriter {
                 self.write_expr(expr);
                 self.out.push('}');
             }
+            IrExpr::Cast { target, expr } => {
+                self.out.push_str("{\"kind\": \"cast\", \"target\": ");
+                self.str(target);
+                self.out.push_str(", \"expr\": ");
+                self.write_expr(expr);
+                self.out.push('}');
+            }
             IrExpr::Binary { op, lhs, rhs } => {
                 self.out.push_str("{\"kind\": \"binary\", \"op\": ");
                 self.str(op);
@@ -440,6 +482,19 @@ impl JsonWriter {
                 self.list(then_body, ", ", |w, s| w.write_stmt(s));
                 self.out.push_str("], \"else\": [");
                 self.list(else_body, ", ", |w, s| w.write_stmt(s));
+                self.out.push_str("]}");
+            }
+            IrStmt::Match { scrutinee, arms } => {
+                self.out.push_str("{\"kind\": \"match\", \"scrutinee\": ");
+                self.write_expr(scrutinee);
+                self.out.push_str(", \"arms\": [");
+                self.list(arms, ", ", |w, (pats, body)| {
+                    w.out.push_str("{\"patterns\": [");
+                    w.list(pats, ", ", |w2, p| w2.str(p));
+                    w.out.push_str("], \"body\": [");
+                    w.list(body, ", ", |w2, s| w2.write_stmt(s));
+                    w.out.push_str("]}");
+                });
                 self.out.push_str("]}");
             }
             IrStmt::Return { expr } => {
