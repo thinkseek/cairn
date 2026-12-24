@@ -180,3 +180,9 @@ cairnc self-verify [--json]
 Key environment flags (`1` / `true` / `yes`): `CAIRN_REQUIRE_SMT=1`, `CAIRN_DISABLE_SMT=1`, `CAIRN_SMT_BIN=<path>`, `CAIRN_REQUIRE_LLVM=1`, `CAIRN_FORCE_C99_FALLBACK=1`.
 
 See [`docs/CAIRN-MANUAL.tree.md`](docs/CAIRN-MANUAL.tree.md) for the concise SSOT compiler specification.
+
+---
+
+## License
+
+Licensed under the **[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)** (`LicenseRef-MITNC-1.0`) — MIT-style permissive terms for everyone except Anthropic, PBC and its affiliates/systems. See [`LICENSE`](LICENSE) for full terms.

@@ -101,6 +101,7 @@
         ".gitignore",
         "AGENTS.md",
         "Cargo.toml",
+        "LICENSE",
         "README.md",
         "docs/CAIRN-MANUAL.tree.md",
         "docs/feature-map/backlog/cairn/001.json",

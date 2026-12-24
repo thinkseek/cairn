@@ -2,6 +2,7 @@
 name = "cairn"
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
 description = "Minimal 5-primitive intent & verification language compiling via LLVM with Compile==Verify chain proofs and cross-language black-box FFI."
 
 [[bin]]
