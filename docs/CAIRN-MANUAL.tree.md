@@ -35,7 +35,8 @@ thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零�
 │
 ├── 3_Cross_Language_FFI_Golden_Corpus
 │   ├── Corpus      ──> `examples/pa/golden_vectors.json` (`cairn.golden.v1`，32 组共享向量覆盖 `pa.approval.evaluate`/`decide`、`pa.guard.step`、`pa.tools.dispatch`)
-│   └── Consumers   ──> 同源验证产物 `libcairn.a`/`release.o` + `examples/pa/extern_impl.c` 跨 5 消费层互验：C (`tests/ffi_golden.rs`)、Rust (`examples/pa/rust_consumer.rs`)、Python/ctypes CLI (`examples/pa/golden_cli.py`)、Swift (`examples/pa/swift_consumer.swift`)、Kotlin/JNI (`examples/pa/kotlin/CairnFfi.kt` + `examples/pa/kotlin/cairn_jni.c`)
+│   ├── Consumers   ──> 同源验证产物 `libcairn.a`/`release.o` + `examples/pa/extern_impl.c` 跨 5 消费层互验：C (`tests/ffi_golden.rs`)、Rust (`examples/pa/rust_consumer.rs`)、Python/ctypes CLI (`examples/pa/golden_cli.py`)、Swift (`examples/pa/swift_consumer.swift`)、Kotlin/JNI (`examples/pa/kotlin/CairnFfi.kt` + `examples/pa/kotlin/cairn_jni.c`)
+│   └── Domains     ──> 跨领域零 FFI 5 后端旗舰实例（`tests/domain_examples.rs` 逐字节互验）：`examples/fintech-ledger/ledger.ca`（金融手续费守恒/保证金风控/订单状态机）与 `examples/safety-bms/bms.ca`（嵌入式 EV BMS 急停联锁与热降额）
 │
 └── 4_Verification_Gate (离线确定性门禁 · <5s)
     └── `scripts/check-cairn.py` ──> 卫生检查 + `docs/feature-map/registry.json` 零野文件 + `cargo test --offline` + `cargo clippy --offline --all-targets -- -D warnings`

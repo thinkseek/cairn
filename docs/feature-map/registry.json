@@ -260,6 +260,8 @@
       "kind": "capability",
       "summary": "Real PA approval/tools/guard .ca specs, C black-box extern implementation, and Swift 6 FFI consumer verifying zero-drift LLVM staticlib reuse.",
       "files": [
+        "examples/fintech-ledger/README.md",
+        "examples/fintech-ledger/ledger.ca",
         "examples/pa/approval.ca",
         "examples/pa/extern_impl.c",
         "examples/pa/golden_cli.py",
@@ -278,6 +280,9 @@
         "examples/pa/struct_swift_consumer.swift",
         "examples/pa/swift_consumer.swift",
         "examples/pa/tools.ca",
+        "examples/safety-bms/README.md",
+        "examples/safety-bms/bms.ca",
+        "tests/domain_examples.rs",
         "tests/ffi_golden.rs",
         "tests/ffi_struct_golden.rs"
       ],
@@ -293,6 +298,7 @@
         "agents": [],
         "commits": [],
         "tests": [
+          "tests/domain_examples.rs",
           "tests/end_to_end.rs",
           "tests/ffi_golden.rs",
           "tests/ffi_struct_golden.rs"
