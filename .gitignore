@@ -1,4 +1,5 @@
 /target
 /cairn-out
+**/cairn-out/
 /.spawn/report.md
 .DS_Store

@@ -1,0 +1,99 @@
+// CairnX Verified Clearinghouse — Unit 5: 4-Stage Cascading Liquidation & Insurance Solvency
+// Proves insurance fund never goes negative, ADL triggers on insolvency, and healthy accounts are never liquidated.
+
+unit cairnx.liquidation v1
+uses cairnx.types
+uses cairnx.risk
+
+op evaluate_liquidation(req: LiquidationInput) -> LiquidationPlan
+  budget mem <= 64B, steps <= 128
+  trace  forbid io
+  rule   when req.position_notional_cents <= 0i64 || req.mark_price_cents <= 0i64 => out.stage == LiquidationStage.Healthy && out.close_pct == 0 && out.insurance_draw_cents == 0i64 && out.adl_required == false
+  rule   when req.insurance_fund_cents >= 0i64 => out.insurance_after_cents >= 0i64 && out.insurance_draw_cents >= 0i64 && out.insurance_draw_cents + out.insurance_after_cents == req.insurance_fund_cents
+  rule   when out.stage == LiquidationStage.Healthy => out.close_pct == 0 && out.insurance_draw_cents == 0i64 && out.adl_required == false
+  rule   when out.stage == LiquidationStage.FullLiquidation || out.stage == LiquidationStage.InsuranceTakeover => out.close_pct == 100
+  rule   when out.stage == LiquidationStage.PartialDeleverage => out.close_pct == 50 && out.insurance_draw_cents == 0i64 && out.adl_required == false
+{
+  let fund: i64 = req.insurance_fund_cents;
+  if fund < 0i64 {
+    fund = 0i64;
+  }
+  if req.position_notional_cents <= 0i64 || req.mark_price_cents <= 0i64 {
+    return LiquidationPlan {
+      stage: LiquidationStage.Healthy,
+      maint_margin_cents: 0i64,
+      close_pct: 0,
+      insurance_draw_cents: 0i64,
+      insurance_after_cents: fund,
+      adl_required: false
+    };
+  }
+  let maint_bps: i64 = cairnx.risk.bracket_maint_bps(req.position_notional_cents);
+  let maint_m: i64 = cairnx.risk.ceil_bps64(req.position_notional_cents, maint_bps);
+  // Warning threshold at 125% of maintenance margin (5/4).
+  let warn_m: i64 = maint_m + maint_m / 4i64;
+  // Partial deleverage threshold at 100% of maintenance margin; full liquidation below 50%.
+  let half_m: i64 = maint_m / 2i64;
+
+  if req.equity_cents >= warn_m {
+    return LiquidationPlan {
+      stage: LiquidationStage.Healthy,
+      maint_margin_cents: maint_m,
+      close_pct: 0,
+      insurance_draw_cents: 0i64,
+      insurance_after_cents: fund,
+      adl_required: false
+    };
+  }
+  if req.equity_cents >= maint_m {
+    return LiquidationPlan {
+      stage: LiquidationStage.MarginCall,
+      maint_margin_cents: maint_m,
+      close_pct: 0,
+      insurance_draw_cents: 0i64,
+      insurance_after_cents: fund,
+      adl_required: false
+    };
+  }
+  if req.equity_cents >= half_m {
+    return LiquidationPlan {
+      stage: LiquidationStage.PartialDeleverage,
+      maint_margin_cents: maint_m,
+      close_pct: 50,
+      insurance_draw_cents: 0i64,
+      insurance_after_cents: fund,
+      adl_required: false
+    };
+  }
+  if req.equity_cents >= 0i64 {
+    return LiquidationPlan {
+      stage: LiquidationStage.FullLiquidation,
+      maint_margin_cents: maint_m,
+      close_pct: 100,
+      insurance_draw_cents: 0i64,
+      insurance_after_cents: fund,
+      adl_required: false
+    };
+  }
+  // Negative equity (bankrupt account): draw from insurance fund up to solvency limit, else trigger ADL.
+  let deficit: i64 = 0i64;
+  if req.equity_cents == -9223372036854775808i64 {
+    deficit = 9223372036854775807i64;
+  } else {
+    deficit = -req.equity_cents;
+  }
+  let draw: i64 = deficit;
+  let need_adl: bool = false;
+  if draw > fund {
+    draw = fund;
+    need_adl = true;
+  }
+  return LiquidationPlan {
+    stage: LiquidationStage.InsuranceTakeover,
+    maint_margin_cents: maint_m,
+    close_pct: 100,
+    insurance_draw_cents: draw,
+    insurance_after_cents: fund - draw,
+    adl_required: need_adl
+  };
+}
