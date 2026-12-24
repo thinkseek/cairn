@@ -272,6 +272,9 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
             out.push_str("}\n\n");
         }
     }
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
     Ok(out)
 }
 
