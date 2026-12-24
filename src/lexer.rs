@@ -5,7 +5,8 @@ use crate::ast::Span;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Ident(String),
-    Int(i64),
+    Int(u64),
+    Int64(u64),
     Str(String),
     LParen,
     RParen,
@@ -144,13 +145,26 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                 col += 1;
             }
             let raw = &src[start..i];
-            let val: i64 = raw
+            let val: u64 = raw
                 .parse()
                 .map_err(|_| format!("{}:{}: invalid integer `{raw}`", span.line, span.col))?;
-            out.push(Token {
-                kind: TokenKind::Int(val),
-                span,
-            });
+            let is_i64_suffix = i + 3 <= bytes.len()
+                && &bytes[i..i + 3] == b"i64"
+                && !(i + 3 < bytes.len()
+                    && (bytes[i + 3].is_ascii_alphanumeric() || bytes[i + 3] == b'_'));
+            if is_i64_suffix {
+                i += 3;
+                col += 3;
+                out.push(Token {
+                    kind: TokenKind::Int64(val),
+                    span,
+                });
+            } else {
+                out.push(Token {
+                    kind: TokenKind::Int(val),
+                    span,
+                });
+            }
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {

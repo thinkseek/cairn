@@ -28,7 +28,7 @@ const TS_RESERVED: &[&str] = &[
     "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try",
     "typeof", "var", "void", "while", "with", "yield", "let", "static", "implements", "interface",
     "package", "private", "protected", "public", "arguments", "eval", "await", "async", "number",
-    "boolean", "string", "symbol", "object", "undefined", "NaN", "Infinity", "Math", "Number",
+    "boolean", "string", "symbol", "object", "undefined", "NaN", "Infinity", "Math", "Number", "BigInt", "bigint",
 ];
 
 /// Deterministic TypeScript enum/struct name for a nominal Cairn type.
@@ -45,6 +45,7 @@ fn ts_type(ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "boolean".to_string(),
         ResolvedType::I32 => "number".to_string(),
+        ResolvedType::I64 => "bigint".to_string(),
         ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => ts_type_name(unit, name),
     }
 }
@@ -105,7 +106,7 @@ impl<'a> TsFnGen<'a> {
                 let owner = prog.units.iter().find(|u| u.name == *owner)?;
                 prog.resolve_type(owner, &owner.ops[*idx].ret).ok()
             }
-            Expr::Bool(_) | Expr::Int(_) | Expr::Unary { .. } | Expr::Binary { .. } => None,
+            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Unary { .. } | Expr::Binary { .. } => None,
         }
     }
 
@@ -189,10 +190,20 @@ impl<'a> TsFnGen<'a> {
         }
     }
 
+    fn is_i64(&self, expr: &Expr, scope: &Scope) -> bool {
+        let env: BTreeMap<String, ResolvedType> = scope
+            .bindings
+            .iter()
+            .map(|(k, (ty, _))| (k.clone(), ty.clone()))
+            .collect();
+        crate::check::expr_is_i64(self.prog, self.unit, expr, &env)
+    }
+
     fn emit_expr(&mut self, expr: &Expr, scope: &Scope, parent_prec: u8) -> String {
         match expr {
             Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Expr::Int(n) => n.to_string(),
+            Expr::Int64(n) => format!("{n}n"),
             Expr::Ident(name) => match scope.bindings.get(name) {
                 Some((_, ts_name)) => ts_name.clone(),
                 None => match self.resolve(&TypeRef::Named(self.prog.resolve_variant(self.unit, name).expect("checked variant").0)) {
@@ -201,22 +212,44 @@ impl<'a> TsFnGen<'a> {
                 },
             },
             Expr::Unary { op: UnOp::Not, expr } => format!("!{}", self.emit_expr(expr, scope, PREC_UNARY)),
-            // Every `i32` result is forced back into 32-bit two's complement range.
+            // Every integer result is forced back into two's complement range.
             // Always parenthesize the operand so `-(-5)` never emits `--5` (JS prefix decrement).
-            Expr::Unary { op: UnOp::Neg, expr } => format!("((-({})) | 0)", self.emit_expr(expr, scope, PREC_TOP)),
+            Expr::Unary { op: UnOp::Neg, expr } => {
+                let inner = self.emit_expr(expr, scope, PREC_TOP);
+                if self.is_i64(expr, scope) {
+                    format!("BigInt.asIntN(64, -({inner}))")
+                } else {
+                    format!("((-({inner})) | 0)")
+                }
+            }
             Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub), lhs, rhs } => {
                 let sym = if *op == BinOp::Add { "+" } else { "-" };
                 let l = self.emit_expr(lhs, scope, PREC_TOP);
                 let r = self.emit_expr(rhs, scope, PREC_TOP);
-                format!("(({l} {sym} {r}) | 0)")
+                if self.is_i64(lhs, scope) {
+                    format!("BigInt.asIntN(64, ({l}) {sym} ({r}))")
+                } else {
+                    format!("(({l} {sym} {r}) | 0)")
+                }
             }
             Expr::Binary { op: BinOp::Mul, lhs, rhs } => {
                 let l = self.emit_expr(lhs, scope, PREC_TOP);
                 let r = self.emit_expr(rhs, scope, PREC_TOP);
-                format!("Math.imul({l}, {r})")
+                if self.is_i64(lhs, scope) {
+                    format!("BigInt.asIntN(64, ({l}) * ({r}))")
+                } else {
+                    format!("Math.imul({l}, {r})")
+                }
             }
             Expr::Binary { op: op @ (BinOp::Div | BinOp::Rem), lhs, rhs } => {
-                let f = if *op == BinOp::Div { "cairnI32Div" } else { "cairnI32Rem" };
+                let is64 = self.is_i64(lhs, scope);
+                let f = match (*op, is64) {
+                    (BinOp::Div, true) => "cairnI64Div",
+                    (BinOp::Rem, true) => "cairnI64Rem",
+                    (BinOp::Div, false) => "cairnI32Div",
+                    (BinOp::Rem, false) => "cairnI32Rem",
+                    _ => unreachable!(),
+                };
                 let l = self.emit_expr(lhs, scope, PREC_TOP);
                 let r = self.emit_expr(rhs, scope, PREC_TOP);
                 format!("{f}({l}, {r})")
@@ -320,18 +353,23 @@ fn emit_eq_fns(prog: &ResolvedProgram, needed: &BTreeSet<ResolvedType>) -> Strin
 pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
     ensure_native_only(prog, "TypeScript")?;
 
-    // `Math.trunc` / `Math.imul` are ES2015: without the lib directive a bare
-    // `tsc --strict --erasableSyntaxOnly` run defaults to the ES5 library.
-    let mut out = String::from(concat!(
-        "/// <reference lib=\"es2015\" />\n",
-        "// Generated by cairnc --emit-ts — verified zero-dependency TypeScript module; do not edit.\n",
-    ));
+    let uses_i64 = crate::check::program_uses_i64(prog);
+    let lib_ref = if uses_i64 {
+        "/// <reference lib=\"es2020\" />\n"
+    } else {
+        "/// <reference lib=\"es2015\" />\n"
+    };
+    let mut out = format!(
+        "{lib_ref}// Generated by cairnc --emit-ts — verified zero-dependency TypeScript module; do not edit.\n"
+    );
     let units: Vec<String> = prog.units.iter().map(|u| format!("{} (v{})", u.name, u.version)).collect();
     let _ = writeln!(out, "// Canonical units: {}\n", units.join(", "));
-    let (uses_div, uses_rem) = crate::check::program_bodies_use_div_rem(prog);
+    let (div32, rem32, div64, rem64) = crate::check::program_bodies_use_div_rem_by_width(prog);
     for (used, helper) in [
-        (uses_div, "function cairnI32Div(a: number, b: number): number {\n    return b === 0 ? 0 : (Math.trunc(a / b) | 0);\n}\n\n"),
-        (uses_rem, "function cairnI32Rem(a: number, b: number): number {\n    return b === 0 ? 0 : ((a % b) | 0);\n}\n\n"),
+        (div32, "function cairnI32Div(a: number, b: number): number {\n    return b === 0 ? 0 : (Math.trunc(a / b) | 0);\n}\n\n"),
+        (rem32, "function cairnI32Rem(a: number, b: number): number {\n    return b === 0 ? 0 : ((a % b) | 0);\n}\n\n"),
+        (div64, "function cairnI64Div(a: bigint, b: bigint): bigint {\n    if (b === 0n) return 0n;\n    if (a === -9223372036854775808n && b === -1n) return -9223372036854775808n;\n    return BigInt.asIntN(64, a / b);\n}\n\n"),
+        (rem64, "function cairnI64Rem(a: bigint, b: bigint): bigint {\n    if (b === 0n || (a === -9223372036854775808n && b === -1n)) return 0n;\n    return BigInt.asIntN(64, a % b);\n}\n\n"),
     ] {
         if used {
             out.push_str(helper);
@@ -377,6 +415,8 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                 if referenced && rty == ResolvedType::I32 {
                     // Untyped JS callers and `-0` cannot break the 32-bit invariant.
                     let _ = writeln!(norms, "    {pname} = {pname} | 0;");
+                } else if referenced && rty == ResolvedType::I64 {
+                    let _ = writeln!(norms, "    {pname} = BigInt.asIntN(64, {pname});");
                 }
                 params.push(format!("{pname}: {}", ts_type(&rty)));
                 scope.taken.insert(pname.clone());

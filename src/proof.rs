@@ -261,6 +261,7 @@ fn domain_case_count(domain: &Domain) -> Option<u64> {
     match domain {
         Domain::Exhaustive { variants } => u64::try_from(*variants).ok(),
         Domain::Representatives { values } => u64::try_from(values.len()).ok(),
+        Domain::Representatives64 { values } => u64::try_from(values.len()).ok(),
         Domain::Product { fields } => fields
             .iter()
             .try_fold(1u64, |acc, (_, fdom)| acc.checked_mul(domain_case_count(fdom)?)),
@@ -849,7 +850,7 @@ impl ProofSummary {
 fn domain_is_representative(domain: &Domain) -> bool {
     match domain {
         Domain::Exhaustive { .. } => false,
-        Domain::Representatives { .. } => true,
+        Domain::Representatives { .. } | Domain::Representatives64 { .. } => true,
         Domain::Product { fields } => fields.iter().any(|(_, fdom)| domain_is_representative(fdom)),
     }
 }

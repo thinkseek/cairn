@@ -34,6 +34,7 @@ pub fn c_type_name(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String 
     match ty {
         TypeRef::Bool => "bool".to_string(),
         TypeRef::I32 => "int32_t".to_string(),
+        TypeRef::I64 => "int64_t".to_string(),
         TypeRef::Named(n) => match prog.struct_owner(unit, n) {
             Some(owner) => cairn_type_base(owner, n),
             // A closed enum is represented by its `int32_t` discriminant.
@@ -54,6 +55,7 @@ pub fn llvm_value_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Strin
     match ty {
         TypeRef::Bool => "i1".to_string(),
         TypeRef::I32 => "i32".to_string(),
+        TypeRef::I64 => "i64".to_string(),
         TypeRef::Named(n) => match prog.struct_owner(unit, n) {
             Some(owner) => llvm_struct_type(owner, n),
             None => "i32".to_string(),
@@ -67,6 +69,7 @@ fn llvm_value_ty_resolved(ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "i1".to_string(),
         ResolvedType::I32 | ResolvedType::Enum { .. } => "i32".to_string(),
+        ResolvedType::I64 => "i64".to_string(),
         ResolvedType::Struct { unit, name } => llvm_struct_type(unit, name),
     }
 }
@@ -77,6 +80,7 @@ fn scalar_size_align(ty: &TypeRef) -> (usize, usize) {
     match ty {
         TypeRef::Bool => (1, 1),
         TypeRef::I32 | TypeRef::Named(_) => (4, 4),
+        TypeRef::I64 => (8, 8),
     }
 }
 
@@ -235,6 +239,7 @@ fn ret_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> RetAbi {
     }
     match ty {
         TypeRef::Bool => RetAbi::Direct("zeroext i1".to_string()),
+        TypeRef::I64 => RetAbi::Direct("i64".to_string()),
         _ => RetAbi::Direct("i32".to_string()),
     }
 }
@@ -259,6 +264,7 @@ fn param_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> ParamAbi {
     }
     match ty {
         TypeRef::Bool => ParamAbi::Scalar("i1 zeroext".to_string()),
+        TypeRef::I64 => ParamAbi::Scalar("i64".to_string()),
         _ => ParamAbi::Scalar("i32".to_string()),
     }
 }
@@ -426,6 +432,7 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
         let _ = writeln!(out, "declare i32 @cairn_rt_exec(ptr, ptr)");
     }
     let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
+    let uses_i64 = crate::check::program_uses_i64(prog);
     if uses_div {
         out.push_str(
             "\ndefine internal i32 @__cairn_sdiv(i32 %a, i32 %b) {\n\
@@ -446,6 +453,27 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
                ret i32 %q\n\
              }\n",
         );
+        if uses_i64 {
+            out.push_str(
+                "\ndefine internal i64 @__cairn_sdiv64(i64 %a, i64 %b) {\n\
+                 entry:\n\
+                   %z = icmp eq i64 %b, 0\n\
+                   br i1 %z, label %ret_zero, label %chk_min\n\
+                 ret_zero:\n\
+                   ret i64 0\n\
+                 chk_min:\n\
+                   %is_min = icmp eq i64 %a, -9223372036854775808\n\
+                   %is_neg1 = icmp eq i64 %b, -1\n\
+                   %ov = and i1 %is_min, %is_neg1\n\
+                   br i1 %ov, label %ret_min, label %do_div\n\
+                 ret_min:\n\
+                   ret i64 -9223372036854775808\n\
+                 do_div:\n\
+                   %q = sdiv i64 %a, %b\n\
+                   ret i64 %q\n\
+                 }\n",
+            );
+        }
     }
     if uses_rem {
         out.push_str(
@@ -465,6 +493,25 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
                ret i32 %r\n\
              }\n",
         );
+        if uses_i64 {
+            out.push_str(
+                "\ndefine internal i64 @__cairn_srem64(i64 %a, i64 %b) {\n\
+                 entry:\n\
+                   %z = icmp eq i64 %b, 0\n\
+                   br i1 %z, label %ret_zero, label %chk_min\n\
+                 ret_zero:\n\
+                   ret i64 0\n\
+                 chk_min:\n\
+                   %is_min = icmp eq i64 %a, -9223372036854775808\n\
+                   %is_neg1 = icmp eq i64 %b, -1\n\
+                   %ov = and i1 %is_min, %is_neg1\n\
+                   br i1 %ov, label %ret_zero, label %do_rem\n\
+                 do_rem:\n\
+                   %r = srem i64 %a, %b\n\
+                   ret i64 %r\n\
+                 }\n",
+            );
+        }
     }
     let _ = writeln!(out);
 
@@ -1252,6 +1299,7 @@ impl<'a> FnCodegen<'a> {
                 ResolvedType::Bool,
             ),
             Expr::Int(n) => (n.to_string(), ResolvedType::I32),
+            Expr::Int64(n) => (n.to_string(), ResolvedType::I64),
             Expr::Ident(name) => {
                 if let Some((slot, ty)) = self.locals.get(name).cloned() {
                     let tmp = self.fresh();
@@ -1290,7 +1338,8 @@ impl<'a> FnCodegen<'a> {
                         (tmp, ResolvedType::Bool)
                     }
                     UnOp::Neg => {
-                        let _ = writeln!(self.body, "  {tmp} = sub i32 0, {v}");
+                        let lt = llvm_value_ty_resolved(&ty);
+                        let _ = writeln!(self.body, "  {tmp} = sub {lt} 0, {v}");
                         (tmp, ty)
                     }
                 }
@@ -1330,19 +1379,19 @@ impl<'a> FnCodegen<'a> {
                         (tmp, ResolvedType::Bool)
                     }
                     BinOp::Lt => {
-                        let _ = writeln!(self.body, "  {tmp} = icmp slt i32 {lv}, {rv}");
+                        let _ = writeln!(self.body, "  {tmp} = icmp slt {lt} {lv}, {rv}");
                         (tmp, ResolvedType::Bool)
                     }
                     BinOp::Le => {
-                        let _ = writeln!(self.body, "  {tmp} = icmp sle i32 {lv}, {rv}");
+                        let _ = writeln!(self.body, "  {tmp} = icmp sle {lt} {lv}, {rv}");
                         (tmp, ResolvedType::Bool)
                     }
                     BinOp::Gt => {
-                        let _ = writeln!(self.body, "  {tmp} = icmp sgt i32 {lv}, {rv}");
+                        let _ = writeln!(self.body, "  {tmp} = icmp sgt {lt} {lv}, {rv}");
                         (tmp, ResolvedType::Bool)
                     }
                     BinOp::Ge => {
-                        let _ = writeln!(self.body, "  {tmp} = icmp sge i32 {lv}, {rv}");
+                        let _ = writeln!(self.body, "  {tmp} = icmp sge {lt} {lv}, {rv}");
                         (tmp, ResolvedType::Bool)
                     }
                     BinOp::And => {
@@ -1354,30 +1403,40 @@ impl<'a> FnCodegen<'a> {
                         (tmp, ResolvedType::Bool)
                     }
                     BinOp::Add => {
-                        let _ = writeln!(self.body, "  {tmp} = add i32 {lv}, {rv}");
-                        (tmp, ResolvedType::I32)
+                        let _ = writeln!(self.body, "  {tmp} = add {lt} {lv}, {rv}");
+                        (tmp, lty)
                     }
                     BinOp::Sub => {
-                        let _ = writeln!(self.body, "  {tmp} = sub i32 {lv}, {rv}");
-                        (tmp, ResolvedType::I32)
+                        let _ = writeln!(self.body, "  {tmp} = sub {lt} {lv}, {rv}");
+                        (tmp, lty)
                     }
                     BinOp::Mul => {
-                        let _ = writeln!(self.body, "  {tmp} = mul i32 {lv}, {rv}");
-                        (tmp, ResolvedType::I32)
+                        let _ = writeln!(self.body, "  {tmp} = mul {lt} {lv}, {rv}");
+                        (tmp, lty)
                     }
                     BinOp::Div => {
+                        let fn_name = if lty == ResolvedType::I64 {
+                            "@__cairn_sdiv64"
+                        } else {
+                            "@__cairn_sdiv"
+                        };
                         let _ = writeln!(
                             self.body,
-                            "  {tmp} = call i32 @__cairn_sdiv(i32 {lv}, i32 {rv})"
+                            "  {tmp} = call {lt} {fn_name}({lt} {lv}, {lt} {rv})"
                         );
-                        (tmp, ResolvedType::I32)
+                        (tmp, lty)
                     }
                     BinOp::Rem => {
+                        let fn_name = if lty == ResolvedType::I64 {
+                            "@__cairn_srem64"
+                        } else {
+                            "@__cairn_srem"
+                        };
                         let _ = writeln!(
                             self.body,
-                            "  {tmp} = call i32 @__cairn_srem(i32 {lv}, i32 {rv})"
+                            "  {tmp} = call {lt} {fn_name}({lt} {lv}, {lt} {rv})"
                         );
-                        (tmp, ResolvedType::I32)
+                        (tmp, lty)
                     }
                 }
             }

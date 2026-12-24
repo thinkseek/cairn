@@ -12,6 +12,7 @@ pub const IR_SCHEMA: &str = "cairn.ir.v2";
 pub enum IrTypeRef {
     Bool,
     I32,
+    I64,
     Named(String),
 }
 
@@ -20,6 +21,7 @@ impl IrTypeRef {
         match self {
             Self::Bool => "bool",
             Self::I32 => "i32",
+            Self::I64 => "i64",
             Self::Named(name) => name.as_str(),
         }
     }
@@ -29,6 +31,7 @@ impl IrTypeRef {
 pub enum IrExpr {
     Bool(bool),
     Int(i32),
+    Int64(i64),
     Var(String),
     Unary { op: String, expr: Box<IrExpr> },
     Binary { op: String, lhs: Box<IrExpr>, rhs: Box<IrExpr> },
@@ -100,6 +103,7 @@ pub fn ir_ty(ty: &TypeRef) -> IrTypeRef {
     match ty {
         TypeRef::Bool => IrTypeRef::Bool,
         TypeRef::I32 => IrTypeRef::I32,
+        TypeRef::I64 => IrTypeRef::I64,
         TypeRef::Named(name) => IrTypeRef::Named(name.clone()),
     }
 }
@@ -108,6 +112,7 @@ pub fn ir_expr(expr: &Expr) -> IrExpr {
     match expr {
         Expr::Bool(v) => IrExpr::Bool(*v),
         Expr::Int(v) => IrExpr::Int(*v),
+        Expr::Int64(v) => IrExpr::Int64(*v),
         Expr::Ident(name) => IrExpr::Var(name.clone()),
         Expr::Unary { op, expr } => IrExpr::Unary {
             op: match op { UnOp::Not => "!", UnOp::Neg => "-" }.to_string(),
@@ -358,6 +363,7 @@ impl JsonWriter {
         match expr {
             IrExpr::Bool(v) => { let _ = write!(self.out, "{{\"kind\": \"bool\", \"value\": {v}}}"); }
             IrExpr::Int(v) => { let _ = write!(self.out, "{{\"kind\": \"int\", \"value\": {v}}}"); }
+            IrExpr::Int64(v) => { let _ = write!(self.out, "{{\"kind\": \"int64\", \"value\": {v}}}"); }
             IrExpr::Var(name) => {
                 self.out.push_str("{\"kind\": \"var\", \"name\": ");
                 self.str(name);

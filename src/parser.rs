@@ -193,6 +193,7 @@ impl Parser {
         Ok(match name.as_str() {
             "bool" => TypeRef::Bool,
             "i32" => TypeRef::I32,
+            "i64" => TypeRef::I64,
             _ => TypeRef::Named(name),
         })
     }
@@ -364,7 +365,7 @@ impl Parser {
 
     fn expect_u64(&mut self) -> Result<u64, String> {
         match self.next().kind {
-            TokenKind::Int(v) if v >= 0 => Ok(v as u64),
+            TokenKind::Int(v) => Ok(v),
             other => Err(self.err(&format!("expected non-negative integer, found `{other:?}`"))),
         }
     }
@@ -509,7 +510,7 @@ impl Parser {
     fn parse_repeat_count(&mut self) -> Result<u32, String> {
         let tok = self.next();
         match tok.kind {
-            TokenKind::Int(v) if (0..=u32::MAX as i64).contains(&v) => Ok(v as u32),
+            TokenKind::Int(v) if v <= u64::from(u32::MAX) => Ok(v as u32),
             TokenKind::Int(v) => Err(format!(
                 "{}:{}: `repeat` bound must fit in u32 (0..={}), found {v}",
                 tok.span.line,
@@ -634,6 +635,13 @@ impl Parser {
                     return Ok(Expr::Int(i32::MIN));
                 }
             }
+            if let TokenKind::Int64(v) = self.peek_kind() {
+                let v = *v;
+                if v == 9_223_372_036_854_775_808 {
+                    self.next();
+                    return Ok(Expr::Int64(i64::MIN));
+                }
+            }
             return Ok(Expr::Unary {
                 op: UnOp::Neg,
                 expr: Box::new(self.parse_unary()?),
@@ -711,6 +719,15 @@ impl Parser {
                     )
                 })?;
                 Ok(Expr::Int(n))
+            }
+            TokenKind::Int64(v) => {
+                let n = i64::try_from(v).map_err(|_| {
+                    format!(
+                        "{}:{}: i64 literal out of range: {v}i64",
+                        tok.span.line, tok.span.col
+                    )
+                })?;
+                Ok(Expr::Int64(n))
             }
             TokenKind::Ident(s) => match s.as_str() {
                 "true" => Ok(Expr::Bool(true)),

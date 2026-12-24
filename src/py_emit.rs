@@ -51,7 +51,7 @@ fn py_ident(name: &str) -> String {
 fn py_type_for_resolved(ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "bool".to_string(),
-        ResolvedType::I32 => "int".to_string(),
+        ResolvedType::I32 | ResolvedType::I64 => "int".to_string(),
         ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
             py_type_name(unit, name)
         }
@@ -77,6 +77,7 @@ fn rename_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
     match expr {
         Expr::Bool(b) => Expr::Bool(*b),
         Expr::Int(n) => Expr::Int(*n),
+        Expr::Int64(n) => Expr::Int64(*n),
         Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
         Expr::Unary { op, expr } => Expr::Unary { op: *op, expr: Box::new(rename_expr(expr, env)) },
         Expr::Binary { op, lhs, rhs } => Expr::Binary {
@@ -168,15 +169,28 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
     }
     out.push_str("\ndef _cairn_i32(x: int) -> int:\n    x &= 0xFFFFFFFF\n    return x - 0x100000000 if x & 0x80000000 else x\n\n");
 
-    let (uses_div, uses_rem) = crate::check::program_bodies_use_div_rem(prog);
+    let uses_i64 = crate::check::program_uses_i64(prog);
+    let (div32, rem32, div64, rem64) = crate::check::program_bodies_use_div_rem_by_width(prog);
     let mut global_names = BTreeSet::from(["_cairn_i32".to_string()]);
-    if uses_div {
+    if div32 {
         global_names.insert("_cairn_i32_div".to_string());
         out.push_str("def _cairn_i32_div(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    q = abs(a) // abs(b)\n    if (a < 0) != (b < 0):\n        q = -q\n    return _cairn_i32(q)\n\n");
     }
-    if uses_rem {
+    if rem32 {
         global_names.insert("_cairn_i32_rem".to_string());
         out.push_str("def _cairn_i32_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = abs(a) % abs(b)\n    return -r if a < 0 else r\n\n");
+    }
+    if uses_i64 {
+        global_names.insert("_cairn_i64".to_string());
+        out.push_str("def _cairn_i64(x: int) -> int:\n    x &= 0xFFFFFFFFFFFFFFFF\n    return x - 0x10000000000000000 if x & 0x8000000000000000 else x\n\n");
+    }
+    if div64 {
+        global_names.insert("_cairn_i64_div".to_string());
+        out.push_str("def _cairn_i64_div(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    q = abs(a) // abs(b)\n    if (a < 0) != (b < 0):\n        q = -q\n    return _cairn_i64(q)\n\n");
+    }
+    if rem64 {
+        global_names.insert("_cairn_i64_rem".to_string());
+        out.push_str("def _cairn_i64_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = abs(a) % abs(b)\n    return -r if a < 0 else r\n\n");
     }
 
     for u in &prog.units {
@@ -237,12 +251,16 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             let (live_in, _) = compute_stmts_liveness(&stmts, &empty_live);
             let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
             let _ = writeln!(out, "def {}({}) -> {}:", py_op_name(&u.name, &op.name), params.join(", "), py_type_for_resolved(&ret_rty));
+            let mut var_types = BTreeMap::new();
             for (pname, rty) in &param_meta {
+                var_types.insert(pname.clone(), rty.clone());
                 if *rty == ResolvedType::I32 && live_in.contains(pname) {
                     let _ = writeln!(out, "    {pname} = _cairn_i32({pname})");
+                } else if *rty == ResolvedType::I64 && live_in.contains(pname) {
+                    let _ = writeln!(out, "    {pname} = _cairn_i64({pname})");
                 }
             }
-            PyFnGen { prog, unit: u }.emit_stmts(&mut out, &stmts, &mut in_scope, 1, &empty_live);
+            PyFnGen { prog, unit: u }.emit_stmts(&mut out, &stmts, &mut in_scope, &mut var_types, 1, &empty_live);
             if !stmts_rust_always_return(&stmts) {
                 out.push_str("    raise RuntimeError(\"unreachable\")\n");
             }
@@ -258,26 +276,29 @@ struct PyFnGen<'a> {
 }
 
 impl<'a> PyFnGen<'a> {
-    fn emit_block(&self, out: &mut String, stmts: &[Stmt], in_scope: &BTreeSet<String>, indent: usize, live_out: &BTreeSet<String>) {
+    fn emit_block(&self, out: &mut String, stmts: &[Stmt], in_scope: &BTreeSet<String>, var_types: &BTreeMap<String, ResolvedType>, indent: usize, live_out: &BTreeSet<String>) {
         let before = out.len();
-        self.emit_stmts(out, stmts, &mut in_scope.clone(), indent, live_out);
+        self.emit_stmts(out, stmts, &mut in_scope.clone(), &mut var_types.clone(), indent, live_out);
         if out.len() == before {
             let _ = writeln!(out, "{}pass", "    ".repeat(indent));
         }
     }
 
-    fn emit_stmts(&self, out: &mut String, stmts: &[Stmt], in_scope: &mut BTreeSet<String>, indent: usize, live_out: &BTreeSet<String>) {
+    fn emit_stmts(&self, out: &mut String, stmts: &[Stmt], in_scope: &mut BTreeSet<String>, var_types: &mut BTreeMap<String, ResolvedType>, indent: usize, live_out: &BTreeSet<String>) {
         let pad = "    ".repeat(indent);
         let prefix = reachable_prefix(stmts);
         let (_, live_after) = compute_stmts_liveness(prefix, live_out);
         for (idx, stmt) in prefix.iter().enumerate() {
             let after = &live_after[idx];
             match stmt {
-                Stmt::Let { name, expr, .. } => {
+                Stmt::Let { name, ty, expr, .. } => {
                     let init_live = after.contains(name);
                     let writes_in_rest = max_live_writes(name, &prefix[idx + 1..], live_out);
                     if init_live {
-                        let _ = writeln!(out, "{pad}{name} = {}", self.emit_expr(expr, in_scope, PREC_TOP));
+                        let _ = writeln!(out, "{pad}{name} = {}", self.emit_expr(expr, in_scope, var_types, PREC_TOP));
+                    }
+                    if let Ok(rty) = self.prog.resolve_type(self.unit, ty) {
+                        var_types.insert(name.clone(), rty);
                     }
                     if init_live || writes_in_rest > 0 {
                         in_scope.insert(name.clone());
@@ -285,7 +306,7 @@ impl<'a> PyFnGen<'a> {
                 }
                 Stmt::Assign { name, expr, .. } => {
                     if after.contains(name) && !matches!(expr, Expr::Ident(rhs) if rhs == name) {
-                        let _ = writeln!(out, "{pad}{name} = {}", self.emit_expr(expr, in_scope, PREC_TOP));
+                        let _ = writeln!(out, "{pad}{name} = {}", self.emit_expr(expr, in_scope, var_types, PREC_TOP));
                     }
                 }
                 Stmt::Repeat { count, body, .. } => {
@@ -299,7 +320,7 @@ impl<'a> PyFnGen<'a> {
                         }
                     }
                     let _ = writeln!(out, "{pad}for _ in range({count}):");
-                    self.emit_block(out, body, in_scope, indent + 1, &loop_live);
+                    self.emit_block(out, body, in_scope, var_types, indent + 1, &loop_live);
                 }
                 Stmt::If { cond, then_body, else_body, .. } => {
                     let (mut cur_cond, mut cur_then, mut cur_else) = (cond, then_body, else_body);
@@ -307,9 +328,9 @@ impl<'a> PyFnGen<'a> {
                     loop {
                         let kw = if first { "if" } else { "elif" };
                         first = false;
-                        let _ = writeln!(out, "{pad}{kw} {}:", self.emit_expr(cur_cond, in_scope, PREC_TOP));
+                        let _ = writeln!(out, "{pad}{kw} {}:", self.emit_expr(cur_cond, in_scope, var_types, PREC_TOP));
                         all_return &= stmts_rust_always_return(cur_then);
-                        self.emit_block(out, cur_then, in_scope, indent + 1, after);
+                        self.emit_block(out, cur_then, in_scope, var_types, indent + 1, after);
                         if cur_else.is_empty() {
                             break;
                         }
@@ -318,7 +339,7 @@ impl<'a> PyFnGen<'a> {
                             continue;
                         }
                         let _ = writeln!(out, "{pad}else:");
-                        self.emit_block(out, cur_else, in_scope, indent + 1, after);
+                        self.emit_block(out, cur_else, in_scope, var_types, indent + 1, after);
                         branch_returns = all_return && stmts_rust_always_return(cur_else);
                         break;
                     }
@@ -327,7 +348,7 @@ impl<'a> PyFnGen<'a> {
                     }
                 }
                 Stmt::Return { expr, .. } => {
-                    let _ = writeln!(out, "{pad}return {}", self.emit_expr(expr, in_scope, PREC_TOP));
+                    let _ = writeln!(out, "{pad}return {}", self.emit_expr(expr, in_scope, var_types, PREC_TOP));
                     break;
                 }
             }
@@ -341,21 +362,30 @@ impl<'a> PyFnGen<'a> {
         }
     }
 
-    fn emit_expr(&self, expr: &Expr, in_scope: &BTreeSet<String>, parent_prec: u8) -> String {
+    fn emit_expr(&self, expr: &Expr, in_scope: &BTreeSet<String>, var_types: &BTreeMap<String, ResolvedType>, parent_prec: u8) -> String {
         match expr {
             Expr::Bool(b) => if *b { "True" } else { "False" }.to_string(),
             Expr::Int(n) if *n < 0 && parent_prec >= PREC_UNARY => format!("({n})"),
             Expr::Int(n) => format!("{n}"),
+            Expr::Int64(n) if *n < 0 && parent_prec >= PREC_UNARY => format!("({n})"),
+            Expr::Int64(n) => format!("{n}"),
             Expr::Ident(name) if in_scope.contains(name) => name.clone(),
             Expr::Ident(name) => {
                 let (tname, _) = self.prog.resolve_variant(self.unit, name).expect("checked variant");
                 self.emit_enum_variant(&tname, name)
             }
             Expr::Unary { op: UnOp::Not, expr } => {
-                let s = format!("not {}", self.emit_expr(expr, in_scope, PREC_NOT));
+                let s = format!("not {}", self.emit_expr(expr, in_scope, var_types, PREC_NOT));
                 if PREC_NOT < parent_prec { format!("({s})") } else { s }
             }
-            Expr::Unary { op: UnOp::Neg, expr } => format!("_cairn_i32(-{})", self.emit_expr(expr, in_scope, PREC_UNARY)),
+            Expr::Unary { op: UnOp::Neg, expr } => {
+                let wrap = if crate::check::expr_is_i64(self.prog, self.unit, expr, var_types) {
+                    "_cairn_i64"
+                } else {
+                    "_cairn_i32"
+                };
+                format!("{wrap}(-{})", self.emit_expr(expr, in_scope, var_types, PREC_UNARY))
+            }
             Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), lhs, rhs } => {
                 let (sym, lp, rp) = match op {
                     BinOp::Add => ("+", PREC_ADD, PREC_ADD),
@@ -363,11 +393,23 @@ impl<'a> PyFnGen<'a> {
                     BinOp::Mul => ("*", PREC_MUL, PREC_UNARY),
                     _ => unreachable!(),
                 };
-                format!("_cairn_i32({} {sym} {})", self.emit_expr(lhs, in_scope, lp), self.emit_expr(rhs, in_scope, rp))
+                let wrap = if crate::check::expr_is_i64(self.prog, self.unit, lhs, var_types) {
+                    "_cairn_i64"
+                } else {
+                    "_cairn_i32"
+                };
+                format!("{wrap}({} {sym} {})", self.emit_expr(lhs, in_scope, var_types, lp), self.emit_expr(rhs, in_scope, var_types, rp))
             }
             Expr::Binary { op: op @ (BinOp::Div | BinOp::Rem), lhs, rhs } => {
-                let f = if *op == BinOp::Div { "_cairn_i32_div" } else { "_cairn_i32_rem" };
-                format!("{f}({}, {})", self.emit_expr(lhs, in_scope, PREC_TOP), self.emit_expr(rhs, in_scope, PREC_TOP))
+                let is64 = crate::check::expr_is_i64(self.prog, self.unit, lhs, var_types);
+                let f = match (*op, is64) {
+                    (BinOp::Div, true) => "_cairn_i64_div",
+                    (BinOp::Rem, true) => "_cairn_i64_rem",
+                    (BinOp::Div, false) => "_cairn_i32_div",
+                    (BinOp::Rem, false) => "_cairn_i32_rem",
+                    _ => unreachable!(),
+                };
+                format!("{f}({}, {})", self.emit_expr(lhs, in_scope, var_types, PREC_TOP), self.emit_expr(rhs, in_scope, var_types, PREC_TOP))
             }
             Expr::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs }
                 if matches!(lhs.as_ref(), Expr::Bool(_)) || matches!(rhs.as_ref(), Expr::Bool(_)) =>
@@ -375,10 +417,10 @@ impl<'a> PyFnGen<'a> {
                 match (lhs.as_ref(), rhs.as_ref()) {
                     (Expr::Bool(l), Expr::Bool(r)) => if (*op == BinOp::Eq) == (l == r) { "True" } else { "False" }.to_string(),
                     (Expr::Bool(b), other) | (other, Expr::Bool(b)) if (*op == BinOp::Eq) != *b => {
-                        let s = format!("not {}", self.emit_expr(other, in_scope, PREC_NOT));
+                        let s = format!("not {}", self.emit_expr(other, in_scope, var_types, PREC_NOT));
                         if PREC_NOT < parent_prec { format!("({s})") } else { s }
                     }
-                    (Expr::Bool(_), other) | (other, Expr::Bool(_)) => self.emit_expr(other, in_scope, parent_prec),
+                    (Expr::Bool(_), other) | (other, Expr::Bool(_)) => self.emit_expr(other, in_scope, var_types, parent_prec),
                     _ => unreachable!(),
                 }
             }
@@ -394,14 +436,14 @@ impl<'a> PyFnGen<'a> {
                     BinOp::Ge => (PREC_CMP, PREC_ADD, PREC_ADD, ">="),
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => unreachable!(),
                 };
-                let s = format!("{} {sym} {}", self.emit_expr(lhs, in_scope, lp), self.emit_expr(rhs, in_scope, rp));
+                let s = format!("{} {sym} {}", self.emit_expr(lhs, in_scope, var_types, lp), self.emit_expr(rhs, in_scope, var_types, rp));
                 if own < parent_prec { format!("({s})") } else { s }
             }
             Expr::Call { callee, args } => {
                 let q = self.prog.resolve_callee(self.unit, callee).expect("checked callee");
                 let (owner, idx) = &self.prog.op_index[&q];
                 let target = self.prog.units.iter().find(|u| &u.name == owner).and_then(|u| u.ops.get(*idx)).expect("checked op");
-                let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a, in_scope, PREC_TOP)).collect();
+                let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a, in_scope, var_types, PREC_TOP)).collect();
                 format!("{}({})", py_op_name(owner, &target.name), rendered.join(", "))
             }
             Expr::StructLit { name, fields } => {
@@ -409,7 +451,7 @@ impl<'a> PyFnGen<'a> {
                 let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
                 let inits: Vec<String> = decls.iter().map(|fd| {
                     let fe = fields.iter().find(|(n, _)| n == &fd.name).map(|(_, e)| e).expect("checked field");
-                    format!("{}={}", py_ident(&fd.name), self.emit_expr(fe, in_scope, PREC_TOP))
+                    format!("{}={}", py_ident(&fd.name), self.emit_expr(fe, in_scope, var_types, PREC_TOP))
                 }).collect();
                 format!("{}({})", py_type_name(owner, name), inits.join(", "))
             }
@@ -420,7 +462,7 @@ impl<'a> PyFnGen<'a> {
                 {
                     return self.emit_enum_variant(&resolved_t, field);
                 }
-                format!("{}.{}", self.emit_expr(base, in_scope, PREC_ATOM), py_ident(field))
+                format!("{}.{}", self.emit_expr(base, in_scope, var_types, PREC_ATOM), py_ident(field))
             }
         }
     }

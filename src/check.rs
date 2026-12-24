@@ -152,6 +152,7 @@ impl std::error::Error for BudgetError {}
 pub enum ResolvedType {
     Bool,
     I32,
+    I64,
     Enum { unit: String, name: String },
     Struct { unit: String, name: String },
 }
@@ -161,6 +162,7 @@ impl ResolvedType {
         match self {
             Self::Bool => "bool".to_string(),
             Self::I32 => "i32".to_string(),
+            Self::I64 => "i64".to_string(),
             Self::Enum { unit, name } | Self::Struct { unit, name } => format!("{unit}.{name}"),
         }
     }
@@ -172,12 +174,13 @@ impl fmt::Display for ResolvedType {
     }
 }
 
-/// Format a [`ResolvedType`] for diagnostics while keeping `Bool`/`I32`
+/// Format a [`ResolvedType`] for diagnostics while keeping `Bool`/`I32`/`I64`
 /// spellings expected by existing tests and qualifying nominal types.
 fn diag_type(ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "Bool".to_string(),
         ResolvedType::I32 => "I32".to_string(),
+        ResolvedType::I64 => "I64".to_string(),
         ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
             format!("{unit}.{name}")
         }
@@ -367,6 +370,7 @@ impl ResolvedProgram {
         match ty {
             TypeRef::Bool => Ok(ResolvedType::Bool),
             TypeRef::I32 => Ok(ResolvedType::I32),
+            TypeRef::I64 => Ok(ResolvedType::I64),
             TypeRef::Named(name) => {
                 let local_key = (unit.name.clone(), name.clone());
                 if self.enums.contains_key(&local_key) {
@@ -771,7 +775,12 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
             let Some(fields) = td.fields() else { continue };
             for f in fields {
                 match prog.resolve_type(u, &f.ty) {
-                    Ok(ResolvedType::Bool | ResolvedType::I32 | ResolvedType::Enum { .. }) => {}
+                    Ok(
+                        ResolvedType::Bool
+                        | ResolvedType::I32
+                        | ResolvedType::I64
+                        | ResolvedType::Enum { .. },
+                    ) => {}
                     Ok(ResolvedType::Struct { .. }) => {
                         let n = type_ref_name(&f.ty);
                         return Err(format!(
@@ -872,7 +881,7 @@ fn collect_expr_callees(
     edges: &mut BTreeSet<String>,
 ) {
     match expr {
-        Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => {}
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
         Expr::Unary { expr, .. } => collect_expr_callees(prog, unit, expr, edges),
         Expr::Binary { lhs, rhs, .. } => {
             collect_expr_callees(prog, unit, lhs, edges);
@@ -1329,6 +1338,7 @@ fn check_expr_collecting(
     match expr {
         Expr::Bool(_) => Ok(ResolvedType::Bool),
         Expr::Int(_) => Ok(ResolvedType::I32),
+        Expr::Int64(_) => Ok(ResolvedType::I64),
         Expr::Ident(name) => {
             if let Some(ty) = env.get(name) {
                 return Ok(ty.clone());
@@ -1368,7 +1378,7 @@ fn check_expr_collecting(
             let t = check_expr_collecting(prog, unit, env, expr, callees)?;
             match op {
                 UnOp::Not if t == ResolvedType::Bool => Ok(ResolvedType::Bool),
-                UnOp::Neg if t == ResolvedType::I32 => Ok(ResolvedType::I32),
+                UnOp::Neg if matches!(t, ResolvedType::I32 | ResolvedType::I64) => Ok(t),
                 _ => Err(format!("invalid unary op `{op:?}` on `{}`", diag_type(&t))),
             }
         }
@@ -1384,13 +1394,15 @@ fn check_expr_collecting(
             }
             match op {
                 BinOp::Eq | BinOp::Ne => Ok(ResolvedType::Bool),
-                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge if lt == ResolvedType::I32 => {
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                    if matches!(lt, ResolvedType::I32 | ResolvedType::I64) =>
+                {
                     Ok(ResolvedType::Bool)
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
-                    if lt == ResolvedType::I32 =>
+                    if matches!(lt, ResolvedType::I32 | ResolvedType::I64) =>
                 {
-                    Ok(ResolvedType::I32)
+                    Ok(lt)
                 }
                 BinOp::And | BinOp::Or if lt == ResolvedType::Bool => Ok(ResolvedType::Bool),
                 _ => Err(format!(
@@ -1677,7 +1689,7 @@ pub fn expr_budget(
     expr: &Expr,
 ) -> Result<BudgetCost, BudgetError> {
     match expr {
-        Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => Ok(BudgetCost::ZERO),
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => Ok(BudgetCost::ZERO),
         Expr::Field { base, .. } => expr_budget(prog, unit, op_name, base),
         Expr::StructLit { fields, .. } => {
             let mut total = BudgetCost::ZERO;
@@ -1715,7 +1727,7 @@ pub fn expr_budget(
 
 fn expr_references_ident(expr: &Expr, target: &str) -> bool {
     match expr {
-        Expr::Bool(_) | Expr::Int(_) => false,
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) => false,
         Expr::Ident(name) => name == target,
         Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => {
             expr_references_ident(expr, target)
@@ -1736,7 +1748,7 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
 pub fn program_uses_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
     fn scan_expr(expr: &Expr, div: &mut bool, rem: &mut bool) {
         match expr {
-            Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => {}
+            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
             Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => scan_expr(expr, div, rem),
             Expr::Binary { op, lhs, rhs } => {
                 if *op == BinOp::Div {
@@ -1803,13 +1815,197 @@ pub fn program_uses_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
     (div, rem)
 }
 
+/// True when any type declaration, op signature, binding, or literal in `prog` uses `i64`.
+pub fn program_uses_i64(prog: &ResolvedProgram) -> bool {
+    fn expr_uses_i64(expr: &Expr) -> bool {
+        match expr {
+            Expr::Int64(_) => true,
+            Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => false,
+            Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => expr_uses_i64(expr),
+            Expr::Binary { lhs, rhs, .. } => expr_uses_i64(lhs) || expr_uses_i64(rhs),
+            Expr::Call { args, .. } => args.iter().any(expr_uses_i64),
+            Expr::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_uses_i64(e)),
+        }
+    }
+    fn stmts_use_i64(stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            Stmt::Let { ty, expr, .. } => *ty == TypeRef::I64 || expr_uses_i64(expr),
+            Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => expr_uses_i64(expr),
+            Stmt::Repeat { body, .. } => stmts_use_i64(body),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => expr_uses_i64(cond) || stmts_use_i64(then_body) || stmts_use_i64(else_body),
+        })
+    }
+    fn traces_use_i64(clauses: &[TraceClause]) -> bool {
+        clauses.iter().any(|c| match c {
+            TraceClause::When { cond, clauses, .. } => {
+                expr_uses_i64(cond) || traces_use_i64(clauses)
+            }
+            _ => false,
+        })
+    }
+    prog.units.iter().any(|u| {
+        u.types.iter().any(|td| match &td.kind {
+            TypeKind::Struct { fields } => fields.iter().any(|f| f.ty == TypeRef::I64),
+            TypeKind::Enum { .. } => false,
+        }) || u.ops.iter().any(|op| {
+            op.ret == TypeRef::I64
+                || op.params.iter().any(|p| p.ty == TypeRef::I64)
+                || matches!(&op.body, OpBody::Native(stmts) if stmts_use_i64(stmts))
+                || op
+                    .rules
+                    .iter()
+                    .any(|r| expr_uses_i64(&r.when) || expr_uses_i64(&r.assert))
+                || traces_use_i64(&op.traces)
+        })
+    })
+}
+
+/// True when `expr` statically evaluates to `ResolvedType::I64`.
+pub fn expr_is_i64(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    expr: &Expr,
+    env: &BTreeMap<String, ResolvedType>,
+) -> bool {
+    match expr {
+        Expr::Int64(_) => true,
+        Expr::Bool(_) | Expr::Int(_) | Expr::StructLit { .. } => false,
+        Expr::Ident(name) => env.get(name) == Some(&ResolvedType::I64),
+        Expr::Unary { op: UnOp::Neg, expr } => expr_is_i64(prog, unit, expr, env),
+        Expr::Unary { op: UnOp::Not, .. } => false,
+        Expr::Binary { op, lhs, .. } => {
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
+                && expr_is_i64(prog, unit, lhs, env)
+        }
+        Expr::Call { callee, .. } => {
+            let Some(q) = prog.resolve_callee(unit, callee) else { return false };
+            let Some((owner, idx)) = prog.op_index.get(&q) else { return false };
+            let Some(ou) = prog.units.iter().find(|u| &u.name == owner) else { return false };
+            prog.resolve_type(ou, &ou.ops[*idx].ret) == Ok(ResolvedType::I64)
+        }
+        Expr::Field { base, field } => {
+            let mut ty_env = env.clone();
+            let base_ty = check_expr_collecting(prog, unit, &ty_env, base, &mut Vec::new()).ok();
+            let _ = &mut ty_env;
+            if let Some(ResolvedType::Struct { unit: sunit, name: sname }) = base_ty
+                && let Some(ou) = prog.units.iter().find(|u| u.name == sunit)
+                && let Some(fields) = prog.structs.get(&(sunit, sname))
+                && let Some(fd) = fields.iter().find(|f| &f.name == field)
+            {
+                return prog.resolve_type(ou, &fd.ty) == Ok(ResolvedType::I64);
+            }
+            false
+        }
+    }
+}
+
+/// Returns `(div32, rem32, div64, rem64)` across native op bodies only, so
+/// zero-FFI source emitters never emit unused `i32` or `i64` helpers.
+pub fn program_bodies_use_div_rem_by_width(prog: &ResolvedProgram) -> (bool, bool, bool, bool) {
+    fn scan_expr(
+        prog: &ResolvedProgram,
+        unit: &Unit,
+        env: &BTreeMap<String, ResolvedType>,
+        expr: &Expr,
+        flags: &mut (bool, bool, bool, bool),
+    ) {
+        match expr {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
+            Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => {
+                scan_expr(prog, unit, env, expr, flags);
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                if *op == BinOp::Div {
+                    if expr_is_i64(prog, unit, lhs, env) {
+                        flags.2 = true;
+                    } else {
+                        flags.0 = true;
+                    }
+                } else if *op == BinOp::Rem {
+                    if expr_is_i64(prog, unit, lhs, env) {
+                        flags.3 = true;
+                    } else {
+                        flags.1 = true;
+                    }
+                }
+                scan_expr(prog, unit, env, lhs, flags);
+                scan_expr(prog, unit, env, rhs, flags);
+            }
+            Expr::Call { args, .. } => {
+                for a in args {
+                    scan_expr(prog, unit, env, a, flags);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e) in fields {
+                    scan_expr(prog, unit, env, e, flags);
+                }
+            }
+        }
+    }
+    fn scan_stmts(
+        prog: &ResolvedProgram,
+        unit: &Unit,
+        env: &mut BTreeMap<String, ResolvedType>,
+        stmts: &[Stmt],
+        flags: &mut (bool, bool, bool, bool),
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, ty, expr, .. } => {
+                    scan_expr(prog, unit, env, expr, flags);
+                    if let Ok(rty) = prog.resolve_type(unit, ty) {
+                        env.insert(name.clone(), rty);
+                    }
+                }
+                Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                    scan_expr(prog, unit, env, expr, flags);
+                }
+                Stmt::Repeat { body, .. } => {
+                    scan_stmts(prog, unit, &mut env.clone(), body, flags);
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    scan_expr(prog, unit, env, cond, flags);
+                    scan_stmts(prog, unit, &mut env.clone(), then_body, flags);
+                    scan_stmts(prog, unit, &mut env.clone(), else_body, flags);
+                }
+            }
+        }
+    }
+    let mut flags = (false, false, false, false);
+    for u in &prog.units {
+        for op in &u.ops {
+            if let OpBody::Native(stmts) = &op.body {
+                let mut env = BTreeMap::new();
+                for p in &op.params {
+                    if let Ok(rty) = prog.resolve_type(u, &p.ty) {
+                        env.insert(p.name.clone(), rty);
+                    }
+                }
+                scan_stmts(prog, u, &mut env, stmts, &mut flags);
+            }
+        }
+    }
+    flags
+}
+
 /// Returns `(uses_div, uses_rem)` across native op bodies only (excluding
 /// `rule`/`trace` predicates), used by `--emit-rust` so helper functions are
 /// never emitted as `dead_code` when `/` or `%` appears only in rules.
 pub fn program_bodies_use_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
     fn scan_expr(expr: &Expr, div: &mut bool, rem: &mut bool) {
         match expr {
-            Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => {}
+            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
             Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => scan_expr(expr, div, rem),
             Expr::Binary { op, lhs, rhs } => {
                 if *op == BinOp::Div {

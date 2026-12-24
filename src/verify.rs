@@ -1250,6 +1250,14 @@ fn c_i32_literal(v: i32) -> String {
     }
 }
 
+fn c_i64_literal(v: i64) -> String {
+    if v == i64::MIN {
+        "(-9223372036854775807LL - 1LL)".to_string()
+    } else {
+        format!("{v}LL")
+    }
+}
+
 /// Verification domain for a single parameter or product field.
 ///
 /// # Honest coverage claim
@@ -1265,6 +1273,7 @@ fn c_i32_literal(v: i32) -> String {
 pub enum Domain {
     Exhaustive { variants: usize },
     Representatives { values: Vec<i32> },
+    Representatives64 { values: Vec<i64> },
     Product { fields: Vec<(String, Domain)> },
 }
 
@@ -1295,6 +1304,98 @@ pub fn i32_domain_representatives(literals: &[i32]) -> Vec<i32> {
         }
     }
     set.into_iter().collect()
+}
+
+pub fn i64_domain_representatives(literals: &[i64]) -> Vec<i64> {
+    let mut set = BTreeSet::from([i64::MIN, -1, 0, 1, i64::MAX]);
+    for &lit in literals {
+        if let Some(prev) = lit.checked_sub(1) {
+            set.insert(prev);
+        }
+        set.insert(lit);
+        if let Some(next) = lit.checked_add(1) {
+            set.insert(next);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn collect_i64_literals(_prog: &ResolvedProgram, _unit: &Unit, op: &OpDecl) -> BTreeSet<i64> {
+    fn scan_expr(expr: &Expr, out: &mut BTreeSet<i64>) {
+        match expr {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => {}
+            Expr::Int64(n) => {
+                out.insert(*n);
+            }
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => {
+                if let Expr::Int64(n) = expr.as_ref() {
+                    out.insert(n.checked_neg().unwrap_or(*n));
+                } else {
+                    scan_expr(expr, out);
+                }
+            }
+            Expr::Unary { op: UnOp::Not, expr } | Expr::Field { base: expr, .. } => {
+                scan_expr(expr, out);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                scan_expr(lhs, out);
+                scan_expr(rhs, out);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    scan_expr(arg, out);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e) in fields {
+                    scan_expr(e, out);
+                }
+            }
+        }
+    }
+    fn scan_stmts(stmts: &[Stmt], out: &mut BTreeSet<i64>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                    scan_expr(expr, out);
+                }
+                Stmt::Repeat { body, .. } => scan_stmts(body, out),
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    scan_expr(cond, out);
+                    scan_stmts(then_body, out);
+                    scan_stmts(else_body, out);
+                }
+            }
+        }
+    }
+    fn scan_traces(tr: &TraceClause, out: &mut BTreeSet<i64>) {
+        if let TraceClause::When { cond, clauses, .. } = tr {
+            scan_expr(cond, out);
+            for cl in clauses {
+                scan_traces(cl, out);
+            }
+        }
+    }
+    let mut lits = BTreeSet::new();
+    for rule in &op.rules {
+        scan_expr(&rule.when, &mut lits);
+        scan_expr(&rule.assert, &mut lits);
+    }
+    for tr in &op.traces {
+        scan_traces(tr, &mut lits);
+    }
+    if let OpBody::Native(stmts) = &op.body {
+        scan_stmts(stmts, &mut lits);
+    }
+    lits
 }
 
 fn collect_i32_literals(_prog: &ResolvedProgram, _unit: &Unit, op: &OpDecl) -> BTreeSet<i32> {
@@ -1349,7 +1450,7 @@ fn collect_stmts_i32_literals(stmts: &[Stmt], out: &mut BTreeSet<i32>) {
 
 fn collect_expr_i32_literals(expr: &Expr, out: &mut BTreeSet<i32>) {
     match expr {
-        Expr::Bool(_) | Expr::Ident(_) => {}
+        Expr::Bool(_) | Expr::Int64(_) | Expr::Ident(_) => {}
         Expr::Int(n) => {
             out.insert(*n);
         }
@@ -1411,6 +1512,7 @@ fn domain_cardinality(domain: &Domain) -> Option<u64> {
     match domain {
         Domain::Exhaustive { variants } => Some(*variants as u64),
         Domain::Representatives { values } => Some(values.len() as u64),
+        Domain::Representatives64 { values } => Some(values.len() as u64),
         Domain::Product { fields } => {
             let mut prod: u64 = 1;
             for (_, d) in fields {
@@ -1434,12 +1536,13 @@ fn build_param_domains_with_reps(
     unit: &Unit,
     op: &OpDecl,
     i32_reps: &[i32],
+    i64_reps: &[i64],
 ) -> Vec<ParamDomain> {
     op.params
         .iter()
         .map(|p| ParamDomain {
             param: p.name.clone(),
-            domain: domain_for_type(prog, unit, &p.ty, i32_reps, &mut BTreeSet::new()),
+            domain: domain_for_type(prog, unit, &p.ty, i32_reps, i64_reps, &mut BTreeSet::new()),
         })
         .collect()
 }
@@ -1448,31 +1551,35 @@ fn build_param_domains_with_reps(
 /// [`CONCRETE_EXHAUSTIVE_CAP`] (requiring SMT verification).
 pub fn op_exceeds_concrete_cap(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
     let lits: Vec<i32> = collect_i32_literals(prog, unit, op).into_iter().collect();
+    let lits64: Vec<i64> = collect_i64_literals(prog, unit, op).into_iter().collect();
     let i32_reps = i32_domain_representatives(&lits);
-    let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps);
+    let i64_reps = i64_domain_representatives(&lits64);
+    let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps, &i64_reps);
     !params_cardinality(&raw).is_some_and(|n| n <= CONCRETE_EXHAUSTIVE_CAP)
 }
 
 pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
     let lits: Vec<i32> = collect_i32_literals(prog, unit, op).into_iter().collect();
+    let lits64: Vec<i64> = collect_i64_literals(prog, unit, op).into_iter().collect();
     let i32_reps = i32_domain_representatives(&lits);
-    let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps);
+    let i64_reps = i64_domain_representatives(&lits64);
+    let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps, &i64_reps);
     if params_cardinality(&raw).is_some_and(|n| n <= CONCRETE_EXHAUSTIVE_CAP) {
         return raw;
     }
-    const COMPACT_ANCHORS: &[&[i32]] = &[
-        &[i32::MIN, -1, 0, 1, i32::MAX],
-        &[-1, 0, 1],
-        &[0, 1],
-        &[0],
+    const COMPACT_ANCHORS: &[(&[i32], &[i64])] = &[
+        (&[i32::MIN, -1, 0, 1, i32::MAX], &[i64::MIN, -1, 0, 1, i64::MAX]),
+        (&[-1, 0, 1], &[-1, 0, 1]),
+        (&[0, 1], &[0, 1]),
+        (&[0], &[0]),
     ];
-    for anchors in COMPACT_ANCHORS {
-        let compact = build_param_domains_with_reps(prog, unit, op, anchors);
+    for (a32, a64) in COMPACT_ANCHORS {
+        let compact = build_param_domains_with_reps(prog, unit, op, a32, a64);
         if params_cardinality(&compact).is_some_and(|n| n <= COMPACT_SMOKE_CAP) {
             return compact;
         }
     }
-    build_param_domains_with_reps(prog, unit, op, &[0])
+    build_param_domains_with_reps(prog, unit, op, &[0], &[0])
 }
 
 fn domain_for_type(
@@ -1480,12 +1587,16 @@ fn domain_for_type(
     unit: &Unit,
     ty: &TypeRef,
     i32_reps: &[i32],
+    i64_reps: &[i64],
     visiting: &mut BTreeSet<(String, String)>,
 ) -> Domain {
     match ty {
         TypeRef::Bool => Domain::Exhaustive { variants: 2 },
         TypeRef::I32 => Domain::Representatives {
             values: i32_reps.to_vec(),
+        },
+        TypeRef::I64 => Domain::Representatives64 {
+            values: i64_reps.to_vec(),
         },
         TypeRef::Named(tname) => {
             if let Some(owner) = prog.struct_owner(unit, tname) {
@@ -1501,7 +1612,7 @@ fn domain_for_type(
                     .map(|f| {
                         (
                             f.name.clone(),
-                            domain_for_type(prog, owner_unit, &f.ty, i32_reps, visiting),
+                            domain_for_type(prog, owner_unit, &f.ty, i32_reps, i64_reps, visiting),
                         )
                     })
                     .collect();
@@ -1519,6 +1630,7 @@ fn domain_rep_size(domain: &Domain) -> Option<usize> {
     match domain {
         Domain::Exhaustive { .. } => None,
         Domain::Representatives { values } => Some(values.len()),
+        Domain::Representatives64 { values } => Some(values.len()),
         Domain::Product { fields } => fields.iter().find_map(|(_, d)| domain_rep_size(d)),
     }
 }
@@ -1574,15 +1686,26 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
     let _ = writeln!(out, "#include <stdlib.h>");
     let _ = writeln!(out, "#include \"cairn.h\"\n");
     let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
+    let uses_i64 = crate::check::program_uses_i64(prog);
     if uses_div {
         out.push_str(
             "static inline int32_t cairn_i32_div(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return INT32_MIN;\n  return a / b;\n}\n",
         );
+        if uses_i64 {
+            out.push_str(
+                "static inline int64_t cairn_i64_div(int64_t a, int64_t b) {\n  if (b == 0) return 0;\n  if (a == INT64_MIN && b == -1) return INT64_MIN;\n  return a / b;\n}\n",
+            );
+        }
     }
     if uses_rem {
         out.push_str(
             "static inline int32_t cairn_i32_rem(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return 0;\n  return a % b;\n}\n",
         );
+        if uses_i64 {
+            out.push_str(
+                "static inline int64_t cairn_i64_rem(int64_t a, int64_t b) {\n  if (b == 0) return 0;\n  if (a == INT64_MIN && b == -1) return 0;\n  return a % b;\n}\n",
+            );
+        }
     }
     if uses_div || uses_rem {
         out.push('\n');
@@ -1952,6 +2075,7 @@ impl<'a> CGen<'a> {
                 ResolvedType::Bool,
             ),
             Expr::Int(n) => (format!("((int32_t){})", c_i32_literal(*n)), ResolvedType::I32),
+            Expr::Int64(n) => (format!("((int64_t){})", c_i64_literal(*n)), ResolvedType::I64),
             Expr::Ident(name) => {
                 if let Some((cname, rty)) = env.get(name) {
                     return (cname.clone(), rty.clone());
@@ -1971,6 +2095,9 @@ impl<'a> CGen<'a> {
                 let (inner, ty) = self.expr_to_c(expr, env);
                 match op {
                     UnOp::Not => (format!("(!({inner}))"), ResolvedType::Bool),
+                    UnOp::Neg if ty == ResolvedType::I64 => {
+                        (format!("((int64_t)(0ULL - (uint64_t)({inner})))"), ty)
+                    }
                     UnOp::Neg => (format!("(-({inner}))"), ty),
                 }
             }
@@ -1991,16 +2118,40 @@ impl<'a> CGen<'a> {
                         ResolvedType::Bool,
                     );
                 }
+                if matches!(op, BinOp::Add) && lty == ResolvedType::I64 {
+                    return (
+                        format!("((int64_t)((uint64_t)({l}) + (uint64_t)({r})))"),
+                        ResolvedType::I64,
+                    );
+                }
+                if matches!(op, BinOp::Sub) && lty == ResolvedType::I64 {
+                    return (
+                        format!("((int64_t)((uint64_t)({l}) - (uint64_t)({r})))"),
+                        ResolvedType::I64,
+                    );
+                }
                 if matches!(op, BinOp::Mul) {
+                    if lty == ResolvedType::I64 {
+                        return (
+                            format!("((int64_t)((uint64_t)({l}) * (uint64_t)({r})))"),
+                            ResolvedType::I64,
+                        );
+                    }
                     return (
                         format!("((int32_t)((uint32_t)({l}) * (uint32_t)({r})))"),
                         ResolvedType::I32,
                     );
                 }
                 if matches!(op, BinOp::Div) {
+                    if lty == ResolvedType::I64 {
+                        return (format!("cairn_i64_div(({l}), ({r}))"), ResolvedType::I64);
+                    }
                     return (format!("cairn_i32_div(({l}), ({r}))"), ResolvedType::I32);
                 }
                 if matches!(op, BinOp::Rem) {
+                    if lty == ResolvedType::I64 {
+                        return (format!("cairn_i64_rem(({l}), ({r}))"), ResolvedType::I64);
+                    }
                     return (format!("cairn_i32_rem(({l}), ({r}))"), ResolvedType::I32);
                 }
                 let sym = match op {
@@ -2114,15 +2265,26 @@ fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) 
     let _ = writeln!(out, "#include <stdlib.h>");
     let _ = writeln!(out, "#include \"cairn.h\"\n");
     let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
+    let uses_i64 = crate::check::program_uses_i64(prog);
     if uses_div {
         out.push_str(
             "static inline int32_t cairn_i32_div(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return INT32_MIN;\n  return a / b;\n}\n",
         );
+        if uses_i64 {
+            out.push_str(
+                "static inline int64_t cairn_i64_div(int64_t a, int64_t b) {\n  if (b == 0) return 0;\n  if (a == INT64_MIN && b == -1) return INT64_MIN;\n  return a / b;\n}\n",
+            );
+        }
     }
     if uses_rem {
         out.push_str(
             "static inline int32_t cairn_i32_rem(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return 0;\n  return a % b;\n}\n",
         );
+        if uses_i64 {
+            out.push_str(
+                "static inline int64_t cairn_i64_rem(int64_t a, int64_t b) {\n  if (b == 0) return 0;\n  if (a == INT64_MIN && b == -1) return 0;\n  return a % b;\n}\n",
+            );
+        }
     }
     if uses_div || uses_rem {
         out.push('\n');
@@ -2236,6 +2398,7 @@ static void print_trace(void) {
                     let default_val = match &op.ret {
                         TypeRef::Bool => "false".to_string(),
                         TypeRef::I32 => "0".to_string(),
+                        TypeRef::I64 => "0LL".to_string(),
                         TypeRef::Named(n) => {
                             if prog.struct_owner(u, n).is_some() {
                                 format!("({ret_c}){{0}}")
@@ -2347,6 +2510,29 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                             level += 1;
                             format!("_fv_{pi}_{fi}")
                         }
+                        (TypeRef::I64, Domain::Representatives64 { values }) => {
+                            let items = values
+                                .iter()
+                                .map(|v| c_i64_literal(*v))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let len = values.len();
+                            let _ = writeln!(
+                                out,
+                                "{ind}const int64_t _fvals_{pi}_{fi}[{len}] = {{ {items} }};"
+                            );
+                            let _ = writeln!(
+                                out,
+                                "{ind}for (int _fvi_{pi}_{fi} = 0; _fvi_{pi}_{fi} < {len}; _fvi_{pi}_{fi}++) {{"
+                            );
+                            let _ = writeln!(
+                                out,
+                                "{ind}  int64_t _fv_{pi}_{fi} = _fvals_{pi}_{fi}[_fvi_{pi}_{fi}];"
+                            );
+                            header_indents.push(level);
+                            level += 1;
+                            format!("_fv_{pi}_{fi}")
+                        }
                         (TypeRef::Named(_), Domain::Exhaustive { variants }) => {
                             let _ = writeln!(
                                 out,
@@ -2398,6 +2584,23 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                     "{ind}for (int _vi_{pi} = 0; _vi_{pi} < {len}; _vi_{pi}++) {{"
                 );
                 let _ = writeln!(out, "{ind}  int32_t {} = _vals_{pi}[_vi_{pi}];", c_ident(&p.name));
+                header_indents.push(level);
+                level += 1;
+            }
+            (TypeRef::I64, Domain::Representatives64 { values }) => {
+                let items = values
+                    .iter()
+                    .map(|v| c_i64_literal(*v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let len = values.len();
+                let ind = "  ".repeat(level);
+                let _ = writeln!(out, "{ind}const int64_t _vals_{pi}[{len}] = {{ {items} }};");
+                let _ = writeln!(
+                    out,
+                    "{ind}for (int _vi_{pi} = 0; _vi_{pi} < {len}; _vi_{pi}++) {{"
+                );
+                let _ = writeln!(out, "{ind}  int64_t {} = _vals_{pi}[_vi_{pi}];", c_ident(&p.name));
                 header_indents.push(level);
                 level += 1;
             }
@@ -2507,7 +2710,7 @@ fn dump_counterexample_inputs(
             for f in fields {
                 let _ = writeln!(
                     out,
-                    "{pad}  fprintf(stderr, \"  param {}.{name} = %ld\\n\", (long){cname}.{name});",
+                    "{pad}  fprintf(stderr, \"  param {}.{name} = %lld\\n\", (long long){cname}.{name});",
                     p.name,
                     name = f.name
                 );
@@ -2515,7 +2718,7 @@ fn dump_counterexample_inputs(
         } else {
             let _ = writeln!(
                 out,
-                "{pad}  fprintf(stderr, \"  param {} = %ld\\n\", (long){cname});",
+                "{pad}  fprintf(stderr, \"  param {} = %lld\\n\", (long long){cname});",
                 p.name
             );
         }
@@ -2525,12 +2728,12 @@ fn dump_counterexample_inputs(
     {
         let fmt = fields
             .iter()
-            .map(|f| format!("{}=%ld", f.name))
+            .map(|f| format!("{}=%lld", f.name))
             .collect::<Vec<_>>()
             .join(", ");
         let args = fields
             .iter()
-            .map(|f| format!("(long)out.{}", f.name))
+            .map(|f| format!("(long long)out.{}", f.name))
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(
@@ -2538,7 +2741,7 @@ fn dump_counterexample_inputs(
             "{pad}  fprintf(stderr, \"  out = {{{fmt}}}\\n\", {args});"
         );
     } else {
-        let _ = writeln!(out, "{pad}  fprintf(stderr, \"  out = %ld\\n\", (long)out);");
+        let _ = writeln!(out, "{pad}  fprintf(stderr, \"  out = %lld\\n\", (long long)out);");
     }
     let _ = writeln!(
         out,
@@ -2649,6 +2852,7 @@ fn expr_to_c_typed(
             ResolvedType::Bool,
         ),
         Expr::Int(n) => (format!("((int32_t){})", c_i32_literal(*n)), ResolvedType::I32),
+        Expr::Int64(n) => (format!("((int64_t){})", c_i64_literal(*n)), ResolvedType::I64),
         Expr::Ident(name) => {
             if let Some(rty) = env.get(name) {
                 return (c_ident(name), rty.clone());
@@ -2668,6 +2872,9 @@ fn expr_to_c_typed(
             let (inner, ty) = expr_to_c_typed(prog, unit, env, expr);
             match op {
                 UnOp::Not => (format!("(!({inner}))"), ResolvedType::Bool),
+                UnOp::Neg if ty == ResolvedType::I64 => {
+                    (format!("((int64_t)(0ULL - (uint64_t)({inner})))"), ty)
+                }
                 UnOp::Neg => (format!("((int32_t)(0U - (uint32_t)({inner})))"), ty),
             }
         }
@@ -2676,27 +2883,51 @@ fn expr_to_c_typed(
             let (r, _) = expr_to_c_typed(prog, unit, env, rhs);
             match op {
                 BinOp::Add => {
+                    if lty == ResolvedType::I64 {
+                        return (
+                            format!("((int64_t)((uint64_t)({l}) + (uint64_t)({r})))"),
+                            ResolvedType::I64,
+                        );
+                    }
                     return (
                         format!("((int32_t)((uint32_t)({l}) + (uint32_t)({r})))"),
                         ResolvedType::I32,
                     );
                 }
                 BinOp::Sub => {
+                    if lty == ResolvedType::I64 {
+                        return (
+                            format!("((int64_t)((uint64_t)({l}) - (uint64_t)({r})))"),
+                            ResolvedType::I64,
+                        );
+                    }
                     return (
                         format!("((int32_t)((uint32_t)({l}) - (uint32_t)({r})))"),
                         ResolvedType::I32,
                     );
                 }
                 BinOp::Mul => {
+                    if lty == ResolvedType::I64 {
+                        return (
+                            format!("((int64_t)((uint64_t)({l}) * (uint64_t)({r})))"),
+                            ResolvedType::I64,
+                        );
+                    }
                     return (
                         format!("((int32_t)((uint32_t)({l}) * (uint32_t)({r})))"),
                         ResolvedType::I32,
                     );
                 }
                 BinOp::Div => {
+                    if lty == ResolvedType::I64 {
+                        return (format!("cairn_i64_div(({l}), ({r}))"), ResolvedType::I64);
+                    }
                     return (format!("cairn_i32_div(({l}), ({r}))"), ResolvedType::I32);
                 }
                 BinOp::Rem => {
+                    if lty == ResolvedType::I64 {
+                        return (format!("cairn_i64_rem(({l}), ({r}))"), ResolvedType::I64);
+                    }
                     return (format!("cairn_i32_rem(({l}), ({r}))"), ResolvedType::I32);
                 }
                 BinOp::Eq | BinOp::Ne => {
