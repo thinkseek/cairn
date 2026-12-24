@@ -516,6 +516,46 @@ impl ResolvedProgram {
         }
     }
 
+    /// Return sorted enum names matching an unqualified variant when it is
+    /// ambiguous (matches 2+ visible enums) so diagnostics can suggest `Type.Variant`.
+    pub(crate) fn ambiguous_variant_enums(&self, unit: &Unit, ident: &str) -> Vec<String> {
+        if ident.contains('.') {
+            return Vec::new();
+        }
+        let local_types: BTreeSet<&str> = self
+            .enums
+            .keys()
+            .chain(self.structs.keys())
+            .filter(|(u, _)| u == &unit.name)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        let mut names = BTreeSet::new();
+        for ((u, tname), vs) in &self.enums {
+            if u == &unit.name && vs.iter().any(|v| v == ident) {
+                names.insert(tname.clone());
+            }
+        }
+        let unique_deps: BTreeSet<&str> = unit
+            .uses
+            .iter()
+            .map(String::as_str)
+            .filter(|dep| *dep != unit.name)
+            .collect();
+        for dep in unique_deps {
+            for ((u, tname), vs) in &self.enums {
+                if u == dep && !local_types.contains(tname.as_str()) && vs.iter().any(|v| v == ident)
+                {
+                    names.insert(tname.clone());
+                }
+            }
+        }
+        if names.len() > 1 {
+            names.into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn resolve_variant(&self, unit: &Unit, ident: &str) -> Option<(String, i32)> {
         match self.resolve_variant_resolved(unit, ident)? {
             (ResolvedType::Enum { name, .. }, disc) => Some((name, disc)),
@@ -1296,6 +1336,19 @@ fn check_expr_collecting(
             if let Some((ty, _)) = prog.resolve_variant_resolved(unit, name) {
                 return Ok(ty);
             }
+            let ambig = prog.ambiguous_variant_enums(unit, name);
+            if !ambig.is_empty() {
+                let hints = ambig
+                    .iter()
+                    .map(|e| format!("`{e}.{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                return Err(format!(
+                    "ambiguous variant `{name}` in unit `{}` matches multiple enums ({}); qualify it as {hints}",
+                    unit.name,
+                    ambig.join(", ")
+                ));
+            }
             // The lexer folds `base.field[.field]` into one dotted identifier.
             if let Some((prefix, _)) = name.split_once('.') {
                 if !env.contains_key(prefix)
@@ -2027,5 +2080,23 @@ op f(x: Nope) -> i32
             ir.contains(r#"{"name": "RiskLevel", "variants": ["Low", "Medium", "High"]}"#),
             "IR: {ir}"
         );
+    }
+
+    #[test]
+    fn ambiguous_cross_enum_variant_gives_qualification_hint() {
+        let src = r#"
+unit t v1
+type A = InvalidInput | OkA
+type B = InvalidInput | OkB
+op f() -> A
+  budget mem <= 64B, steps <= 64
+{
+  return InvalidInput;
+}
+"#;
+        let err = check(src).expect_err("ambiguous variant must fail with hint");
+        assert!(err.contains("ambiguous variant `InvalidInput`"), "got: {err}");
+        assert!(err.contains("`A.InvalidInput`"), "got: {err}");
+        assert!(err.contains("`B.InvalidInput`"), "got: {err}");
     }
 }

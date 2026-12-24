@@ -627,6 +627,13 @@ impl Parser {
         }
         if self.peek_kind() == &TokenKind::Minus {
             self.next();
+            if let TokenKind::Int(v) = self.peek_kind() {
+                let v = *v;
+                if v == 2_147_483_648 {
+                    self.next();
+                    return Ok(Expr::Int(i32::MIN));
+                }
+            }
             return Ok(Expr::Unary {
                 op: UnOp::Neg,
                 expr: Box::new(self.parse_unary()?),
@@ -906,6 +913,33 @@ op f() -> E
                 other => panic!("expected Field path, got {other:?}"),
             },
             _ => panic!("expected return"),
+        }
+    }
+
+    #[test]
+    fn parses_i32_min_negative_literal() {
+        let unit = parse_unit(
+            r#"
+unit u v1
+op f(x: i32) -> bool
+  budget mem <= 64B, steps <= 64
+  rule when x == -2147483648 => result == true
+{
+  return x == -2147483648;
+}
+"#,
+        )
+        .unwrap();
+        let body = match &unit.ops[0].body {
+            OpBody::Native(stmts) => stmts,
+            _ => panic!("native body"),
+        };
+        match &body[0] {
+            Stmt::Return {
+                expr: Expr::Binary { rhs, .. },
+                ..
+            } => assert_eq!(rhs.as_ref(), &Expr::Int(i32::MIN)),
+            other => panic!("expected return equality with i32::MIN, got {other:?}"),
         }
     }
 }
