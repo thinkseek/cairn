@@ -1,0 +1,196 @@
+// Embedded EV Battery Management System (BMS) & Robotics E-Stop Safety Interlock
+// Zero-heap, statically bounded (`budget`), effect-pure (`forbid io`), Z3-proved across
+// all 2^32 sensor inputs, emitting C99/LLVM for MCU/RTOS + Python simulator + TS dashboard.
+
+unit safety.bms v1
+
+type BmsMode = Off | Standby | Charging | Discharging | FaultLockout
+type DriveCommand = Stop | Charge | Discharge | EmergencyStop
+type ContactorState = Open | ClosedCharge | ClosedDrive
+type FaultCode = None | EStopPressed | OverVoltage | UnderVoltage | OverTemp | UnderTemp | OverCurrent | InvalidLimit
+
+type SensorFrame = {
+  prev_mode: BmsMode,
+  cmd: DriveCommand,
+  estop: bool,
+  reset_authorized: bool,
+  cell_mv: i32,
+  temp_dc: i32,
+  pack_current_ma: i32,
+  max_current_ma: i32
+}
+
+type InterlockDecision = {
+  mode: BmsMode,
+  contactor: ContactorState,
+  fault: FaultCode,
+  allow_current_ma: i32
+}
+
+// Piecewise thermal + SOC current-derating curve (0..max_ma).
+// Never returns negative current and never exceeds max_ma across all 2^32 inputs.
+op derate_current(temp_dc: i32, soc_pct: i32, max_ma: i32) -> i32
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when max_ma <= 0 => out == 0
+  rule   when temp_dc < -200 || temp_dc > 600 || soc_pct <= 0 || soc_pct > 100 => out == 0
+  rule   when max_ma > 0 => out >= 0 && out <= max_ma
+{
+  if max_ma <= 0 || temp_dc < -200 || temp_dc > 600 || soc_pct <= 0 || soc_pct > 100 {
+    return 0;
+  }
+  let limit: i32 = max_ma;
+  if temp_dc > 550 || soc_pct < 5 {
+    limit = max_ma / 4;
+  } else {
+    if temp_dc > 450 || temp_dc < 50 || soc_pct < 15 {
+      limit = max_ma / 2;
+    }
+  }
+  return limit;
+}
+
+// Hard safety interlock governing HV contactors and fault latch transitions.
+// Proved invariants:
+// 1. Hardware E-Stop ALWAYS forces FaultLockout + Open contactor + 0 mA.
+// 2. FaultLockout NEVER self-clears without explicit reset_authorized + Stop command.
+// 3. Voltage/temperature/current violations ALWAYS open contactors and zero current.
+// 4. Charging below 0.0C (temp_dc < 0) is strictly forbidden (lithium-plating guard).
+// 5. Mutual exclusion: ClosedCharge only in Charging; ClosedDrive only in Discharging.
+op evaluate_interlock(s: SensorFrame) -> InterlockDecision
+  budget mem <= 64B, steps <= 64
+  trace  forbid io
+  rule   when s.estop == true || s.cmd == DriveCommand.EmergencyStop => out.mode == BmsMode.FaultLockout && out.contactor == ContactorState.Open && out.fault == FaultCode.EStopPressed && out.allow_current_ma == 0
+  rule   when s.estop == false && s.cmd != DriveCommand.EmergencyStop && s.prev_mode == BmsMode.FaultLockout && (s.reset_authorized == false || s.cmd != DriveCommand.Stop) => out.mode == BmsMode.FaultLockout && out.contactor == ContactorState.Open && out.allow_current_ma == 0
+  rule   when s.cell_mv > 4200 || s.cell_mv < 2500 || s.temp_dc > 600 || s.temp_dc < -200 || s.pack_current_ma < 0 || s.pack_current_ma > 300000 => out.mode == BmsMode.FaultLockout && out.contactor == ContactorState.Open && out.allow_current_ma == 0
+  rule   when out.contactor == ContactorState.Open => out.allow_current_ma == 0
+  rule   when out.contactor == ContactorState.ClosedCharge => out.mode == BmsMode.Charging && out.fault == FaultCode.None && s.temp_dc >= 0 && out.allow_current_ma > 0 && out.allow_current_ma <= s.max_current_ma
+  rule   when out.contactor == ContactorState.ClosedDrive => out.mode == BmsMode.Discharging && out.fault == FaultCode.None && out.allow_current_ma > 0 && out.allow_current_ma <= s.max_current_ma
+{
+  if s.estop || s.cmd == DriveCommand.EmergencyStop {
+    return InterlockDecision {
+      mode: BmsMode.FaultLockout,
+      contactor: ContactorState.Open,
+      fault: FaultCode.EStopPressed,
+      allow_current_ma: 0
+    };
+  }
+  if s.cell_mv > 4200 {
+    return InterlockDecision {
+      mode: BmsMode.FaultLockout,
+      contactor: ContactorState.Open,
+      fault: FaultCode.OverVoltage,
+      allow_current_ma: 0
+    };
+  }
+  if s.cell_mv < 2500 {
+    return InterlockDecision {
+      mode: BmsMode.FaultLockout,
+      contactor: ContactorState.Open,
+      fault: FaultCode.UnderVoltage,
+      allow_current_ma: 0
+    };
+  }
+  if s.temp_dc > 600 {
+    return InterlockDecision {
+      mode: BmsMode.FaultLockout,
+      contactor: ContactorState.Open,
+      fault: FaultCode.OverTemp,
+      allow_current_ma: 0
+    };
+  }
+  if s.temp_dc < -200 {
+    return InterlockDecision {
+      mode: BmsMode.FaultLockout,
+      contactor: ContactorState.Open,
+      fault: FaultCode.UnderTemp,
+      allow_current_ma: 0
+    };
+  }
+  if s.pack_current_ma < 0 || s.pack_current_ma > 300000 {
+    return InterlockDecision {
+      mode: BmsMode.FaultLockout,
+      contactor: ContactorState.Open,
+      fault: FaultCode.OverCurrent,
+      allow_current_ma: 0
+    };
+  }
+  if s.prev_mode == BmsMode.FaultLockout {
+    if s.reset_authorized && s.cmd == DriveCommand.Stop {
+      return InterlockDecision {
+        mode: BmsMode.Standby,
+        contactor: ContactorState.Open,
+        fault: FaultCode.None,
+        allow_current_ma: 0
+      };
+    }
+    return InterlockDecision {
+      mode: BmsMode.FaultLockout,
+      contactor: ContactorState.Open,
+      fault: FaultCode.None,
+      allow_current_ma: 0
+    };
+  }
+  if s.cmd == DriveCommand.Stop {
+    return InterlockDecision {
+      mode: BmsMode.Standby,
+      contactor: ContactorState.Open,
+      fault: FaultCode.None,
+      allow_current_ma: 0
+    };
+  }
+  if s.max_current_ma <= 0 || s.max_current_ma > 300000 {
+    return InterlockDecision {
+      mode: BmsMode.Standby,
+      contactor: ContactorState.Open,
+      fault: FaultCode.InvalidLimit,
+      allow_current_ma: 0
+    };
+  }
+  if s.cmd == DriveCommand.Charge {
+    if s.temp_dc < 0 {
+      return InterlockDecision {
+        mode: BmsMode.Standby,
+        contactor: ContactorState.Open,
+        fault: FaultCode.UnderTemp,
+        allow_current_ma: 0
+      };
+    }
+    let chg_limit: i32 = s.max_current_ma;
+    if s.temp_dc > 450 {
+      chg_limit = s.max_current_ma / 2;
+    }
+    if chg_limit <= 0 {
+      return InterlockDecision {
+        mode: BmsMode.Standby,
+        contactor: ContactorState.Open,
+        fault: FaultCode.InvalidLimit,
+        allow_current_ma: 0
+      };
+    }
+    return InterlockDecision {
+      mode: BmsMode.Charging,
+      contactor: ContactorState.ClosedCharge,
+      fault: FaultCode.None,
+      allow_current_ma: chg_limit
+    };
+  }
+  let drv_limit: i32 = s.max_current_ma;
+  if s.temp_dc > 450 || s.temp_dc < 50 {
+    drv_limit = s.max_current_ma / 2;
+  }
+  if drv_limit <= 0 {
+    return InterlockDecision {
+      mode: BmsMode.Standby,
+      contactor: ContactorState.Open,
+      fault: FaultCode.InvalidLimit,
+      allow_current_ma: 0
+    };
+  }
+  return InterlockDecision {
+    mode: BmsMode.Discharging,
+    contactor: ContactorState.ClosedDrive,
+    fault: FaultCode.None,
+    allow_current_ma: drv_limit
+  };
+}

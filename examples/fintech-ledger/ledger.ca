@@ -1,0 +1,187 @@
+// FinTech Margin Risk, Order Lifecycle & Fee-Conservation Settlement Kernel
+// Proved across the full 2^32 i32 domain by Z3 SMT + native machine-code execution,
+// then emitted with zero FFI drift to Rust, Go, TypeScript, Python, and C99/LLVM.
+
+unit fintech.ledger v1
+
+type OrderState = Open | PartialFill | Filled | Cancelled | Liquidated
+type OrderAction = Fill | Partial | Cancel | ForceLiquidate
+type LedgerCode = Ok | InvalidInput | CircuitBreaker | InsufficientMargin | InvalidTransition
+
+type SettlementInput = {
+  gross_cents: i32,
+  fee_bps: i32
+}
+
+type SettlementOut = {
+  code: LedgerCode,
+  fee_cents: i32,
+  net_cents: i32
+}
+
+type MarginInput = {
+  equity_cents: i32,
+  notional_cents: i32,
+  maint_bps: i32,
+  max_notional_cents: i32,
+  circuit_breaker: bool
+}
+
+type MarginDecision = {
+  code: LedgerCode,
+  required_margin_cents: i32,
+  headroom_cents: i32
+}
+
+type OrderStepInput = {
+  state: OrderState,
+  action: OrderAction,
+  remaining_qty: i32,
+  fill_qty: i32
+}
+
+type OrderStepOut = {
+  code: LedgerCode,
+  next_state: OrderState,
+  remaining_qty: i32
+}
+
+// Exact penny-conserving fee split using overflow-free quotient/remainder math.
+// Valid across the entire i32 range up to $21,474,836.47 (i32::MAX cents) with zero overflow.
+op settle_split(req: SettlementInput) -> SettlementOut
+  budget mem <= 64B, steps <= 48
+  trace  forbid io
+  rule   when req.gross_cents <= 0 || req.fee_bps < 0 || req.fee_bps > 10000 => out.code == LedgerCode.InvalidInput && out.fee_cents == 0 && out.net_cents == 0
+  rule   when req.gross_cents > 0 && req.fee_bps >= 0 && req.fee_bps <= 10000 => out.code == LedgerCode.Ok && out.fee_cents >= 0 && out.net_cents >= 0 && out.fee_cents + out.net_cents == req.gross_cents
+  rule   when out.code == LedgerCode.Ok && req.fee_bps == 0 => out.fee_cents == 0 && out.net_cents == req.gross_cents
+  rule   when out.code == LedgerCode.Ok && req.fee_bps == 10000 => out.fee_cents == req.gross_cents && out.net_cents == 0
+{
+  if req.gross_cents <= 0 || req.fee_bps < 0 || req.fee_bps > 10000 {
+    return SettlementOut {
+      code: LedgerCode.InvalidInput,
+      fee_cents: 0,
+      net_cents: 0
+    };
+  }
+  let q: i32 = req.gross_cents / 10000;
+  let r: i32 = req.gross_cents % 10000;
+  let fee: i32 = q * req.fee_bps + (r * req.fee_bps) / 10000;
+  let net: i32 = req.gross_cents - fee;
+  return SettlementOut {
+    code: LedgerCode.Ok,
+    fee_cents: fee,
+    net_cents: net
+  };
+}
+
+// Real-time margin & circuit-breaker admission gate.
+// Required margin rounds UP to the next cent so under-collateralized orders are never admitted.
+op evaluate_margin(req: MarginInput) -> MarginDecision
+  budget mem <= 64B, steps <= 64
+  trace  forbid io
+  rule   when req.circuit_breaker == true => out.code == LedgerCode.CircuitBreaker && out.required_margin_cents == 0 && out.headroom_cents == 0
+  rule   when req.circuit_breaker == false && (req.equity_cents < 0 || req.notional_cents <= 0 || req.maint_bps <= 0 || req.maint_bps > 10000 || req.max_notional_cents <= 0 || req.notional_cents > req.max_notional_cents) => out.code == LedgerCode.InvalidInput && out.required_margin_cents == 0 && out.headroom_cents == 0
+  rule   when out.code == LedgerCode.Ok => req.circuit_breaker == false && out.required_margin_cents > 0 && out.required_margin_cents <= req.notional_cents && req.equity_cents >= out.required_margin_cents && out.headroom_cents == req.equity_cents - out.required_margin_cents && out.headroom_cents >= 0
+  rule   when out.code == LedgerCode.InsufficientMargin => req.circuit_breaker == false && out.required_margin_cents > req.equity_cents && out.headroom_cents == 0
+{
+  if req.circuit_breaker {
+    return MarginDecision {
+      code: LedgerCode.CircuitBreaker,
+      required_margin_cents: 0,
+      headroom_cents: 0
+    };
+  }
+  if req.equity_cents < 0 || req.notional_cents <= 0 || req.maint_bps <= 0 || req.maint_bps > 10000 || req.max_notional_cents <= 0 || req.notional_cents > req.max_notional_cents {
+    return MarginDecision {
+      code: LedgerCode.InvalidInput,
+      required_margin_cents: 0,
+      headroom_cents: 0
+    };
+  }
+  let q: i32 = req.notional_cents / 10000;
+  let r: i32 = req.notional_cents % 10000;
+  let rem_prod: i32 = r * req.maint_bps;
+  let mut_req: i32 = q * req.maint_bps + rem_prod / 10000;
+  if rem_prod % 10000 > 0 {
+    mut_req = mut_req + 1;
+  }
+  if req.equity_cents < mut_req {
+    return MarginDecision {
+      code: LedgerCode.InsufficientMargin,
+      required_margin_cents: mut_req,
+      headroom_cents: 0
+    };
+  }
+  return MarginDecision {
+    code: LedgerCode.Ok,
+    required_margin_cents: mut_req,
+    headroom_cents: req.equity_cents - mut_req
+  };
+}
+
+// Order lifecycle state machine with absorbing terminal states and quantity conservation.
+op step_order(req: OrderStepInput) -> OrderStepOut
+  budget mem <= 64B, steps <= 64
+  trace  forbid io
+  rule   when req.state == OrderState.Filled || req.state == OrderState.Cancelled || req.state == OrderState.Liquidated => out.code == LedgerCode.InvalidTransition && out.next_state == req.state && out.remaining_qty == req.remaining_qty
+  rule   when (req.state == OrderState.Open || req.state == OrderState.PartialFill) && req.remaining_qty <= 0 => out.code == LedgerCode.InvalidInput && out.next_state == req.state && out.remaining_qty == req.remaining_qty
+  rule   when (req.state == OrderState.Open || req.state == OrderState.PartialFill) && req.remaining_qty > 0 && req.action == OrderAction.ForceLiquidate => out.code == LedgerCode.Ok && out.next_state == OrderState.Liquidated && out.remaining_qty == 0
+  rule   when (req.state == OrderState.Open || req.state == OrderState.PartialFill) && req.remaining_qty > 0 && req.action == OrderAction.Cancel => out.code == LedgerCode.Ok && out.next_state == OrderState.Cancelled && out.remaining_qty == 0
+  rule   when out.code == LedgerCode.Ok && req.action == OrderAction.Partial => out.next_state == OrderState.PartialFill && out.remaining_qty > 0 && out.remaining_qty + req.fill_qty == req.remaining_qty
+  rule   when out.code == LedgerCode.Ok && req.action == OrderAction.Fill => out.next_state == OrderState.Filled && out.remaining_qty == 0 && req.fill_qty == req.remaining_qty
+{
+  if req.state == OrderState.Filled || req.state == OrderState.Cancelled || req.state == OrderState.Liquidated {
+    return OrderStepOut {
+      code: LedgerCode.InvalidTransition,
+      next_state: req.state,
+      remaining_qty: req.remaining_qty
+    };
+  }
+  if req.remaining_qty <= 0 {
+    return OrderStepOut {
+      code: LedgerCode.InvalidInput,
+      next_state: req.state,
+      remaining_qty: req.remaining_qty
+    };
+  }
+  if req.action == OrderAction.ForceLiquidate {
+    return OrderStepOut {
+      code: LedgerCode.Ok,
+      next_state: OrderState.Liquidated,
+      remaining_qty: 0
+    };
+  }
+  if req.action == OrderAction.Cancel {
+    return OrderStepOut {
+      code: LedgerCode.Ok,
+      next_state: OrderState.Cancelled,
+      remaining_qty: 0
+    };
+  }
+  if req.action == OrderAction.Fill {
+    if req.fill_qty != req.remaining_qty {
+      return OrderStepOut {
+        code: LedgerCode.InvalidInput,
+        next_state: req.state,
+        remaining_qty: req.remaining_qty
+      };
+    }
+    return OrderStepOut {
+      code: LedgerCode.Ok,
+      next_state: OrderState.Filled,
+      remaining_qty: 0
+    };
+  }
+  if req.fill_qty <= 0 || req.fill_qty >= req.remaining_qty {
+    return OrderStepOut {
+      code: LedgerCode.InvalidInput,
+      next_state: req.state,
+      remaining_qty: req.remaining_qty
+    };
+  }
+  return OrderStepOut {
+    code: LedgerCode.Ok,
+    next_state: OrderState.PartialFill,
+    remaining_qty: req.remaining_qty - req.fill_qty
+  };
+}
