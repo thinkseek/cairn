@@ -293,11 +293,16 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
             global_names.insert(tname.clone());
             match &td.kind {
                 TypeKind::Enum { variants } => {
+                    let max_vlen = variants
+                        .iter()
+                        .map(|v| go_variant_name(&u.name, &td.name, v).len())
+                        .max()
+                        .unwrap_or(0);
                     let _ = writeln!(out, "type {tname} int32\n\nconst (");
                     for (idx, v) in variants.iter().enumerate() {
                         let vname = go_variant_name(&u.name, &td.name, v);
                         global_names.insert(vname.clone());
-                        let _ = writeln!(out, "\t{vname} {tname} = {idx}");
+                        let _ = writeln!(out, "\t{vname:<width$} {tname} = {idx}", width = max_vlen);
                     }
                     global_names.insert(format!("{tname}FromI32"));
                     let _ = writeln!(out, ")\n\nfunc {tname}FromI32(v int32) ({tname}, bool) {{\n\tswitch v {{");
