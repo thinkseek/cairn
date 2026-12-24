@@ -1,0 +1,108 @@
+// CairnX Verified Clearinghouse — Unit 1: Canonical Closed ADTs & Product Types
+// Uses both i64 (Unix ms timestamps, USD cents up to $92 quadrillion) and i32 (bps, tiers, qty).
+
+unit cairnx.types v1
+
+type OrderSide = Buy | Sell
+type OrderType = Limit | Market
+type TimeInForce = Gtc | Ioc | Fok | PostOnly
+type OrderStatus = New | Open | PartialFill | Filled | Cancelled | Rejected | Liquidated
+type VipTier = Vip0 | Vip1 | Vip2 | Vip3 | Vip4 | Vip5
+type CircuitState = Normal | SoftThrottle | HardHalt
+type LiquidationStage = Healthy | MarginCall | PartialDeleverage | FullLiquidation | InsuranceTakeover
+type RejectCode = Ok | CircuitHalted | QuoteExpired | SelfTrade | PostOnlyCross | FokUnfilled | InsufficientMargin | LeverageExceeded | InvalidInput | InvalidTransition
+
+type FeeInput = {
+  gross_cents: i64,
+  vip: VipTier,
+  is_maker: bool,
+  has_referrer: bool
+}
+
+type FeeSplit = {
+  code: RejectCode,
+  total_fee_cents: i64,
+  protocol_fee_cents: i64,
+  referrer_fee_cents: i64,
+  net_cents: i64
+}
+
+type FundingInput = {
+  position_notional_cents: i64,
+  funding_rate_bps: i32,
+  is_long: bool
+}
+
+type RiskCheckInput = {
+  now_ms: i64,
+  expires_at_ms: i64,
+  equity_cents: i64,
+  used_margin_cents: i64,
+  order_notional_cents: i64,
+  requested_leverage: i32,
+  vip: VipTier,
+  is_maker: bool,
+  circuit: CircuitState,
+  is_reduce_only: bool
+}
+
+type RiskAssessment = {
+  code: RejectCode,
+  init_margin_cents: i64,
+  maint_margin_cents: i64,
+  est_fee_cents: i64,
+  free_margin_after_cents: i64
+}
+
+type MatchStepInput = {
+  side: OrderSide,
+  order_type: OrderType,
+  tif: TimeInForce,
+  order_qty: i32,
+  available_qty: i32,
+  limit_price_cents: i64,
+  best_opposite_cents: i64,
+  same_owner: bool,
+  vip: VipTier,
+  has_referrer: bool,
+  circuit: CircuitState
+}
+
+type MatchStepOut = {
+  code: RejectCode,
+  status: OrderStatus,
+  filled_qty: i32,
+  remaining_qty: i32,
+  exec_price_cents: i64,
+  gross_notional_cents: i64,
+  fee_cents: i64
+}
+
+type OrderTransitionInput = {
+  current: OrderStatus,
+  cancel_requested: bool,
+  liquidate_requested: bool,
+  remaining_qty: i32
+}
+
+type OrderTransitionOut = {
+  code: RejectCode,
+  next_status: OrderStatus,
+  remaining_qty: i32
+}
+
+type LiquidationInput = {
+  equity_cents: i64,
+  position_notional_cents: i64,
+  insurance_fund_cents: i64,
+  mark_price_cents: i64
+}
+
+type LiquidationPlan = {
+  stage: LiquidationStage,
+  maint_margin_cents: i64,
+  close_pct: i32,
+  insurance_draw_cents: i64,
+  insurance_after_cents: i64,
+  adl_required: bool
+}

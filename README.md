@@ -53,13 +53,25 @@ Generated outputs in `--out`:
 
 ## Flagship Cross-Domain Examples
 
-Every example below is compiled, Z3-proved, and executed across **all 5 backends** in CI (`cargo test --offline --test domain_examples` and `ffi_golden`) with bit-exact stdout parity assertions.
+Every example below is compiled, Z3-proved, and executed across **all 5 backends** in CI (`cargo test --offline --test domain_examples`, `cairnx_kernel`, and `ffi_golden`) with bit-exact parity assertions.
 
-| Example | Domain | Verified Invariants | Verified Targets |
+| Example | Domain & Size | Verified Invariants | Verified Runtimes |
 | :--- | :--- | :--- | :--- |
+| **[`examples/cairnx-exchange/`](examples/cairnx-exchange/)** | **CairnX Derivatives Clearinghouse (`8,300+` LOC Full E2E System)** | 5-unit `uses` DAG (`types → fees → risk → matching + liquidation`) over `i32` + `i64`: 64-bit penny conservation, 5-bracket margin/leverage, 3-level circuit breaker, PostOnly/FOK/IOC/STP matching, 4-stage cascading liquidation & insurance solvency (`88,109` cases + Z3 `2^64` proof) | **Live 4-language runtime**: Go clearing engine + WAL/SSE (`CGO_ENABLED=0`), Browser Trading Terminal (live TS `BigInt` kernel), Python 250-order stress/WAL auditor, Rust `#![forbid(unsafe_code)]` WAL verifier |
 | [`examples/fintech-ledger/`](examples/fintech-ledger/) | **FinTech Ledger & Margin Risk** | Exact penny conservation (`fee + net == gross`) up to `i32::MAX` ($21.47M) with zero overflow; ceiling margin rounding; circuit-breaker preemption; absorbing terminal order states | C99/LLVM, Rust, Go, TypeScript, Python |
 | [`examples/safety-bms/`](examples/safety-bms/) | **Embedded EV BMS & Robotics E-Stop** | Hardware E-Stop always opens HV contactors (`0 mA`); fault latch cannot self-clear without authorized stop reset; voltage/thermal/current bounds; `< 0°C` lithium-plating charge lockout; `mem <= 64B, steps <= 64` | C99/LLVM firmware lib, Rust, Go, TypeScript dashboard, Python simulator |
 | [`examples/pa/`](examples/pa/) | **Agent Approval & Policy Guard** | Two-step explicit approval state machine, tool dispatch authorization, and fail-closed `extern "c"` black-box FFI across all 3 SysV struct ABI tiers (`<=8B`, `9–16B`, `>16B sret`) | C, Rust, Python/ctypes, Swift 6 (iOS), Kotlin/JNI (Android) |
+
+### Run the Full CairnX Exchange Live (`1 Command`)
+
+```sh
+# Launch live Go clearing engine + interactive Browser Trading Terminal (http://127.0.0.1:18080)
+./examples/cairnx-exchange/start.sh
+
+# Or run the full 6-layer automated E2E suite (Z3 proof + 250-order stress + SIGKILL WAL recovery
+# + Python & Rust independent 831-check WAL consensus + Headless Chrome UI audit)
+python3 examples/cairnx-exchange/run_e2e.py --orders 250
+```
 
 ### Example: Penny-Conserving Settlement (`examples/fintech-ledger/ledger.ca`)
 

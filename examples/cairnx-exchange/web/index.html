@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CairnX Exchange — Formally Verified Clearinghouse &amp; Risk Terminal</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="terminal-shell">
+    <!-- Top Status Bar -->
+    <header class="topbar">
+      <div class="topbar-group topbar-brand">
+        <div class="brand-mark">
+          <span class="brand-glyph" aria-hidden="true">◆</span>
+          <span class="brand-name">CairnX</span>
+        </div>
+        <span class="market-symbol" id="top-symbol">BTC-PERP</span>
+        <div class="metric-inline">
+          <span class="metric-label">MARK</span>
+          <span class="metric-value mono" id="top-mark-price">$680.00</span>
+        </div>
+        <div class="metric-inline">
+          <span class="metric-label">5M SHOCK</span>
+          <span class="metric-value mono" id="top-shock-bps">0 bps</span>
+        </div>
+        <span class="pill pill-normal" id="top-circuit-pill">NORMAL</span>
+      </div>
+
+      <div class="topbar-group topbar-clearing">
+        <span class="pill pill-emerald" id="top-conservation-pill">PENNY CONSERVED · DRIFT $0.00</span>
+        <div class="metric-inline">
+          <span class="metric-label">NET OI</span>
+          <span class="metric-value mono" id="top-net-oi">0</span>
+        </div>
+        <div class="metric-inline">
+          <span class="metric-label">INSURANCE</span>
+          <span class="metric-value mono" id="top-insurance">$100,000.00</span>
+        </div>
+        <div class="metric-inline">
+          <span class="metric-label">TREASURY</span>
+          <span class="metric-value mono" id="top-treasury">$0.00</span>
+        </div>
+      </div>
+
+      <div class="topbar-group topbar-proof">
+        <span class="sse-status" id="sse-status" title="Server-Sent Events Stream">
+          <span class="sse-dot" id="sse-dot"></span>
+          <span id="sse-label">CONNECTING</span>
+        </span>
+        <button type="button" class="proof-badge" id="btn-open-proof">
+          <span class="proof-dot" aria-hidden="true"></span>
+          <span id="proof-badge-text">Z3 2^64 VERIFIED · 88,109 CASES</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Bento Grid -->
+    <main class="bento-grid">
+      <!-- Left Column: Orderbook Ladder + Recent Trades -->
+      <section class="panel col-left" aria-label="Orderbook and Recent Trades">
+        <div class="panel-header">
+          <h2>Orderbook</h2>
+          <span class="sub-tag mono" id="ob-counts">0 BIDS · 0 ASKS</span>
+        </div>
+
+        <div class="ob-head mono">
+          <span>PRICE</span>
+          <span class="num">QTY</span>
+          <span class="num">ORD</span>
+        </div>
+
+        <div class="ob-asks" id="ob-asks"></div>
+
+        <div class="ob-spread mono" id="ob-spread">
+          <span class="spread-label">SPREAD</span>
+          <span id="ob-spread-val">—</span>
+        </div>
+
+        <div class="ob-bids" id="ob-bids"></div>
+
+        <div class="panel-header panel-subheader">
+          <h2>Recent Trades</h2>
+          <span class="sub-tag mono" id="trades-count">0 FILLS</span>
+        </div>
+
+        <div class="trades-head mono">
+          <span>PRICE</span>
+          <span class="num">QTY</span>
+          <span>FLOW</span>
+          <span class="num">FEE</span>
+        </div>
+        <div class="trades-list mono" id="trades-list">
+          <div class="empty-row">No executions yet</div>
+        </div>
+      </section>
+
+      <!-- Center Column: Stress Controls + Accounts Risk Matrix + Open Orders / WAL Tape -->
+      <section class="col-center">
+        <!-- 1-Click Stress & Clearing Controls -->
+        <div class="panel controls-bar" aria-label="Clearinghouse Stress Controls">
+          <div class="controls-title">
+            <span class="controls-label">CLEARING &amp; STRESS ENGINE</span>
+            <span class="mono muted-text" id="wal-seq-pill">WAL #0 · 0 ORDERS</span>
+          </div>
+          <div class="controls-actions">
+            <button type="button" class="ctrl-btn ctrl-amber" id="btn-throttle-6">-6% Soft Throttle</button>
+            <button type="button" class="ctrl-btn ctrl-red" id="btn-crash-12">-12% Flash Crash</button>
+            <button type="button" class="ctrl-btn ctrl-red-outline" id="btn-sweep-liq">Sweep Liquidations</button>
+            <button type="button" class="ctrl-btn ctrl-indigo" id="btn-funding">Settle Funding (+25bps)</button>
+            <button type="button" class="ctrl-btn ctrl-emerald" id="btn-reset-circuit">Reset Circuit</button>
+            <button type="button" class="ctrl-btn ctrl-neutral" id="btn-reconcile">Reconcile WAL</button>
+          </div>
+          <div class="reconcile-banner hidden" id="reconcile-banner"></div>
+        </div>
+
+        <!-- Accounts & Margin Health Matrix -->
+        <div class="panel accounts-panel" aria-label="Accounts and Margin Health">
+          <div class="panel-header">
+            <h2>Accounts &amp; Margin Health Matrix</h2>
+            <span class="sub-tag">Click row to trade as account</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>ACCOUNT</th>
+                  <th class="num">CASH</th>
+                  <th class="num">POSITION</th>
+                  <th class="num">uPnL</th>
+                  <th class="num">EQUITY</th>
+                  <th class="num">USED / MAINT</th>
+                  <th>HEALTH</th>
+                  <th>STAGE</th>
+                </tr>
+              </thead>
+              <tbody id="accounts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Bottom Tabs: Open Orders & Live WAL Audit Tape -->
+        <div class="panel activity-panel" aria-label="Orders and WAL Audit">
+          <div class="tab-bar">
+            <div class="tab-buttons" role="tablist">
+              <button type="button" class="tab-btn active" id="tab-btn-orders" data-tab="orders" role="tab" aria-selected="true">
+                Open Orders <span class="tab-count mono" id="open-orders-count">0</span>
+              </button>
+              <button type="button" class="tab-btn" id="tab-btn-wal" data-tab="wal" role="tab" aria-selected="false">
+                Live WAL Audit Tape <span class="tab-count mono" id="wal-events-count">0</span>
+              </button>
+            </div>
+            <span class="sub-tag mono" id="clearing-stats">LIQ 0 · ADL 0 · REJ 0</span>
+          </div>
+
+          <div class="tab-pane active" id="tab-pane-orders">
+            <div class="table-wrap">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>ACCOUNT</th>
+                    <th>SIDE</th>
+                    <th>TYPE / TIF</th>
+                    <th class="num">PRICE</th>
+                    <th class="num">FILL / QTY</th>
+                    <th class="num">LEV</th>
+                    <th>STATUS</th>
+                    <th class="num">ACTION</th>
+                  </tr>
+                </thead>
+                <tbody id="open-orders-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="tab-pane" id="tab-pane-wal">
+            <div class="wal-list mono" id="wal-list">
+              <div class="empty-row">Waiting for WAL events...</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Order Ticket + Live Browser Cairn TS Kernel Pre-Trade Engine -->
+      <aside class="panel col-right" aria-label="Order Ticket and Browser Cairn Kernel">
+        <div class="panel-header">
+          <h2>Order Ticket</h2>
+          <span class="sub-tag mono" id="ticket-vip-badge">VIP0 · MAKER 20bps</span>
+        </div>
+
+        <form class="ticket-form" id="order-form" autocomplete="off">
+          <div class="field">
+            <label for="ord-account">Account</label>
+            <select id="ord-account" name="account_id"></select>
+          </div>
+
+          <div class="side-toggle" role="group" aria-label="Order Side">
+            <button type="button" class="side-btn active-buy" id="btn-side-buy" data-side="0">BUY / LONG</button>
+            <button type="button" class="side-btn" id="btn-side-sell" data-side="1">SELL / SHORT</button>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="ord-type">Order Type</label>
+              <select id="ord-type" name="order_type">
+                <option value="0">Limit</option>
+                <option value="1">Market</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ord-tif">Time in Force</label>
+              <select id="ord-tif" name="tif">
+                <option value="0">GTC</option>
+                <option value="1">IOC</option>
+                <option value="2">FOK</option>
+                <option value="3">PostOnly</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="ord-price">Limit Price (USD)</label>
+              <input id="ord-price" name="limit_price" type="text" inputmode="decimal" placeholder="680.00" />
+            </div>
+            <div class="field">
+              <label for="ord-qty">Quantity</label>
+              <input id="ord-qty" name="qty" type="number" min="1" max="1000000" step="1" value="10" />
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="label-split">
+              <label for="ord-leverage">Requested Leverage</label>
+              <span class="mono leverage-readout" id="ord-leverage-val">5x</span>
+            </div>
+            <input id="ord-leverage" name="leverage" type="range" min="1" max="20" step="1" value="5" />
+            <div class="range-ticks mono">
+              <span>1x</span><span>5x</span><span>10x</span><span>15x</span><span>20x</span>
+            </div>
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="ord-reduce-only" name="is_reduce_only" />
+            <span>Reduce-Only <span class="muted-text">(allowed during SoftThrottle)</span></span>
+          </label>
+
+          <!-- Live In-Browser Cairn TS Kernel Preview Box -->
+          <div class="kernel-preview" id="kernel-preview">
+            <div class="kp-header">
+              <div class="kp-title">
+                <span class="kp-indigo-dot"></span>
+                <span>BROWSER CAIRN TS KERNEL</span>
+              </div>
+              <span class="kp-latency mono" id="kp-latency">0ms LOCAL</span>
+            </div>
+
+            <div class="kp-decision-row">
+              <span class="kp-label">Predicted RejectCode</span>
+              <span class="kp-decision mono" id="kp-decision">OK</span>
+            </div>
+            <div class="kp-sub-row mono" id="kp-match-hint">Match step: REST ON BOOK</div>
+
+            <div class="kp-grid mono">
+              <div class="kp-cell">
+                <span class="kp-k">Initial Margin</span>
+                <span class="kp-v" id="kp-init-margin">$0.00</span>
+              </div>
+              <div class="kp-cell">
+                <span class="kp-k">Maint. Margin</span>
+                <span class="kp-v" id="kp-maint-margin">$0.00</span>
+              </div>
+              <div class="kp-cell">
+                <span class="kp-k">Est. Fee (<span id="kp-fee-bps">20 bps</span>)</span>
+                <span class="kp-v" id="kp-est-fee">$0.00</span>
+              </div>
+              <div class="kp-cell">
+                <span class="kp-k">Free Margin After</span>
+                <span class="kp-v" id="kp-free-after">$0.00</span>
+              </div>
+              <div class="kp-cell kp-cell-wide">
+                <span class="kp-k">Max Bracket Leverage</span>
+                <span class="kp-v" id="kp-max-lev">20x</span>
+              </div>
+            </div>
+
+            <div class="parity-badge parity-idle mono" id="parity-badge">
+              4-LANG KERNEL PARITY: READY (0/0)
+            </div>
+          </div>
+
+          <button type="submit" class="submit-btn submit-buy" id="btn-submit-order">
+            Place Buy Order
+          </button>
+
+          <div class="exec-banner hidden mono" id="exec-banner"></div>
+        </form>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Cryptographic Proof Modal -->
+  <div class="modal-backdrop hidden" id="proof-modal" role="dialog" aria-modal="true" aria-labelledby="proof-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="proof-modal-title">Cairn Cryptographic Verification Proof</h2>
+          <p class="muted-text mono" id="proof-subtitle">cairn.proof.v1 · Z3 SMT 2^64 Bitvector + Clang/LLVM</p>
+        </div>
+        <button type="button" class="modal-close" id="btn-close-proof" aria-label="Close modal">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="proof-stats-grid mono" id="proof-stats-grid"></div>
+
+        <div class="proof-section">
+          <h3>5-Unit Verified Compilation DAG</h3>
+          <div class="dag-flow" id="proof-dag"></div>
+        </div>
+
+        <div class="proof-section">
+          <h3>4-Language Deterministic Artifact Digests (SHA-256)</h3>
+          <div class="digest-grid mono" id="proof-digests"></div>
+        </div>
+
+        <div class="proof-section">
+          <h3>Raw Proof Certificate (cairn.proof.json)</h3>
+          <pre class="proof-json mono" id="proof-raw-json">Loading...</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,184 @@
+// CairnX Verified Clearinghouse — Unit 3: Multi-Bracket Margin, TTL & Circuit Breaker Risk Engine
+// Composes cairnx.fees across the uses DAG with additive budget conservation.
+
+unit cairnx.risk v1
+uses cairnx.types
+uses cairnx.fees
+
+// Market-wide 3-level circuit breaker based on 5-minute price shock (bps) and manual halt.
+// Level 2 (>= 1000 bps = 10% move) forces HardHalt; Level 1 (>= 500 bps = 5%) forces SoftThrottle.
+op evaluate_circuit_breaker(price_shock_bps: i32, manual_halt: bool) -> CircuitState
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when manual_halt == true => out == CircuitState.HardHalt
+  rule   when manual_halt == false && (price_shock_bps >= 1000 || price_shock_bps <= -1000) => out == CircuitState.HardHalt
+  rule   when manual_halt == false && price_shock_bps > -1000 && price_shock_bps < 1000 && (price_shock_bps >= 500 || price_shock_bps <= -500) => out == CircuitState.SoftThrottle
+  rule   when manual_halt == false && price_shock_bps > -500 && price_shock_bps < 500 => out == CircuitState.Normal
+{
+  if manual_halt {
+    return CircuitState.HardHalt;
+  }
+  if price_shock_bps >= 1000 || price_shock_bps <= -1000 {
+    return CircuitState.HardHalt;
+  }
+  if price_shock_bps >= 500 || price_shock_bps <= -500 {
+    return CircuitState.SoftThrottle;
+  }
+  return CircuitState.Normal;
+}
+
+// 5-bracket notional maintenance margin rate (bps) — larger positions require higher margin.
+// Bracket 1 (< $50k): 250 bps (2.5%, max 20x)
+// Bracket 2 (< $250k): 500 bps (5%, max 10x)
+// Bracket 3 (< $1M): 1000 bps (10%, max 5x)
+// Bracket 4 (< $5M): 1500 bps (15%, max 3x)
+// Bracket 5 (>= $5M): 2500 bps (25%, max 2x)
+op bracket_maint_bps(notional_cents: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when notional_cents <= 0i64 => out == 250i64
+  rule   when true => out >= 250i64 && out <= 2500i64
+  rule   when notional_cents >= 500000000i64 => out == 2500i64
+{
+  if notional_cents >= 500000000i64 { return 2500i64; }
+  if notional_cents >= 100000000i64 { return 1500i64; }
+  if notional_cents >= 25000000i64 { return 1000i64; }
+  if notional_cents >= 5000000i64 { return 500i64; }
+  return 250i64;
+}
+
+// Maximum allowed leverage per notional bracket (strictly enforced against requested_leverage).
+op bracket_max_leverage(notional_cents: i64) -> i32
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when true => out >= 2 && out <= 20
+  rule   when notional_cents >= 500000000i64 => out == 2
+  rule   when notional_cents < 5000000i64 => out == 20
+{
+  if notional_cents >= 500000000i64 { return 2; }
+  if notional_cents >= 100000000i64 { return 3; }
+  if notional_cents >= 25000000i64 { return 5; }
+  if notional_cents >= 5000000i64 { return 10; }
+  return 20;
+}
+
+// Overflow-free ceiling percentage helper: ceil(notional * bps / 10000).
+op ceil_bps64(notional_cents: i64, bps: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when notional_cents <= 0i64 || bps <= 0i64 || bps > 10000i64 => out == 0i64
+  rule   when notional_cents > 0i64 && bps > 0i64 && bps <= 10000i64 => out > 0i64 && out <= notional_cents
+{
+  if notional_cents <= 0i64 || bps <= 0i64 || bps > 10000i64 {
+    return 0i64;
+  }
+  let q: i64 = notional_cents / 10000i64;
+  let r: i64 = notional_cents % 10000i64;
+  let rem_prod: i64 = r * bps;
+  let res: i64 = q * bps + rem_prod / 10000i64;
+  if rem_prod % 10000i64 > 0i64 {
+    res = res + 1i64;
+  }
+  return res;
+}
+
+// Pre-trade risk admission gate: enforces HardHalt, TTL expiry, SoftThrottle reduce-only rule,
+// bracket leverage cap, initial/maintenance margin (rounded UP), and fee buffer.
+op assess_order_risk(req: RiskCheckInput) -> RiskAssessment
+  budget mem <= 128B, steps <= 256
+  trace  forbid io
+  rule   when req.circuit == CircuitState.HardHalt => out.code == RejectCode.CircuitHalted && out.init_margin_cents == 0i64 && out.maint_margin_cents == 0i64
+  rule   when req.circuit == CircuitState.SoftThrottle && req.is_reduce_only == false => out.code == RejectCode.CircuitHalted && out.init_margin_cents == 0i64
+  rule   when req.circuit != CircuitState.HardHalt && !(req.circuit == CircuitState.SoftThrottle && req.is_reduce_only == false) && req.now_ms >= req.expires_at_ms => out.code == RejectCode.QuoteExpired
+  rule   when out.code == RejectCode.Ok && req.is_reduce_only == false => out.init_margin_cents >= out.maint_margin_cents && out.maint_margin_cents > 0i64 && out.free_margin_after_cents >= 0i64 && req.circuit == CircuitState.Normal
+{
+  if req.circuit == CircuitState.HardHalt {
+    return RiskAssessment {
+      code: RejectCode.CircuitHalted,
+      init_margin_cents: 0i64,
+      maint_margin_cents: 0i64,
+      est_fee_cents: 0i64,
+      free_margin_after_cents: 0i64
+    };
+  }
+  if req.circuit == CircuitState.SoftThrottle && !req.is_reduce_only {
+    return RiskAssessment {
+      code: RejectCode.CircuitHalted,
+      init_margin_cents: 0i64,
+      maint_margin_cents: 0i64,
+      est_fee_cents: 0i64,
+      free_margin_after_cents: 0i64
+    };
+  }
+  if req.now_ms >= req.expires_at_ms {
+    return RiskAssessment {
+      code: RejectCode.QuoteExpired,
+      init_margin_cents: 0i64,
+      maint_margin_cents: 0i64,
+      est_fee_cents: 0i64,
+      free_margin_after_cents: 0i64
+    };
+  }
+  if req.order_notional_cents <= 0i64 || req.equity_cents < 0i64 || req.used_margin_cents < 0i64 || req.requested_leverage <= 0 {
+    return RiskAssessment {
+      code: RejectCode.InvalidInput,
+      init_margin_cents: 0i64,
+      maint_margin_cents: 0i64,
+      est_fee_cents: 0i64,
+      free_margin_after_cents: 0i64
+    };
+  }
+  let fee_out: FeeSplit = cairnx.fees.calc_fee_split(FeeInput {
+    gross_cents: req.order_notional_cents,
+    vip: req.vip,
+    is_maker: req.is_maker,
+    has_referrer: false
+  });
+  let est_fee: i64 = fee_out.total_fee_cents;
+  if req.is_reduce_only {
+    let free_now: i64 = req.equity_cents - req.used_margin_cents;
+    if free_now < 0i64 {
+      free_now = 0i64;
+    }
+    return RiskAssessment {
+      code: RejectCode.Ok,
+      init_margin_cents: 0i64,
+      maint_margin_cents: 0i64,
+      est_fee_cents: est_fee,
+      free_margin_after_cents: free_now
+    };
+  }
+  let max_lev: i32 = bracket_max_leverage(req.order_notional_cents);
+  if req.requested_leverage > max_lev {
+    return RiskAssessment {
+      code: RejectCode.LeverageExceeded,
+      init_margin_cents: 0i64,
+      maint_margin_cents: 0i64,
+      est_fee_cents: est_fee,
+      free_margin_after_cents: 0i64
+    };
+  }
+  let maint_bps: i64 = bracket_maint_bps(req.order_notional_cents);
+  let maint_m: i64 = ceil_bps64(req.order_notional_cents, maint_bps);
+  // Initial margin is strictly 2x maintenance margin (max 50% since max maint_bps == 2500).
+  // Conservative ceiling (never under-collateralizes vs 2*bps) and linear in maint_m for fast 2^64 SMT proof.
+  let init_m: i64 = maint_m * 2i64;
+  let free_before: i64 = req.equity_cents - req.used_margin_cents;
+  if free_before < init_m || free_before - init_m < est_fee {
+    return RiskAssessment {
+      code: RejectCode.InsufficientMargin,
+      init_margin_cents: init_m,
+      maint_margin_cents: maint_m,
+      est_fee_cents: est_fee,
+      free_margin_after_cents: 0i64
+    };
+  }
+  let free_after: i64 = free_before - init_m - est_fee;
+  return RiskAssessment {
+    code: RejectCode.Ok,
+    init_margin_cents: init_m,
+    maint_margin_cents: maint_m,
+    est_fee_cents: est_fee,
+    free_margin_after_cents: free_after
+  };
+}

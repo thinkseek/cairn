@@ -1,0 +1,257 @@
+// CairnX Verified Clearinghouse — Unit 4: Deterministic Order Matching & Lifecycle FSM
+// Enforces PostOnly maker guarantee, FOK atomicity, IOC cancel, STP self-trade guard, and qty conservation.
+
+unit cairnx.matching v1
+uses cairnx.types
+uses cairnx.fees
+
+// Deterministic single-level matching step between incoming order and best opposite liquidity.
+// Proves:
+// 1. HardHalt or self-trade never fills.
+// 2. PostOnly crossing the book is rejected with 0 filled.
+// 3. FOK with insufficient liquidity is rejected with 0 filled (all-or-nothing).
+// 4. Every accepted/executed outcome conserves: filled_qty + remaining_qty == order_qty (or cancelled remainder).
+op execute_fill_step(req: MatchStepInput) -> MatchStepOut
+  budget mem <= 128B, steps <= 280
+  trace  forbid io
+  rule   when req.circuit == CircuitState.HardHalt => out.code == RejectCode.CircuitHalted && out.status == OrderStatus.Rejected && out.filled_qty == 0
+  rule   when req.circuit != CircuitState.HardHalt && (req.order_qty <= 0 || req.available_qty < 0 || req.best_opposite_cents < 0i64 || (req.order_type == OrderType.Limit && req.limit_price_cents <= 0i64)) => out.code == RejectCode.InvalidInput && out.status == OrderStatus.Rejected && out.filled_qty == 0
+  rule   when req.circuit != CircuitState.HardHalt && req.same_owner == true && req.order_qty > 0 && req.available_qty >= 0 && req.best_opposite_cents >= 0i64 && (req.order_type != OrderType.Limit || req.limit_price_cents > 0i64) => out.code == RejectCode.SelfTrade && out.status == OrderStatus.Rejected && out.filled_qty == 0
+  rule   when out.filled_qty > 0 => out.code == RejectCode.Ok && out.filled_qty <= req.order_qty && out.filled_qty <= req.available_qty && out.exec_price_cents > 0i64 && out.fee_cents >= 0i64
+  rule   when req.tif == TimeInForce.Fok && out.code == RejectCode.Ok => out.status == OrderStatus.Filled && out.filled_qty == req.order_qty && out.remaining_qty == 0
+  rule   when req.tif == TimeInForce.PostOnly && out.code == RejectCode.Ok => out.status == OrderStatus.Open && out.filled_qty == 0 && out.remaining_qty == req.order_qty
+{
+  if req.circuit == CircuitState.HardHalt {
+    return MatchStepOut {
+      code: RejectCode.CircuitHalted,
+      status: OrderStatus.Rejected,
+      filled_qty: 0,
+      remaining_qty: req.order_qty,
+      exec_price_cents: 0i64,
+      gross_notional_cents: 0i64,
+      fee_cents: 0i64
+    };
+  }
+  if req.order_qty <= 0 || req.available_qty < 0 || req.best_opposite_cents < 0i64 || (req.order_type == OrderType.Limit && req.limit_price_cents <= 0i64) {
+    return MatchStepOut {
+      code: RejectCode.InvalidInput,
+      status: OrderStatus.Rejected,
+      filled_qty: 0,
+      remaining_qty: 0,
+      exec_price_cents: 0i64,
+      gross_notional_cents: 0i64,
+      fee_cents: 0i64
+    };
+  }
+  if req.same_owner {
+    return MatchStepOut {
+      code: RejectCode.SelfTrade,
+      status: OrderStatus.Rejected,
+      filled_qty: 0,
+      remaining_qty: req.order_qty,
+      exec_price_cents: 0i64,
+      gross_notional_cents: 0i64,
+      fee_cents: 0i64
+    };
+  }
+  let has_book: bool = req.available_qty > 0 && req.best_opposite_cents > 0i64;
+  let crosses: bool = false;
+  if has_book {
+    if req.order_type == OrderType.Market {
+      crosses = true;
+    } else {
+      if req.side == OrderSide.Buy {
+        crosses = req.limit_price_cents >= req.best_opposite_cents;
+      } else {
+        crosses = req.limit_price_cents <= req.best_opposite_cents;
+      }
+    }
+  }
+  if req.tif == TimeInForce.PostOnly {
+    if req.order_type == OrderType.Market {
+      return MatchStepOut {
+        code: RejectCode.InvalidInput,
+        status: OrderStatus.Rejected,
+        filled_qty: 0,
+        remaining_qty: 0,
+        exec_price_cents: 0i64,
+        gross_notional_cents: 0i64,
+        fee_cents: 0i64
+      };
+    }
+    if crosses {
+      return MatchStepOut {
+        code: RejectCode.PostOnlyCross,
+        status: OrderStatus.Rejected,
+        filled_qty: 0,
+        remaining_qty: req.order_qty,
+        exec_price_cents: 0i64,
+        gross_notional_cents: 0i64,
+        fee_cents: 0i64
+      };
+    }
+    return MatchStepOut {
+      code: RejectCode.Ok,
+      status: OrderStatus.Open,
+      filled_qty: 0,
+      remaining_qty: req.order_qty,
+      exec_price_cents: 0i64,
+      gross_notional_cents: 0i64,
+      fee_cents: 0i64
+    };
+  }
+  if !crosses {
+    if req.tif == TimeInForce.Fok {
+      return MatchStepOut {
+        code: RejectCode.FokUnfilled,
+        status: OrderStatus.Cancelled,
+        filled_qty: 0,
+        remaining_qty: 0,
+        exec_price_cents: 0i64,
+        gross_notional_cents: 0i64,
+        fee_cents: 0i64
+      };
+    }
+    if req.tif == TimeInForce.Ioc || req.order_type == OrderType.Market {
+      return MatchStepOut {
+        code: RejectCode.Ok,
+        status: OrderStatus.Cancelled,
+        filled_qty: 0,
+        remaining_qty: 0,
+        exec_price_cents: 0i64,
+        gross_notional_cents: 0i64,
+        fee_cents: 0i64
+      };
+    }
+    return MatchStepOut {
+      code: RejectCode.Ok,
+      status: OrderStatus.Open,
+      filled_qty: 0,
+      remaining_qty: req.order_qty,
+      exec_price_cents: 0i64,
+      gross_notional_cents: 0i64,
+      fee_cents: 0i64
+    };
+  }
+  if req.tif == TimeInForce.Fok && req.available_qty < req.order_qty {
+    return MatchStepOut {
+      code: RejectCode.FokUnfilled,
+      status: OrderStatus.Cancelled,
+      filled_qty: 0,
+      remaining_qty: 0,
+      exec_price_cents: 0i64,
+      gross_notional_cents: 0i64,
+      fee_cents: 0i64
+    };
+  }
+  let filled: i32 = req.order_qty;
+  if req.available_qty < filled {
+    filled = req.available_qty;
+  }
+  let rem: i32 = req.order_qty - filled;
+  // Cap exec notional safely to prevent i64 multiplication overflow (price * qty).
+  let max_safe_price: i64 = 1000000000000i64;
+  let px: i64 = req.best_opposite_cents;
+  if px > max_safe_price || filled > 1000000 {
+    return MatchStepOut {
+      code: RejectCode.InvalidInput,
+      status: OrderStatus.Rejected,
+      filled_qty: 0,
+      remaining_qty: req.order_qty,
+      exec_price_cents: 0i64,
+      gross_notional_cents: 0i64,
+      fee_cents: 0i64
+    };
+  }
+  // Convert bounded filled qty (1..=1_000_000) into i64 via exact binary powers-of-two decomposition (20 steps).
+  let qty64: i64 = 0i64;
+  let tmp_q: i32 = filled;
+  if tmp_q >= 524288 { qty64 = qty64 + 524288i64; tmp_q = tmp_q - 524288; }
+  if tmp_q >= 262144 { qty64 = qty64 + 262144i64; tmp_q = tmp_q - 262144; }
+  if tmp_q >= 131072 { qty64 = qty64 + 131072i64; tmp_q = tmp_q - 131072; }
+  if tmp_q >= 65536 { qty64 = qty64 + 65536i64; tmp_q = tmp_q - 65536; }
+  if tmp_q >= 32768 { qty64 = qty64 + 32768i64; tmp_q = tmp_q - 32768; }
+  if tmp_q >= 16384 { qty64 = qty64 + 16384i64; tmp_q = tmp_q - 16384; }
+  if tmp_q >= 8192 { qty64 = qty64 + 8192i64; tmp_q = tmp_q - 8192; }
+  if tmp_q >= 4096 { qty64 = qty64 + 4096i64; tmp_q = tmp_q - 4096; }
+  if tmp_q >= 2048 { qty64 = qty64 + 2048i64; tmp_q = tmp_q - 2048; }
+  if tmp_q >= 1024 { qty64 = qty64 + 1024i64; tmp_q = tmp_q - 1024; }
+  if tmp_q >= 512 { qty64 = qty64 + 512i64; tmp_q = tmp_q - 512; }
+  if tmp_q >= 256 { qty64 = qty64 + 256i64; tmp_q = tmp_q - 256; }
+  if tmp_q >= 128 { qty64 = qty64 + 128i64; tmp_q = tmp_q - 128; }
+  if tmp_q >= 64 { qty64 = qty64 + 64i64; tmp_q = tmp_q - 64; }
+  if tmp_q >= 32 { qty64 = qty64 + 32i64; tmp_q = tmp_q - 32; }
+  if tmp_q >= 16 { qty64 = qty64 + 16i64; tmp_q = tmp_q - 16; }
+  if tmp_q >= 8 { qty64 = qty64 + 8i64; tmp_q = tmp_q - 8; }
+  if tmp_q >= 4 { qty64 = qty64 + 4i64; tmp_q = tmp_q - 4; }
+  if tmp_q >= 2 { qty64 = qty64 + 2i64; tmp_q = tmp_q - 2; }
+  if tmp_q >= 1 { qty64 = qty64 + 1i64; tmp_q = tmp_q - 1; }
+  let gross: i64 = px * qty64;
+  let fee_split: FeeSplit = cairnx.fees.calc_fee_split(FeeInput {
+    gross_cents: gross,
+    vip: req.vip,
+    is_maker: false,
+    has_referrer: req.has_referrer
+  });
+  let next_st: OrderStatus = OrderStatus.Filled;
+  if rem > 0 {
+    if req.tif == TimeInForce.Ioc || req.order_type == OrderType.Market {
+      next_st = OrderStatus.Cancelled;
+      rem = 0;
+    } else {
+      next_st = OrderStatus.PartialFill;
+    }
+  }
+  return MatchStepOut {
+    code: RejectCode.Ok,
+    status: next_st,
+    filled_qty: filled,
+    remaining_qty: rem,
+    exec_price_cents: px,
+    gross_notional_cents: gross,
+    fee_cents: fee_split.total_fee_cents
+  };
+}
+
+// Order lifecycle guard proving terminal states (Filled, Cancelled, Rejected, Liquidated) are absorbing.
+op step_order_lifecycle(req: OrderTransitionInput) -> OrderTransitionOut
+  budget mem <= 32B, steps <= 32
+  trace  forbid io
+  rule   when req.current == OrderStatus.Filled || req.current == OrderStatus.Cancelled || req.current == OrderStatus.Rejected || req.current == OrderStatus.Liquidated => out.code == RejectCode.InvalidTransition && out.next_status == req.current && out.remaining_qty == req.remaining_qty
+  rule   when (req.current == OrderStatus.New || req.current == OrderStatus.Open || req.current == OrderStatus.PartialFill) && req.liquidate_requested == true => out.code == RejectCode.Ok && out.next_status == OrderStatus.Liquidated && out.remaining_qty == 0
+  rule   when (req.current == OrderStatus.New || req.current == OrderStatus.Open || req.current == OrderStatus.PartialFill) && req.liquidate_requested == false && req.cancel_requested == true => out.code == RejectCode.Ok && out.next_status == OrderStatus.Cancelled && out.remaining_qty == 0
+{
+  if req.current == OrderStatus.Filled || req.current == OrderStatus.Cancelled || req.current == OrderStatus.Rejected || req.current == OrderStatus.Liquidated {
+    return OrderTransitionOut {
+      code: RejectCode.InvalidTransition,
+      next_status: req.current,
+      remaining_qty: req.remaining_qty
+    };
+  }
+  if req.liquidate_requested {
+    return OrderTransitionOut {
+      code: RejectCode.Ok,
+      next_status: OrderStatus.Liquidated,
+      remaining_qty: 0
+    };
+  }
+  if req.cancel_requested {
+    return OrderTransitionOut {
+      code: RejectCode.Ok,
+      next_status: OrderStatus.Cancelled,
+      remaining_qty: 0
+    };
+  }
+  if req.remaining_qty <= 0 {
+    return OrderTransitionOut {
+      code: RejectCode.Ok,
+      next_status: OrderStatus.Filled,
+      remaining_qty: 0
+    };
+  }
+  return OrderTransitionOut {
+    code: RejectCode.Ok,
+    next_status: OrderStatus.Open,
+    remaining_qty: req.remaining_qty
+  };
+}

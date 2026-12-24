@@ -1,0 +1,118 @@
+// CairnX Verified Clearinghouse — Unit 2: Tiered VIP Fee Schedules & Conservation
+// Proves exact 64-bit penny conservation across maker/taker tiers, referral splits, and funding.
+
+unit cairnx.fees v1
+uses cairnx.types
+
+// Returns fee rate in basis points (1 bps = 0.01%). Makers always pay strictly less than takers.
+op fee_rate_bps(vip: VipTier, is_maker: bool) -> i32
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when true => out >= 0 && out <= 100
+  rule   when is_maker == true => out <= 20
+  rule   when is_maker == false => out >= 15 && out <= 50
+{
+  if is_maker {
+    if vip == VipTier.Vip0 { return 20; }
+    if vip == VipTier.Vip1 { return 16; }
+    if vip == VipTier.Vip2 { return 12; }
+    if vip == VipTier.Vip3 { return 8; }
+    if vip == VipTier.Vip4 { return 4; }
+    return 0;
+  }
+  if vip == VipTier.Vip0 { return 50; }
+  if vip == VipTier.Vip1 { return 42; }
+  if vip == VipTier.Vip2 { return 35; }
+  if vip == VipTier.Vip3 { return 28; }
+  if vip == VipTier.Vip4 { return 22; }
+  return 15;
+}
+
+// Overflow-free 64-bit fee split up to i64::MAX cents ($92 quadrillion) with 20% referral share.
+// Proves: protocol_fee + referrer_fee == total_fee AND total_fee + net == gross.
+op calc_fee_split(req: FeeInput) -> FeeSplit
+  budget mem <= 64B, steps <= 96
+  trace  forbid io
+  rule   when req.gross_cents <= 0i64 => out.code == RejectCode.InvalidInput && out.total_fee_cents == 0i64 && out.protocol_fee_cents == 0i64 && out.referrer_fee_cents == 0i64 && out.net_cents == 0i64
+  rule   when req.gross_cents > 0i64 => out.code == RejectCode.Ok && out.total_fee_cents >= 0i64 && out.protocol_fee_cents >= 0i64 && out.referrer_fee_cents >= 0i64 && out.net_cents >= 0i64 && out.protocol_fee_cents + out.referrer_fee_cents == out.total_fee_cents && out.total_fee_cents + out.net_cents == req.gross_cents
+  rule   when req.gross_cents > 0i64 && req.has_referrer == false => out.referrer_fee_cents == 0i64 && out.protocol_fee_cents == out.total_fee_cents
+  rule   when req.gross_cents > 0i64 && req.vip == VipTier.Vip5 && req.is_maker == true => out.total_fee_cents == 0i64 && out.net_cents == req.gross_cents
+{
+  if req.gross_cents <= 0i64 {
+    return FeeSplit {
+      code: RejectCode.InvalidInput,
+      total_fee_cents: 0i64,
+      protocol_fee_cents: 0i64,
+      referrer_fee_cents: 0i64,
+      net_cents: 0i64
+    };
+  }
+  let bps: i32 = fee_rate_bps(req.vip, req.is_maker);
+  let bps64: i64 = 0i64;
+  if bps == 50 { bps64 = 50i64; }
+  if bps == 42 { bps64 = 42i64; }
+  if bps == 35 { bps64 = 35i64; }
+  if bps == 28 { bps64 = 28i64; }
+  if bps == 22 { bps64 = 22i64; }
+  if bps == 20 { bps64 = 20i64; }
+  if bps == 16 { bps64 = 16i64; }
+  if bps == 15 { bps64 = 15i64; }
+  if bps == 12 { bps64 = 12i64; }
+  if bps == 8 { bps64 = 8i64; }
+  if bps == 4 { bps64 = 4i64; }
+  let q: i64 = req.gross_cents / 10000i64;
+  let r: i64 = req.gross_cents % 10000i64;
+  let total: i64 = q * bps64 + (r * bps64) / 10000i64;
+  let ref_cut: i64 = 0i64;
+  if req.has_referrer {
+    ref_cut = total / 5i64;
+  }
+  let proto: i64 = total - ref_cut;
+  let net: i64 = req.gross_cents - total;
+  return FeeSplit {
+    code: RejectCode.Ok,
+    total_fee_cents: total,
+    protocol_fee_cents: proto,
+    referrer_fee_cents: ref_cut,
+    net_cents: net
+  };
+}
+
+// Clamped 8-hour perpetual funding payment (positive = account pays, negative = account receives).
+// Funding rate is strictly clamped to [-75, +75] bps; zero notional always yields 0.
+op calc_funding_payment(req: FundingInput) -> i64
+  budget mem <= 0B, steps <= 64
+  trace  forbid io
+  rule   when req.position_notional_cents <= 0i64 || req.funding_rate_bps == 0 => out == 0i64
+  rule   when req.position_notional_cents > 0i64 && req.funding_rate_bps > 0 && req.is_long == true => out >= 0i64 && out <= req.position_notional_cents
+  rule   when req.position_notional_cents > 0i64 && req.funding_rate_bps > 0 && req.is_long == false => out <= 0i64
+{
+  if req.position_notional_cents <= 0i64 || req.funding_rate_bps == 0 {
+    return 0i64;
+  }
+  let clamped: i32 = req.funding_rate_bps;
+  if clamped > 75 { clamped = 75; }
+  if clamped < -75 { clamped = -75; }
+  let neg_rate: bool = clamped < 0;
+  let abs_rate: i32 = clamped;
+  if neg_rate {
+    abs_rate = -clamped;
+  }
+  let rate64: i64 = 0i64;
+  let rem_rate: i32 = abs_rate;
+  if rem_rate >= 64 { rate64 = rate64 + 64i64; rem_rate = rem_rate - 64; }
+  if rem_rate >= 32 { rate64 = rate64 + 32i64; rem_rate = rem_rate - 32; }
+  if rem_rate >= 16 { rate64 = rate64 + 16i64; rem_rate = rem_rate - 16; }
+  if rem_rate >= 8 { rate64 = rate64 + 8i64; rem_rate = rem_rate - 8; }
+  if rem_rate >= 4 { rate64 = rate64 + 4i64; rem_rate = rem_rate - 4; }
+  if rem_rate >= 2 { rate64 = rate64 + 2i64; rem_rate = rem_rate - 2; }
+  if rem_rate >= 1 { rate64 = rate64 + 1i64; rem_rate = rem_rate - 1; }
+  let q: i64 = req.position_notional_cents / 10000i64;
+  let r: i64 = req.position_notional_cents % 10000i64;
+  let mag: i64 = q * rate64 + (r * rate64) / 10000i64;
+  let pays: bool = (req.is_long && !neg_rate) || (!req.is_long && neg_rate);
+  if pays {
+    return mag;
+  }
+  return -mag;
+}
