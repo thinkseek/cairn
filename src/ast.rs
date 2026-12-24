@@ -64,6 +64,7 @@ pub enum TypeKind {
 pub enum TypeRef {
     Bool,
     I32,
+    I64,
     Named(String),
 }
 
@@ -197,6 +198,7 @@ pub enum UnOp {
 pub enum Expr {
     Bool(bool),
     Int(i32),
+    Int64(i64),
     Ident(String),
     Unary {
         op: UnOp,
@@ -239,6 +241,7 @@ pub fn type_ref_name(ty: &TypeRef) -> String {
     match ty {
         TypeRef::Bool => "bool".to_string(),
         TypeRef::I32 => "i32".to_string(),
+        TypeRef::I64 => "i64".to_string(),
         TypeRef::Named(n) => n.clone(),
     }
 }

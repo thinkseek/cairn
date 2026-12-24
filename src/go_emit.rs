@@ -111,6 +111,7 @@ fn rename_go_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
     match expr {
         Expr::Bool(b) => Expr::Bool(*b),
         Expr::Int(n) => Expr::Int(*n),
+        Expr::Int64(n) => Expr::Int64(*n),
         Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
         Expr::Unary { op, expr } => Expr::Unary { op: *op, expr: Box::new(rename_go_expr(expr, env)) },
         Expr::Binary { op, lhs, rhs } => Expr::Binary {
@@ -174,6 +175,7 @@ fn go_type_for_resolved(ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "bool".to_string(),
         ResolvedType::I32 => "int32".to_string(),
+        ResolvedType::I64 => "int64".to_string(),
         ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
             go_type_name(unit, name)
         }
@@ -204,6 +206,28 @@ fn const_i32(expr: &Expr) -> Option<i32> {
     }
 }
 
+fn const_i64(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Int64(n) => Some(*n),
+        Expr::Unary { op: UnOp::Neg, expr } => Some(const_i64(expr)?.wrapping_neg()),
+        Expr::Binary { op, lhs, rhs } => {
+            let (a, b) = (const_i64(lhs)?, const_i64(rhs)?);
+            Some(match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                BinOp::Mul => a.wrapping_mul(b),
+                BinOp::Div if b == 0 => 0,
+                BinOp::Div if a == i64::MIN && b == -1 => i64::MIN,
+                BinOp::Div => a / b,
+                BinOp::Rem if b == 0 || (a == i64::MIN && b == -1) => 0,
+                BinOp::Rem => a % b,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Emit a standalone pure-Go (`CGO_ENABLED=0`) module for `prog`.
 ///
 /// Fails closed on invalid package names and on any `extern` op.
@@ -222,14 +246,22 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
     let _ = writeln!(out, "// Canonical units: {}\n\npackage {package_name}\n", units.join(", "));
 
     let mut global_names = BTreeSet::new();
-    let (uses_div, uses_rem) = crate::check::program_bodies_use_div_rem(prog);
-    if uses_div {
+    let (div32, rem32, div64, rem64) = crate::check::program_bodies_use_div_rem_by_width(prog);
+    if div32 {
         global_names.insert("cairnI32Div".to_string());
         out.push_str("func cairnI32Div(a, b int32) int32 {\n\tif b == 0 {\n\t\treturn 0\n\t}\n\tif a == -2147483648 && b == -1 {\n\t\treturn -2147483648\n\t}\n\treturn a / b\n}\n\n");
     }
-    if uses_rem {
+    if rem32 {
         global_names.insert("cairnI32Rem".to_string());
         out.push_str("func cairnI32Rem(a, b int32) int32 {\n\tif b == 0 || (a == -2147483648 && b == -1) {\n\t\treturn 0\n\t}\n\treturn a % b\n}\n\n");
+    }
+    if div64 {
+        global_names.insert("cairnI64Div".to_string());
+        out.push_str("func cairnI64Div(a, b int64) int64 {\n\tif b == 0 {\n\t\treturn 0\n\t}\n\tif a == -9223372036854775808 && b == -1 {\n\t\treturn -9223372036854775808\n\t}\n\treturn a / b\n}\n\n");
+    }
+    if rem64 {
+        global_names.insert("cairnI64Rem".to_string());
+        out.push_str("func cairnI64Rem(a, b int64) int64 {\n\tif b == 0 || (a == -9223372036854775808 && b == -1) {\n\t\treturn 0\n\t}\n\treturn a % b\n}\n\n");
     }
 
     for u in &prog.units {
@@ -441,9 +473,13 @@ impl GoFnGen<'_> {
         if let Some(n) = const_i32(expr) {
             return format!("int32({n})");
         }
+        if let Some(n) = const_i64(expr) {
+            return format!("int64({n})");
+        }
         match expr {
             Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Expr::Int(n) => format!("int32({n})"),
+            Expr::Int64(n) => format!("int64({n})"),
             Expr::Ident(name) if locals.contains_key(name) => name.clone(),
             Expr::Ident(name) => {
                 let (tname, _) = self.prog.resolve_variant(self.unit, name).expect("checked variant");
@@ -460,7 +496,14 @@ impl GoFnGen<'_> {
                 if wrap { format!("({s})") } else { s }
             }
             Expr::Binary { op: op @ (BinOp::Div | BinOp::Rem), lhs, rhs } => {
-                let f = if *op == BinOp::Div { "cairnI32Div" } else { "cairnI32Rem" };
+                let is64 = crate::check::expr_is_i64(self.prog, self.unit, lhs, locals);
+                let f = match (*op, is64) {
+                    (BinOp::Div, true) => "cairnI64Div",
+                    (BinOp::Rem, true) => "cairnI64Rem",
+                    (BinOp::Div, false) => "cairnI32Div",
+                    (BinOp::Rem, false) => "cairnI32Rem",
+                    _ => unreachable!(),
+                };
                 format!(
                     "{f}({}, {})",
                     self.emit_expr(lhs, locals, PREC_TOP, false),

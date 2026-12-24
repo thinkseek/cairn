@@ -225,6 +225,7 @@
           "tests/end_to_end.rs",
           "tests/extern_exec_edges.rs",
           "tests/extern_fail_closed.rs",
+          "tests/i64_polyglot_smt.rs",
           "tests/lock_and_cli_hardening.rs",
           "tests/loop_units.rs",
           "tests/proof_chain.rs",
@@ -284,7 +285,8 @@
         "examples/safety-bms/bms.ca",
         "tests/domain_examples.rs",
         "tests/ffi_golden.rs",
-        "tests/ffi_struct_golden.rs"
+        "tests/ffi_struct_golden.rs",
+        "tests/i64_polyglot_smt.rs"
       ],
       "relations": [
         {
@@ -301,7 +303,8 @@
           "tests/domain_examples.rs",
           "tests/end_to_end.rs",
           "tests/ffi_golden.rs",
-          "tests/ffi_struct_golden.rs"
+          "tests/ffi_struct_golden.rs",
+          "tests/i64_polyglot_smt.rs"
         ],
         "deploys": [],
         "artifacts": [],

@@ -35,6 +35,7 @@ fn domain_leaf_product(domains: &[ParamDomain]) -> u64 {
         match d {
             Domain::Exhaustive { variants } => *variants as u64,
             Domain::Representatives { values } => values.len() as u64,
+            Domain::Representatives64 { values } => values.len() as u64,
             Domain::Product { fields } => fields.iter().map(|(_, fd)| size(fd)).product(),
         }
     }

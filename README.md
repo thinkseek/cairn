@@ -1,6 +1,6 @@
 # Cairn (`.ca`)
 
-**Write critical state machines, ledgers, and safety interlocks once in 5 primitives — formally prove them over all `2^32` inputs in under a second, and emit zero-FFI production code for C99/LLVM, Rust, Go, TypeScript, and Python.**
+**Write critical state machines, ledgers, and safety interlocks once in 5 primitives — formally prove them over the full `2^32` / `2^64` integer domain in under a second, and emit zero-FFI production code for C99/LLVM, Rust, Go, TypeScript, and Python.**
 
 > Zero external Rust crate dependencies (`#![forbid(unsafe_code)]`). Compile == Verify: if a single contract, effect trace, or resource budget fails, `cairnc` refuses to emit artifacts and prints an exact counterexample.
 
@@ -121,9 +121,9 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 
 ## The Five Orthogonal Primitives
 
-1. **`type`** — Closed sum types (`A | B | C`) and flat product structs (`{ f1: T1, f2: T2 }`) over `bool`, `i32`, and closed enums. Invalid states and boolean Cartesian products are unrepresentable.
+1. **`type`** — Closed sum types (`A | B | C`) and flat product structs (`{ f1: T1, f2: T2 }`) over `bool`, `i32`, `i64` (explicit `i64` literals like `1700000000000i64`, zero implicit mixing with `i32`), and closed enums. Invalid states and boolean Cartesian products are unrepresentable.
 2. **`op`** — Bounded local computation unit:
-   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS/Python. Supports `let`, reassignment, `if`/`else`, `return`, statically bounded `repeat N { ... }`, and deterministic 32-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `i32::MIN / -1 == i32::MIN`; `i32::MIN % -1 == 0`).
+   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let`, reassignment, `if`/`else`, `return`, statically bounded `repeat N { ... }`, and deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`).
    - **`extern "c"`**: fail-closed by default (`ExternPolicy::RequireReal` — refuses build without `--extern <file.c|file.o>`; explicit `--allow-extern-stubs` recorded in `cairn.proof.json`).
    - **`extern "exec"`**: shell-free POSIX `fork`/`execv`/`waitpid` process boundary (effectful by definition, never stubbed).
 3. **`rule`** — Logical contract `when <cond> => <assert>` referencing `out` and parameters (including struct field projection and struct equality).
@@ -136,7 +136,7 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 
 | Verification Layer | Scope | Mechanism |
 | :--- | :--- | :--- |
-| **SMT Formal Proof** (`src/smt.rs`) | **Full `2^32` `i32` domain** + exhaustive `bool`/enum | Auto-detects `z3` or `bitwuzla`; linear/constant ops use fast incremental `QF_LIA`, nonlinear variable ops automatically fall back to `QF_BV` |
+| **SMT Formal Proof** (`src/smt.rs`) | **Full `2^32` `i32` & `2^64` `i64` domains** + exhaustive `bool`/enum | Auto-detects `z3` or `bitwuzla`; linear/constant ops use fast incremental `QF_LIA`, nonlinear variable ops automatically fall back to `QF_BV` |
 | **Native Machine-Code Verification** (`src/verify.rs`) | Exhaustive `bool`/enum + boundary-complete `i32` representatives (anchors + `L-1, L, L+1` for every literal) | Compiles `verify.ll` via `clang-llvm`, `zig-cc-llvm`, or `c99-fallback` and executes the compiled binary |
 | **Self-Bootstrap Proof** (`cairnc self-verify`) | `spec/intent/kernel.ca` (`697` compiler kernel invariants) | Verifies Cairn's own core policy/budget/trace kernel on every gate run |
 | **Independent Proof Check** (`cairnc proof verify`) | Zero compiler/archiver subprocess spawns | Re-hashes sources, recomputes `cairn.ir.v2`, `verify.ll`, `release.ll`, and emitted targets against `cairn.proof.json` |
