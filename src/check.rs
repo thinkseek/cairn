@@ -366,6 +366,55 @@ impl ResolvedProgram {
         self.units.iter().find(|u| u.name == name)
     }
 
+    pub fn resolve_match_pattern(
+        &self,
+        unit: &Unit,
+        enum_unit: &str,
+        enum_name: &str,
+        pat: &MatchPat,
+    ) -> Result<Option<(usize, String)>, String> {
+        match pat {
+            MatchPat::Wildcard { .. } => Ok(None),
+            MatchPat::Variant {
+                type_name,
+                variant,
+                span,
+            } => {
+                if let Some(tn) = type_name {
+                    let resolved = self
+                        .resolve_type(unit, &TypeRef::Named(tn.clone()))
+                        .map_err(|e| format!("{}:{}: {}", span.line, span.col, e.message()))?;
+                    match resolved {
+                        ResolvedType::Enum {
+                            unit: ref u,
+                            name: ref n,
+                        } if u == enum_unit && n == enum_name => {}
+                        other => {
+                            return Err(format!(
+                                "{}:{}: match pattern type `{}` does not match scrutinee enum `{enum_unit}.{enum_name}`",
+                                span.line,
+                                span.col,
+                                diag_type(&other)
+                            ));
+                        }
+                    }
+                }
+                let variants = self
+                    .enums
+                    .get(&(enum_unit.to_string(), enum_name.to_string()))
+                    .ok_or_else(|| format!("unknown enum `{enum_unit}.{enum_name}`"))?;
+                if let Some(idx) = variants.iter().position(|v| v == variant) {
+                    Ok(Some((idx, variant.clone())))
+                } else {
+                    Err(format!(
+                        "{}:{}: unknown variant `{variant}` for enum `{enum_unit}.{enum_name}`",
+                        span.line, span.col
+                    ))
+                }
+            }
+        }
+    }
+
     pub fn resolve_type(&self, unit: &Unit, ty: &TypeRef) -> Result<ResolvedType, TypeResolveError> {
         match ty {
             TypeRef::Bool => Ok(ResolvedType::Bool),
@@ -457,7 +506,7 @@ impl ResolvedProgram {
         }
     }
 
-    fn resolve_variant_resolved(&self, unit: &Unit, ident: &str) -> Option<(ResolvedType, i32)> {
+    pub fn resolve_variant_resolved(&self, unit: &Unit, ident: &str) -> Option<(ResolvedType, i32)> {
         // Qualified `TypeName.VariantName` form.
         if let Some((tname, vname)) = ident.split_once('.') {
             return match self.resolve_type(unit, &TypeRef::Named(tname.to_string())) {
@@ -870,6 +919,14 @@ fn collect_stmt_callees(
                 collect_stmt_callees(prog, unit, then_body, edges);
                 collect_stmt_callees(prog, unit, else_body, edges);
             }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                collect_expr_callees(prog, unit, scrutinee, edges);
+                for arm in arms {
+                    collect_stmt_callees(prog, unit, &arm.body, edges);
+                }
+            }
         }
     }
 }
@@ -882,7 +939,9 @@ fn collect_expr_callees(
 ) {
     match expr {
         Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-        Expr::Unary { expr, .. } => collect_expr_callees(prog, unit, expr, edges),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+            collect_expr_callees(prog, unit, expr, edges)
+        }
         Expr::Binary { lhs, rhs, .. } => {
             collect_expr_callees(prog, unit, lhs, edges);
             collect_expr_callees(prog, unit, rhs, edges);
@@ -1295,6 +1354,99 @@ fn check_stmts(
                     returned = true;
                 }
             }
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let st = check_expr_collecting(prog, unit, env, scrutinee, callees)?;
+                let (enum_unit, enum_name) = match st {
+                    ResolvedType::Enum { unit: u, name: n } => (u, n),
+                    other => {
+                        return Err(format!(
+                            "{}:{}: `match` scrutinee must be a closed enum, got `{}`",
+                            span.line,
+                            span.col,
+                            diag_type(&other)
+                        ));
+                    }
+                };
+                if arms.is_empty() {
+                    return Err(format!(
+                        "{}:{}: `match` on `{enum_unit}.{enum_name}` must have at least one arm",
+                        span.line, span.col
+                    ));
+                }
+                let variants = prog
+                    .enums
+                    .get(&(enum_unit.clone(), enum_name.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                let mut covered: BTreeSet<usize> = BTreeSet::new();
+                let mut has_wildcard = false;
+                let mut all_arms_return = true;
+                for arm in arms {
+                    if has_wildcard {
+                        return Err(format!(
+                            "{}:{}: unreachable match arm after wildcard `_`",
+                            arm.span.line, arm.span.col
+                        ));
+                    }
+                    let mut arm_has_wildcard = false;
+                    for pat in &arm.patterns {
+                        match prog.resolve_match_pattern(unit, &enum_unit, &enum_name, pat)? {
+                            None => {
+                                if arm.patterns.len() > 1 {
+                                    return Err(format!(
+                                        "{}:{}: wildcard `_` cannot be combined with other patterns",
+                                        arm.span.line, arm.span.col
+                                    ));
+                                }
+                                if covered.len() == variants.len() {
+                                    return Err(format!(
+                                        "{}:{}: unreachable wildcard `_` in match on `{enum_unit}.{enum_name}` (all variants already covered)",
+                                        arm.span.line, arm.span.col
+                                    ));
+                                }
+                                arm_has_wildcard = true;
+                            }
+                            Some((idx, vname)) => {
+                                if !covered.insert(idx) {
+                                    return Err(format!(
+                                        "{}:{}: duplicate match pattern `{enum_name}.{vname}`",
+                                        arm.span.line, arm.span.col
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if arm_has_wildcard {
+                        has_wildcard = true;
+                    }
+                    let mut arm_env = env.clone();
+                    let arm_ret = check_stmts(prog, unit, ret_ty, &mut arm_env, &arm.body, callees)?;
+                    if !arm_ret {
+                        all_arms_return = false;
+                    }
+                }
+                if !has_wildcard && covered.len() < variants.len() {
+                    let missing: Vec<String> = variants
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !covered.contains(i))
+                        .map(|(_, v)| format!("{enum_name}.{v}"))
+                        .collect();
+                    return Err(format!(
+                        "{}:{}: non-exhaustive match on `{enum_unit}.{enum_name}`: missing variants {}",
+                        span.line,
+                        span.col,
+                        missing.join(", ")
+                    ));
+                }
+                if all_arms_return {
+                    returned = true;
+                }
+            }
             Stmt::Return { expr, span } => {
                 let et = check_expr_collecting(prog, unit, env, expr, callees)?;
                 if &et != ret_ty {
@@ -1381,6 +1533,23 @@ fn check_expr_collecting(
                 UnOp::Neg if matches!(t, ResolvedType::I32 | ResolvedType::I64) => Ok(t),
                 _ => Err(format!("invalid unary op `{op:?}` on `{}`", diag_type(&t))),
             }
+        }
+        Expr::Cast { target, expr } => {
+            let t = check_expr_collecting(prog, unit, env, expr, callees)?;
+            if !matches!(t, ResolvedType::I32 | ResolvedType::I64) {
+                let target_name = match target {
+                    CastTarget::I32 => "i32",
+                    CastTarget::I64 => "i64",
+                };
+                return Err(format!(
+                    "invalid cast `{target_name}(...)` on `{}` (expected `I32` or `I64`)",
+                    diag_type(&t)
+                ));
+            }
+            Ok(match target {
+                CastTarget::I32 => ResolvedType::I32,
+                CastTarget::I64 => ResolvedType::I64,
+            })
         }
         Expr::Binary { op, lhs, rhs } => {
             let lt = check_expr_collecting(prog, unit, env, lhs, callees)?;
@@ -1677,6 +1846,20 @@ pub fn worst_case_path_budget(
                     .checked_add(branch_cost, &unit.name, op_name)?;
                 total = total.checked_add(if_cost, &unit.name, op_name)?;
             }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let scrut_cost = expr_budget(prog, unit, op_name, scrutinee)?;
+                let mut branch_cost = BudgetCost::ZERO;
+                for arm in arms {
+                    let arm_cost = worst_case_path_budget(prog, unit, op_name, &arm.body)?;
+                    branch_cost = branch_cost.max_branch(arm_cost);
+                }
+                let match_cost = scrut_cost
+                    .checked_add_steps(1, &unit.name, op_name)?
+                    .checked_add(branch_cost, &unit.name, op_name)?;
+                total = total.checked_add(match_cost, &unit.name, op_name)?;
+            }
         }
     }
     Ok(total)
@@ -1699,7 +1882,9 @@ pub fn expr_budget(
             }
             Ok(total)
         }
-        Expr::Unary { expr, .. } => expr_budget(prog, unit, op_name, expr),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+            expr_budget(prog, unit, op_name, expr)
+        }
         Expr::Binary { lhs, rhs, .. } => {
             let left = expr_budget(prog, unit, op_name, lhs)?;
             let right = expr_budget(prog, unit, op_name, rhs)?;
@@ -1729,7 +1914,7 @@ fn expr_references_ident(expr: &Expr, target: &str) -> bool {
     match expr {
         Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) => false,
         Expr::Ident(name) => name == target,
-        Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => {
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
             expr_references_ident(expr, target)
         }
         Expr::Binary { lhs, rhs, .. } => {
@@ -1749,7 +1934,9 @@ pub fn program_uses_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
     fn scan_expr(expr: &Expr, div: &mut bool, rem: &mut bool) {
         match expr {
             Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-            Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => scan_expr(expr, div, rem),
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+                scan_expr(expr, div, rem)
+            }
             Expr::Binary { op, lhs, rhs } => {
                 if *op == BinOp::Div {
                     *div = true;
@@ -1788,6 +1975,14 @@ pub fn program_uses_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
                     scan_stmts(then_body, div, rem);
                     scan_stmts(else_body, div, rem);
                 }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    scan_expr(scrutinee, div, rem);
+                    for arm in arms {
+                        scan_stmts(&arm.body, div, rem);
+                    }
+                }
             }
         }
     }
@@ -1819,9 +2014,18 @@ pub fn program_uses_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
 pub fn program_uses_i64(prog: &ResolvedProgram) -> bool {
     fn expr_uses_i64(expr: &Expr) -> bool {
         match expr {
-            Expr::Int64(_) => true,
+            Expr::Int64(_)
+            | Expr::Cast {
+                target: CastTarget::I64,
+                ..
+            } => true,
             Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => false,
-            Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => expr_uses_i64(expr),
+            Expr::Unary { expr, .. }
+            | Expr::Cast {
+                target: CastTarget::I32,
+                expr,
+            }
+            | Expr::Field { base: expr, .. } => expr_uses_i64(expr),
             Expr::Binary { lhs, rhs, .. } => expr_uses_i64(lhs) || expr_uses_i64(rhs),
             Expr::Call { args, .. } => args.iter().any(expr_uses_i64),
             Expr::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_uses_i64(e)),
@@ -1838,6 +2042,9 @@ pub fn program_uses_i64(prog: &ResolvedProgram) -> bool {
                 else_body,
                 ..
             } => expr_uses_i64(cond) || stmts_use_i64(then_body) || stmts_use_i64(else_body),
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => expr_uses_i64(scrutinee) || arms.iter().any(|a| stmts_use_i64(&a.body)),
         })
     }
     fn traces_use_i64(clauses: &[TraceClause]) -> bool {
@@ -1865,6 +2072,20 @@ pub fn program_uses_i64(prog: &ResolvedProgram) -> bool {
     })
 }
 
+/// Resolve the nominal enum `(unit, name)` of a checked expression.
+pub fn expr_enum_type(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    expr: &Expr,
+    env: &BTreeMap<String, ResolvedType>,
+) -> Option<(String, String)> {
+    let mut dummy = Vec::new();
+    match check_expr_collecting(prog, unit, env, expr, &mut dummy).ok()? {
+        ResolvedType::Enum { unit: eu, name: en } => Some((eu, en)),
+        _ => None,
+    }
+}
+
 /// True when `expr` statically evaluates to `ResolvedType::I64`.
 pub fn expr_is_i64(
     prog: &ResolvedProgram,
@@ -1873,8 +2094,18 @@ pub fn expr_is_i64(
     env: &BTreeMap<String, ResolvedType>,
 ) -> bool {
     match expr {
-        Expr::Int64(_) => true,
-        Expr::Bool(_) | Expr::Int(_) | Expr::StructLit { .. } => false,
+        Expr::Int64(_)
+        | Expr::Cast {
+            target: CastTarget::I64,
+            ..
+        } => true,
+        Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Cast {
+            target: CastTarget::I32,
+            ..
+        }
+        | Expr::StructLit { .. } => false,
         Expr::Ident(name) => env.get(name) == Some(&ResolvedType::I64),
         Expr::Unary { op: UnOp::Neg, expr } => expr_is_i64(prog, unit, expr, env),
         Expr::Unary { op: UnOp::Not, .. } => false,
@@ -1916,7 +2147,7 @@ pub fn program_bodies_use_div_rem_by_width(prog: &ResolvedProgram) -> (bool, boo
     ) {
         match expr {
             Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-            Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => {
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
                 scan_expr(prog, unit, env, expr, flags);
             }
             Expr::Binary { op, lhs, rhs } => {
@@ -1979,6 +2210,14 @@ pub fn program_bodies_use_div_rem_by_width(prog: &ResolvedProgram) -> (bool, boo
                     scan_stmts(prog, unit, &mut env.clone(), then_body, flags);
                     scan_stmts(prog, unit, &mut env.clone(), else_body, flags);
                 }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    scan_expr(prog, unit, env, scrutinee, flags);
+                    for arm in arms {
+                        scan_stmts(prog, unit, &mut env.clone(), &arm.body, flags);
+                    }
+                }
             }
         }
     }
@@ -2006,7 +2245,9 @@ pub fn program_bodies_use_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
     fn scan_expr(expr: &Expr, div: &mut bool, rem: &mut bool) {
         match expr {
             Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-            Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => scan_expr(expr, div, rem),
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+                scan_expr(expr, div, rem)
+            }
             Expr::Binary { op, lhs, rhs } => {
                 if *op == BinOp::Div {
                     *div = true;
@@ -2044,6 +2285,14 @@ pub fn program_bodies_use_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
                     scan_expr(cond, div, rem);
                     scan_stmts(then_body, div, rem);
                     scan_stmts(else_body, div, rem);
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    scan_expr(scrutinee, div, rem);
+                    for arm in arms {
+                        scan_stmts(&arm.body, div, rem);
+                    }
                 }
             }
         }

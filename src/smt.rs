@@ -167,6 +167,14 @@ fn collect_stmts_callees(stmts: &[Stmt], out: &mut Vec<String>) {
                 collect_stmts_callees(then_body, out);
                 collect_stmts_callees(else_body, out);
             }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                collect_expr_callees(scrutinee, out);
+                for arm in arms {
+                    collect_stmts_callees(&arm.body, out);
+                }
+            }
         }
     }
 }
@@ -174,7 +182,7 @@ fn collect_stmts_callees(stmts: &[Stmt], out: &mut Vec<String>) {
 fn collect_expr_callees(expr: &Expr, out: &mut Vec<String>) {
     match expr {
         Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-        Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => {
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
             collect_expr_callees(expr, out)
         }
         Expr::Binary { lhs, rhs, .. } => {
@@ -279,6 +287,10 @@ fn const_i32(expr: &Expr) -> Option<i32> {
     match expr {
         Expr::Int(n) => Some(*n),
         Expr::Unary { op: UnOp::Neg, expr } => const_i32(expr).map(i32::wrapping_neg),
+        Expr::Cast {
+            target: CastTarget::I32,
+            expr,
+        } => const_i32(expr).or_else(|| const_i64(expr).map(|n| n as i32)),
         _ => None,
     }
 }
@@ -287,6 +299,10 @@ fn const_i64(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Int64(n) => Some(*n),
         Expr::Unary { op: UnOp::Neg, expr } => const_i64(expr).map(i64::wrapping_neg),
+        Expr::Cast {
+            target: CastTarget::I64,
+            expr,
+        } => const_i64(expr).or_else(|| const_i32(expr).map(i64::from)),
         _ => None,
     }
 }
@@ -294,7 +310,9 @@ fn const_i64(expr: &Expr) -> Option<i64> {
 fn expr_is_lia(expr: &Expr) -> bool {
     match expr {
         Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => true,
-        Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => expr_is_lia(expr),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            expr_is_lia(expr)
+        }
         Expr::Binary { op, lhs, rhs } => {
             if !expr_is_lia(lhs) || !expr_is_lia(rhs) {
                 return false;
@@ -327,6 +345,9 @@ fn stmts_are_lia(stmts: &[Stmt]) -> bool {
             else_body,
             ..
         } => expr_is_lia(cond) && stmts_are_lia(then_body) && stmts_are_lia(else_body),
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => expr_is_lia(scrutinee) && arms.iter().all(|a| stmts_are_lia(&a.body)),
     })
 }
 
@@ -606,6 +627,31 @@ impl<'a> SmtBuilder<'a> {
                         };
                         SmtVal::I32(self.def_i32(&op_str))
                     }
+                }
+            }
+            Expr::Cast { target, expr } => {
+                let v = self.eval_expr(unit, env, expr);
+                match (target, v) {
+                    (CastTarget::I64, SmtVal::I64(s)) => SmtVal::I64(s),
+                    (CastTarget::I32, SmtVal::I32(s)) => SmtVal::I32(s),
+                    (CastTarget::I64, SmtVal::I32(s)) => {
+                        if self.logic.is_int() {
+                            SmtVal::I64(s)
+                        } else {
+                            SmtVal::I64(self.def_i64(&format!("((_ sign_extend 32) {s})")))
+                        }
+                    }
+                    (CastTarget::I32, SmtVal::I64(s)) => {
+                        if self.logic.is_int() {
+                            let m = self.def_i64(&format!("(mod {s} 4294967296)"));
+                            SmtVal::I32(self.def_i32(&format!(
+                                "(ite (>= {m} 2147483648) (- {m} 4294967296) {m})"
+                            )))
+                        } else {
+                            SmtVal::I32(self.def_i32(&format!("((_ extract 31 0) {s})")))
+                        }
+                    }
+                    _ => panic!("checked cast expects i32 or i64 in SMT encoder"),
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
@@ -921,6 +967,69 @@ impl<'a> SmtBuilder<'a> {
                     } else {
                         self.def_bool(&format!("(ite {c} {t_ret} {e_ret})"))
                     };
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    let sv = self.eval_expr(unit, env, scrutinee);
+                    let (enum_unit, enum_name, scrut_sym) = match sv {
+                        SmtVal::Enum { unit: eu, name: en, sym } => (eu, en, sym),
+                        _ => panic!("checked match scrutinee is enum in SMT encoder"),
+                    };
+                    let outer_keys: Vec<String> = env.keys().cloned().collect();
+                    let mut arm_results = Vec::with_capacity(arms.len());
+                    for arm in arms {
+                        let cond = if arm
+                            .patterns
+                            .iter()
+                            .any(|p| matches!(p, MatchPat::Wildcard { .. }))
+                        {
+                            None
+                        } else {
+                            let mut eqs = Vec::new();
+                            for pat in &arm.patterns {
+                                if let Ok(Some((disc, _))) =
+                                    self.prog.resolve_match_pattern(unit, &enum_unit, &enum_name, pat)
+                                {
+                                    let d = self.i32_const(disc as i32);
+                                    eqs.push(self.def_bool(&format!("(= {scrut_sym} {d})")));
+                                }
+                            }
+                            if eqs.len() == 1 {
+                                Some(eqs.remove(0))
+                            } else {
+                                Some(self.def_bool(&format!("(or {})", eqs.join(" "))))
+                            }
+                        };
+                        let mut a_env = env.clone();
+                        let mut a_ret = returned.clone();
+                        let mut a_val = ret_val.clone();
+                        self.exec_stmts(unit, &arm.body, &mut a_env, &mut a_ret, &mut a_val);
+                        arm_results.push((cond, a_env, a_ret, a_val));
+                    }
+                    // Fold right-to-left: the last arm (wildcard or final exhaustive variant) is the fallback.
+                    let (_, mut acc_env, mut acc_ret, mut acc_val) =
+                        arm_results.pop().expect("match has at least one arm");
+                    for (cond_opt, a_env, a_ret, a_val) in arm_results.into_iter().rev() {
+                        let c = cond_opt.expect("non-final match arm has condition");
+                        for k in &outer_keys {
+                            let merged = self.ite_val(&c, &a_env[k], &acc_env[k]);
+                            acc_env.insert(k.clone(), merged);
+                        }
+                        acc_val = self.ite_val(&c, &a_val, &acc_val);
+                        acc_ret = if a_ret == "true" && acc_ret == "true" {
+                            "true".to_string()
+                        } else if a_ret == "false" && acc_ret == "false" {
+                            "false".to_string()
+                        } else {
+                            self.def_bool(&format!("(ite {c} {a_ret} {acc_ret})"))
+                        };
+                    }
+                    for k in &outer_keys {
+                        env.insert(k.clone(), acc_env[k].clone());
+                    }
+                    *ret_val = acc_val;
+                    *returned = acc_ret;
                 }
             }
         }

@@ -1235,6 +1235,67 @@ impl<'a> FnCodegen<'a> {
                         }
                     }
                 }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    let (sv, st) = self.emit_expr(scrutinee);
+                    let (enum_unit, enum_name) = match st {
+                        ResolvedType::Enum { unit, name } => (unit, name),
+                        _ => panic!("checked match scrutinee is enum"),
+                    };
+                    let arm_lbls: Vec<String> = (0..arms.len())
+                        .map(|i| self.fresh_lbl(&format!("match_arm_{i}")))
+                        .collect();
+                    let merge_lbl = self.fresh_lbl("match_merge");
+                    let default_idx = arms
+                        .iter()
+                        .position(|a| {
+                            a.patterns
+                                .iter()
+                                .any(|p| matches!(p, MatchPat::Wildcard { .. }))
+                        })
+                        .unwrap_or(arms.len() - 1);
+                    let default_lbl = &arm_lbls[default_idx];
+
+                    let mut cases = String::new();
+                    for (idx, arm) in arms.iter().enumerate() {
+                        if idx == default_idx {
+                            continue;
+                        }
+                        for pat in &arm.patterns {
+                            if let Ok(Some((disc, _))) =
+                                self.prog
+                                    .resolve_match_pattern(self.unit, &enum_unit, &enum_name, pat)
+                            {
+                                let _ = write!(cases, "\n    i32 {disc}, label %{}", arm_lbls[idx]);
+                            }
+                        }
+                    }
+                    let _ = writeln!(
+                        self.body,
+                        "  switch i32 {sv}, label %{default_lbl} [{cases}\n  ]"
+                    );
+
+                    let saved_locals = self.locals.clone();
+                    let mut all_term = true;
+                    for (idx, arm) in arms.iter().enumerate() {
+                        let _ = writeln!(self.body, "{}:", arm_lbls[idx]);
+                        self.terminated = false;
+                        self.locals = saved_locals.clone();
+                        self.emit_stmts(&arm.body);
+                        if !self.terminated {
+                            all_term = false;
+                            let _ = writeln!(self.body, "  br label %{merge_lbl}");
+                        }
+                    }
+                    self.locals = saved_locals;
+                    if all_term {
+                        self.terminated = true;
+                    } else {
+                        let _ = writeln!(self.body, "{merge_lbl}:");
+                        self.terminated = false;
+                    }
+                }
             }
         }
     }
@@ -1342,6 +1403,24 @@ impl<'a> FnCodegen<'a> {
                         let _ = writeln!(self.body, "  {tmp} = sub {lt} 0, {v}");
                         (tmp, ty)
                     }
+                }
+            }
+            Expr::Cast { target, expr } => {
+                let (v, ty) = self.emit_expr(expr);
+                match (target, ty) {
+                    (CastTarget::I64, ResolvedType::I32) => {
+                        let tmp = self.fresh();
+                        let _ = writeln!(self.body, "  {tmp} = sext i32 {v} to i64");
+                        (tmp, ResolvedType::I64)
+                    }
+                    (CastTarget::I32, ResolvedType::I64) => {
+                        let tmp = self.fresh();
+                        let _ = writeln!(self.body, "  {tmp} = trunc i64 {v} to i32");
+                        (tmp, ResolvedType::I32)
+                    }
+                    (CastTarget::I64, ResolvedType::I64) => (v, ResolvedType::I64),
+                    (CastTarget::I32, ResolvedType::I32) => (v, ResolvedType::I32),
+                    _ => panic!("checked cast expects i32 or i64"),
                 }
             }
             Expr::Binary { op, lhs, rhs } => {

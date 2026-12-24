@@ -165,10 +165,45 @@ pub enum Stmt {
         else_body: Vec<Stmt>,
         span: Span,
     },
+    /// Exhaustive dispatch on a closed sum enum:
+    /// `match expr { Enum.A | Enum.B => { ... } _ => { ... } }`.
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     Return {
         expr: Expr,
         span: Span,
     },
+}
+
+/// One pattern inside a `match` arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchPat {
+    /// Enum variant (`TypeName.Variant` or unqualified `Variant`).
+    Variant {
+        type_name: Option<String>,
+        variant: String,
+        span: Span,
+    },
+    /// Wildcard fallback (`_`).
+    Wildcard { span: Span },
+}
+
+/// One arm of a `match` statement: `pat1 | pat2 => { body }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub patterns: Vec<MatchPat>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+/// Target integer width for explicit total casts `i32(e)` / `i64(e)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastTarget {
+    I32,
+    I64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +237,12 @@ pub enum Expr {
     Ident(String),
     Unary {
         op: UnOp,
+        expr: Box<Expr>,
+    },
+    /// Explicit total integer conversion: `i64(expr)` (sign-extending widen)
+    /// or `i32(expr)` (deterministic two's-complement wrap).
+    Cast {
+        target: CastTarget,
         expr: Box<Expr>,
     },
     Binary {

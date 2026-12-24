@@ -1,5 +1,7 @@
 # Cairn (`.ca`)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-indigo.svg)](LICENSE)
+
 **Write critical state machines, ledgers, and safety interlocks once in 5 primitives — formally prove them over the full `2^32` / `2^64` integer domain in under a second, and emit zero-FFI production code for C99/LLVM, Rust, Go, TypeScript, and Python.**
 
 > Zero external Rust crate dependencies (`#![forbid(unsafe_code)]`). Compile == Verify: if a single contract, effect trace, or resource budget fails, `cairnc` refuses to emit artifacts and prints an exact counterexample.
@@ -135,7 +137,7 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 
 1. **`type`** — Closed sum types (`A | B | C`) and flat product structs (`{ f1: T1, f2: T2 }`) over `bool`, `i32`, `i64` (explicit `i64` literals like `1700000000000i64`, zero implicit mixing with `i32`), and closed enums. Invalid states and boolean Cartesian products are unrepresentable.
 2. **`op`** — Bounded local computation unit:
-   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let`, reassignment, `if`/`else`, `return`, statically bounded `repeat N { ... }`, and deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`).
+   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let`, reassignment, `if`/`else`, compile-time **exhaustive `match`** on closed enums (single variants, `A | B` OR-patterns, optional `_` wildcard, native LLVM `switch`), `return`, statically bounded `repeat N { ... }`, explicit total integer casts (`i64(expr)` sign-extending widen / `i32(expr)` deterministic two's-complement wrap), and deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`).
    - **`extern "c"`**: fail-closed by default (`ExternPolicy::RequireReal` — refuses build without `--extern <file.c|file.o>`; explicit `--allow-extern-stubs` recorded in `cairn.proof.json`).
    - **`extern "exec"`**: shell-free POSIX `fork`/`execv`/`waitpid` process boundary (effectful by definition, never stubbed).
 3. **`rule`** — Logical contract `when <cond> => <assert>` referencing `out` and parameters (including struct field projection and struct equality).

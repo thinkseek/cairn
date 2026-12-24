@@ -106,7 +106,12 @@ impl<'a> TsFnGen<'a> {
                 let owner = prog.units.iter().find(|u| u.name == *owner)?;
                 prog.resolve_type(owner, &owner.ops[*idx].ret).ok()
             }
-            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Unary { .. } | Expr::Binary { .. } => None,
+            Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Int64(_)
+            | Expr::Unary { .. }
+            | Expr::Cast { .. }
+            | Expr::Binary { .. } => None,
         }
     }
 
@@ -181,6 +186,48 @@ impl<'a> TsFnGen<'a> {
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
+                Stmt::Match { scrutinee, arms, .. } => {
+                    let env: BTreeMap<String, ResolvedType> = scope
+                        .bindings
+                        .iter()
+                        .map(|(k, (ty, _))| (k.clone(), ty.clone()))
+                        .collect();
+                    let (enum_unit, enum_name) =
+                        crate::check::expr_enum_type(self.prog, self.unit, scrutinee, &env)
+                            .expect("checked match scrutinee is enum");
+                    let ts_enum = ts_type_name(&enum_unit, &enum_name);
+                    let sc = self.emit_expr(scrutinee, scope, PREC_TOP);
+                    let _ = writeln!(out, "{pad}switch ({sc}) {{");
+                    let last_idx = arms.len().saturating_sub(1);
+                    for (idx, arm) in arms.iter().enumerate() {
+                        let is_default = idx == last_idx
+                            || arm
+                                .patterns
+                                .iter()
+                                .any(|p| matches!(p, MatchPat::Wildcard { .. }));
+                        if is_default {
+                            let _ = writeln!(out, "{pad}    default: {{");
+                        } else {
+                            for pat in &arm.patterns {
+                                if let Ok(Some((_, vname))) = self.prog.resolve_match_pattern(
+                                    self.unit,
+                                    &enum_unit,
+                                    &enum_name,
+                                    pat,
+                                ) {
+                                    let _ = writeln!(out, "{pad}    case {ts_enum}.{vname}:");
+                                }
+                            }
+                            let _ = writeln!(out, "{pad}    {{");
+                        }
+                        self.emit_stmts(out, &arm.body, &mut scope.clone(), indent + 2, after);
+                        if !stmts_rust_always_return(&arm.body) {
+                            let _ = writeln!(out, "{pad}        break;");
+                        }
+                        let _ = writeln!(out, "{pad}    }}");
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
                 Stmt::Return { expr, .. } => {
                     let val = self.emit_expr(expr, scope, PREC_TOP);
                     let _ = writeln!(out, "{pad}return {val};");
@@ -220,6 +267,15 @@ impl<'a> TsFnGen<'a> {
                     format!("BigInt.asIntN(64, -({inner}))")
                 } else {
                     format!("((-({inner})) | 0)")
+                }
+            }
+            Expr::Cast { target, expr } => {
+                let src_i64 = self.is_i64(expr, scope);
+                let inner = self.emit_expr(expr, scope, PREC_TOP);
+                match (target, src_i64) {
+                    (CastTarget::I64, false) => format!("BigInt({inner})"),
+                    (CastTarget::I32, true) => format!("Number(BigInt.asIntN(32, {inner}))"),
+                    _ => inner,
                 }
             }
             Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub), lhs, rhs } => {

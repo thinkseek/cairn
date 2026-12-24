@@ -80,6 +80,7 @@ fn rename_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
         Expr::Int64(n) => Expr::Int64(*n),
         Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
         Expr::Unary { op, expr } => Expr::Unary { op: *op, expr: Box::new(rename_expr(expr, env)) },
+        Expr::Cast { target, expr } => Expr::Cast { target: *target, expr: Box::new(rename_expr(expr, env)) },
         Expr::Binary { op, lhs, rhs } => Expr::Binary {
             op: *op,
             lhs: Box::new(rename_expr(lhs, env)),
@@ -132,6 +133,22 @@ fn rename_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mut B
                     cond,
                     then_body: rename_stmts(then_body, &mut env.clone(), used),
                     else_body: rename_stmts(else_body, &mut env.clone(), used),
+                    span: *span,
+                });
+            }
+            Stmt::Match { scrutinee, arms, span } => {
+                let scrutinee = rename_expr(scrutinee, env);
+                let arms = arms
+                    .iter()
+                    .map(|arm| MatchArm {
+                        patterns: arm.patterns.clone(),
+                        body: rename_stmts(&arm.body, &mut env.clone(), used),
+                        span: arm.span,
+                    })
+                    .collect();
+                out.push(Stmt::Match {
+                    scrutinee,
+                    arms,
                     span: *span,
                 });
             }
@@ -347,6 +364,52 @@ impl<'a> PyFnGen<'a> {
                         break;
                     }
                 }
+                Stmt::Match { scrutinee, arms, .. } => {
+                    let (enum_unit, enum_name) =
+                        crate::check::expr_enum_type(self.prog, self.unit, scrutinee, var_types)
+                            .expect("checked match scrutinee is enum");
+                    let py_enum = py_type_name(&enum_unit, &enum_name);
+                    let sc = self.emit_expr(scrutinee, in_scope, var_types, PREC_TOP);
+                    let mvar = format!("_cairn_m_{indent}");
+                    let _ = writeln!(out, "{pad}{mvar} = {sc}");
+                    let last_idx = arms.len().saturating_sub(1);
+                    let all_return = !arms.is_empty()
+                        && arms.iter().all(|a| stmts_rust_always_return(&a.body));
+                    for (idx, arm) in arms.iter().enumerate() {
+                        let is_last = idx == last_idx;
+                        let is_wild = arm
+                            .patterns
+                            .iter()
+                            .any(|p| matches!(p, MatchPat::Wildcard { .. }));
+                        if arms.len() == 1 && (is_wild || is_last) {
+                            let _ = writeln!(out, "{pad}if True:");
+                        } else if is_last || is_wild {
+                            let _ = writeln!(out, "{pad}else:");
+                        } else {
+                            let kw = if idx == 0 { "if" } else { "elif" };
+                            let conds: Vec<String> = arm
+                                .patterns
+                                .iter()
+                                .map(|pat| match self.prog.resolve_match_pattern(
+                                    self.unit,
+                                    &enum_unit,
+                                    &enum_name,
+                                    pat,
+                                ) {
+                                    Ok(Some((_, vname))) => {
+                                        format!("{mvar} == {py_enum}.{}", py_ident(&vname))
+                                    }
+                                    _ => panic!("checked match pattern"),
+                                })
+                                .collect();
+                            let _ = writeln!(out, "{pad}{kw} {}:", conds.join(" or "));
+                        }
+                        self.emit_block(out, &arm.body, in_scope, var_types, indent + 1, after);
+                    }
+                    if all_return {
+                        break;
+                    }
+                }
                 Stmt::Return { expr, .. } => {
                     let _ = writeln!(out, "{pad}return {}", self.emit_expr(expr, in_scope, var_types, PREC_TOP));
                     break;
@@ -385,6 +448,13 @@ impl<'a> PyFnGen<'a> {
                     "_cairn_i32"
                 };
                 format!("{wrap}(-{})", self.emit_expr(expr, in_scope, var_types, PREC_UNARY))
+            }
+            Expr::Cast { target, expr } => {
+                let inner = self.emit_expr(expr, in_scope, var_types, PREC_TOP);
+                match target {
+                    CastTarget::I32 => format!("_cairn_i32({inner})"),
+                    CastTarget::I64 => format!("_cairn_i64({inner})"),
+                }
             }
             Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), lhs, rhs } => {
                 let (sym, lp, rp) = match op {

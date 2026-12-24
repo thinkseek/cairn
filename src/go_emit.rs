@@ -114,6 +114,7 @@ fn rename_go_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
         Expr::Int64(n) => Expr::Int64(*n),
         Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
         Expr::Unary { op, expr } => Expr::Unary { op: *op, expr: Box::new(rename_go_expr(expr, env)) },
+        Expr::Cast { target, expr } => Expr::Cast { target: *target, expr: Box::new(rename_go_expr(expr, env)) },
         Expr::Binary { op, lhs, rhs } => Expr::Binary {
             op: *op,
             lhs: Box::new(rename_go_expr(lhs, env)),
@@ -165,6 +166,22 @@ fn rename_go_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mu
                     span: *span,
                 });
             }
+            Stmt::Match { scrutinee, arms, span } => {
+                let scrutinee = rename_go_expr(scrutinee, env);
+                let arms = arms
+                    .iter()
+                    .map(|arm| MatchArm {
+                        patterns: arm.patterns.clone(),
+                        body: rename_go_stmts(&arm.body, &mut env.clone(), used),
+                        span: arm.span,
+                    })
+                    .collect();
+                out.push(Stmt::Match {
+                    scrutinee,
+                    arms,
+                    span: *span,
+                });
+            }
             Stmt::Return { expr, span } => out.push(Stmt::Return { expr: rename_go_expr(expr, env), span: *span }),
         }
     }
@@ -188,6 +205,9 @@ fn const_i32(expr: &Expr) -> Option<i32> {
     match expr {
         Expr::Int(n) => Some(*n),
         Expr::Unary { op: UnOp::Neg, expr } => Some(const_i32(expr)?.wrapping_neg()),
+        Expr::Cast { target: CastTarget::I32, expr } => {
+            const_i32(expr).or_else(|| const_i64(expr).map(|n| n as i32))
+        }
         Expr::Binary { op, lhs, rhs } => {
             let (a, b) = (const_i32(lhs)?, const_i32(rhs)?);
             Some(match op {
@@ -210,6 +230,9 @@ fn const_i64(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Int64(n) => Some(*n),
         Expr::Unary { op: UnOp::Neg, expr } => Some(const_i64(expr)?.wrapping_neg()),
+        Expr::Cast { target: CastTarget::I64, expr } => {
+            const_i64(expr).or_else(|| const_i32(expr).map(i64::from))
+        }
         Expr::Binary { op, lhs, rhs } => {
             let (a, b) = (const_i64(lhs)?, const_i64(rhs)?);
             Some(match op {
@@ -447,6 +470,43 @@ impl GoFnGen<'_> {
                         break;
                     }
                 }
+                Stmt::Match { scrutinee, arms, .. } => {
+                    let (enum_unit, enum_name) =
+                        crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
+                            .expect("checked match scrutinee is enum");
+                    let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false);
+                    let _ = writeln!(out, "{pad}switch {sc} {{");
+                    let last_idx = arms.len().saturating_sub(1);
+                    for (idx, arm) in arms.iter().enumerate() {
+                        let is_default = idx == last_idx
+                            || arm
+                                .patterns
+                                .iter()
+                                .any(|p| matches!(p, MatchPat::Wildcard { .. }));
+                        if is_default {
+                            let _ = writeln!(out, "{pad}default:");
+                        } else {
+                            let cases: Vec<String> = arm
+                                .patterns
+                                .iter()
+                                .map(|pat| match self.prog.resolve_match_pattern(
+                                    self.unit,
+                                    &enum_unit,
+                                    &enum_name,
+                                    pat,
+                                ) {
+                                    Ok(Some((_, vname))) => {
+                                        go_variant_name(&enum_unit, &enum_name, &vname)
+                                    }
+                                    _ => panic!("checked match pattern"),
+                                })
+                                .collect();
+                            let _ = writeln!(out, "{pad}case {}:", cases.join(", "));
+                        }
+                        self.emit_stmts(out, &arm.body, &mut locals.clone(), indent + 1, after, repeat_depth);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
                 Stmt::Return { expr, .. } => {
                     let val = self.emit_expr(expr, locals, PREC_TOP, false);
                     let _ = writeln!(out, "{pad}return {val}");
@@ -494,6 +554,13 @@ impl GoFnGen<'_> {
                 let wrap = PREC_UNARY < parent_prec;
                 let s = format!("-{}", self.emit_expr(expr, locals, PREC_ATOM, false));
                 if wrap { format!("({s})") } else { s }
+            }
+            Expr::Cast { target, expr } => {
+                let inner = self.emit_expr(expr, locals, PREC_TOP, false);
+                match target {
+                    CastTarget::I64 => format!("int64({inner})"),
+                    CastTarget::I32 => format!("int32({inner})"),
+                }
             }
             Expr::Binary { op: op @ (BinOp::Div | BinOp::Rem), lhs, rhs } => {
                 let is64 = crate::check::expr_is_i64(self.prog, self.unit, lhs, locals);
