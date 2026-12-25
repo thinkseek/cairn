@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod check;
+pub mod diff_oracle;
 pub mod go_emit;
 pub mod ir;
 pub mod json;

@@ -198,6 +198,7 @@ op arith64_edge(a: i64, b: i64) -> i64
         go_package: Some("finance64".into()),
         ts: true,
         py: true,
+        ..EmitTargets::default()
     };
     let report = verify_and_build_with_targets(
         &prog,

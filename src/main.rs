@@ -401,6 +401,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         }
         else if cmd == "build" && arg == "--emit-ts" { emit_targets.ts = true; }
         else if cmd == "build" && arg == "--emit-py" { emit_targets.py = true; }
+        else if cmd == "build" && arg == "--verify-emitted" { emit_targets.verify_emitted = true; }
         else if cmd == "build" && arg == "--emit-all" {
             emit_targets.rust = true;
             emit_targets.go = true;
@@ -649,7 +650,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -697,7 +698,7 @@ mod tests {
                 extern_inputs: vec![],
                 extern_policy: ExternPolicy::RequireReal,
                 lock_path: None,
-                emit_targets: EmitTargets { rust: true, go: true, go_package: Some("policy".into()), ts: true, py: true },
+                emit_targets: EmitTargets { rust: true, go: true, go_package: Some("policy".into()), ts: true, py: true, verify_emitted: false },
                 json: false,
             }
         );

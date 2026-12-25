@@ -99,6 +99,7 @@ fn build_example(rel_dir: &str, filename: &str, go_pkg: &str) -> (TempDir, PathB
         go_package: Some(go_pkg.into()),
         ts: true,
         py: true,
+        ..EmitTargets::default()
     };
     let report = verify_and_build_with_targets(
         &prog,

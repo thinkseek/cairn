@@ -69,7 +69,7 @@ pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
 }
 
-fn rust_ident(name: &str) -> String {
+pub(crate) fn rust_ident(name: &str) -> String {
     match name {
         "self" | "Self" | "super" | "crate" => format!("cairn_{name}"),
         "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum"

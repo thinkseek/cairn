@@ -1148,7 +1148,7 @@ fn verify_op_smt(
     }
     match verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Nia) {
         Ok(()) => Ok(()),
-        Err(e) if e.contains("COUNTEREXAMPLE:") => Err(e),
+        Err(e) if e.contains("COUNTEREXAMPLE:") || e.contains("VACUOUS RULE:") => Err(e),
         Err(_) => verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv),
     }
 }
@@ -1231,14 +1231,20 @@ fn verify_op_smt_with_logic(
     let mut out_leaves = Vec::new();
     collect_val_leaves("out", &out_val, &mut out_leaves);
 
-    // Batch all rules of this op in ONE incremental solver invocation (shares
-    // parsed/encoded op semantics and eliminates per-rule process startup).
-    let mut batch = String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 64);
+    // Batch soundness AND non-vacuity checks for all rules of this op in ONE
+    // incremental solver invocation:
+    //   1. `when && !assert` must be `unsat` (soundness: zero counterexamples)
+    //   2. `when` must be `sat` (non-vacuity: precondition is reachable, never dead/contradictory)
+    let mut batch = String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 112);
     batch.push_str(&header);
     batch.push_str(&builder.decls);
     for (_, when_sym, assert_sym) in &rule_checks {
         let _ = writeln!(batch, "(push 1)");
         let _ = writeln!(batch, "(assert (and {when_sym} (not {assert_sym})))");
+        let _ = writeln!(batch, "(check-sat)");
+        let _ = writeln!(batch, "(pop 1)");
+        let _ = writeln!(batch, "(push 1)");
+        let _ = writeln!(batch, "(assert {when_sym})");
         let _ = writeln!(batch, "(check-sat)");
         let _ = writeln!(batch, "(pop 1)");
     }
@@ -1253,8 +1259,8 @@ fn verify_op_smt_with_logic(
         .collect();
 
     for (idx, (line, when_sym, assert_sym)) in rule_checks.iter().enumerate() {
-        let st = statuses.get(idx).copied().unwrap_or("timeout");
-        match st {
+        let sound_st = statuses.get(idx * 2).copied().unwrap_or("timeout");
+        match sound_st {
             "unsat" => {}
             "sat" => {
                 // Re-query ONLY the failing rule with `(get-value ...)` for exact witness.
@@ -1277,7 +1283,7 @@ fn verify_op_smt_with_logic(
                     "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
                      COUNTEREXAMPLE: rule #{idx} violated (line {line}, SMT {} / {})\n  \
                      op: {}.{}\n  \
-                     domain: smt_{} (full 2^32 integer domain)\n{witness}",
+                     domain: smt_{} (full integer domain)\n{witness}",
                     logic.label(),
                     solver.name,
                     unit.name,
@@ -1288,6 +1294,31 @@ fn verify_op_smt_with_logic(
             other => {
                 return Err(format!(
                     "SMT solver `{}` ({}) returned `{other}` for `{}.{}` rule #{idx} (line {line}):\n{raw_out}",
+                    solver.name,
+                    logic.label(),
+                    unit.name,
+                    op.name
+                ));
+            }
+        }
+        let vacuity_st = statuses.get(idx * 2 + 1).copied().unwrap_or("timeout");
+        match vacuity_st {
+            "sat" => {}
+            "unsat" => {
+                return Err(format!(
+                    "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+                     VACUOUS RULE: rule #{idx} precondition is unsatisfiable (line {line}, SMT {} / {})\n  \
+                     op: {}.{}\n  \
+                     reason: `when` predicate can never hold for any input, so this rule proved nothing",
+                    logic.label(),
+                    solver.name,
+                    unit.name,
+                    op.name
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "SMT solver `{}` ({}) returned `{other}` during vacuity check for `{}.{}` rule #{idx} (line {line}):\n{raw_out}",
                     solver.name,
                     logic.label(),
                     unit.name,

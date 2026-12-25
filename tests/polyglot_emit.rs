@@ -132,6 +132,7 @@ fn build_all(label: &str, src: &str) -> (TempDir, BuildReport) {
         go_package: Some("policy".into()),
         ts: true,
         py: true,
+        ..EmitTargets::default()
     };
     let report = verify_and_build_with_targets(
         &prog,

@@ -104,4 +104,3 @@ pub fn cairn_kernel_decide_proof_verdict(ir_ok: bool, archive_ok: bool, header_o
     }
     CairnKernelProofStatus::Verified
 }
-

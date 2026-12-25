@@ -86,6 +86,10 @@ pub struct EmitTargets {
     pub go_package: Option<String>,
     pub ts: bool,
     pub py: bool,
+    /// When true (or `CAIRN_VERIFY_EMITTED=1`), compile and run emitted Rust/Go
+    /// artifacts against native `libcairn.a` across boundary + fuzz vectors
+    /// before sealing any artifact or `cairn.proof.json`.
+    pub verify_emitted: bool,
 }
 
 impl EmitTargets {
@@ -96,6 +100,7 @@ impl EmitTargets {
             go_package: None,
             ts: true,
             py: true,
+            verify_emitted: false,
         }
     }
 
@@ -691,6 +696,25 @@ pub fn verify_and_build_with_targets(
         ar_objects.push(rt_obj.as_path());
     }
     create_deterministic_archive(&archive_path, &ar_objects)?;
+
+    let verify_emitted = targets.verify_emitted
+        || env::var("CAIRN_VERIFY_EMITTED")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if verify_emitted {
+        let diff_res = crate::diff_oracle::verify_emitted_parity(
+            prog,
+            &opts.out_dir,
+            &archive_path,
+            &header_path,
+            rust_artifact.as_ref().map(|(s, _)| s.as_str()),
+            go_artifact.as_ref().map(|(p, s, _)| (p.as_str(), s.as_str())),
+        );
+        if let Err(e) = diff_res {
+            let _ = fs::remove_file(&archive_path);
+            return Err(e);
+        }
+    }
 
     let archive_bytes =
         fs::read(&archive_path).map_err(|e| format!("read libcairn.a for hash: {e}"))?;
