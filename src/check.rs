@@ -862,9 +862,114 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         for op in &u.ops {
             check_op(&prog, u, op)?;
         }
+        let mut seen_protos = BTreeSet::new();
+        for proto in &u.protocols {
+            if !seen_protos.insert(proto.name.as_str()) {
+                return Err(format!(
+                    "{}:{}: duplicate protocol `{}` in unit `{}`",
+                    proto.span.line, proto.span.col, proto.name, u.name
+                ));
+            }
+            check_protocol(&prog, u, proto)?;
+        }
     }
 
     Ok(prog)
+}
+
+fn check_protocol(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+) -> Result<(), String> {
+    if proto.bound == 0 || proto.bound > 32 {
+        return Err(format!(
+            "{}:{}: protocol `{}` bound {} must be in 1..=32",
+            proto.span.line, proto.span.col, proto.name, proto.bound
+        ));
+    }
+    let state_ty = validate_type_ref(prog, unit, &proto.state_ty, proto.span)?;
+
+    let init_q = prog.resolve_callee(unit, &proto.init_op).ok_or_else(|| {
+        format!(
+            "{}:{}: protocol `{}` init op `{}` not found",
+            proto.span.line, proto.span.col, proto.name, proto.init_op
+        )
+    })?;
+    let init_op = prog.find_op(&init_q).expect("resolved init op");
+    let (init_u_name, _) = &prog.op_index[&init_q];
+    let init_unit = prog.units.iter().find(|u| &u.name == init_u_name).unwrap();
+    if !matches!(init_op.body, OpBody::Native(_)) {
+        return Err(format!(
+            "{}:{}: protocol `{}` init op `{}` must be a native op",
+            proto.span.line, proto.span.col, proto.name, proto.init_op
+        ));
+    }
+    let init_ret = validate_type_ref(prog, init_unit, &init_op.ret, proto.span)?;
+    if init_ret != state_ty {
+        return Err(format!(
+            "{}:{}: protocol `{}` init op `{}` returns `{:?}`, expected state `{:?}`",
+            proto.span.line, proto.span.col, proto.name, proto.init_op, init_ret, state_ty
+        ));
+    }
+
+    for step_name in &proto.step_ops {
+        let step_q = prog.resolve_callee(unit, step_name).ok_or_else(|| {
+            format!(
+                "{}:{}: protocol `{}` step op `{step_name}` not found",
+                proto.span.line, proto.span.col, proto.name
+            )
+        })?;
+        let step_op = prog.find_op(&step_q).expect("resolved step op");
+        let (step_u_name, _) = &prog.op_index[&step_q];
+        let step_unit = prog.units.iter().find(|u| &u.name == step_u_name).unwrap();
+        if !matches!(step_op.body, OpBody::Native(_)) {
+            return Err(format!(
+                "{}:{}: protocol `{}` step op `{step_name}` must be a native op",
+                proto.span.line, proto.span.col, proto.name
+            ));
+        }
+        if step_op.params.is_empty() {
+            return Err(format!(
+                "{}:{}: protocol `{}` step op `{step_name}` must take state as its first parameter",
+                proto.span.line, proto.span.col, proto.name
+            ));
+        }
+        let p0_ty = validate_type_ref(prog, step_unit, &step_op.params[0].ty, proto.span)?;
+        if p0_ty != state_ty {
+            return Err(format!(
+                "{}:{}: protocol `{}` step op `{step_name}` first parameter has type `{:?}`, expected state `{:?}`",
+                proto.span.line, proto.span.col, proto.name, p0_ty, state_ty
+            ));
+        }
+        let s_ret = validate_type_ref(prog, step_unit, &step_op.ret, proto.span)?;
+        if s_ret != state_ty {
+            return Err(format!(
+                "{}:{}: protocol `{}` step op `{step_name}` returns `{:?}`, expected state `{:?}`",
+                proto.span.line, proto.span.col, proto.name, s_ret, state_ty
+            ));
+        }
+    }
+
+    let mut inv_env = BTreeMap::new();
+    inv_env.insert("state".to_string(), state_ty);
+    let mut seen_invs = BTreeSet::new();
+    for inv in &proto.invariants {
+        if !seen_invs.insert(inv.name.as_str()) {
+            return Err(format!(
+                "{}:{}: duplicate invariant `{}` in protocol `{}`",
+                inv.span.line, inv.span.col, inv.name, proto.name
+            ));
+        }
+        let it = check_expr(prog, unit, &inv_env, &inv.expr, false)?;
+        if it != ResolvedType::Bool {
+            return Err(format!(
+                "{}:{}: protocol `{}` invariant `{}` must evaluate to `bool`, got `{:?}`",
+                inv.span.line, inv.span.col, proto.name, inv.name, it
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn topo_sort(by_name: &BTreeMap<String, Unit>) -> Result<Vec<String>, String> {

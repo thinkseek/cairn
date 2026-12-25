@@ -96,12 +96,29 @@ pub struct IrOp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrProtocolInvariant {
+    pub name: String,
+    pub expr: IrExpr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrProtocol {
+    pub name: String,
+    pub state_ty: IrTypeRef,
+    pub init_op: String,
+    pub step_ops: Vec<String>,
+    pub bound: u32,
+    pub invariants: Vec<IrProtocolInvariant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrUnit {
     pub name: String,
     pub version: u32,
     pub uses: Vec<String>,
     pub types: Vec<IrTypeDecl>,
     pub ops: Vec<IrOp>,
+    pub protocols: Vec<IrProtocol>,
 }
 
 pub fn ir_ty(ty: &TypeRef) -> IrTypeRef {
@@ -244,7 +261,18 @@ pub fn canonicalize_program(prog: &ResolvedProgram) -> Vec<IrUnit> {
                 traces: op.traces.iter().map(ir_trace).collect(),
             }
         }).collect();
-        IrUnit { name: u.name.clone(), version: u.version, uses, types, ops }
+        let protocols = u.protocols.iter().map(|p| IrProtocol {
+            name: p.name.clone(),
+            state_ty: ir_ty(&p.state_ty),
+            init_op: p.init_op.clone(),
+            step_ops: p.step_ops.clone(),
+            bound: p.bound,
+            invariants: p.invariants.iter().map(|inv| IrProtocolInvariant {
+                name: inv.name.clone(),
+                expr: ir_expr(&inv.expr),
+            }).collect(),
+        }).collect();
+        IrUnit { name: u.name.clone(), version: u.version, uses, types, ops, protocols }
     }).collect();
     units.sort_by(|a, b| a.name.cmp(&b.name));
     units
@@ -322,7 +350,33 @@ impl JsonWriter {
         self.out.push_str("],\n      \"ops\": [\n");
         self.list(&unit.ops, ",\n", |w, op| w.write_op(op));
         if !unit.ops.is_empty() { self.out.push('\n'); }
-        self.out.push_str("      ]\n    }");
+        if unit.protocols.is_empty() {
+            self.out.push_str("      ]\n    }");
+        } else {
+            self.out.push_str("      ],\n      \"protocols\": [\n");
+            self.list(&unit.protocols, ",\n", |w, p| w.write_protocol(p));
+            self.out.push_str("\n      ]\n    }");
+        }
+    }
+
+    fn write_protocol(&mut self, p: &IrProtocol) {
+        self.out.push_str("        {\"name\": ");
+        self.str(&p.name);
+        self.out.push_str(", \"state\": ");
+        self.str(p.state_ty.as_str());
+        self.out.push_str(", \"init\": ");
+        self.str(&p.init_op);
+        let _ = write!(self.out, ", \"bound\": {}, \"steps\": [", p.bound);
+        self.list(&p.step_ops, ", ", |w, s| w.str(s));
+        self.out.push_str("], \"invariants\": [");
+        self.list(&p.invariants, ", ", |w, inv| {
+            w.out.push_str("{\"name\": ");
+            w.str(&inv.name);
+            w.out.push_str(", \"expr\": ");
+            w.write_expr(&inv.expr);
+            w.out.push('}');
+        });
+        self.out.push_str("]}");
     }
 
     fn write_type_decl(&mut self, td: &IrTypeDecl) {

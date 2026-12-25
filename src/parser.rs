@@ -106,14 +106,17 @@ impl Parser {
 
         let mut types = Vec::new();
         let mut ops = Vec::new();
+        let mut protocols = Vec::new();
         while self.peek_kind() != &TokenKind::Eof {
             if self.eat_kw("type") {
                 types.push(self.parse_type_decl()?);
             } else if self.eat_kw("op") {
                 ops.push(self.parse_op_decl()?);
+            } else if self.eat_kw("protocol") {
+                protocols.push(self.parse_protocol_decl()?);
             } else {
                 return Err(self.err(&format!(
-                    "expected `type` or `op`, found `{:?}`",
+                    "expected `type`, `op`, or `protocol`, found `{:?}`",
                     self.peek_kind()
                 )));
             }
@@ -125,6 +128,110 @@ impl Parser {
             uses,
             types,
             ops,
+            protocols,
+        })
+    }
+
+    fn parse_protocol_decl(&mut self) -> Result<ProtocolDecl, String> {
+        let (name, span) = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut state_ty: Option<TypeRef> = None;
+        let mut init_op: Option<String> = None;
+        let mut step_ops: Vec<String> = Vec::new();
+        let mut bound: u32 = 6;
+        let mut invariants: Vec<ProtocolInvariant> = Vec::new();
+        while self.peek_kind() != &TokenKind::RBrace {
+            if self.eat_kw("state") {
+                self.expect(&TokenKind::Colon)?;
+                if state_ty.is_some() {
+                    return Err(self.err("duplicate `state` in protocol"));
+                }
+                state_ty = Some(self.parse_type_ref()?);
+            } else if self.eat_kw("init") {
+                self.expect(&TokenKind::Colon)?;
+                if init_op.is_some() {
+                    return Err(self.err("duplicate `init` in protocol"));
+                }
+                let (op_name, _) = self.expect_ident()?;
+                init_op = Some(op_name);
+            } else if self.eat_kw("step") {
+                self.expect(&TokenKind::Colon)?;
+                let (op_name, _) = self.expect_ident()?;
+                step_ops.push(op_name);
+            } else if self.eat_kw("bound") {
+                self.expect(&TokenKind::Colon)?;
+                match self.next() {
+                    Token {
+                        kind: TokenKind::Int(n),
+                        span: bspan,
+                    } => {
+                        if n == 0 || n > 32 {
+                            return Err(format!(
+                                "{}:{}: protocol `bound` must be in 1..=32, got {n}",
+                                bspan.line, bspan.col
+                            ));
+                        }
+                        bound = n as u32;
+                    }
+                    other => {
+                        return Err(format!(
+                            "{}:{}: expected integer for protocol `bound`, found `{:?}`",
+                            other.span.line, other.span.col, other.kind
+                        ));
+                    }
+                }
+            } else if self.eat_kw("invariant") {
+                let (inv_name, inv_span) = self.expect_ident()?;
+                self.expect(&TokenKind::Colon)?;
+                let expr = self.parse_expr()?;
+                invariants.push(ProtocolInvariant {
+                    name: inv_name,
+                    expr,
+                    span: inv_span,
+                });
+            } else {
+                return Err(self.err(&format!(
+                    "expected `state`, `init`, `step`, `bound`, or `invariant` in protocol `{name}`, found `{:?}`",
+                    self.peek_kind()
+                )));
+            }
+            if matches!(self.peek_kind(), TokenKind::Semi | TokenKind::Comma) {
+                self.next();
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        let state_ty = state_ty.ok_or_else(|| {
+            format!(
+                "{}:{}: protocol `{name}` missing required `state:` declaration",
+                span.line, span.col
+            )
+        })?;
+        let init_op = init_op.ok_or_else(|| {
+            format!(
+                "{}:{}: protocol `{name}` missing required `init:` declaration",
+                span.line, span.col
+            )
+        })?;
+        if step_ops.is_empty() {
+            return Err(format!(
+                "{}:{}: protocol `{name}` must declare at least one `step:` op",
+                span.line, span.col
+            ));
+        }
+        if invariants.is_empty() {
+            return Err(format!(
+                "{}:{}: protocol `{name}` must declare at least one `invariant`",
+                span.line, span.col
+            ));
+        }
+        Ok(ProtocolDecl {
+            name,
+            state_ty,
+            init_op,
+            step_ops,
+            bound,
+            invariants,
+            span,
         })
     }
 

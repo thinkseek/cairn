@@ -13,7 +13,8 @@ thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零�
 │   │             └── `extern "exec"`：无 shell POSIX `fork`/`execv`/`waitpid` 进程黑盒 (`cairn_rt_exec`，无参返回 `i32` 退出码；具副作用不可声明 `trace forbid io`、不可被纯 op 调用，永不合成桩)
 │   ├── `rule`   ──> 逻辑契约 `when <cond> => <assert>` (统一前置/后置 via `out`/不变量，支持积类型字段投影；静态拒绝不引用 `out` 的空洞契约；头部子句兼容可选尾分号 `;`)
 │   ├── `trace`  ──> 有序路径与效果约束 (`forbid` / `require` / `a -> b` / `when <cond> => (...)`)
-│   └── `budget` ──> 单调可加资源上界 (`mem <= ...`, `steps <= ...`)，溢出安全受检 `u64` 代数 (`BudgetCost` / `BudgetDimension` / `BudgetError::{Overflow, UnderDeclared}`：`checked_add`、`repeat N` 用 `checked_mul` + 1 头部步、分支取 `max`，跨 `uses` DAG 静态守恒且永不静默回绕)
+│   ├── `budget` ──> 单调可加资源上界 (`mem <= ...`, `steps <= ...`)，溢出安全受检 `u64` 代数 (`BudgetCost` / `BudgetDimension` / `BudgetError::{Overflow, UnderDeclared}`：`checked_add`、`repeat N` 用 `checked_mul` + 1 头部步、分支取 `max`，跨 `uses` DAG 静态守恒且永不静默回绕)
+│   └── `protocol` ──> 多步状态机协议验证 (`protocol Name { state: T; init: op; bound: K; step: op...; invariant name: pred }`)：复用原生 `type`/`op` 零重复建模，经 Z3 BMC (`t=0..=K`) + 1-step 无界归纳 (`t=0..∞`) 验证全部交错状态转移并打印带枚举名解码的精确多步反例轨迹；同时对状态转移 `op` 照常发射零 FFI Rust/Go/TS/Py/LLVM 代码（`tests/protocol_bmc.rs` + `examples/spawn-lease-protocol/lease_protocol.ca`）
 │
 ├── 1_Compiler_Pipeline (确定性五阶段 · 零重型 libLLVM 绑定)
 │   ├── Frontend    ──> `lexer.rs` + `parser.rs` + `ast.rs`

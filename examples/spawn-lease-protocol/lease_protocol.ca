@@ -1,0 +1,399 @@
+unit spawn.lease_protocol v1
+
+// Cairn v2.0 Multi-Step Stateful Protocol Model of the Spawn <-> spawn-node
+// Lease / Beat / Result / Sweep hot path (covering fixes in spawn-node#124
+// and spawn#1016). Every transition op below is both:
+//   1. Formallly model-checked via Z3 BMC (bound=8) + 1-step induction, AND
+//   2. Compiled to zero-FFI native Rust, Go, TypeScript, Python, and LLVM.
+
+type PgState = Queued | Leased | ResultPending | Completed
+type NodeState = Idle | Running | FinishedPending
+
+type LeaseProtoState = {
+    pg: PgState,
+    node: NodeState,
+    pg_epoch: i32,
+    node_epoch: i32,
+    grant_confirmed: bool,
+    grace_expired: bool,
+    attempts: i32,
+    confirmed_runs: i32,
+    split_brain: bool,
+    grace_extended_after_abandon: bool,
+    blind_completed_held: bool,
+    abandoned_local: bool
+}
+
+op init_lease() -> LeaseProtoState
+  budget mem <= 64, steps <= 16
+{
+    return LeaseProtoState {
+        pg: PgState.Queued,
+        node: NodeState.Idle,
+        pg_epoch: 0,
+        node_epoch: 0,
+        grant_confirmed: false,
+        grace_expired: false,
+        attempts: 0,
+        confirmed_runs: 0,
+        split_brain: false,
+        grace_extended_after_abandon: false,
+        blind_completed_held: false,
+        abandoned_local: false
+    };
+}
+
+// Primary grants a queued job to the node (delivery_ok models whether the
+// signed grant answer reached the node on the wire).
+op step_grant(s: LeaseProtoState, delivery_ok: bool) -> LeaseProtoState
+  budget mem <= 128, steps <= 32
+{
+    if s.pg != PgState.Queued || s.attempts >= 1000000 {
+        return s;
+    }
+    let next_epoch: i32 = s.pg_epoch + 1;
+    let next_attempts: i32 = s.attempts + 1;
+    if delivery_ok {
+        // Under normal clock + self-fence margin, node only accepts a new
+        // epoch when not already running an older live epoch.
+        let sb: bool = s.split_brain || (s.node == NodeState.Running && s.node_epoch != next_epoch);
+        return LeaseProtoState {
+            pg: PgState.Leased,
+            node: NodeState.Running,
+            pg_epoch: next_epoch,
+            node_epoch: next_epoch,
+            grant_confirmed: false,
+            grace_expired: false,
+            attempts: next_attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: sb,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: false
+        };
+    } else {
+        // Grant answer dropped on the wire: PG is Leased with grant_seq set,
+        // node stays Idle (never started).
+        return LeaseProtoState {
+            pg: PgState.Leased,
+            node: s.node,
+            pg_epoch: next_epoch,
+            node_epoch: s.node_epoch,
+            grant_confirmed: false,
+            grace_expired: false,
+            attempts: next_attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: false
+        };
+    }
+}
+
+// Node heartbeat listing its current held/pending lease (models `spawn_node_gw_beat`).
+op step_beat(s: LeaseProtoState) -> LeaseProtoState
+  budget mem <= 128, steps <= 64
+{
+    let same_epoch: bool = s.node_epoch == s.pg_epoch;
+
+    // Case 1: Node advertises lease in `v_held` (Running).
+    if s.node == NodeState.Running {
+        // Gateway-restart reconciliation (Scenario 6): only allowed while grace has NOT expired.
+        if s.pg == PgState.ResultPending && same_epoch && !s.grace_expired {
+            let next_conf: i32 = s.confirmed_runs;
+            if !s.grant_confirmed {
+                next_conf = s.confirmed_runs + 1;
+            }
+            return LeaseProtoState {
+                pg: PgState.Leased,
+                node: NodeState.Running,
+                pg_epoch: s.pg_epoch,
+                node_epoch: s.node_epoch,
+                grant_confirmed: true,
+                grace_expired: false,
+                attempts: s.attempts,
+                confirmed_runs: next_conf,
+                split_brain: s.split_brain,
+                grace_extended_after_abandon: s.grace_extended_after_abandon,
+                blind_completed_held: s.blind_completed_held,
+                abandoned_local: s.abandoned_local
+            };
+        }
+        // Normal renewal when PG is Leased at matching epoch.
+        if s.pg == PgState.Leased && same_epoch {
+            let next_conf: i32 = s.confirmed_runs;
+            if !s.grant_confirmed {
+                next_conf = s.confirmed_runs + 1;
+            }
+            return LeaseProtoState {
+                pg: PgState.Leased,
+                node: NodeState.Running,
+                pg_epoch: s.pg_epoch,
+                node_epoch: s.node_epoch,
+                grant_confirmed: true,
+                grace_expired: false,
+                attempts: s.attempts,
+                confirmed_runs: next_conf,
+                split_brain: s.split_brain,
+                grace_extended_after_abandon: s.grace_extended_after_abandon,
+                blind_completed_held: s.blind_completed_held,
+                abandoned_local: s.abandoned_local
+            };
+        }
+        // Fix #2a & #3: Any `v_held` lease whose PG state is NOT `Leased` at matching
+        // epoch (including `Completed` or past-grace `ResultPending`) is IMMEDIATELY
+        // returned in `v_fenced`, so the node stops it without running blind.
+        return LeaseProtoState {
+            pg: s.pg,
+            node: NodeState.Idle,
+            pg_epoch: s.pg_epoch,
+            node_epoch: s.node_epoch,
+            grant_confirmed: s.grant_confirmed,
+            grace_expired: s.grace_expired,
+            attempts: s.attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: s.abandoned_local
+        };
+    }
+
+    // Case 2: Node advertises lease in `lease_results_pending` (FinishedPending).
+    if s.node == NodeState.FinishedPending {
+        if (s.pg == PgState.Leased || s.pg == PgState.ResultPending) && same_epoch {
+            // Extending grace for an already-abandoned result would stall PG for 210s!
+            let bad_ext: bool = s.grace_extended_after_abandon || s.abandoned_local;
+            return LeaseProtoState {
+                pg: PgState.ResultPending,
+                node: NodeState.FinishedPending,
+                pg_epoch: s.pg_epoch,
+                node_epoch: s.node_epoch,
+                grant_confirmed: s.grant_confirmed,
+                grace_expired: false,
+                attempts: s.attempts,
+                confirmed_runs: s.confirmed_runs,
+                split_brain: s.split_brain,
+                grace_extended_after_abandon: bad_ext,
+                blind_completed_held: s.blind_completed_held,
+                abandoned_local: s.abandoned_local
+            };
+        }
+        // Completed -> acked_results; anything else -> fenced; either way node drops pending.
+        return LeaseProtoState {
+            pg: s.pg,
+            node: NodeState.Idle,
+            pg_epoch: s.pg_epoch,
+            node_epoch: s.node_epoch,
+            grant_confirmed: s.grant_confirmed,
+            grace_expired: s.grace_expired,
+            attempts: s.attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: s.abandoned_local
+        };
+    }
+
+    // Case 3: Node is Idle (omits lease from both `v_held` and `v_pending`).
+    // Fix #2b: If PG is Leased, split by `grant_confirmed` (`grant_seq IS NULL`):
+    //   - unconfirmed -> `grant_lost` (refund attempts - 1)
+    //   - confirmed   -> `lease_dropped` (NO attempt refund!)
+    if s.pg == PgState.Leased {
+        let next_attempts: i32 = s.attempts;
+        if !s.grant_confirmed {
+            next_attempts = s.attempts - 1;
+        }
+        return LeaseProtoState {
+            pg: PgState.Queued,
+            node: NodeState.Idle,
+            pg_epoch: s.pg_epoch + 1,
+            node_epoch: s.node_epoch,
+            grant_confirmed: false,
+            grace_expired: false,
+            attempts: next_attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: s.abandoned_local
+        };
+    }
+
+    return s;
+}
+
+// Node finishes execution normally or abandons an unsendable result (Fix #1).
+op step_node_finish(s: LeaseProtoState, abandon: bool) -> LeaseProtoState
+  budget mem <= 128, steps <= 32
+{
+    if s.node != NodeState.Running {
+        return s;
+    }
+    if abandon {
+        // Fix #1 (spawn-node#124): `AbandonResult` immediately drops the finished
+        // lease from `lease_results_pending` (NodeState.Idle) instead of leaving
+        // it in FinishedPending!
+        return LeaseProtoState {
+            pg: s.pg,
+            node: NodeState.Idle,
+            pg_epoch: s.pg_epoch,
+            node_epoch: s.node_epoch,
+            grant_confirmed: s.grant_confirmed,
+            grace_expired: s.grace_expired,
+            attempts: s.attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: true
+        };
+    } else {
+        return LeaseProtoState {
+            pg: s.pg,
+            node: NodeState.FinishedPending,
+            pg_epoch: s.pg_epoch,
+            node_epoch: s.node_epoch,
+            grant_confirmed: s.grant_confirmed,
+            grace_expired: s.grace_expired,
+            attempts: s.attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: false
+        };
+    }
+}
+
+// Node self-fences locally on TTL expiry (kills job, drops lease).
+op step_self_fence(s: LeaseProtoState) -> LeaseProtoState
+  budget mem <= 128, steps <= 32
+{
+    if s.node != NodeState.Running {
+        return s;
+    }
+    return LeaseProtoState {
+        pg: s.pg,
+        node: NodeState.Idle,
+        pg_epoch: s.pg_epoch,
+        node_epoch: s.node_epoch,
+        grant_confirmed: s.grant_confirmed,
+        grace_expired: s.grace_expired,
+        attempts: s.attempts,
+        confirmed_runs: s.confirmed_runs,
+        split_brain: s.split_brain,
+        grace_extended_after_abandon: s.grace_extended_after_abandon,
+        blind_completed_held: s.blind_completed_held,
+        abandoned_local: true
+    };
+}
+
+// Primary `spawn_node_sweep`: moves expired Leased -> ResultPending,
+// marks grace expired, and fences past-grace ResultPending -> Queued (no refund).
+op step_sweep(s: LeaseProtoState) -> LeaseProtoState
+  budget mem <= 128, steps <= 32
+{
+    if s.pg == PgState.Leased {
+        return LeaseProtoState {
+            pg: PgState.ResultPending,
+            node: s.node,
+            pg_epoch: s.pg_epoch,
+            node_epoch: s.node_epoch,
+            grant_confirmed: s.grant_confirmed,
+            grace_expired: false,
+            attempts: s.attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: s.abandoned_local
+        };
+    }
+    if s.pg == PgState.ResultPending && !s.grace_expired {
+        // Grace timer elapses before fence pass runs.
+        return LeaseProtoState {
+            pg: PgState.ResultPending,
+            node: s.node,
+            pg_epoch: s.pg_epoch,
+            node_epoch: s.node_epoch,
+            grant_confirmed: s.grant_confirmed,
+            grace_expired: true,
+            attempts: s.attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: s.abandoned_local
+        };
+    }
+    if s.pg == PgState.ResultPending && s.grace_expired {
+        // Under normal clock + lease_fence.ca margin, node has already self-fenced
+        // before grace_until_ms passes (`lease_ttl + grace > self_fence_deadline`).
+        let next_node: NodeState = s.node;
+        if s.node == NodeState.Running {
+            next_node = NodeState.Idle;
+        }
+        return LeaseProtoState {
+            pg: PgState.Queued,
+            node: next_node,
+            pg_epoch: s.pg_epoch + 1,
+            node_epoch: s.node_epoch,
+            grant_confirmed: false,
+            grace_expired: false,
+            attempts: s.attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: s.abandoned_local
+        };
+    }
+    return s;
+}
+
+// Result upload completes the job in PG at matching epoch (even if a stale
+// process or delayed beat later reports `v_held`).
+op step_complete(s: LeaseProtoState) -> LeaseProtoState
+  budget mem <= 128, steps <= 32
+{
+    if (s.pg == PgState.Leased || s.pg == PgState.ResultPending) && s.node_epoch == s.pg_epoch {
+        return LeaseProtoState {
+            pg: PgState.Completed,
+            node: s.node,
+            pg_epoch: s.pg_epoch,
+            node_epoch: s.node_epoch,
+            grant_confirmed: s.grant_confirmed,
+            grace_expired: false,
+            attempts: s.attempts,
+            confirmed_runs: s.confirmed_runs,
+            split_brain: s.split_brain,
+            grace_extended_after_abandon: s.grace_extended_after_abandon,
+            blind_completed_held: s.blind_completed_held,
+            abandoned_local: s.abandoned_local
+        };
+    }
+    return s;
+}
+
+protocol SpawnLeaseProtocol {
+    state: LeaseProtoState
+    init: init_lease
+    bound: 8
+    step: step_grant
+    step: step_beat
+    step: step_node_finish
+    step: step_self_fence
+    step: step_sweep
+    step: step_complete
+    invariant no_split_brain: !state.split_brain
+    invariant no_abandon_stall: !state.grace_extended_after_abandon
+    invariant no_false_refund: state.attempts >= state.confirmed_runs
+    invariant no_completed_held_blind: !state.blind_completed_held
+    invariant abandoned_never_pending: !(state.abandoned_local && state.node == NodeState.FinishedPending)
+    invariant queued_never_running: !(state.pg == PgState.Queued && state.node == NodeState.Running)
+    invariant unconfirmed_has_attempt: !((state.pg == PgState.Leased || state.pg == PgState.ResultPending) && !state.grant_confirmed && state.attempts <= state.confirmed_runs)
+    invariant counters_non_negative: state.attempts >= 0 && state.confirmed_runs >= 0 && state.attempts <= 1000000
+}

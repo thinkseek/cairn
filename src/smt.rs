@@ -209,12 +209,18 @@ pub struct SmtReport {
     pub solver_name: &'static str,
     pub proved_ops: usize,
     pub proved_rules: usize,
+    pub proved_protocols: usize,
+    pub proved_protocol_invariants: usize,
+    pub inductive_protocols: usize,
 }
 
-/// Verify every SMT-eligible op's rules in `prog` over the full `2^32` domain.
+/// Verify every SMT-eligible op's rules and every `protocol` block in `prog`.
 pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<SmtReport, String> {
     let mut proved_ops = 0usize;
     let mut proved_rules = 0usize;
+    let mut proved_protocols = 0usize;
+    let mut proved_protocol_invariants = 0usize;
+    let mut inductive_protocols = 0usize;
     for unit in &prog.units {
         for op in &unit.ops {
             if !op_is_smt_eligible(prog, unit, op) {
@@ -228,11 +234,22 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
             proved_ops += 1;
             proved_rules += op.rules.len();
         }
+        for proto in &unit.protocols {
+            let inductive = verify_protocol_smt(prog, unit, proto, solver)?;
+            proved_protocols += 1;
+            proved_protocol_invariants += proto.invariants.len();
+            if inductive {
+                inductive_protocols += 1;
+            }
+        }
     }
     Ok(SmtReport {
         solver_name: solver.name,
         proved_ops,
         proved_rules,
+        proved_protocols,
+        proved_protocol_invariants,
+        inductive_protocols,
     })
 }
 
@@ -1153,17 +1170,9 @@ fn verify_op_smt(
     }
 }
 
-fn verify_op_smt_with_logic(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    op: &OpDecl,
-    solver: &SmtSolver,
-    logic: SmtLogic,
-) -> Result<(), String> {
-    let mut header = match logic {
-        SmtLogic::Bv => {
-            String::from("(set-logic QF_BV)\n(set-option :produce-models true)\n")
-        }
+fn smt_header_for_logic(logic: SmtLogic) -> String {
+    match logic {
+        SmtLogic::Bv => String::from("(set-logic QF_BV)\n(set-option :produce-models true)\n"),
         SmtLogic::Lia => String::from(
             "(set-logic QF_LIA)\n\
              (set-option :produce-models true)\n\
@@ -1198,7 +1207,17 @@ fn verify_op_smt_with_logic(
              (define-fun _sdiv64 ((a Int) (b Int)) Int (ite (= b 0) 0 (ite (and (= a (- 9223372036854775808)) (= b (- 1))) (- 9223372036854775808) (ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) (ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))))\n\
              (define-fun _srem64 ((a Int) (b Int)) Int (ite (or (= b 0) (and (= a (- 9223372036854775808)) (= b (- 1)))) 0 (let ((ab (ite (> b 0) b (- b)))) (ite (>= a 0) (mod a ab) (- (mod (- a) ab))))))\n",
         ),
-    };
+    }
+}
+
+fn verify_op_smt_with_logic(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Result<(), String> {
+    let mut header = smt_header_for_logic(logic);
     let mut param_leaves = Vec::new();
     let mut env = BTreeMap::new();
     for p in &op.params {
@@ -1432,4 +1451,424 @@ fn decode_smt_atom(raw: &str) -> String {
         }
     }
     clean.to_string()
+}
+
+fn parse_smt_values(stdout: &str) -> BTreeMap<String, String> {
+    let mut vals: BTreeMap<String, String> = BTreeMap::new();
+    for line in stdout.lines().skip(1) {
+        let mut s = line.trim();
+        while s.starts_with("((") {
+            s = &s[1..];
+        }
+        if let Some(inner) = s.strip_prefix('(') {
+            let inner = inner.trim_end_matches(')');
+            if let Some((k, rest)) = inner.split_once(char::is_whitespace) {
+                let raw_val = rest.trim();
+                let decoded = if let Some(neg) = raw_val.strip_prefix("(- ") {
+                    format!("-{}", neg.trim().trim_end_matches(')'))
+                } else {
+                    decode_smt_atom(raw_val)
+                };
+                vals.insert(k.to_string(), decoded);
+            }
+        }
+    }
+    vals
+}
+
+fn resolve_protocol_op<'a>(
+    prog: &'a ResolvedProgram,
+    unit: &'a Unit,
+    op_name: &str,
+) -> Result<(&'a Unit, &'a OpDecl), String> {
+    let q = prog
+        .resolve_callee(unit, op_name)
+        .ok_or_else(|| format!("protocol op `{op_name}` not found"))?;
+    let op = prog
+        .find_op(&q)
+        .ok_or_else(|| format!("protocol op `{op_name}` missing"))?;
+    let (owner_name, _) = &prog.op_index[&q];
+    let owner = prog
+        .units
+        .iter()
+        .find(|u| &u.name == owner_name)
+        .ok_or_else(|| format!("unit `{owner_name}` missing"))?;
+    if !op_is_smt_eligible(prog, owner, op) {
+        return Err(format!(
+            "protocol op `{}.{}` is not pure native SMT-eligible",
+            owner.name, op.name
+        ));
+    }
+    Ok((owner, op))
+}
+
+type TypedLeaf = (String, String, Option<(String, String)>);
+
+fn collect_typed_val_leaves(prefix: &str, val: &SmtVal, out: &mut Vec<TypedLeaf>) {
+    match val {
+        SmtVal::Bool(s) | SmtVal::I32(s) | SmtVal::I64(s) => {
+            out.push((prefix.to_string(), s.clone(), None));
+        }
+        SmtVal::Enum { unit, name, sym } => {
+            out.push((
+                prefix.to_string(),
+                sym.clone(),
+                Some((unit.clone(), name.clone())),
+            ));
+        }
+        SmtVal::Struct { fields, .. } => {
+            for (k, v) in fields {
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                collect_typed_val_leaves(&next, v, out);
+            }
+        }
+    }
+}
+
+fn format_typed_atom(
+    prog: &ResolvedProgram,
+    raw: &str,
+    enum_info: &Option<(String, String)>,
+) -> String {
+    if let Some((eunit, ename)) = enum_info
+        && let Ok(idx) = raw.parse::<usize>()
+        && let Some(u) = prog.units.iter().find(|u| &u.name == eunit)
+        && let Some(vs) = prog.enum_variants(u, ename)
+        && let Some(vname) = vs.get(idx)
+    {
+        return format!("{ename}.{vname}");
+    }
+    raw.to_string()
+}
+
+fn declare_action_sym(name: &str, n_steps: usize, logic: SmtLogic, header: &mut String) -> String {
+    if logic.is_int() {
+        let _ = writeln!(header, "(declare-const {name} Int)");
+        let _ = writeln!(header, "(assert (and (>= {name} 0) (< {name} {n_steps})))");
+    } else {
+        let _ = writeln!(header, "(declare-const {name} (_ BitVec 32))");
+        let _ = writeln!(
+            header,
+            "(assert (and (bvsge {name} #x00000000) (bvslt {name} #x{:08x})))",
+            n_steps as u32
+        );
+    }
+    name.to_string()
+}
+
+fn verify_protocol_smt(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    solver: &SmtSolver,
+) -> Result<bool, String> {
+    let (init_unit, init_op) = resolve_protocol_op(prog, unit, &proto.init_op)?;
+    let mut steps = Vec::with_capacity(proto.step_ops.len());
+    for sname in &proto.step_ops {
+        steps.push(resolve_protocol_op(prog, unit, sname)?);
+    }
+
+    if solver.name != "z3" {
+        return verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Bv);
+    }
+    let mut visited = BTreeSet::new();
+    let lia_ok = op_is_lia_eligible(prog, init_unit, init_op, &mut visited)
+        && steps
+            .iter()
+            .all(|(su, so)| op_is_lia_eligible(prog, su, so, &mut visited))
+        && proto.invariants.iter().all(|inv| expr_is_lia(&inv.expr));
+    if lia_ok {
+        return verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Lia);
+    }
+    match verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Nia) {
+        Ok(ind) => Ok(ind),
+        Err(e) if e.contains("PROTOCOL COUNTEREXAMPLE:") => Err(e),
+        Err(_) => verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Bv),
+    }
+}
+
+fn verify_protocol_smt_with_logic(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    init: (&Unit, &OpDecl),
+    steps: &[(&Unit, &OpDecl)],
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Result<bool, String> {
+    let mut header = smt_header_for_logic(logic);
+    let mut builder = SmtBuilder::new(prog, logic);
+
+    // Step 0: s_0 = init(init_params...)
+    let mut init_leaves = Vec::new();
+    let mut init_env = BTreeMap::new();
+    for p in &init.1.params {
+        let pty = prog.resolve_type(init.0, &p.ty).expect("init param ty");
+        let pv = declare_param(
+            prog,
+            init.0,
+            &format!("init_{}", p.name),
+            &pty,
+            logic,
+            &mut header,
+            &mut init_leaves,
+        );
+        init_env.insert(p.name.clone(), pv);
+    }
+    let mut states: Vec<SmtVal> = Vec::with_capacity(proto.bound as usize + 1);
+    states.push(builder.eval_op_body(init.0, init.1, init_env));
+
+    // Unroll transitions t = 0..bound
+    let mut act_syms: Vec<String> = Vec::with_capacity(proto.bound as usize);
+    let mut step_arg_leaves: Vec<Vec<Vec<(String, String, ResolvedType)>>> =
+        Vec::with_capacity(proto.bound as usize);
+
+    for t in 0..proto.bound as usize {
+        let act_sym = declare_action_sym(&format!("_act_{t}"), steps.len(), logic, &mut header);
+        let mut cands: Vec<SmtVal> = Vec::with_capacity(steps.len());
+        let mut per_step_leaves = Vec::with_capacity(steps.len());
+
+        for (si, (su, so)) in steps.iter().enumerate() {
+            let mut senv = BTreeMap::new();
+            senv.insert(so.params[0].name.clone(), states[t].clone());
+            let mut sleaves = Vec::new();
+            for p in so.params.iter().skip(1) {
+                let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
+                let pv = declare_param(
+                    prog,
+                    su,
+                    &format!("t{t}_s{si}_{}", p.name),
+                    &pty,
+                    logic,
+                    &mut header,
+                    &mut sleaves,
+                );
+                senv.insert(p.name.clone(), pv);
+            }
+            cands.push(builder.eval_op_body(su, so, senv));
+            per_step_leaves.push(sleaves);
+        }
+
+        let mut next_s = cands[steps.len() - 1].clone();
+        for si in (0..steps.len() - 1).rev() {
+            let cond = builder.def_bool(&format!("(= {act_sym} {})", builder.i32_const(si as i32)));
+            next_s = builder.ite_val(&cond, &cands[si], &next_s);
+        }
+        states.push(next_s);
+        act_syms.push(act_sym);
+        step_arg_leaves.push(per_step_leaves);
+    }
+
+    // Evaluate all invariants at every depth t = 0..=bound.
+    let mut checks: Vec<(usize, usize, String)> =
+        Vec::with_capacity((proto.bound as usize + 1) * proto.invariants.len());
+    for (t, st) in states.iter().enumerate() {
+        let mut env = BTreeMap::new();
+        env.insert("state".to_string(), st.clone());
+        for (ii, inv) in proto.invariants.iter().enumerate() {
+            let ok_sym = builder.eval_expr(unit, &env, &inv.expr).as_scalar().to_string();
+            checks.push((t, ii, ok_sym));
+        }
+    }
+
+    // Optional 1-step induction check on an arbitrary state `s_ind`:
+    // If all invariants on `s_ind` imply all invariants on `step(s_ind)`, then
+    // the protocol is proved unboundedly for ALL t >= 0!
+    let state_ty = prog.resolve_type(unit, &proto.state_ty).expect("state ty");
+    let mut ind_leaves = Vec::new();
+    let s_ind = declare_param(
+        prog,
+        unit,
+        "ind_state",
+        &state_ty,
+        logic,
+        &mut header,
+        &mut ind_leaves,
+    );
+    let act_ind = declare_action_sym("_act_ind", steps.len(), logic, &mut header);
+    let mut ind_cands = Vec::with_capacity(steps.len());
+    for (si, (su, so)) in steps.iter().enumerate() {
+        let mut senv = BTreeMap::new();
+        senv.insert(so.params[0].name.clone(), s_ind.clone());
+        for p in so.params.iter().skip(1) {
+            let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
+            let pv = declare_param(
+                prog,
+                su,
+                &format!("ind_s{si}_{}", p.name),
+                &pty,
+                logic,
+                &mut header,
+                &mut ind_leaves,
+            );
+            senv.insert(p.name.clone(), pv);
+        }
+        ind_cands.push(builder.eval_op_body(su, so, senv));
+    }
+    let mut s_ind_next = ind_cands[steps.len() - 1].clone();
+    for si in (0..steps.len() - 1).rev() {
+        let cond = builder.def_bool(&format!("(= {act_ind} {})", builder.i32_const(si as i32)));
+        s_ind_next = builder.ite_val(&cond, &ind_cands[si], &s_ind_next);
+    }
+    let mut ind_pre_env = BTreeMap::new();
+    ind_pre_env.insert("state".to_string(), s_ind);
+    let mut ind_post_env = BTreeMap::new();
+    ind_post_env.insert("state".to_string(), s_ind_next);
+    let mut pre_syms = Vec::with_capacity(proto.invariants.len());
+    let mut post_syms = Vec::with_capacity(proto.invariants.len());
+    for inv in &proto.invariants {
+        pre_syms.push(builder.eval_expr(unit, &ind_pre_env, &inv.expr).as_scalar().to_string());
+        post_syms.push(builder.eval_expr(unit, &ind_post_env, &inv.expr).as_scalar().to_string());
+    }
+
+    let mut batch = String::with_capacity(header.len() + builder.decls.len() + checks.len() * 64 + 128);
+    batch.push_str(&header);
+    batch.push_str(&builder.decls);
+    for (_, _, ok_sym) in &checks {
+        let _ = writeln!(batch, "(push 1)");
+        let _ = writeln!(batch, "(assert (not {ok_sym}))");
+        let _ = writeln!(batch, "(check-sat)");
+        let _ = writeln!(batch, "(pop 1)");
+    }
+    let pre_all = if pre_syms.len() == 1 {
+        pre_syms[0].clone()
+    } else {
+        format!("(and {})", pre_syms.join(" "))
+    };
+    let post_all = if post_syms.len() == 1 {
+        post_syms[0].clone()
+    } else {
+        format!("(and {})", post_syms.join(" "))
+    };
+    let _ = writeln!(batch, "(push 1)");
+    let _ = writeln!(batch, "(assert (and {pre_all} (not {post_all})))");
+    let _ = writeln!(batch, "(check-sat)");
+    let _ = writeln!(batch, "(pop 1)");
+
+    let raw_out = run_smt_solver_raw(solver, &batch)
+        .map_err(|e| format!("{e} (while verifying protocol `{}.{}`)", unit.name, proto.name))?;
+    let statuses: Vec<&str> = raw_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    for (idx, (t, ii, ok_sym)) in checks.iter().enumerate() {
+        let st = statuses.get(idx).copied().unwrap_or("timeout");
+        match st {
+            "unsat" => {}
+            "sat" => {
+                // Re-query minimal-depth violation for concrete step-by-step trace.
+                let mut q = String::with_capacity(header.len() + builder.decls.len() + 512);
+                q.push_str(&header);
+                q.push_str(&builder.decls);
+                let _ = writeln!(q, "(assert (not {ok_sym}))");
+                q.push_str("(check-sat)\n");
+                let mut get_syms: Vec<String> = Vec::new();
+                for (_, s, _) in &init_leaves {
+                    get_syms.push(s.clone());
+                }
+                let mut state_leaves = Vec::with_capacity(*t + 1);
+                for st_val in &states[..=*t] {
+                    let mut leaves = Vec::new();
+                    collect_typed_val_leaves("", st_val, &mut leaves);
+                    for (_, s, _) in &leaves {
+                        get_syms.push(s.clone());
+                    }
+                    state_leaves.push(leaves);
+                }
+                for act in &act_syms[..*t] {
+                    get_syms.push(act.clone());
+                }
+                for per_step in &step_arg_leaves[..*t] {
+                    for sleaves in per_step {
+                        for (_, s, _) in sleaves {
+                            get_syms.push(s.clone());
+                        }
+                    }
+                }
+                if !get_syms.is_empty() {
+                    let _ = writeln!(q, "(get-value ({}))", get_syms.join(" "));
+                }
+                let witness_out = run_smt_solver(solver, &q).unwrap_or_default();
+                let vals = parse_smt_values(&witness_out);
+
+                let mut trace = String::new();
+                for step_k in 0..=*t {
+                    let header_label = if step_k == 0 {
+                        format!("step 0 [{}]", proto.init_op)
+                    } else {
+                        let act_idx = vals
+                            .get(&act_syms[step_k - 1])
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let sname = proto
+                            .step_ops
+                            .get(act_idx)
+                            .map_or("?", String::as_str);
+                        let mut arg_parts = Vec::new();
+                        if let Some(sleaves) = step_arg_leaves[step_k - 1].get(act_idx) {
+                            let prefix = format!("t{}_s{act_idx}_", step_k - 1);
+                            for (lbl, sym, ty) in sleaves {
+                                let short = lbl.strip_prefix(&prefix).unwrap_or(lbl);
+                                let raw_v = vals.get(sym).map_or("?", String::as_str);
+                                let enum_info = match ty {
+                                    ResolvedType::Enum { unit: eu, name: en } => {
+                                        Some((eu.clone(), en.clone()))
+                                    }
+                                    _ => None,
+                                };
+                                let pretty = format_typed_atom(prog, raw_v, &enum_info);
+                                arg_parts.push(format!("{short}={pretty}"));
+                            }
+                        }
+                        if arg_parts.is_empty() {
+                            format!("step {step_k} [{sname}]")
+                        } else {
+                            format!("step {step_k} [{sname}({})]", arg_parts.join(", "))
+                        }
+                    };
+                    let mut fields_str = Vec::new();
+                    for (lbl, sym, einfo) in &state_leaves[step_k] {
+                        let raw_v = vals.get(sym).map_or("?", String::as_str);
+                        let pretty = format_typed_atom(prog, raw_v, einfo);
+                        fields_str.push(format!("{lbl}={pretty}"));
+                    }
+                    let _ = writeln!(trace, "  {header_label}: {}", fields_str.join(", "));
+                }
+
+                let inv = &proto.invariants[*ii];
+                return Err(format!(
+                    "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+                     PROTOCOL COUNTEREXAMPLE: {}.{}.{} violated at step {t} (line {}, bound={}, SMT {} / {})\n{trace}",
+                    unit.name,
+                    proto.name,
+                    inv.name,
+                    inv.span.line,
+                    proto.bound,
+                    logic.label(),
+                    solver.name
+                ));
+            }
+            other => {
+                let inv = &proto.invariants[*ii];
+                return Err(format!(
+                    "SMT solver `{}` ({}) returned `{other}` for protocol `{}.{}.{}` at step {t} (line {}):\n{raw_out}",
+                    solver.name,
+                    logic.label(),
+                    unit.name,
+                    proto.name,
+                    inv.name,
+                    inv.span.line
+                ));
+            }
+        }
+    }
+
+    let inductive = statuses.get(checks.len()).copied() == Some("unsat");
+    Ok(inductive)
 }

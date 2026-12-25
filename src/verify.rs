@@ -376,10 +376,11 @@ pub fn verify_and_build_with_targets(
     // Stage 0: Full 2^32 QF_BV SMT proof for pure native ops (closes relational
     // soundness gaps and enables bounded concrete smoke checking on large-arity ops).
     let smt_solver = crate::smt::find_smt_solver();
+    let has_protocols = prog.units.iter().any(|u| !u.protocols.is_empty());
     let require_smt = env_flag_enabled("CAIRN_REQUIRE_SMT");
-    if require_smt && smt_solver.is_none() {
+    if (require_smt || has_protocols) && smt_solver.is_none() {
         return Err(
-            "CAIRN_REQUIRE_SMT=1: no SMT solver (`z3` or `bitwuzla`) found on PATH".to_string(),
+            "SMT solver (`z3` or `bitwuzla`) required for `CAIRN_REQUIRE_SMT=1` or `protocol` verification, but none was found on PATH".to_string(),
         );
     }
     let mut any_compacted = false;

@@ -14,6 +14,28 @@ pub struct Unit {
     pub uses: Vec<String>,
     pub types: Vec<TypeDecl>,
     pub ops: Vec<OpDecl>,
+    pub protocols: Vec<ProtocolDecl>,
+}
+
+/// Multi-step protocol safety invariant (`invariant <name>: <bool_expr>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolInvariant {
+    pub name: String,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+/// Cairn v2.0 Stateful Protocol declaration checked via SMT Bounded Model Checking
+/// (+ 1-step induction) over interleaved step transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolDecl {
+    pub name: String,
+    pub state_ty: TypeRef,
+    pub init_op: String,
+    pub step_ops: Vec<String>,
+    pub bound: u32,
+    pub invariants: Vec<ProtocolInvariant>,
+    pub span: Span,
 }
 
 /// Primitive 1: Closed Sum Type (enum) or Product Type (struct).
