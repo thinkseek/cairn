@@ -602,7 +602,7 @@ impl GoFnGen<'_> {
                 let lhs_s = self.emit_expr(lhs, locals, lp, cc);
                 let rhs_s = self.emit_expr(rhs, locals, rp, cc);
                 let tight = !wrap
-                    && (matches!(op, BinOp::Mul)
+                    && ((matches!(op, BinOp::Mul) && parent_prec > 0)
                         || (matches!(op, BinOp::Add | BinOp::Sub)
                             && matches!(parent_prec, PREC_CMP | PREC_CMP_RHS)));
                 let s = if tight {
