@@ -98,6 +98,7 @@
       "kind": "capability",
       "summary": "SSOT manual, agent guardrails, declarative gate.toml, feature registry, backlog objectives, and offline check-cairn.py verifier.",
       "files": [
+        ".github/workflows/ci.yml",
         ".gitignore",
         "AGENTS.md",
         "Cargo.toml",
