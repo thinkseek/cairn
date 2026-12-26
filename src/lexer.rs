@@ -15,6 +15,7 @@ pub enum TokenKind {
     Colon,
     Comma,
     Semi,
+    DotDot,
     Pipe,
     Eq,
     EqEq,
@@ -83,6 +84,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             Some((b'|', b'|')) => Some(TokenKind::OrOr),
             Some((b'-', b'>')) => Some(TokenKind::Arrow),
             Some((b'=', b'>')) => Some(TokenKind::FatArrow),
+            Some((b'.', b'.')) => Some(TokenKind::DotDot),
             _ => None,
         } {
             out.push(Token { kind, span });

@@ -750,6 +750,7 @@ op project(n: i32) -> i32
                 },
             ),
         ],
+        spread: None,
     };
     assert_eq!(
         expr_budget(&ovf_prog, unit_in(&ovf_prog, "agg"), "build", &ovf_struct_expr),

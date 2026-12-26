@@ -275,3 +275,103 @@ op clamp_margin(ttl: i64) -> i64
         );
     }
 }
+
+#[test]
+fn agent_ergonomics_tautology_go_collision_rule_calls_and_struct_spread() {
+    let dir = Scratch::new("ergo");
+
+    // 1. Tautological rules (`when out == ... => true` and `when out == ... => x == x`) must fail closed.
+    for (tag, bad_assert, want_msg) in [
+        ("lit_true", "true", "tautological rule"),
+        ("sym_taut", "x == x", "TAUTOLOGICAL RULE:"),
+    ] {
+        let src = format!(
+            r#"unit demo.{tag} v1
+op id(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+  rule when out == x => {bad_assert}
+{{
+  return x;
+}}
+"#
+        );
+        let ca = dir.path().join(format!("{tag}.ca"));
+        let out_dir = dir.path().join(format!("out_{tag}"));
+        fs::write(&ca, src).expect("write");
+        let out = Command::new(cairnc_bin())
+            .env("CAIRN_REQUIRE_SMT", "1")
+            .args(["build", ca.to_str().unwrap(), "--out", out_dir.to_str().unwrap()])
+            .output()
+            .expect("spawn cairnc");
+        assert!(!out.status.success(), "{tag} must be rejected");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(want_msg),
+            "expected `{want_msg}` for {tag}, got:\n{stderr}"
+        );
+    }
+
+    // 2. Combined test:
+    //    - `op place_cost -> PlaceCost` collides in Go namespace -> disambiguated (`PlaceCostOp`)
+    //    - `rule` calls pure helper op `effective_cap(req, cap)` -> works in both Z3 SMT & C verifier
+    //    - `PlaceCost { charged: c, ..s }` struct update syntax -> works across LLVM, Rust, Go + diff oracle!
+    let src = r#"unit demo.place v1
+
+type PlaceCost = {
+  charged: i64,
+  spilled: bool,
+  tag: i32
+}
+
+op effective_cap(req: i64, cap: i64) -> i64
+  budget mem <= 0B, steps <= 8
+  rule when cap <= 0i64 => out == req
+  rule when cap > 0i64 && req > cap => out == cap
+  rule when cap > 0i64 && req <= cap => out == req
+{
+  if cap <= 0i64 { return req; }
+  if req > cap { return cap; }
+  return req;
+}
+
+op place_cost(base: PlaceCost, req: i64, cap: i64) -> PlaceCost
+  budget mem <= 64B, steps <= 32
+  rule when req >= 0i64 => out.charged == effective_cap(req, cap)
+  rule when req >= 0i64 => out.tag == base.tag
+{
+  let eff: i64 = effective_cap(req, cap);
+  let sp: bool = cap > 0i64 && req > cap;
+  return PlaceCost { charged: eff, spilled: sp, ..base };
+}
+"#;
+    let ca = dir.path().join("place.ca");
+    let out_dir = dir.path().join("out_place");
+    fs::write(&ca, src).expect("write");
+    let out = Command::new(cairnc_bin())
+        .env("CAIRN_REQUIRE_SMT", "1")
+        .args([
+            "build",
+            ca.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--emit-rust",
+            "--emit-go",
+            "--go-package",
+            "placekernel",
+            "--verify-emitted",
+        ])
+        .output()
+        .expect("spawn cairnc");
+    assert!(
+        out.status.success(),
+        "combined ergonomics test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let go_src = fs::read_to_string(out_dir.join("cairn_verified.go")).expect("read go");
+    assert!(
+        go_src.contains("type DemoPlacePlaceCost struct")
+            && go_src.contains("func DemoPlacePlaceCostOp("),
+        "expected Go type/op collision disambiguation:\n{go_src}"
+    );
+}

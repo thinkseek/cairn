@@ -696,6 +696,7 @@ fn canonicalizers_produce_expected_closed_adt_mirrors() {
                 field: "x".into(),
             },
         )],
+        spread: None,
     };
     assert_eq!(
         ir_expr(&struct_expr),

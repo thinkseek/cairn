@@ -823,6 +823,12 @@ impl Parser {
             return false;
         }
         let brace = self.pos;
+        if matches!(
+            self.tokens.get(brace + 1).map(|t| &t.kind),
+            Some(TokenKind::DotDot)
+        ) {
+            return true;
+        }
         matches!(
             self.tokens.get(brace + 1).map(|t| &t.kind),
             Some(TokenKind::Ident(_))
@@ -835,8 +841,17 @@ impl Parser {
     fn parse_struct_literal(&mut self, name: String) -> Result<Expr, String> {
         self.expect(&TokenKind::LBrace)?;
         let mut fields = Vec::new();
+        let mut spread: Option<Box<Expr>> = None;
         if self.peek_kind() != &TokenKind::RBrace {
             loop {
+                if self.peek_kind() == &TokenKind::DotDot {
+                    self.next();
+                    spread = Some(Box::new(self.parse_expr()?));
+                    if self.peek_kind() == &TokenKind::Comma {
+                        self.next();
+                    }
+                    break;
+                }
                 let (fname, _) = self.expect_ident()?;
                 self.expect(&TokenKind::Colon)?;
                 let value = self.parse_expr()?;
@@ -852,7 +867,11 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RBrace)?;
-        Ok(Expr::StructLit { name, fields })
+        Ok(Expr::StructLit {
+            name,
+            fields,
+            spread,
+        })
     }
 
     /// Split the lexer's folded `base.field[.field]` identifier into a chain
@@ -1009,7 +1028,7 @@ op f() -> P
             _ => panic!("return stmt"),
         };
         match ret {
-            Expr::StructLit { name, fields } => {
+            Expr::StructLit { name, fields, .. } => {
                 assert_eq!(name, "P");
                 // Written order is preserved (order-independent checking).
                 assert_eq!(fields.len(), 2);

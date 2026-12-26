@@ -807,7 +807,7 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         }
     }
 
-    let prog = ResolvedProgram {
+    let mut prog = ResolvedProgram {
         units: ordered,
         enums,
         structs,
@@ -874,7 +874,134 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         }
     }
 
+    // 4. Desugar `Struct { f: v, ..base }` into explicit fields so all IR, SMT,
+    //    LLVM, and polyglot emitters stay simple and deterministic.
+    desugar_program_struct_spreads(&mut prog);
+
     Ok(prog)
+}
+
+fn is_pure_spread_base(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Field { base, .. } => is_pure_spread_base(base),
+        _ => false,
+    }
+}
+
+fn desugar_program_struct_spreads(prog: &mut ResolvedProgram) {
+    let units_snap = prog.units.clone();
+    let structs_snap = prog.structs.clone();
+    let resolve_fields = |unit: &Unit, name: &str| -> Option<Vec<String>> {
+        if let Some(fs) = structs_snap.get(&(unit.name.clone(), name.to_string())) {
+            return Some(fs.iter().map(|f| f.name.clone()).collect());
+        }
+        for dep in &unit.uses {
+            if let Some(fs) = structs_snap.get(&(dep.clone(), name.to_string())) {
+                return Some(fs.iter().map(|f| f.name.clone()).collect());
+            }
+        }
+        None
+    };
+
+    fn rewrite_expr(
+        unit: &Unit,
+        resolve_fields: &dyn Fn(&Unit, &str) -> Option<Vec<String>>,
+        expr: &mut Expr,
+    ) {
+        match expr {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
+            Expr::Unary { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::Field { base: inner, .. } => rewrite_expr(unit, resolve_fields, inner),
+            Expr::Binary { lhs, rhs, .. } => {
+                rewrite_expr(unit, resolve_fields, lhs);
+                rewrite_expr(unit, resolve_fields, rhs);
+            }
+            Expr::Call { args, .. } => {
+                for a in args {
+                    rewrite_expr(unit, resolve_fields, a);
+                }
+            }
+            Expr::StructLit {
+                name,
+                fields,
+                spread,
+            } => {
+                for (_, v) in fields.iter_mut() {
+                    rewrite_expr(unit, resolve_fields, v);
+                }
+                if let Some(base_box) = spread.take() {
+                    let mut base_expr = *base_box;
+                    rewrite_expr(unit, resolve_fields, &mut base_expr);
+                    let mut by_name: BTreeMap<String, Expr> = fields.drain(..).collect();
+                    if let Some(decl_names) = resolve_fields(unit, name) {
+                        for fname in decl_names {
+                            let val = by_name.remove(&fname).unwrap_or_else(|| Expr::Field {
+                                base: Box::new(base_expr.clone()),
+                                field: fname.clone(),
+                            });
+                            fields.push((fname, val));
+                        }
+                    } else {
+                        for (k, v) in by_name {
+                            fields.push((k, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn rewrite_stmts(
+        unit: &Unit,
+        resolve_fields: &dyn Fn(&Unit, &str) -> Option<Vec<String>>,
+        stmts: &mut [Stmt],
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                    rewrite_expr(unit, resolve_fields, expr);
+                }
+                Stmt::Repeat { body, .. } => rewrite_stmts(unit, resolve_fields, body),
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    rewrite_expr(unit, resolve_fields, cond);
+                    rewrite_stmts(unit, resolve_fields, then_body);
+                    rewrite_stmts(unit, resolve_fields, else_body);
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    rewrite_expr(unit, resolve_fields, scrutinee);
+                    for arm in arms {
+                        rewrite_stmts(unit, resolve_fields, &mut arm.body);
+                    }
+                }
+            }
+        }
+    }
+
+    for (u_mut, u_snap) in prog.units.iter_mut().zip(units_snap.iter()) {
+        for op in &mut u_mut.ops {
+            if let OpBody::Native(stmts) = &mut op.body {
+                rewrite_stmts(u_snap, &resolve_fields, stmts);
+            }
+            for r in &mut op.rules {
+                rewrite_expr(u_snap, &resolve_fields, &mut r.when);
+                rewrite_expr(u_snap, &resolve_fields, &mut r.assert);
+            }
+        }
+        for proto in &mut u_mut.protocols {
+            for inv in &mut proto.invariants {
+                rewrite_expr(u_snap, &resolve_fields, &mut inv.expr);
+            }
+        }
+    }
 }
 
 fn check_protocol(
@@ -1196,11 +1323,15 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
         }
     }
 
-    // Rule checks (with `out` bound to return type).
+    // Rule checks (with `out` bound to return type). Pure native helper `op`
+    // calls are allowed inside rule predicates (never recursive/extern/IO).
     let mut rule_env = env.clone();
     rule_env.insert("out".to_string(), ret_ty.clone());
+    let self_q = format!("{}.{}", unit.name, op.name);
     for r in &op.rules {
-        let wt = check_expr(prog, unit, &rule_env, &r.when, false)?;
+        let mut rule_callees = Vec::new();
+        let wt = check_expr_collecting(prog, unit, &rule_env, &r.when, &mut rule_callees)
+            .map_err(|e| format!("{}:{}: in op `{}` rule: {e}", r.span.line, r.span.col, op.name))?;
         if wt != ResolvedType::Bool {
             return Err(format!(
                 "{}:{}: rule `when` condition must be `bool`, got `{}`",
@@ -1209,13 +1340,23 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
                 diag_type(&wt)
             ));
         }
-        let at = check_expr(prog, unit, &rule_env, &r.assert, false)?;
+        let at = check_expr_collecting(prog, unit, &rule_env, &r.assert, &mut rule_callees)
+            .map_err(|e| format!("{}:{}: in op `{}` rule: {e}", r.span.line, r.span.col, op.name))?;
         if at != ResolvedType::Bool {
             return Err(format!(
                 "{}:{}: rule assertion must be `bool`, got `{}`",
                 r.span.line,
                 r.span.col,
                 diag_type(&at)
+            ));
+        }
+        for callee in &rule_callees {
+            validate_rule_callee(prog, unit, &self_q, callee, r.span, &op.name)?;
+        }
+        if matches!(r.assert, Expr::Bool(true)) {
+            return Err(format!(
+                "{}:{}: tautological rule in op `{}`: assertion is trivially `true`",
+                r.span.line, r.span.col, op.name
             ));
         }
         if !expr_references_ident(&r.assert, "out") && !expr_references_ident(&r.when, "out") {
@@ -1685,9 +1826,11 @@ fn check_expr_collecting(
                 )),
             }
         }
-        Expr::StructLit { name, fields } => {
-            check_struct_literal(prog, unit, env, name, fields, callees)
-        }
+        Expr::StructLit {
+            name,
+            fields,
+            spread,
+        } => check_struct_literal(prog, unit, env, name, fields, spread.as_deref(), callees),
         Expr::Field { base, field } => {
             // Qualified closed-enum variant `TypeName.VariantName`.
             if let Expr::Ident(tname) = base.as_ref()
@@ -1838,12 +1981,65 @@ fn resolve_field_projection(
 /// Type-check a struct literal `Name { field: expr, ... }`.
 /// Field names are order-independent; every declared field must be supplied
 /// exactly once and each value must match the declared field type.
+fn validate_rule_callee(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    self_q: &str,
+    callee: &str,
+    span: Span,
+    op_name: &str,
+) -> Result<(), String> {
+    let Some(q) = prog.resolve_callee(unit, callee) else {
+        return Err(format!(
+            "{}:{}: unknown op `{callee}` called in rule of op `{op_name}`",
+            span.line, span.col
+        ));
+    };
+    if q == self_q {
+        return Err(format!(
+            "{}:{}: op `{op_name}` cannot call itself inside its own `rule`",
+            span.line, span.col
+        ));
+    }
+    let mut stack = vec![q];
+    let mut seen = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur.clone()) {
+            continue;
+        }
+        if cur == self_q {
+            return Err(format!(
+                "{}:{}: op `{callee}` called in rule of `{op_name}` transitively calls `{op_name}`",
+                span.line, span.col
+            ));
+        }
+        let Some(target) = prog.find_op(&cur) else {
+            continue;
+        };
+        let (owner_name, _) = &prog.op_index[&cur];
+        let owner = prog.find_unit(owner_name).expect("owner unit");
+        let OpBody::Native(stmts) = &target.body else {
+            return Err(format!(
+                "{}:{}: rule in op `{op_name}` cannot call extern op `{cur}`",
+                span.line, span.col
+            ));
+        };
+        let mut edges = BTreeSet::new();
+        collect_stmt_callees(prog, owner, stmts, &mut edges);
+        for e in edges {
+            stack.push(e);
+        }
+    }
+    Ok(())
+}
+
 fn check_struct_literal(
     prog: &ResolvedProgram,
     unit: &Unit,
     env: &BTreeMap<String, ResolvedType>,
     name: &str,
     fields: &[(String, Expr)],
+    spread: Option<&Expr>,
     callees: &mut Vec<String>,
 ) -> Result<ResolvedType, String> {
     let (struct_unit, struct_name) = match prog.resolve_type(unit, &TypeRef::Named(name.to_string()))
@@ -1884,12 +2080,32 @@ fn check_struct_literal(
             ));
         }
     }
-    for decl in decls {
-        if !provided.contains(&decl.name) {
+    if let Some(base) = spread {
+        if !is_pure_spread_base(base) {
             return Err(format!(
-                "struct literal `{name}` is missing field `{}`",
-                decl.name
+                "struct update `..base` in `{name}` requires a variable or field path"
             ));
+        }
+        let base_ty = check_expr_collecting(prog, unit, env, base, callees)?;
+        let expected_ty = ResolvedType::Struct {
+            unit: struct_unit.clone(),
+            name: struct_name.clone(),
+        };
+        if base_ty != expected_ty {
+            return Err(format!(
+                "struct update `..base` in `{name}` expected `{}`, got `{}`",
+                diag_type(&expected_ty),
+                diag_type(&base_ty)
+            ));
+        }
+    } else {
+        for decl in decls {
+            if !provided.contains(&decl.name) {
+                return Err(format!(
+                    "struct literal `{name}` is missing field `{}`",
+                    decl.name
+                ));
+            }
         }
     }
     Ok(ResolvedType::Struct {
@@ -2015,7 +2231,7 @@ pub fn expr_budget(
     }
 }
 
-fn expr_references_ident(expr: &Expr, target: &str) -> bool {
+pub(crate) fn expr_references_ident(expr: &Expr, target: &str) -> bool {
     match expr {
         Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) => false,
         Expr::Ident(name) => name == target,

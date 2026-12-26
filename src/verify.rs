@@ -2306,7 +2306,7 @@ impl<'a> CGen<'a> {
                 let fty = field_resolved_type(self.prog, &base_ty, field);
                 (format!("({base_c}).{field}"), fty)
             }
-            Expr::StructLit { name, fields } => {
+            Expr::StructLit { name, fields, .. } => {
                 let owner = self
                     .prog
                     .struct_owner(self.unit, name)
@@ -2737,7 +2737,15 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
 
     let op_env = op_value_env(prog, unit, op);
 
-    // 3. Check every `rule`.
+    // 3. Check every `trace` BEFORE running `rule` predicates (which may call pure helper ops).
+    for tr in &op.traces {
+        emit_trace_check(out, prog, unit, &op_env, tr, &pad, &dump_inputs);
+    }
+
+    // 4. Check every `rule` (resetting runtime counters first so pure rule helpers never trip trace cap).
+    if !op.rules.is_empty() {
+        let _ = writeln!(out, "{pad}cairn_rt_reset();");
+    }
     for (ridx, rule) in op.rules.iter().enumerate() {
         let w = expr_to_c(prog, unit, &op_env, &rule.when);
         let a = expr_to_c(prog, unit, &op_env, &rule.assert);
@@ -2749,11 +2757,6 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
         );
         dump_inputs(out, &pad);
         let _ = writeln!(out, "{pad}  return 1;\n{pad}}}");
-    }
-
-    // 4. Check every `trace`.
-    for tr in &op.traces {
-        emit_trace_check(out, prog, unit, &op_env, tr, &pad, &dump_inputs);
     }
 
     for h in header_indents.iter().rev() {
@@ -3055,7 +3058,22 @@ fn expr_to_c_typed(
             };
             (format!("(({l}) {sym} ({r}))"), ResolvedType::Bool)
         }
-        Expr::Call { .. } => unreachable!("calls disallowed in predicates"),
+        Expr::Call { callee, args } => {
+            let q = prog.resolve_callee(unit, callee).expect("checked rule callee");
+            let target = prog.find_op(&q).expect("checked rule target");
+            let (owner_name, _) = &prog.op_index[&q];
+            let owner_unit = prog
+                .units
+                .iter()
+                .find(|u| &u.name == owner_name)
+                .expect("checked rule callee owner unit");
+            let ret_rty = prog
+                .resolve_type(owner_unit, &target.ret)
+                .expect("checked rule callee ret");
+            let sym = &prog.c_symbols[&q];
+            let c_args: Vec<String> = args.iter().map(|a| expr_to_c(prog, unit, env, a)).collect();
+            (format!("{sym}({})", c_args.join(", ")), ret_rty)
+        }
         Expr::Field { base, field } => {
             // Qualified closed-enum variant `TypeName.VariantName`.
             if let Expr::Ident(tname) = base.as_ref()
@@ -3076,7 +3094,7 @@ fn expr_to_c_typed(
             let fty = field_resolved_type(prog, &base_ty, field);
             (format!("({base_c}).{field}"), fty)
         }
-        Expr::StructLit { name, fields } => {
+        Expr::StructLit { name, fields, .. } => {
             let owner = prog.struct_owner(unit, name).expect("checked struct literal");
             let cty = cairn_type_base(owner, name);
             let decls = prog

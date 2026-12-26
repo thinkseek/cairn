@@ -70,6 +70,32 @@ pub fn go_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), to_pascal_case(op_name))
 }
 
+/// Collision-safe exported Go function name for a native Cairn op in `prog`.
+///
+/// Go shares one package namespace across types, constants, and functions.
+/// If `go_op_name(unit, op)` collides with any emitted Go type or enum variant
+/// (for example `op place_cost` vs `type PlaceCost`), suffix with `Op` until unique.
+pub fn go_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &str) -> String {
+    let mut reserved = BTreeSet::new();
+    for u in &prog.units {
+        for td in &u.types {
+            let tname = go_type_name(&u.name, &td.name);
+            reserved.insert(tname.clone());
+            if let TypeKind::Enum { variants } = &td.kind {
+                reserved.insert(format!("{tname}FromI32"));
+                for v in variants {
+                    reserved.insert(go_variant_name(&u.name, &td.name, v));
+                }
+            }
+        }
+    }
+    let mut cand = go_op_name(unit_name, op_name);
+    while reserved.contains(&cand) {
+        cand.push_str("Op");
+    }
+    cand
+}
+
 /// Exported Go struct field name for a Cairn product field.
 pub fn go_field_name(field_name: &str) -> String {
     to_pascal_case(field_name)
@@ -124,9 +150,10 @@ fn rename_go_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
             callee: callee.clone(),
             args: args.iter().map(|a| rename_go_expr(a, env)).collect(),
         },
-        Expr::StructLit { name, fields } => Expr::StructLit {
+        Expr::StructLit { name, fields, .. } => Expr::StructLit {
             name: name.clone(),
             fields: fields.iter().map(|(k, v)| (k.clone(), rename_go_expr(v, env))).collect(),
+            spread: None,
         },
         Expr::Field { base, field } => {
             if let Expr::Ident(tname) = base.as_ref() && !env.contains_key(tname) {
@@ -342,7 +369,7 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
         }
         for op in &u.ops {
             if matches!(op.body, OpBody::Native(_)) {
-                global_names.insert(go_op_name(&u.name, &op.name));
+                global_names.insert(go_op_name_in_program(prog, &u.name, &op.name));
             }
         }
     }
@@ -366,7 +393,7 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
             let _ = writeln!(
                 out,
                 "func {}({}) {} {{",
-                go_op_name(&u.name, &op.name),
+                go_op_name_in_program(prog, &u.name, &op.name),
                 params.join(", "),
                 go_type_for_resolved(&ret_rty)
             );
@@ -624,9 +651,13 @@ impl GoFnGen<'_> {
                     .expect("checked op");
                 let rendered: Vec<String> =
                     args.iter().map(|a| self.emit_expr(a, locals, PREC_TOP, false)).collect();
-                format!("{}({})", go_op_name(owner, &target.name), rendered.join(", "))
+                format!(
+                    "{}({})",
+                    go_op_name_in_program(self.prog, owner, &target.name),
+                    rendered.join(", ")
+                )
             }
-            Expr::StructLit { name, fields } => {
+            Expr::StructLit { name, fields, .. } => {
                 let owner = self.prog.struct_owner(self.unit, name).expect("checked struct");
                 let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
                 let inits: Vec<String> = decls

@@ -276,13 +276,12 @@ pub enum Expr {
         callee: String,
         args: Vec<Expr>,
     },
-    /// Product construction: `Name { field: expr, ... }`.
-    ///
-    /// Field pairs are retained in written order; the checker validates that
-    /// every declared field is supplied exactly once and in any order.
+    /// Product construction: `Name { field: expr, ... }` or struct update
+    /// `Name { field: expr, ..base }` (desugared into explicit fields in `check_program`).
     StructLit {
         name: String,
         fields: Vec<(String, Expr)>,
+        spread: Option<Box<Expr>>,
     },
     /// Field projection: `base.field`. Also the parsed shape of a qualified
     /// closed-enum variant `TypeName.VariantName`; the checker and backend

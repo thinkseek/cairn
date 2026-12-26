@@ -158,7 +158,7 @@ pub fn ir_expr(expr: &Expr) -> IrExpr {
             callee: callee.clone(),
             args: args.iter().map(ir_expr).collect(),
         },
-        Expr::StructLit { name, fields } => IrExpr::StructLit {
+        Expr::StructLit { name, fields, .. } => IrExpr::StructLit {
             name: name.clone(),
             fields: fields.iter().map(|(k, v)| (k.clone(), ir_expr(v))).collect(),
         },

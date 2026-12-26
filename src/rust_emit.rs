@@ -781,7 +781,7 @@ impl<'a> RustFnGen<'a> {
                 let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a, locals, PREC_TOP, false)).collect();
                 format!("{}({})", rust_op_name(owner, &target.name), rendered.join(", "))
             }
-            Expr::StructLit { name, fields } => {
+            Expr::StructLit { name, fields, .. } => {
                 let owner = self.prog.struct_owner(self.unit, name).expect("checked struct");
                 let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
                 let inits: Vec<String> = decls

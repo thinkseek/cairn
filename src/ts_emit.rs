@@ -346,7 +346,7 @@ impl<'a> TsFnGen<'a> {
                 let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a, scope, PREC_TOP)).collect();
                 format!("{}({})", ts_op_name(&self.prog.op_index[&q].0, &target.name), rendered.join(", "))
             }
-            Expr::StructLit { name, fields } => {
+            Expr::StructLit { name, fields, .. } => {
                 let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
                 let inits: Vec<String> = decls.iter().map(|fd| {
                     let fe = fields.iter().find(|(n, _)| n == &fd.name).map(|(_, e)| e).expect("checked field");

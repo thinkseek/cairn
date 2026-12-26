@@ -90,9 +90,10 @@ fn rename_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
             callee: callee.clone(),
             args: args.iter().map(|a| rename_expr(a, env)).collect(),
         },
-        Expr::StructLit { name, fields } => Expr::StructLit {
+        Expr::StructLit { name, fields, .. } => Expr::StructLit {
             name: name.clone(),
             fields: fields.iter().map(|(k, v)| (k.clone(), rename_expr(v, env))).collect(),
+            spread: None,
         },
         Expr::Field { base, field } => {
             // Preserve unqualified enum type qualifiers when not shadowed by a local.
@@ -516,7 +517,7 @@ impl<'a> PyFnGen<'a> {
                 let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a, in_scope, var_types, PREC_TOP)).collect();
                 format!("{}({})", py_op_name(owner, &target.name), rendered.join(", "))
             }
-            Expr::StructLit { name, fields } => {
+            Expr::StructLit { name, fields, .. } => {
                 let owner = self.prog.struct_owner(self.unit, name).expect("checked struct");
                 let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
                 let inits: Vec<String> = decls.iter().map(|fd| {

@@ -1582,7 +1582,7 @@ impl<'a> FnCodegen<'a> {
                     }
                 }
             }
-            Expr::StructLit { name, fields } => {
+            Expr::StructLit { name, fields, .. } => {
                 // Checker guarantees `name` is a visible struct with every field
                 // supplied exactly once; lower via an `insertvalue` chain in the
                 // declared field order so the aggregate layout is deterministic.

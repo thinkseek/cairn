@@ -16,7 +16,9 @@ use std::process::Command;
 
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
-use crate::go_emit::{go_field_name, go_op_name, go_type_name, go_variant_name};
+use crate::go_emit::{
+    go_field_name, go_op_name_in_program, go_type_name, go_variant_name,
+};
 use crate::llvm::{c_ident, cairn_type_base};
 use crate::rust_emit::{rust_ident, rust_op_name, rust_type_name};
 
@@ -657,7 +659,7 @@ fn run_go_target(
         "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc b2i(b bool) int { if b { return 1 }; return 0 }\n\nfunc main() {\n\tvar buf bytes.Buffer\n",
     );
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
-        let fn_name = go_op_name(&u.name, &op.name);
+        let fn_name = go_op_name_in_program(prog, &u.name, &op.name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
         for (vi, args) in vecs.iter().enumerate() {
             let rendered: Vec<String> = args.iter().map(|a| go_literal(prog, a)).collect();

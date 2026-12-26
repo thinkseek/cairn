@@ -132,6 +132,10 @@ fn callees_all_native(
     };
     let mut callees = Vec::new();
     collect_stmts_callees(stmts, &mut callees);
+    for r in &op.rules {
+        collect_expr_callees(&r.when, &mut callees);
+        collect_expr_callees(&r.assert, &mut callees);
+    }
     for callee_name in callees {
         let Some(target_q) = prog.resolve_callee(unit, &callee_name) else {
             return false;
@@ -391,6 +395,10 @@ fn op_is_lia_eligible(
     }
     let mut callees = Vec::new();
     collect_stmts_callees(stmts, &mut callees);
+    for r in &op.rules {
+        collect_expr_callees(&r.when, &mut callees);
+        collect_expr_callees(&r.assert, &mut callees);
+    }
     for callee_name in callees {
         let Some(target_q) = prog.resolve_callee(unit, &callee_name) else {
             return false;
@@ -841,7 +849,7 @@ impl<'a> SmtBuilder<'a> {
                 }
                 self.eval_op_body(owner_unit, target_op, call_env)
             }
-            Expr::StructLit { name, fields } => {
+            Expr::StructLit { name, fields, .. } => {
                 let owner = self
                     .prog
                     .struct_owner(unit, name)
@@ -1244,20 +1252,23 @@ fn verify_op_smt_with_logic(
             .eval_expr(unit, &env, &r.assert)
             .as_scalar()
             .to_string();
-        rule_checks.push((r.span.line, when_sym, assert_sym));
+        let assert_has_out = crate::check::expr_references_ident(&r.assert, "out");
+        rule_checks.push((r.span.line, when_sym, assert_sym, assert_has_out));
     }
 
     let mut out_leaves = Vec::new();
     collect_val_leaves("out", &out_val, &mut out_leaves);
 
-    // Batch soundness AND non-vacuity checks for all rules of this op in ONE
-    // incremental solver invocation:
+    // Batch soundness, non-vacuity, and tautology checks for all rules of this op
+    // in ONE incremental solver invocation:
     //   1. `when && !assert` must be `unsat` (soundness: zero counterexamples)
-    //   2. `when` must be `sat` (non-vacuity: precondition is reachable, never dead/contradictory)
-    let mut batch = String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 112);
+    //   2. `when` must be `sat` (non-vacuity: precondition is reachable)
+    //   3. When `assert` omits `out`, `!assert` must be `sat` (non-tautology: rejects
+    //      `when out == X => true` / `x == x` / `a || !a` that prove nothing)
+    let mut batch = String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 144);
     batch.push_str(&header);
     batch.push_str(&builder.decls);
-    for (_, when_sym, assert_sym) in &rule_checks {
+    for (_, when_sym, assert_sym, assert_has_out) in &rule_checks {
         let _ = writeln!(batch, "(push 1)");
         let _ = writeln!(batch, "(assert (and {when_sym} (not {assert_sym})))");
         let _ = writeln!(batch, "(check-sat)");
@@ -1266,6 +1277,12 @@ fn verify_op_smt_with_logic(
         let _ = writeln!(batch, "(assert {when_sym})");
         let _ = writeln!(batch, "(check-sat)");
         let _ = writeln!(batch, "(pop 1)");
+        if !assert_has_out {
+            let _ = writeln!(batch, "(push 1)");
+            let _ = writeln!(batch, "(assert (not {assert_sym}))");
+            let _ = writeln!(batch, "(check-sat)");
+            let _ = writeln!(batch, "(pop 1)");
+        }
     }
 
     let raw_out = run_smt_solver_raw(solver, &batch).map_err(|e| {
@@ -1277,8 +1294,10 @@ fn verify_op_smt_with_logic(
         .filter(|l| !l.is_empty())
         .collect();
 
-    for (idx, (line, when_sym, assert_sym)) in rule_checks.iter().enumerate() {
-        let sound_st = statuses.get(idx * 2).copied().unwrap_or("timeout");
+    let mut cursor = 0usize;
+    for (idx, (line, when_sym, assert_sym, assert_has_out)) in rule_checks.iter().enumerate() {
+        let sound_st = statuses.get(cursor).copied().unwrap_or("timeout");
+        cursor += 1;
         match sound_st {
             "unsat" => {}
             "sat" => {
@@ -1320,7 +1339,8 @@ fn verify_op_smt_with_logic(
                 ));
             }
         }
-        let vacuity_st = statuses.get(idx * 2 + 1).copied().unwrap_or("timeout");
+        let vacuity_st = statuses.get(cursor).copied().unwrap_or("timeout");
+        cursor += 1;
         match vacuity_st {
             "sat" => {}
             "unsat" => {
@@ -1343,6 +1363,34 @@ fn verify_op_smt_with_logic(
                     unit.name,
                     op.name
                 ));
+            }
+        }
+        if !assert_has_out {
+            let taut_st = statuses.get(cursor).copied().unwrap_or("timeout");
+            cursor += 1;
+            match taut_st {
+                "sat" => {}
+                "unsat" => {
+                    return Err(format!(
+                        "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+                         TAUTOLOGICAL RULE: rule #{idx} assertion is unconditionally true (line {line}, SMT {} / {})\n  \
+                         op: {}.{}\n  \
+                         reason: `assert` holds for all inputs independent of `out`, so this rule proved nothing",
+                        logic.label(),
+                        solver.name,
+                        unit.name,
+                        op.name
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "SMT solver `{}` ({}) returned `{other}` during tautology check for `{}.{}` rule #{idx} (line {line}):\n{raw_out}",
+                        solver.name,
+                        logic.label(),
+                        unit.name,
+                        op.name
+                    ));
+                }
             }
         }
     }
