@@ -219,9 +219,10 @@ fn bmc_catches_all_three_prefixed_spawn_hot_path_protocol_bugs() {
 
     // Bug #3 (Spawn/schema.sql): `v_fenced` excludes `completed` for `v_held`,
     // leaving a running node blind until self-fence after job completes in PG.
+    // Mutate only the `in_v_fenced` predicate — never touch ghost flags.
     let bug3 = base.replacen(
-        "        // Fix #2a & #3: Any `v_held` lease whose PG state is NOT `Leased` at matching\n        // epoch (including `Completed` or past-grace `ResultPending`) is IMMEDIATELY\n        // returned in `v_fenced`, so the node stops it without running blind.\n        return LeaseProtoState {\n            pg: s.pg,\n            node: NodeState.Idle,",
-        "        if s.pg == PgState.Completed && same_epoch {\n            return LeaseProtoState {\n                pg: s.pg,\n                node: NodeState.Running,\n                pg_epoch: s.pg_epoch,\n                node_epoch: s.node_epoch,\n                grant_confirmed: s.grant_confirmed,\n                grace_expired: s.grace_expired,\n                attempts: s.attempts,\n                confirmed_runs: s.confirmed_runs,\n                split_brain: s.split_brain,\n                grace_extended_after_abandon: s.grace_extended_after_abandon,\n                blind_completed_held: true,\n                abandoned_local: s.abandoned_local\n            };\n        }\n        return LeaseProtoState {\n            pg: s.pg,\n            node: NodeState.Idle,",
+        "let in_v_fenced: bool = s.pg != PgState.Leased || !same_epoch;",
+        "let in_v_fenced: bool = (s.pg != PgState.Leased || !same_epoch) && s.pg != PgState.Completed;",
         1,
     );
     assert_ne!(bug3, base, "bug3 patch must apply");
@@ -232,4 +233,100 @@ fn bmc_catches_all_three_prefixed_spawn_hot_path_protocol_bugs() {
         "expected no_completed_held_blind counterexample trace, got:\n{err3}"
     );
     eprintln!("=== CAIRN v2.0 BUG #3 TRACE ===\n{err3}");
+}
+
+#[test]
+fn smt_per_query_timeout_uses_set_option_and_pinpoints_step_and_rule() {
+    let dir = tmp_dir("timeout");
+    let log_path = dir.join("z3_query.smt2");
+    let args_path = dir.join("z3_args.txt");
+    let fake_z3 = dir.join("z3");
+    // Fake z3 records CLI args and stdin, returning `unsat` except on query #2 (`unknown`).
+    let script = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$*\" > \"{}\"\n\
+         cat > \"{}\"\n\
+         n=$(grep -c '^(check-sat)$' \"{}\")\n\
+         i=1\n\
+         while [ \"$i\" -le \"$n\" ]; do\n\
+           if [ \"$i\" -eq 2 ]; then echo unknown; else echo unsat; fi\n\
+           i=$((i + 1))\n\
+         done\n",
+        args_path.display(),
+        log_path.display(),
+        log_path.display()
+    );
+    fs::write(&fake_z3, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_z3, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 1. Protocol BMC timeout on query #2 => invariant `second_inv` at BMC step 0.
+    let proto_src = r#"unit demo.to_proto v1
+type S = { x: i32 }
+op start() -> S
+  budget mem <= 16, steps <= 4
+{ return S { x: 0 }; }
+op tick(s: S) -> S
+  budget mem <= 16, steps <= 4
+{ return s; }
+protocol P {
+  state: S
+  init: start
+  bound: 2
+  step: tick
+  invariant first_inv: state.x == 0
+  invariant second_inv: state.x >= 0
+}
+"#;
+    let proto_ca = dir.join("proto.ca");
+    fs::write(&proto_ca, proto_src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .env("CAIRN_SMT_BIN", &fake_z3)
+        .env("CAIRN_SMT_TIMEOUT_MS", "42")
+        .args(["build", proto_ca.to_str().unwrap(), "--out", dir.join("out_p").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("timeout=42ms")
+            && stderr.contains("invariant `second_inv`")
+            && stderr.contains("BMC step 0/2")
+            && stderr.contains("CAIRN_SMT_TIMEOUT_MS"),
+        "expected per-invariant/step timeout diagnostic, got:\n{stderr}"
+    );
+    let cli_args = fs::read_to_string(&args_path).unwrap();
+    assert!(!cli_args.contains("-T:"), "z3 must not receive global -T flag: {cli_args}");
+    let query = fs::read_to_string(&log_path).unwrap();
+    let set_opts = query.matches("(set-option :timeout 42)").count();
+    let check_sats = query.matches("(check-sat)").count();
+    assert!(check_sats >= 3 && set_opts == check_sats, "set_opts={set_opts} check_sats={check_sats}");
+
+    // 2. Op rule timeout on query #2 => rule #0 vacuity check.
+    let op_src = r#"unit demo.to_op v1
+op id(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+  rule when x >= 0 => out == x
+{ return x; }
+"#;
+    let op_ca = dir.join("op.ca");
+    fs::write(&op_ca, op_src).unwrap();
+    let out_op = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .env("CAIRN_SMT_BIN", &fake_z3)
+        .env("CAIRN_SMT_TIMEOUT_MS", "77")
+        .args(["build", op_ca.to_str().unwrap(), "--out", dir.join("out_o").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out_op.status.success());
+    let stderr_op = String::from_utf8_lossy(&out_op.stderr);
+    assert!(
+        stderr_op.contains("timeout=77ms")
+            && stderr_op.contains("rule #0 vacuity check")
+            && stderr_op.contains("demo.to_op.id"),
+        "expected per-rule/phase timeout diagnostic, got:\n{stderr_op}"
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -144,9 +144,18 @@ op step_beat(s: LeaseProtoState) -> LeaseProtoState
         // Fix #2a & #3: Any `v_held` lease whose PG state is NOT `Leased` at matching
         // epoch (including `Completed` or past-grace `ResultPending`) is IMMEDIATELY
         // returned in `v_fenced`, so the node stops it without running blind.
+        let in_v_fenced: bool = s.pg != PgState.Leased || !same_epoch;
+        let next_node: NodeState = s.node;
+        if in_v_fenced {
+            next_node = NodeState.Idle;
+        }
+        let blind: bool = s.blind_completed_held
+            || ((s.pg == PgState.Completed
+                || (s.pg == PgState.ResultPending && s.grace_expired))
+                && next_node == NodeState.Running);
         return LeaseProtoState {
             pg: s.pg,
-            node: NodeState.Idle,
+            node: next_node,
             pg_epoch: s.pg_epoch,
             node_epoch: s.node_epoch,
             grant_confirmed: s.grant_confirmed,
@@ -155,7 +164,7 @@ op step_beat(s: LeaseProtoState) -> LeaseProtoState
             confirmed_runs: s.confirmed_runs,
             split_brain: s.split_brain,
             grace_extended_after_abandon: s.grace_extended_after_abandon,
-            blind_completed_held: s.blind_completed_held,
+            blind_completed_held: blind,
             abandoned_local: s.abandoned_local
         };
     }
