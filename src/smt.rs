@@ -207,6 +207,26 @@ fn collect_expr_callees(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// Default per-query Z3 timeout in milliseconds (equivalent to legacy `-T:15`).
+pub const DEFAULT_SMT_TIMEOUT_MS: u64 = 15_000;
+
+/// Resolve per-query SMT timeout in milliseconds from `CAIRN_SMT_TIMEOUT_MS`,
+/// defaulting to [`DEFAULT_SMT_TIMEOUT_MS`].
+pub fn smt_timeout_ms() -> u64 {
+    std::env::var("CAIRN_SMT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_SMT_TIMEOUT_MS)
+}
+
+fn emit_check_sat(buf: &mut String, solver: &SmtSolver, timeout_ms: u64) {
+    if solver.name == "z3" {
+        let _ = writeln!(buf, "(set-option :timeout {timeout_ms})");
+    }
+    buf.push_str("(check-sat)\n");
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolInvariantProof {
     pub name: String,
@@ -1278,22 +1298,23 @@ fn verify_op_smt_with_logic(
     //   2. `when` must be `sat` (non-vacuity: precondition is reachable)
     //   3. When `assert` omits `out`, `!assert` must be `sat` (non-tautology: rejects
     //      `when out == X => true` / `x == x` / `a || !a` that prove nothing)
-    let mut batch = String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 144);
+    let timeout_ms = smt_timeout_ms();
+    let mut batch = String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 200);
     batch.push_str(&header);
     batch.push_str(&builder.decls);
     for (_, when_sym, assert_sym, assert_has_out) in &rule_checks {
         let _ = writeln!(batch, "(push 1)");
         let _ = writeln!(batch, "(assert (and {when_sym} (not {assert_sym})))");
-        let _ = writeln!(batch, "(check-sat)");
+        emit_check_sat(&mut batch, solver, timeout_ms);
         let _ = writeln!(batch, "(pop 1)");
         let _ = writeln!(batch, "(push 1)");
         let _ = writeln!(batch, "(assert {when_sym})");
-        let _ = writeln!(batch, "(check-sat)");
+        emit_check_sat(&mut batch, solver, timeout_ms);
         let _ = writeln!(batch, "(pop 1)");
         if !assert_has_out {
             let _ = writeln!(batch, "(push 1)");
             let _ = writeln!(batch, "(assert (not {assert_sym}))");
-            let _ = writeln!(batch, "(check-sat)");
+            emit_check_sat(&mut batch, solver, timeout_ms);
             let _ = writeln!(batch, "(pop 1)");
         }
     }
@@ -1319,7 +1340,7 @@ fn verify_op_smt_with_logic(
                 q.push_str(&header);
                 q.push_str(&builder.decls);
                 let _ = writeln!(q, "(assert (and {when_sym} (not {assert_sym})))");
-                q.push_str("(check-sat)\n");
+                emit_check_sat(&mut q, solver, timeout_ms);
                 let mut get_syms: Vec<String> =
                     param_leaves.iter().map(|(_, s, _)| s.clone()).collect();
                 for (_, s) in &out_leaves {
@@ -1344,7 +1365,7 @@ fn verify_op_smt_with_logic(
             }
             other => {
                 return Err(format!(
-                    "SMT solver `{}` ({}) returned `{other}` for `{}.{}` rule #{idx} (line {line}):\n{raw_out}",
+                    "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} soundness check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
                     solver.name,
                     logic.label(),
                     unit.name,
@@ -1370,7 +1391,7 @@ fn verify_op_smt_with_logic(
             }
             other => {
                 return Err(format!(
-                    "SMT solver `{}` ({}) returned `{other}` during vacuity check for `{}.{}` rule #{idx} (line {line}):\n{raw_out}",
+                    "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} vacuity check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
                     solver.name,
                     logic.label(),
                     unit.name,
@@ -1397,7 +1418,7 @@ fn verify_op_smt_with_logic(
                 }
                 other => {
                     return Err(format!(
-                        "SMT solver `{}` ({}) returned `{other}` during tautology check for `{}.{}` rule #{idx} (line {line}):\n{raw_out}",
+                        "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} tautology check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
                         solver.name,
                         logic.label(),
                         unit.name,
@@ -1415,7 +1436,7 @@ fn run_smt_solver_raw(solver: &SmtSolver, script: &str) -> Result<String, String
     if solver.name == "bitwuzla" {
         cmd.args(["--smt2", "--produce-models"]);
     } else {
-        cmd.args(["-in", "-T:15"]);
+        cmd.arg("-in");
     }
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -1786,13 +1807,14 @@ fn verify_protocol_smt_with_logic(
         post_syms.push(builder.eval_expr(unit, &ind_post_env, &inv.expr).as_scalar().to_string());
     }
 
-    let mut batch = String::with_capacity(header.len() + builder.decls.len() + checks.len() * 64 + 128);
+    let timeout_ms = smt_timeout_ms();
+    let mut batch = String::with_capacity(header.len() + builder.decls.len() + checks.len() * 96 + 160);
     batch.push_str(&header);
     batch.push_str(&builder.decls);
     for (_, _, ok_sym) in &checks {
         let _ = writeln!(batch, "(push 1)");
         let _ = writeln!(batch, "(assert (not {ok_sym}))");
-        let _ = writeln!(batch, "(check-sat)");
+        emit_check_sat(&mut batch, solver, timeout_ms);
         let _ = writeln!(batch, "(pop 1)");
     }
     let pre_all = if pre_syms.len() == 1 {
@@ -1807,7 +1829,7 @@ fn verify_protocol_smt_with_logic(
     };
     let _ = writeln!(batch, "(push 1)");
     let _ = writeln!(batch, "(assert (and {pre_all} (not {post_all})))");
-    let _ = writeln!(batch, "(check-sat)");
+    emit_check_sat(&mut batch, solver, timeout_ms);
     let _ = writeln!(batch, "(pop 1)");
 
     let raw_out = run_smt_solver_raw(solver, &batch)
@@ -1828,7 +1850,7 @@ fn verify_protocol_smt_with_logic(
                 q.push_str(&header);
                 q.push_str(&builder.decls);
                 let _ = writeln!(q, "(assert (not {ok_sym}))");
-                q.push_str("(check-sat)\n");
+                emit_check_sat(&mut q, solver, timeout_ms);
                 let mut get_syms: Vec<String> = Vec::new();
                 for (_, s, _) in &init_leaves {
                     get_syms.push(s.clone());
@@ -1918,12 +1940,13 @@ fn verify_protocol_smt_with_logic(
             other => {
                 let inv = &proto.invariants[*ii];
                 return Err(format!(
-                    "SMT solver `{}` ({}) returned `{other}` for protocol `{}.{}.{}` at step {t} (line {}):\n{raw_out}",
+                    "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for protocol `{}.{}` invariant `{}` at BMC step {t}/{} (line {}); override via CAIRN_SMT_TIMEOUT_MS",
                     solver.name,
                     logic.label(),
                     unit.name,
                     proto.name,
                     inv.name,
+                    proto.bound,
                     inv.span.line
                 ));
             }
@@ -1941,7 +1964,10 @@ fn verify_protocol_smt_with_logic(
     if !inductive {
         batch.truncate(header.len() + builder.decls.len());
         for post in &post_syms {
-            let _ = writeln!(batch, "(push 1)\n(assert (and {pre_all} (not {post})))\n(check-sat)\n(pop 1)");
+            let _ = writeln!(batch, "(push 1)");
+            let _ = writeln!(batch, "(assert (and {pre_all} (not {post})))");
+            emit_check_sat(&mut batch, solver, timeout_ms);
+            let _ = writeln!(batch, "(pop 1)");
         }
         let answers = run_smt_solver_raw(solver, &batch)?;
         for (inv, status) in invariants.iter_mut().zip(answers.lines().map(str::trim).filter(|s| !s.is_empty())) {
