@@ -215,6 +215,7 @@ impl fmt::Display for ExternRefusal {
 
 #[derive(Debug, Clone)]
 pub struct BuildReport {
+    pub protocols: Vec<crate::smt::ProtocolProofRecord>,
     pub verified_cases: u64,
     pub backend: CompileBackend,
     pub compiler_version: String,
@@ -403,10 +404,11 @@ pub fn verify_and_build_with_targets(
             }
         }
     }
+    let mut smt_report: Option<crate::smt::SmtReport> = None;
     if any_compacted
         && let Some(solver) = &smt_solver
     {
-        crate::smt::verify_program_smt(prog, solver)?;
+        smt_report = Some(crate::smt::verify_program_smt(prog, solver)?);
     }
 
     fs::create_dir_all(&opts.out_dir)
@@ -590,7 +592,7 @@ pub fn verify_and_build_with_targets(
     if !any_compacted
         && let Some(solver) = &smt_solver
     {
-        crate::smt::verify_program_smt(prog, solver)?;
+        smt_report = Some(crate::smt::verify_program_smt(prog, solver)?);
     }
 
     // Stage 4: Only AFTER 100% verification pass -> emit release -O2 LLVM IR + static lib + proof!
@@ -753,6 +755,7 @@ pub fn verify_and_build_with_targets(
         ts_sha256: ts_sha256.as_deref(),
         py_sha256: py_sha256.as_deref(),
     };
+    let protocols = smt_report.map(|r| r.protocols).unwrap_or_default();
     let proof_json = build_proof_json(
         prog,
         opts,
@@ -766,10 +769,12 @@ pub fn verify_and_build_with_targets(
         &archive_sha256,
         verified_cases,
         &extern_coverage,
+        &protocols,
     );
     fs::write(&proof_path, proof_json).map_err(|e| format!("write cairn.proof.json: {e}"))?;
 
     Ok(BuildReport {
+        protocols,
         verified_cases,
         backend,
         compiler_version,
@@ -1599,7 +1604,7 @@ pub fn op_exceeds_concrete_cap(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl)
     let i32_reps = i32_domain_representatives(&lits);
     let i64_reps = i64_domain_representatives(&lits64);
     let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps, &i64_reps);
-    !params_cardinality(&raw).is_some_and(|n| n <= CONCRETE_EXHAUSTIVE_CAP)
+    params_cardinality(&raw).is_none_or(|n| n > CONCRETE_EXHAUSTIVE_CAP)
 }
 
 pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
@@ -3138,6 +3143,7 @@ fn build_proof_json(
     archive_sha: &str,
     verified_cases: u64,
     extern_coverage: &ExternCoverage,
+    protocols: &[crate::smt::ProtocolProofRecord],
 ) -> String {
     let mut out = String::new();
     out.push_str("{\n  \"schema\": \"cairn.proof.v1\",\n");
@@ -3181,6 +3187,9 @@ fn build_proof_json(
     }
     let _ = writeln!(out, "  \"native_archive_sha256\": \"{archive_sha}\",");
     let _ = writeln!(out, "  \"verified_cases\": {verified_cases},");
+    if !protocols.is_empty() {
+        let _ = writeln!(out, "  \"protocols\": {},", crate::proof::protocols_json(protocols).to_json());
+    }
     let _ = writeln!(
         out,
         "  \"extern_policy\": \"{}\",",

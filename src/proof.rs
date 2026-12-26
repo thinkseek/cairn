@@ -15,6 +15,7 @@ use crate::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
 use crate::py_emit::emit_py_module;
 use crate::rust_emit::emit_rust_module;
 use crate::sha256::sha256_hex;
+use crate::smt::{ProtocolInvariantProof, ProtocolProofRecord};
 use crate::ts_emit::emit_ts_module;
 use crate::verified_kernel::{
     CairnKernelPolicyMode, CairnKernelProofStatus, cairn_kernel_check_extern_policy,
@@ -44,11 +45,13 @@ pub struct ProofChain {
     pub py_sha256: Option<String>,
     pub extern_policy: Option<ExternPolicy>,
     pub extern_stubbed: Vec<String>,
+    pub protocols: Vec<ProtocolProofRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofField {
     Sources,
+    Protocols,
     Backend,
     Compiler,
     CanonicalIr,
@@ -68,6 +71,7 @@ impl ProofField {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Sources => "sources",
+            Self::Protocols => "protocols",
             Self::Backend => "backend",
             Self::Compiler => "compiler",
             Self::CanonicalIr => "canonical_ir_sha256",
@@ -130,6 +134,66 @@ fn validate_source_path(raw: &str, idx: usize) -> Result<PathBuf, String> {
         ));
     }
     Ok(normalized)
+}
+
+pub fn protocols_json(protocols: &[ProtocolProofRecord]) -> Json {
+    Json::Array(protocols.iter().map(|p| {
+        let invariants = p.invariants.iter().map(|inv| Json::Object(vec![
+            ("name".into(), Json::String(inv.name.clone())),
+            ("bmc".into(), Json::String(inv.bmc.clone())),
+            ("inductive".into(), Json::String(inv.inductive.clone())),
+        ])).collect();
+        Json::Object(vec![
+            ("unit".into(), Json::String(p.unit.clone())),
+            ("name".into(), Json::String(p.name.clone())),
+            ("bound".into(), Json::Number(p.bound.into())),
+            ("solver".into(), Json::String(p.solver.clone())),
+            ("logic".into(), Json::String(p.logic.clone())),
+            ("inductive".into(), Json::Bool(p.inductive)),
+            ("invariants".into(), Json::Array(invariants)),
+        ])
+    }).collect())
+}
+
+fn parse_protocols(root: &Json) -> Result<Vec<ProtocolProofRecord>, String> {
+    let Some(value) = root.get(ProofField::Protocols.as_str()) else { return Ok(Vec::new()) };
+    let items = value.as_array().filter(|a| !a.is_empty())
+        .ok_or("protocols must be a non-empty array")?;
+    let mut records = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let ctx = format!("protocols[{idx}]");
+        let field = |key: &str| req_str(item, key, &format!("{ctx}.{key}"));
+        let unit = field("unit")?;
+        let name = field("name")?;
+        let solver = field("solver")?;
+        let bound = item.get("bound").and_then(Json::as_u64)
+            .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
+            .ok_or_else(|| format!("{ctx}.bound must be a positive u32"))?;
+        let logic = field("logic")?;
+        if !matches!(logic.as_str(), "QF_LIA" | "QF_NIA" | "QF_BV") {
+            return Err(format!("invalid {ctx}.logic"));
+        }
+        let Some(&Json::Bool(inductive)) = item.get("inductive") else {
+            return Err(format!("{ctx}.inductive must be boolean"));
+        };
+        let entries = item.get("invariants").and_then(Json::as_array).filter(|a| !a.is_empty())
+            .ok_or_else(|| format!("{ctx}.invariants must be a non-empty array"))?;
+        let mut invariants = Vec::with_capacity(entries.len());
+        for (i, inv) in entries.iter().enumerate() {
+            let ctx = format!("{ctx}.invariants[{i}]");
+            let name = req_str(inv, "name", &format!("{ctx}.name"))?;
+            let bmc = req_str(inv, "bmc", &format!("{ctx}.bmc"))?;
+            let status = req_str(inv, "inductive", &format!("{ctx}.inductive"))?;
+            if bmc != "unsat" || !matches!(status.as_str(), "unsat" | "sat" | "unknown")
+                || (inductive && status != "unsat")
+            {
+                return Err(format!("invalid or inconsistent proof status for {ctx}"));
+            }
+            invariants.push(ProtocolInvariantProof { name, bmc, inductive: status });
+        }
+        records.push(ProtocolProofRecord { unit, name, bound, solver, logic, inductive, invariants });
+    }
+    Ok(records)
 }
 
 pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
@@ -238,6 +302,7 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         ));
     }
     Ok(ProofChain {
+        protocols: parse_protocols(&root)?,
         sources,
         backend,
         compiler,
@@ -347,19 +412,40 @@ pub fn verify_proof_with_policy(
     source_root: &Path,
     policy: ExternPolicy,
 ) -> Result<ProofStatus, String> {
+    verify_proof_with_chain(proof_path, out_dir, source_root, policy).map(|(status, _)| status)
+}
+
+/// Return the same proof snapshot used for verification to reporting callers.
+pub fn verify_proof_with_chain(
+    proof_path: &Path,
+    out_dir: &Path,
+    source_root: &Path,
+    policy: ExternPolicy,
+) -> Result<(ProofStatus, Option<ProofChain>), String> {
     let proof_bytes = match read_bytes(proof_path)? {
         Ok(bytes) => bytes,
-        Err(missing) => return Ok(missing),
+        Err(missing) => return Ok((missing, None)),
     };
     let proof_text = match String::from_utf8(proof_bytes) {
         Ok(s) => s,
-        Err(e) => return Ok(ProofStatus::Malformed { reason: format!("proof file is not valid UTF-8: {e}") }),
+        Err(e) => return Ok((ProofStatus::Malformed { reason: format!("proof file is not valid UTF-8: {e}") }, None)),
     };
     let chain = match parse_proof(&proof_text) {
         Ok(chain) => chain,
-        Err(reason) => return Ok(ProofStatus::Malformed { reason }),
+        Err(reason) => return Ok((ProofStatus::Malformed { reason }, None)),
     };
 
+    let status = verify_chain(&chain, proof_path, out_dir, source_root, policy)?;
+    Ok((status, Some(chain)))
+}
+
+fn verify_chain(
+    chain: &ProofChain,
+    proof_path: &Path,
+    out_dir: &Path,
+    source_root: &Path,
+    policy: ExternPolicy,
+) -> Result<ProofStatus, String> {
     let mut source_paths: Vec<PathBuf> = Vec::with_capacity(chain.sources.len());
     for (rel_path, expected_sha) in &chain.sources {
         let full = source_root.join(rel_path);
@@ -371,6 +457,22 @@ pub fn verify_proof_with_policy(
 
     let (units, _) = load_units_from_paths(&source_paths)?;
     let prog = check_program(units)?;
+    let mut records = chain.protocols.iter();
+    for unit in &prog.units {
+        for proto in &unit.protocols {
+            if !records.next().is_some_and(|p| {
+                p.unit == unit.name && p.name == proto.name && p.bound == proto.bound
+                    && p.invariants.iter().map(|i| &i.name).eq(proto.invariants.iter().map(|i| &i.name))
+            }) {
+                return Ok(ProofStatus::Malformed {
+                    reason: format!("protocols missing or mismatched declaration for {}.{}", unit.name, proto.name),
+                });
+            }
+        }
+    }
+    if records.next().is_some() {
+        return Ok(ProofStatus::Malformed { reason: "unexpected extra protocols in proof".into() });
+    }
     let (mut ir_mismatch, mut header_mismatch, mut rust_mismatch, mut archive_mismatch) =
         (None, None, None, None);
     let (mut go_mismatch, mut ts_mismatch, mut py_mismatch) = (None, None, None);
@@ -557,7 +659,7 @@ pub fn verify_proof_with_policy(
     ) {
         CairnKernelProofStatus::Verified => Ok(ProofStatus::Valid {
             verified_cases: chain.verified_cases,
-            canonical_ir_sha256: chain.canonical_ir_sha256,
+            canonical_ir_sha256: chain.canonical_ir_sha256.clone(),
         }),
         CairnKernelProofStatus::TamperedHash => Ok(ir_mismatch
             .or(header_mismatch)
@@ -765,6 +867,7 @@ pub struct ProofSummary {
     pub backend: Option<String>,
     pub extern_policy: Option<String>,
     pub extern_stubbed: Vec<String>,
+    pub protocols: Vec<ProtocolProofRecord>,
     pub ir_sha256: Option<String>,
     pub header_sha256: Option<String>,
     pub rust_sha256: Option<String>,
@@ -815,6 +918,9 @@ impl ProofSummary {
                 "extern_stubbed".to_owned(),
                 Json::Array(self.extern_stubbed.iter().cloned().map(Json::String).collect()),
             ));
+        }
+        if !self.protocols.is_empty() {
+            entries.push(("protocols".into(), protocols_json(&self.protocols)));
         }
         if let Some(ir) = &self.ir_sha256 {
             entries.push(("ir_sha256".to_owned(), Json::String(ir.clone())));
@@ -901,10 +1007,10 @@ pub fn summarize_proof(
     source_root: &Path,
     policy: ExternPolicy,
 ) -> ProofSummary {
-    let verification = verify_proof_with_policy(proof_path, out_dir, source_root, policy);
-    let chain = fs::read_to_string(proof_path)
-        .ok()
-        .and_then(|text| parse_proof(&text).ok());
+    let (verification, chain) = match verify_proof_with_chain(proof_path, out_dir, source_root, policy) {
+        Ok((status, chain)) => (Ok(status), chain),
+        Err(e) => (Err(e), None),
+    };
     let (units, ops_count, exhaustive_ops, representative_ops) = chain
         .as_ref()
         .and_then(|c| load_verified_sources_stats(c, source_root))
@@ -965,6 +1071,7 @@ pub fn summarize_proof(
 
     ProofSummary {
         schema: PROOF_SUMMARY_SCHEMA,
+        protocols: chain.map(|c| c.protocols).unwrap_or_default(),
         verified_ok,
         units,
         ops_count,

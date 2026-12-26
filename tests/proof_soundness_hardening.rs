@@ -137,6 +137,38 @@ op eval(req: Req) -> Resp
 "#;
 
 #[test]
+fn verify_emitted_large_struct_vector_tables_match_rust_and_go() {
+    let dir = Scratch::new("large_oracle");
+    let mut src = String::from("unit demo.stress v1
+type Mode = Low | Mid | High
+type Frame = { mode: Mode, value: i64, active: bool }
+");
+    // 3 modes × 7 values × 2 flags × 7 deltas exceeds the boundary cap.
+    // Each backend compares 12 × (96 boundary + 128 random) = 2,688 vectors.
+    for i in 0..12 {
+        src.push_str(&format!(r#"
+op adjust_{i}(frame: Frame, delta: i64) -> Frame
+  budget mem <= 32, steps <= 16
+{{
+  if frame.active && frame.mode != Mode.Low {{
+    return Frame {{ value: frame.value + delta + {i}i64, ..frame }};
+  }}
+  return frame;
+}}
+"#));
+    }
+    fs::write(dir.path().join("stress.ca"), src).unwrap();
+    let out = Command::new(cairnc_bin())
+        .current_dir(dir.path())
+        .args(["build", "stress.ca", "--out", "out", "--emit-rust", "--emit-go", "--verify-emitted"])
+        .output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for file in ["cairn_verified.rs", "cairn_verified.go", "cairn.proof.json"] {
+        assert!(dir.path().join("out").join(file).is_file());
+    }
+}
+
+#[test]
 fn differential_oracle_passes_valid_and_catches_tampered_rust_and_go_emitters() {
     let dir = Scratch::new("diff_oracle");
     let ca_path = dir.path().join("oracle.ca");

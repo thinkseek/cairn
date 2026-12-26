@@ -207,6 +207,24 @@ fn collect_expr_callees(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolInvariantProof {
+    pub name: String,
+    pub bmc: String,
+    pub inductive: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolProofRecord {
+    pub unit: String,
+    pub name: String,
+    pub bound: u32,
+    pub solver: String,
+    pub logic: String,
+    pub inductive: bool,
+    pub invariants: Vec<ProtocolInvariantProof>,
+}
+
 /// Summary of an SMT verification pass across a program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtReport {
@@ -216,15 +234,14 @@ pub struct SmtReport {
     pub proved_protocols: usize,
     pub proved_protocol_invariants: usize,
     pub inductive_protocols: usize,
+    pub protocols: Vec<ProtocolProofRecord>,
 }
 
 /// Verify every SMT-eligible op's rules and every `protocol` block in `prog`.
 pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<SmtReport, String> {
     let mut proved_ops = 0usize;
     let mut proved_rules = 0usize;
-    let mut proved_protocols = 0usize;
-    let mut proved_protocol_invariants = 0usize;
-    let mut inductive_protocols = 0usize;
+    let mut protocols = Vec::new();
     for unit in &prog.units {
         for op in &unit.ops {
             if !op_is_smt_eligible(prog, unit, op) {
@@ -239,21 +256,17 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
             proved_rules += op.rules.len();
         }
         for proto in &unit.protocols {
-            let inductive = verify_protocol_smt(prog, unit, proto, solver)?;
-            proved_protocols += 1;
-            proved_protocol_invariants += proto.invariants.len();
-            if inductive {
-                inductive_protocols += 1;
-            }
+            protocols.push(verify_protocol_smt(prog, unit, proto, solver)?);
         }
     }
     Ok(SmtReport {
         solver_name: solver.name,
         proved_ops,
         proved_rules,
-        proved_protocols,
-        proved_protocol_invariants,
-        inductive_protocols,
+        proved_protocols: protocols.len(),
+        proved_protocol_invariants: protocols.iter().map(|p| p.invariants.len()).sum(),
+        inductive_protocols: protocols.iter().filter(|p| p.inductive).count(),
+        protocols,
     })
 }
 
@@ -1613,7 +1626,7 @@ fn verify_protocol_smt(
     unit: &Unit,
     proto: &ProtocolDecl,
     solver: &SmtSolver,
-) -> Result<bool, String> {
+) -> Result<ProtocolProofRecord, String> {
     let (init_unit, init_op) = resolve_protocol_op(prog, unit, &proto.init_op)?;
     let mut steps = Vec::with_capacity(proto.step_ops.len());
     for sname in &proto.step_ops {
@@ -1633,7 +1646,7 @@ fn verify_protocol_smt(
         return verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Lia);
     }
     match verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Nia) {
-        Ok(ind) => Ok(ind),
+        Ok(record) => Ok(record),
         Err(e) if e.contains("PROTOCOL COUNTEREXAMPLE:") => Err(e),
         Err(_) => verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Bv),
     }
@@ -1647,7 +1660,7 @@ fn verify_protocol_smt_with_logic(
     steps: &[(&Unit, &OpDecl)],
     solver: &SmtSolver,
     logic: SmtLogic,
-) -> Result<bool, String> {
+) -> Result<ProtocolProofRecord, String> {
     let mut header = smt_header_for_logic(logic);
     let mut builder = SmtBuilder::new(prog, logic);
 
@@ -1918,5 +1931,32 @@ fn verify_protocol_smt_with_logic(
     }
 
     let inductive = statuses.get(checks.len()).copied() == Some("unsat");
-    Ok(inductive)
+    // Joint induction proves every conjunct. Only split the postcondition
+    // when the joint query did not close, retaining the full precondition.
+    let mut invariants: Vec<_> = proto.invariants.iter().map(|inv| ProtocolInvariantProof {
+        name: inv.name.clone(),
+        bmc: "unsat".into(),
+        inductive: if inductive { "unsat" } else { "unknown" }.into(),
+    }).collect();
+    if !inductive {
+        batch.truncate(header.len() + builder.decls.len());
+        for post in &post_syms {
+            let _ = writeln!(batch, "(push 1)\n(assert (and {pre_all} (not {post})))\n(check-sat)\n(pop 1)");
+        }
+        let answers = run_smt_solver_raw(solver, &batch)?;
+        for (inv, status) in invariants.iter_mut().zip(answers.lines().map(str::trim).filter(|s| !s.is_empty())) {
+            if matches!(status, "sat" | "unsat") {
+                inv.inductive = status.into();
+            }
+        }
+    }
+    Ok(ProtocolProofRecord {
+        unit: unit.name.clone(),
+        name: proto.name.clone(),
+        bound: proto.bound,
+        solver: solver.name.into(),
+        logic: logic.label().into(),
+        inductive,
+        invariants,
+    })
 }

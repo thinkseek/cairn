@@ -18,10 +18,11 @@ use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
 use cairn::proof::{
-    PROOF_SCHEMA, ProofStatus, ProofSummary, summarize_proof, verify_proof_with_policy,
+    PROOF_SCHEMA, ProofStatus, ProofSummary, protocols_json, summarize_proof, verify_proof_with_chain,
     verify_self_bootstrap,
 };
 use cairn::sha256::sha256_hex;
+use cairn::smt::ProtocolProofRecord;
 use cairn::verify::{
     BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
     LockStatus, evaluate_lock_spec, evaluate_lock_spec_with_targets, hash_extern_inputs,
@@ -147,6 +148,7 @@ pub struct CliReport {
     pub backend: Option<String>,
     pub extern_policy: Option<String>,
     pub cache_hit: Option<bool>,
+    pub protocols: Vec<ProtocolProofRecord>,
 }
 
 impl CliReport {
@@ -154,7 +156,7 @@ impl CliReport {
         Self {
             schema: CLI_SCHEMA, ok: true, command: command.to_owned(), kind: None, message,
             verified_cases, ir_sha256, rust_sha256: None, go_sha256: None, ts_sha256: None,
-            py_sha256: None, backend: None, extern_policy: None, cache_hit: None,
+            py_sha256: None, backend: None, extern_policy: None, cache_hit: None, protocols: Vec::new(),
         }
     }
 
@@ -163,7 +165,7 @@ impl CliReport {
             schema: CLI_SCHEMA, ok: false, command: command.to_owned(), kind: Some(err.kind),
             message: Some(err.message.clone()), verified_cases: None, ir_sha256: None,
             rust_sha256: None, go_sha256: None, ts_sha256: None, py_sha256: None,
-            backend: None, extern_policy: None, cache_hit: None,
+            backend: None, extern_policy: None, cache_hit: None, protocols: Vec::new(),
         }
     }
 
@@ -191,6 +193,7 @@ impl CliReport {
         if let Some(b) = &self.backend { entries.push(("backend".to_owned(), Json::String(b.clone()))); }
         if let Some(ep) = &self.extern_policy { entries.push(("extern_policy".to_owned(), Json::String(ep.clone()))); }
         if let Some(hit) = self.cache_hit { entries.push(("cache_hit".to_owned(), Json::Bool(hit))); }
+        if !self.protocols.is_empty() { entries.push(("protocols".into(), protocols_json(&self.protocols))); }
         Json::Object(entries).to_json()
     }
 }
@@ -205,6 +208,11 @@ impl CliOutcome {
 
     fn with_telemetry(mut self, backend: Option<String>, extern_policy: Option<String>, cache_hit: Option<bool>) -> Self {
         self.report = self.report.with_telemetry(backend, extern_policy, cache_hit);
+        self
+    }
+
+    fn with_protocols(mut self, protocols: Vec<ProtocolProofRecord>) -> Self {
+        self.report.protocols = protocols;
         self
     }
 
@@ -227,6 +235,13 @@ enum ExecOutcome {
     ProofSummary(ProofSummary),
 }
 
+fn protocol_status(protocols: &[ProtocolProofRecord]) -> String {
+    let total = protocols.len();
+    if total == 0 { return String::new(); }
+    let ind = protocols.iter().filter(|p| p.inductive).count();
+    format!(", protocols={total} (inductive={ind}/{total})")
+}
+
 fn format_proof_summary_human(summary: &ProofSummary) -> String {
     let status = if summary.verified_ok { "VERIFIED" } else { "FAILED" };
     let policy = summary.extern_policy.as_deref().unwrap_or("unspecified");
@@ -236,12 +251,13 @@ fn format_proof_summary_human(summary: &ProofSummary) -> String {
         None => "none",
     };
     let base = format!(
-        "cairnc proof summary: {status} (schema={}, units={}, ops={}, exhaustive={}, representative={}, extern_policy={policy}, ir={ir_part})",
+        "cairnc proof summary: {status} (schema={}, units={}, ops={}, exhaustive={}, representative={}, extern_policy={policy}, ir={ir_part}{})",
         summary.schema,
         summary.units.len(),
         summary.ops_count,
         summary.exhaustive_ops,
-        summary.representative_ops
+        summary.representative_ops,
+        protocol_status(&summary.protocols)
     );
     match &summary.error_message {
         Some(msg) => format!("{base} — {msg}"),
@@ -509,6 +525,7 @@ fn format_verified_line(subcmd: &str, report: &BuildReport, lock: Option<&Path>)
             extra.push_str(&format!(", {label}={}", p.display()));
         }
     }
+    extra.push_str(&protocol_status(&report.protocols));
     let base = format!(
         "cairnc {subcmd}: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={}{extra})",
         report.verified_cases, report.backend.as_str(), &report.ir_sha256[..12],
@@ -585,6 +602,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             let line = format_verified_line("build", &report, lock_path.as_deref());
             Ok(ExecOutcome::Standard(
                 CliOutcome::ok("build", line, Some(report.verified_cases), Some(report.ir_sha256))
+                    .with_protocols(report.protocols)
                     .with_emitted_digests(report.rust_sha256, report.go_sha256, report.ts_sha256, report.py_sha256)
                     .with_telemetry(Some(report.backend.as_str().to_owned()), Some(report.extern_coverage.policy.as_str().to_owned()), Some(false)),
             ))
@@ -615,15 +633,17 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             let line = format_verified_line("verify", &report, None);
             Ok(ExecOutcome::Standard(
                 CliOutcome::ok("verify", line, Some(report.verified_cases), Some(report.ir_sha256))
+                    .with_protocols(report.protocols)
                     .with_telemetry(Some(report.backend.as_str().to_owned()), Some(report.extern_coverage.policy.as_str().to_owned()), Some(false)),
             ))
         }
         Command::ProofVerify { proof_path, out_dir, source_root, require_real_externs, .. } => {
             let policy = if require_real_externs { ExternPolicy::RequireReal } else { ExternPolicy::AllowStubs };
-            let status = verify_proof_with_policy(&proof_path, &out_dir, &source_root, policy).map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
+            let (status, chain) = verify_proof_with_chain(&proof_path, &out_dir, &source_root, policy).map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
             let (cases, ir) = classify_proof_status(status)?;
-            let line = format!("cairnc proof: VALID (schema={PROOF_SCHEMA}, cases={cases}, ir={ir})");
-            Ok(ExecOutcome::Standard(CliOutcome::ok("proof verify", line, Some(cases), Some(ir))))
+            let protocols = chain.expect("valid proof has a chain").protocols;
+            let line = format!("cairnc proof: VALID (schema={PROOF_SCHEMA}, cases={cases}, ir={ir}{})", protocol_status(&protocols));
+            Ok(ExecOutcome::Standard(CliOutcome::ok("proof verify", line, Some(cases), Some(ir)).with_protocols(protocols)))
         }
         Command::ProofSummary { proof_path, out_dir, source_root, require_real_externs, .. } => {
             let policy = if require_real_externs { ExternPolicy::RequireReal } else { ExternPolicy::AllowStubs };

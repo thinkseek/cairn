@@ -9,11 +9,15 @@
 //!      BMC to reject the build with a concrete multi-step counterexample trace.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cairn::check::check_program;
+use cairn::json::{Json, parse as parse_json};
 use cairn::parser::parse_unit;
+use cairn::proof::parse_proof;
+use cairn::sha256::sha256_hex;
 use cairn::smt::{find_smt_solver, verify_program_smt};
 use cairn::verify::{BuildOptions, EmitTargets, ExternPolicy, verify_and_build_with_targets};
 
@@ -33,6 +37,25 @@ fn lease_protocol_src() -> String {
     fs::read_to_string(&path).expect("read lease_protocol.ca")
 }
 
+fn proof_command(dir: &Path, action: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(dir)
+        .env("CAIRN_DISABLE_SMT", "1")
+        .args(["proof", action, "cairn.proof.json", "--out", ".", "--json"])
+        .output().unwrap()
+}
+
+fn assert_proof_commands(dir: &Path, proof: &str) {
+    let json = parse_json(proof).unwrap();
+    let protocols = json.get("protocols").unwrap();
+    for action in ["verify", "summary"] {
+        let out = proof_command(dir, action);
+        assert!(out.status.success(), "proof {action}: {out:?}");
+        let report = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        assert_eq!(report.get("protocols"), Some(protocols));
+    }
+}
+
 #[test]
 fn fixed_spawn_lease_protocol_passes_bmc_and_unbounded_induction() {
     let solver = find_smt_solver().expect("z3 required for protocol BMC test");
@@ -50,10 +73,11 @@ fn fixed_spawn_lease_protocol_passes_bmc_and_unbounded_induction() {
 
     // Full end-to-end build emitting verified Rust & Go state-machine modules.
     let out_dir = tmp_dir("fixed");
+    fs::write(out_dir.join("lease_protocol.ca"), &src).unwrap();
     let opts = BuildOptions {
         out_dir: out_dir.clone(),
         extern_inputs: Vec::new(),
-        source_digests: Vec::new(),
+        source_digests: vec![("lease_protocol.ca".into(), sha256_hex(src.as_bytes()))],
     };
     let targets = EmitTargets {
         rust: true,
@@ -61,7 +85,7 @@ fn fixed_spawn_lease_protocol_passes_bmc_and_unbounded_induction() {
         go_package: Some("leaseproto".to_string()),
         ts: false,
         py: false,
-        verify_emitted: false,
+        verify_emitted: true,
     };
     let build = verify_and_build_with_targets(&prog, &opts, ExternPolicy::RequireReal, &targets)
         .expect("full build with protocol BMC + differential oracle must succeed");
@@ -69,7 +93,91 @@ fn fixed_spawn_lease_protocol_passes_bmc_and_unbounded_induction() {
     assert!(out_dir.join("cairn_verified.go").is_file());
     assert!(out_dir.join("cairn.proof.json").is_file());
     assert!(build.verified_cases > 0);
+    let proof = fs::read_to_string(&build.proof_path).unwrap();
+    let chain = parse_proof(&proof).unwrap();
+    assert_eq!(chain.protocols, build.protocols);
+    assert_eq!(build.protocols, report.protocols);
+    let [record] = &chain.protocols[..] else { panic!("expected one protocol") };
+    assert_eq!(record.unit, "spawn.lease_protocol");
+    assert_eq!(record.name, "SpawnLeaseProtocol");
+    assert!(record.inductive);
+    assert_eq!(record.bound, 8);
+    assert_eq!(record.solver, solver.name);
+    assert_eq!(record.logic, if solver.name == "z3" { "QF_LIA" } else { "QF_BV" });
+    let names = [
+        "no_split_brain", "no_abandon_stall", "no_false_refund", "no_completed_held_blind",
+        "abandoned_never_pending", "queued_never_running", "unconfirmed_has_attempt",
+        "counters_non_negative",
+    ];
+    assert!(record.invariants.iter().map(|i| i.name.as_str()).eq(names));
+    assert!(record.invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+    assert_proof_commands(&out_dir, &proof);
     let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn bounded_protocol_reports_each_induction_result_and_rejects_tampering() {
+    // An armed state is unreachable from start, but allowed by both invariants.
+    // The next transition from it breaks safe while preserving stable.
+    let src = r#"unit demo.partial v1
+type Flags = { armed: bool, error: bool, ready: bool }
+op start() -> Flags
+  budget mem <= 16, steps <= 8
+{
+  return Flags { armed: false, error: false, ready: true };
+}
+op advance(s: Flags) -> Flags
+  budget mem <= 16, steps <= 8
+{
+  return Flags { error: s.armed, ..s };
+}
+protocol Partial {
+  state: Flags
+  init: start
+  bound: 4
+  step: advance
+  invariant stable: state.ready
+  invariant safe: !state.error
+}
+"#;
+    let dir = tmp_dir("partial");
+    fs::write(dir.join("partial.ca"), src).unwrap();
+    for command in ["build", "verify"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+            .current_dir(&dir)
+            .args([command, "partial.ca", "--out", ".", "--json"])
+            .output().unwrap();
+        assert!(out.status.success(), "{command}: {out:?}");
+        let json = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+        let proof = fs::read_to_string(dir.join("cairn.proof.json")).unwrap();
+        assert_eq!(json.get("protocols"), parse_json(&proof).unwrap().get("protocols"));
+        assert!(json.get("message").unwrap().as_str().unwrap().contains("protocols=1 (inductive=0/1)"));
+    }
+    let path = dir.join("cairn.proof.json");
+    let proof = fs::read_to_string(&path).unwrap();
+    let chain = parse_proof(&proof).unwrap();
+    let [p] = &chain.protocols[..] else { panic!("expected one protocol") };
+    assert!(!p.inductive);
+    assert!(p.invariants.iter().all(|i| i.bmc == "unsat"));
+    assert!(p.invariants.iter().map(|i| (i.name.as_str(), i.inductive.as_str()))
+        .eq([("stable", "unsat"), ("safe", "sat")]));
+    assert_proof_commands(&dir, &proof);
+
+    let Json::Object(mut fields) = parse_json(&proof).unwrap() else { unreachable!() };
+    fields.retain(|(key, _)| key != "protocols");
+    for tampered in [
+        Json::Object(fields).to_json(),
+        proof.replace("\"stable\"", "\"renamed\""),
+        proof.replace("\"bound\":4", "\"bound\":5"),
+        proof.replace("\"inductive\":false", "\"inductive\":true"),
+    ] {
+        assert_ne!(proof, tampered);
+        fs::write(&path, tampered).unwrap();
+        let out = proof_command(&dir, "verify");
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("malformed proof"));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

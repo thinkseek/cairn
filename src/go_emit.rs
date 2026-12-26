@@ -215,7 +215,7 @@ fn rename_go_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mu
     out
 }
 
-fn go_type_for_resolved(ty: &ResolvedType) -> String {
+pub(crate) fn go_type_for_resolved(ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "bool".to_string(),
         ResolvedType::I32 => "int32".to_string(),
