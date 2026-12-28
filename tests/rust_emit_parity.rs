@@ -744,3 +744,88 @@ op always_bad(x: bool) -> bool
     assert!(!bad_out.join("cairn_verified.rs").exists());
     assert!(!bad_out.join("cairn.proof.json").exists());
 }
+
+#[test]
+fn emit_rust_preserves_elseif_tail_and_identity_cast_precedence() {
+    let src = r#"
+unit emit_soundness v1
+
+op branch_partial_return(c1: bool, c2: bool) -> i32
+  budget mem <= 0B, steps <= 16
+  trace forbid io
+{
+  let x: i32 = 0;
+  if c1 {
+    x = x + 1;
+  } else if c2 {
+    return 2;
+  } else {
+    return 3;
+  }
+  return x;
+}
+
+op chain_all_return(c1: bool, c2: bool) -> i32
+  budget mem <= 0B, steps <= 16
+  trace forbid io
+{
+  if c1 {
+    return 10;
+  } else if c2 {
+    return 20;
+  } else {
+    return 30;
+  }
+}
+
+op identity_cast_prec() -> i32
+  budget mem <= 0B, steps <= 8
+  trace forbid io
+{
+  return i32(-1) + 2;
+}
+"#;
+    let prog = check_program(vec![parse_unit(src).expect("parse")]).expect("check");
+    let emitted = emit_rust_module(&prog).expect("emit rust");
+    let tmp = TempDir::new("emit_soundness");
+    let rs_path = tmp.path().join("gen.rs");
+    let harness_path = tmp.path().join("main.rs");
+    let bin_path = tmp.path().join("run");
+    fs::write(&rs_path, &emitted).unwrap();
+    fs::write(
+        &harness_path,
+        r#"
+#[allow(dead_code)]
+mod gen;
+fn main() {
+    assert_eq!(gen::emit_soundness_branch_partial_return(true, false), 1);
+    assert_eq!(gen::emit_soundness_branch_partial_return(false, true), 2);
+    assert_eq!(gen::emit_soundness_branch_partial_return(false, false), 3);
+    assert_eq!(gen::emit_soundness_chain_all_return(true, false), 10);
+    assert_eq!(gen::emit_soundness_chain_all_return(false, true), 20);
+    assert_eq!(gen::emit_soundness_chain_all_return(false, false), 30);
+    assert_eq!(gen::emit_soundness_identity_cast_prec(), 1);
+}
+"#,
+    )
+    .unwrap();
+    let rustc = Command::new("rustc")
+        .args([
+            "--edition",
+            "2021",
+            "-D",
+            "warnings",
+            harness_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("compile emitted rust");
+    assert!(
+        rustc.status.success(),
+        "rustc failed:\n{}\nemitted:\n{emitted}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run binary");
+    assert!(run.status.success(), "binary assertion failed: {:?}", run);
+}

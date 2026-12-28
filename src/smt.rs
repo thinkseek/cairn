@@ -132,6 +132,9 @@ fn callees_all_native(
     let OpBody::Native(stmts) = &op.body else {
         return false;
     };
+    if op_has_runtime_trace_clauses(&op.traces) {
+        return false;
+    }
     let mut callees = Vec::new();
     collect_stmts_callees(stmts, &mut callees);
     for r in &op.rules {

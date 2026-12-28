@@ -241,6 +241,61 @@ op native_wrapper(x: i32) -> i32
     assert!(!op_is_io_source(find_op(&prog, "api_io", "native_wrapper")));
 }
 
+#[test]
+fn smt_eligibility_rejects_transitive_callee_with_runtime_trace_clauses() {
+    let src = r#"
+unit callee_trace v1
+
+op extern "c" step_a as "c_step_a"() -> i32
+  budget mem <= 0B, steps <= 4
+  trace forbid io
+
+op callee_with_req(x: i32) -> i32
+  budget mem <= 0B, steps <= 8
+  trace require step_a
+{
+  return x;
+}
+
+op callee_pure(x: i32) -> i32
+  budget mem <= 0B, steps <= 8
+  trace forbid io
+{
+  return x + 1;
+}
+
+op caller_mid(x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+{
+  return callee_with_req(x);
+}
+
+op caller_impure_trace(x: i32) -> i32
+  budget mem <= 0B, steps <= 24
+{
+  return caller_mid(x);
+}
+
+op caller_pure(x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+{
+  return callee_pure(x);
+}
+"#;
+    let prog = check_program(vec![parse_unit(src).expect("parse")]).expect("check");
+    let unit = &prog.units[0];
+    assert!(!cairn::smt::op_is_smt_eligible(
+        &prog,
+        unit,
+        find_op(&prog, "callee_trace", "caller_impure_trace")
+    ));
+    assert!(cairn::smt::op_is_smt_eligible(
+        &prog,
+        unit,
+        find_op(&prog, "callee_trace", "caller_pure")
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // 2. Conditional `trace when readonly == true => forbid io`
 // ---------------------------------------------------------------------------
