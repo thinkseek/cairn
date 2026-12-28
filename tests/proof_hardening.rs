@@ -4,7 +4,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::check::check_program;
+use cairn::ir::emit_canonical_ir;
 use cairn::json::{Json, parse as parse_json};
+use cairn::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
 use cairn::parser::parse_unit;
 use cairn::proof::{
     ProofField, ProofStatus, expected_verified_cases, parse_proof, verify_proof,
@@ -865,4 +867,322 @@ fn hardened_verification_spawns_zero_compiler_or_archiver_processes() {
         !fake_log.exists() || fs::read_to_string(&fake_log).unwrap().is_empty(),
         "proof verify must never spawn clang or ar"
     );
+}
+
+#[test]
+fn require_real_externs_binds_real_extern_inputs_and_rejects_forged_policy() {
+    let real_fx = build_extern_fixture("ext_real_bind", ExternPolicy::RequireReal, true);
+    let parsed = parse_proof(&real_fx.proof_text).unwrap();
+    let ext_path = real_fx.src_dir.join("ext_impl.c");
+    let ext_bytes = fs::read(&ext_path).unwrap();
+    let ext_sha = sha256_hex(&ext_bytes);
+    assert_eq!(
+        parsed.extern_inputs,
+        vec![("ext_impl.c".to_string(), ext_sha.clone())]
+    );
+    assert!(matches!(
+        verify_proof_with_policy(
+            &real_fx.proof_path,
+            &real_fx.out_dir,
+            &real_fx.src_dir,
+            ExternPolicy::RequireReal,
+        )
+        .unwrap(),
+        ProofStatus::Valid { .. }
+    ));
+
+    // Tampering the bound extern implementation on disk is caught.
+    let mut bad_ext = ext_bytes.clone();
+    bad_ext.extend_from_slice(b"\n/* tampered */\n");
+    fs::write(&ext_path, &bad_ext).unwrap();
+    assert_eq!(
+        verify_proof_with_policy(
+            &real_fx.proof_path,
+            &real_fx.out_dir,
+            &real_fx.src_dir,
+            ExternPolicy::RequireReal,
+        )
+        .unwrap(),
+        ProofStatus::DigestMismatch {
+            field: ProofField::ExternInputs,
+            expected: ext_sha.clone(),
+            actual: sha256_hex(&bad_ext),
+        }
+    );
+    fs::write(&ext_path, &ext_bytes).unwrap();
+
+    // Removing extern_inputs from a require_real proof fails closed.
+    let without_inputs = without_proof_field(&real_fx.proof_text, "extern_inputs");
+    assert!(parse_proof(&without_inputs).is_ok());
+    fs::write(&real_fx.proof_path, &without_inputs).unwrap();
+    assert!(matches!(
+        verify_proof_with_policy(
+            &real_fx.proof_path,
+            &real_fx.out_dir,
+            &real_fx.src_dir,
+            ExternPolicy::RequireReal,
+        )
+        .unwrap(),
+        ProofStatus::Malformed { reason } if reason.contains("extern_inputs")
+    ));
+    fs::write(&real_fx.proof_path, &real_fx.proof_text).unwrap();
+
+    // A stubbed proof cannot be relabeled require_real/[] to bypass the gate.
+    let stub_fx = build_extern_fixture("ext_stub_forge", ExternPolicy::AllowStubs, false);
+    let mut forged = with_proof_field(
+        &stub_fx.proof_text,
+        "extern_policy",
+        Json::String("require_real".into()),
+    );
+    forged = with_proof_field(&forged, "extern_stubbed", Json::Array(vec![]));
+    assert!(parse_proof(&forged).is_ok());
+    fs::write(&stub_fx.proof_path, &forged).unwrap();
+    assert!(matches!(
+        verify_proof_with_policy(
+            &stub_fx.proof_path,
+            &stub_fx.out_dir,
+            &stub_fx.src_dir,
+            ExternPolicy::RequireReal,
+        )
+        .unwrap(),
+        ProofStatus::Malformed { reason } if reason.contains("extern_inputs")
+    ));
+
+    // Even forging extern_inputs with an unrelated digest does not bind the
+    // declared extern symbol.
+    let fake_c = stub_fx.src_dir.join("unrelated.c");
+    fs::write(&fake_c, "int32_t not_the_symbol(int32_t x) { return x; }\n").unwrap();
+    let fake_sha = sha256_hex(&fs::read(&fake_c).unwrap());
+    let forged_with_input = with_proof_field(
+        &forged,
+        "extern_inputs",
+        Json::Array(vec![Json::Object(vec![
+            ("path".into(), Json::String("unrelated.c".into())),
+            ("sha256".into(), Json::String(fake_sha)),
+        ])]),
+    );
+    assert!(parse_proof(&forged_with_input).is_ok());
+    fs::write(&stub_fx.proof_path, &forged_with_input).unwrap();
+    match verify_proof_with_policy(
+        &stub_fx.proof_path,
+        &stub_fx.out_dir,
+        &stub_fx.src_dir,
+        ExternPolicy::RequireReal,
+    )
+    .unwrap()
+    {
+        ProofStatus::Malformed { reason } => {
+            assert!(
+                reason.contains("does not bind declared extern symbol `ext_ok_sym`"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected Malformed for unbound extern symbol, got {other:?}"),
+    }
+}
+
+#[test]
+fn proof_verify_rejects_forged_rule_implementation_with_recomputed_hashes() {
+    assert!(
+        cairn::smt::find_smt_solver().is_some(),
+        "an SMT solver (z3/bitwuzla) is required for proof re-verification"
+    );
+    let tmp = TempDir::new("forged_rule");
+    let src_dir = tmp.path().join("src");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&src_dir).unwrap();
+    let ca_path = src_dir.join("ruleproof.ca");
+    let src = r#"unit ruleproof v1
+op f(x: i32) -> i32
+  budget mem <= 0B, steps <= 8
+  rule when x >= 0 => out == x
+{
+  return x;
+}
+"#;
+    fs::write(&ca_path, src).unwrap();
+    let (units, source_digests) = load_units_from_paths(std::slice::from_ref(&ca_path)).unwrap();
+    let prog = check_program(units).unwrap();
+    let report = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: out_dir.clone(),
+            extern_inputs: Vec::new(),
+            source_digests,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_proof_with_policy(
+            &report.proof_path,
+            &out_dir,
+            &src_dir,
+            ExternPolicy::RequireReal,
+        )
+        .unwrap(),
+        ProofStatus::Valid { .. }
+    ));
+
+    // Forge the implementation (`return x;` -> `return 0;`) and recompute
+    // every hash reachable without running the verifier (source, canonical IR,
+    // both LLVM IR artifacts, and header), while keeping the proof's archive
+    // digest and verified case count untouched.
+    let tampered = src.replace("return x;", "return 0;");
+    assert_ne!(tampered, src);
+    fs::write(&ca_path, &tampered).unwrap();
+    let tampered_unit = parse_unit(&tampered).unwrap();
+    let tampered_prog = check_program(vec![tampered_unit]).unwrap();
+    let (new_ir_json, new_ir_sha) = emit_canonical_ir(&tampered_prog);
+    let new_verify_ll = emit_llvm_ir(&tampered_prog, EmitMode::Verify);
+    let new_release_ll = emit_llvm_ir(&tampered_prog, EmitMode::Release);
+    let new_header = emit_c_header(&tampered_prog);
+    fs::write(out_dir.join("cairn.ir.json"), &new_ir_json).unwrap();
+    fs::write(out_dir.join("verify.ll"), &new_verify_ll).unwrap();
+    fs::write(out_dir.join("release.ll"), &new_release_ll).unwrap();
+    fs::write(out_dir.join("cairn.h"), &new_header).unwrap();
+
+    let mut proof_text = fs::read_to_string(&report.proof_path).unwrap();
+    proof_text = with_proof_field(&proof_text, "canonical_ir_sha256", Json::String(new_ir_sha));
+    proof_text = with_proof_field(
+        &proof_text,
+        "verify_llvm_ir_sha256",
+        Json::String(sha256_hex(new_verify_ll.as_bytes())),
+    );
+    proof_text = with_proof_field(
+        &proof_text,
+        "release_llvm_ir_sha256",
+        Json::String(sha256_hex(new_release_ll.as_bytes())),
+    );
+    proof_text = with_proof_field(
+        &proof_text,
+        "header_sha256",
+        Json::String(sha256_hex(new_header.as_bytes())),
+    );
+    proof_text = replace_source_sha_in_proof(
+        &proof_text,
+        "ruleproof.ca",
+        &sha256_hex(tampered.as_bytes()),
+    );
+    assert!(parse_proof(&proof_text).is_ok());
+    fs::write(&report.proof_path, &proof_text).unwrap();
+    match verify_proof_with_policy(
+        &report.proof_path,
+        &out_dir,
+        &src_dir,
+        ExternPolicy::RequireReal,
+    )
+    .unwrap()
+    {
+        ProofStatus::Malformed { reason } => {
+            assert!(
+                reason.contains("SMT re-verification") || reason.contains("COUNTEREXAMPLE"),
+                "expected SMT rule counterexample diagnostic, got: {reason}"
+            );
+        }
+        other => panic!("forged rule implementation must be rejected, got {other:?}"),
+    }
+}
+
+fn replace_source_sha_in_proof(proof_text: &str, name: &str, new_sha: &str) -> String {
+    let mut entries = parse_json(proof_text)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .to_vec();
+    for (k, v) in &mut entries {
+        if k == "sources" {
+            let arr = v.as_array().unwrap().to_vec();
+            let updated = arr
+                .into_iter()
+                .map(|item| {
+                    let mut fields = item.as_object().unwrap().to_vec();
+                    let matches = fields
+                        .iter()
+                        .any(|(fk, fv)| fk == "path" && fv.as_str() == Some(name));
+                    if matches
+                        && let Some((_, sha_slot)) =
+                            fields.iter_mut().find(|(fk, _)| fk == "sha256")
+                    {
+                        *sha_slot = Json::String(new_sha.to_string());
+                    }
+                    Json::Object(fields)
+                })
+                .collect();
+            *v = Json::Array(updated);
+        }
+    }
+    Json::Object(entries).to_json()
+}
+
+#[test]
+fn deleting_optional_target_digest_cannot_hide_tampered_emitted_files() {
+    let tmp = TempDir::new("hide_emitted");
+    let base_dir = tmp.path().join("src");
+    fs::create_dir_all(&base_dir).unwrap();
+    let base_path = base_dir.join("base.ca");
+    let app_path = base_dir.join("app.ca");
+    fs::write(&base_path, BASE_CA).unwrap();
+    fs::write(&app_path, APP_CA).unwrap();
+    let out_dir = tmp.path().join("out");
+    let fake_bin = tmp.path().join("fakebin");
+    let fake_log = tmp.path().join("fake.log");
+    let build = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            base_path.to_str().unwrap(),
+            app_path.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--emit-all",
+            "--json",
+        ],
+        &fake_bin,
+        &fake_log,
+    );
+    assert!(
+        build.status.success(),
+        "emit-all build failed: {}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let proof_path = out_dir.join("cairn.proof.json");
+    let proof_text = fs::read_to_string(&proof_path).unwrap();
+    assert!(parse_proof(&proof_text).is_ok());
+    let targets = [
+        ("cairn_verified.rs", "rust_sha256", "rust"),
+        ("cairn_verified.go", "go_sha256", "go"),
+        ("cairn_verified.ts", "ts_sha256", "ts"),
+        ("cairn_verified.py", "py_sha256", "py"),
+    ];
+    for (file, field, target) in targets {
+        let path = out_dir.join(file);
+        let orig = fs::read(&path).unwrap();
+        let mut tampered = orig.clone();
+        tampered.extend_from_slice(b"\n/* tampered emitted source */\n");
+        fs::write(&path, &tampered).unwrap();
+        let mut forged = without_proof_field(&proof_text, field);
+        if field == "go_sha256" {
+            forged = without_proof_field(&forged, "go_package");
+        }
+        let remaining: Vec<Json> = targets
+            .iter()
+            .filter(|(_, _, t)| *t != target)
+            .map(|(_, _, t)| Json::String((*t).to_string()))
+            .collect();
+        forged = with_proof_field(&forged, "emitted_targets", Json::Array(remaining));
+        assert!(parse_proof(&forged).is_ok());
+        fs::write(&proof_path, &forged).unwrap();
+        match verify_proof(&proof_path, &out_dir, &base_dir).unwrap() {
+            ProofStatus::Malformed { reason } => {
+                assert!(
+                    reason.contains(file),
+                    "expected undeclared emitted file `{file}`, got `{reason}`"
+                );
+            }
+            other => panic!("tampered `{file}` with deleted `{field}` must fail, got {other:?}"),
+        }
+        fs::write(&path, &orig).unwrap();
+        fs::write(&proof_path, &proof_text).unwrap();
+    }
 }

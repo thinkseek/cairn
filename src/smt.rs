@@ -98,25 +98,19 @@ fn resolve_executable(cmd: &Path) -> Option<PathBuf> {
     None
 }
 
-/// True when `op` and all its transitive callees are pure native ops with no
-/// runtime ordering/require trace clauses (making `op` 100% SMT-verifiable).
+/// True when `op` and all its transitive callees are pure native ops (making
+/// `op`'s return value and `rule`s 100% SMT-verifiable).
+///
+/// Runtime `trace` clauses (`require` / `order` / conditional `forbid`) are
+/// effect-ordering contracts verified by the native trace verifier. They do
+/// not change the pure return-value semantics encoded by SMT, so they never
+/// disable SMT rule/vacuity/tautology proving for the op.
 pub fn op_is_smt_eligible(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
     if !matches!(op.body, OpBody::Native(_)) {
         return false;
     }
-    if op_has_runtime_trace_clauses(&op.traces) {
-        return false;
-    }
     let mut visited = BTreeSet::new();
     callees_all_native(prog, unit, op, &mut visited)
-}
-
-fn op_has_runtime_trace_clauses(clauses: &[TraceClause]) -> bool {
-    clauses.iter().any(|c| match c {
-        TraceClause::Forbid { target, .. } => target != "io",
-        TraceClause::Require { .. } | TraceClause::Order { .. } => true,
-        TraceClause::When { clauses, .. } => op_has_runtime_trace_clauses(clauses),
-    })
 }
 
 fn callees_all_native(
@@ -132,9 +126,6 @@ fn callees_all_native(
     let OpBody::Native(stmts) = &op.body else {
         return false;
     };
-    if op_has_runtime_trace_clauses(&op.traces) {
-        return false;
-    }
     let mut callees = Vec::new();
     collect_stmts_callees(stmts, &mut callees);
     for r in &op.rules {
@@ -267,9 +258,18 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
     let mut proved_ops = 0usize;
     let mut proved_rules = 0usize;
     let mut protocols = Vec::new();
+    let require_smt = std::env::var("CAIRN_REQUIRE_SMT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
     for unit in &prog.units {
         for op in &unit.ops {
             if !op_is_smt_eligible(prog, unit, op) {
+                if require_smt && !op.rules.is_empty() {
+                    return Err(format!(
+                        "CAIRN_REQUIRE_SMT=1: op `{}.{}` declares `rule`s that cannot be verified via SMT (non-native body or extern/impure callee); fail closed instead of falling back to the representative grid",
+                        unit.name, op.name
+                    ));
+                }
                 continue;
             }
             if op.rules.is_empty() {

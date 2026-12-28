@@ -45,8 +45,19 @@ pub struct ProofChain {
     pub py_sha256: Option<String>,
     pub extern_policy: Option<ExternPolicy>,
     pub extern_stubbed: Vec<String>,
+    pub extern_inputs: Vec<(String, String)>,
+    pub extern_bindings: Vec<ExternBinding>,
     has_stub_list: bool,
     pub protocols: Vec<ProtocolProofRecord>,
+}
+
+/// One `extern` declaration bound into the proof (`extern_bindings` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternBinding {
+    pub op: String,
+    pub c_symbol: String,
+    pub command: Option<String>,
+    pub boundary_rules: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +78,7 @@ pub enum ProofField {
     TsModule,
     PyModule,
     ExternPolicy,
+    ExternInputs,
 }
 
 impl ProofField {
@@ -88,6 +100,7 @@ impl ProofField {
             Self::TsModule => "ts_sha256",
             Self::PyModule => "py_sha256",
             Self::ExternPolicy => "extern_policy",
+            Self::ExternInputs => "extern_inputs",
         }
     }
 }
@@ -212,6 +225,9 @@ fn parse_protocols(root: &Json) -> Result<Vec<ProtocolProofRecord>, String> {
         let unit = field("unit")?;
         let name = field("name")?;
         let solver = field("solver")?;
+        if !matches!(solver.as_str(), "z3" | "bitwuzla") {
+            return Err(format!("invalid {ctx}.solver `{solver}`"));
+        }
         let bound = item
             .get("bound")
             .and_then(Json::as_u64)
@@ -259,6 +275,81 @@ fn parse_protocols(root: &Json) -> Result<Vec<ProtocolProofRecord>, String> {
         });
     }
     Ok(records)
+}
+
+fn parse_extern_inputs(root: &Json) -> Result<Vec<(String, String)>, String> {
+    let Some(value) = root.get("extern_inputs") else {
+        return Ok(Vec::new());
+    };
+    let items = value.as_array().ok_or("extern_inputs must be an array")?;
+    let mut entries: Vec<(String, String)> = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        if item.as_object().is_none() {
+            return Err(format!("extern_inputs entry #{idx} must be a JSON object"));
+        }
+        let path = req_str(item, "path", &format!("extern_inputs entry #{idx} `path`"))?;
+        let normalized = validate_source_path(&path, idx)?;
+        if normalized.components().count() != 1 {
+            return Err(format!(
+                "extern_inputs entry #{idx} `path` `{path}` must be a bare filename"
+            ));
+        }
+        let sha = req_digest(
+            item,
+            "sha256",
+            &format!("extern_inputs entry #{idx} `sha256`"),
+        )?;
+        if let Some((prev_path, _)) = entries.last()
+            && prev_path.as_str() >= path.as_str()
+        {
+            return Err(format!(
+                "extern_inputs entries must be sorted by unique `path` (entry #{idx} `{path}`)"
+            ));
+        }
+        entries.push((path, sha));
+    }
+    Ok(entries)
+}
+
+fn parse_extern_bindings(root: &Json) -> Result<Vec<ExternBinding>, String> {
+    let Some(value) = root.get("extern_bindings") else {
+        return Ok(Vec::new());
+    };
+    let items = value.as_array().ok_or("extern_bindings must be an array")?;
+    let mut entries = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        if item.as_object().is_none() {
+            return Err(format!(
+                "extern_bindings entry #{idx} must be a JSON object"
+            ));
+        }
+        let op = req_str(item, "op", &format!("extern_bindings[{idx}].op"))?;
+        let c_symbol = req_str(
+            item,
+            "c_symbol",
+            &format!("extern_bindings[{idx}].c_symbol"),
+        )?;
+        let command = match item.get("command") {
+            None => None,
+            Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(_) => {
+                return Err(format!(
+                    "invalid or empty string field extern_bindings[{idx}].command"
+                ));
+            }
+        };
+        let boundary_rules = item
+            .get("boundary_rules")
+            .and_then(Json::as_u64)
+            .ok_or_else(|| format!("extern_bindings[{idx}].boundary_rules must be a u64"))?;
+        entries.push(ExternBinding {
+            op,
+            c_symbol,
+            command,
+            boundary_rules,
+        });
+    }
+    Ok(entries)
 }
 
 pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
@@ -431,6 +522,8 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
             ExternPolicy::RequireReal.as_str()
         ));
     }
+    let extern_inputs = parse_extern_inputs(&root)?;
+    let extern_bindings = parse_extern_bindings(&root)?;
     Ok(ProofChain {
         protocols: parse_protocols(&root)?,
         sources,
@@ -449,6 +542,8 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         py_sha256,
         extern_policy,
         extern_stubbed,
+        extern_inputs,
+        extern_bindings,
         has_stub_list: root.get("extern_stubbed").is_some(),
     })
 }
@@ -634,6 +729,63 @@ fn read_verified_sources(
     Ok(Ok(units))
 }
 
+fn expected_extern_bindings(prog: &ResolvedProgram) -> Vec<ExternBinding> {
+    let mut out = Vec::new();
+    for unit in &prog.units {
+        for op in &unit.ops {
+            let q = format!("{}.{}", unit.name, op.name);
+            let boundary_rules = op.rules.len() as u64;
+            match &op.body {
+                OpBody::ExternC { symbol } => out.push(ExternBinding {
+                    op: q,
+                    c_symbol: symbol.clone(),
+                    command: None,
+                    boundary_rules,
+                }),
+                OpBody::ExternExec { command } => out.push(ExternBinding {
+                    op: q.clone(),
+                    c_symbol: prog.c_symbols[&q].clone(),
+                    command: Some(command.clone()),
+                    boundary_rules,
+                }),
+                OpBody::Native(_) => {}
+            }
+        }
+    }
+    out
+}
+
+fn protocol_semantics_match(
+    rebuilt: &[ProtocolProofRecord],
+    recorded: &[ProtocolProofRecord],
+) -> bool {
+    rebuilt.len() == recorded.len()
+        && rebuilt.iter().zip(recorded).all(|(a, b)| {
+            a.unit == b.unit
+                && a.name == b.name
+                && a.bound == b.bound
+                && a.inductive == b.inductive
+                && a.invariants.len() == b.invariants.len()
+                && a.invariants
+                    .iter()
+                    .zip(&b.invariants)
+                    .all(|(x, y)| x.name == y.name && x.bmc == y.bmc && x.inductive == y.inductive)
+        })
+}
+
+fn bytes_contain_ident(haystack: &[u8], needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() || haystack.len() < n.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    haystack.windows(n.len()).enumerate().any(|(i, w)| {
+        w == n
+            && (i == 0 || !is_ident(haystack[i - 1]))
+            && (i + n.len() >= haystack.len() || !is_ident(haystack[i + n.len()]))
+    })
+}
+
 fn verify_chain(
     chain: &ProofChain,
     proof_path: &Path,
@@ -670,6 +822,12 @@ fn verify_chain(
     if records.next().is_some() {
         return Ok(ProofStatus::Malformed {
             reason: "unexpected extra protocols in proof".into(),
+        });
+    }
+    let expected_bindings = expected_extern_bindings(&prog);
+    if chain.extern_bindings != expected_bindings {
+        return Ok(ProofStatus::Malformed {
+            reason: "extern_bindings missing or mismatched declared extern ops/rules".into(),
         });
     }
     let (mut ir_mismatch, mut header_mismatch, mut rust_mismatch, mut archive_mismatch) =
@@ -900,6 +1058,98 @@ fn verify_chain(
                     "unknown stubbed symbol `{sym}` in `extern_stubbed` is not declared as `extern \"c\"`"
                 ),
             });
+        }
+    }
+
+    // Re-verify SMT rules and protocol BMC/induction proofs when a solver is
+    // available. Hash-only consistency cannot detect forged rule bodies or
+    // forged protocol statuses whose digests were recomputed. Static `trace`
+    // checks were already re-run by `check_program` above.
+    let hashes_clean = ir_mismatch.is_none()
+        && header_mismatch.is_none()
+        && rust_mismatch.is_none()
+        && go_mismatch.is_none()
+        && ts_mismatch.is_none()
+        && py_mismatch.is_none()
+        && archive_mismatch.is_none();
+    if hashes_clean && let Some(solver) = crate::smt::find_smt_solver() {
+        let needs_smt = prog.units.iter().any(|u| {
+            u.ops
+                .iter()
+                .any(|op| !op.rules.is_empty() && crate::smt::op_is_smt_eligible(&prog, u, op))
+                || !u.protocols.is_empty()
+        });
+        if needs_smt {
+            match crate::smt::verify_program_smt(&prog, &solver) {
+                Ok(report) => {
+                    if !protocol_semantics_match(&report.protocols, &chain.protocols) {
+                        return Ok(ProofStatus::Malformed {
+                            reason: "protocol proof records do not match re-verified SMT results"
+                                .into(),
+                        });
+                    }
+                }
+                Err(reason) => {
+                    return Ok(ProofStatus::Malformed {
+                        reason: format!("SMT re-verification of rules/protocols failed: {reason}"),
+                    });
+                }
+            }
+        }
+    }
+
+    // Bind recorded `extern_inputs` digests to real files when present and
+    // fail closed for `--require-real-externs` proofs of `extern "c"` programs.
+    let require_real_chain = chain.extern_policy == Some(ExternPolicy::RequireReal);
+    let mut resolved_inputs: Vec<Vec<u8>> = Vec::new();
+    for (name, expected) in &chain.extern_inputs {
+        let mut found: Option<PathBuf> = None;
+        for base in [source_root, out_dir] {
+            let candidate = base.join(name);
+            if candidate.is_file() {
+                found = Some(candidate);
+                break;
+            }
+        }
+        let Some(path) = found else {
+            if require_real_chain && !declared_externs.is_empty() {
+                return Ok(ProofStatus::Malformed {
+                    reason: format!(
+                        "require_real proof for `extern \"c\"` ops cannot resolve recorded extern input `{name}` under source root or out dir"
+                    ),
+                });
+            }
+            continue;
+        };
+        let bytes = fs::read(&path)
+            .map_err(|e| format!("failed to read extern input `{}`: {e}", path.display()))?;
+        let actual = sha256_hex(&bytes);
+        if actual != *expected {
+            return Ok(ProofStatus::DigestMismatch {
+                field: ProofField::ExternInputs,
+                expected: expected.clone(),
+                actual,
+            });
+        }
+        resolved_inputs.push(bytes);
+    }
+    if require_real_chain && !declared_externs.is_empty() {
+        if chain.extern_inputs.is_empty() {
+            return Ok(ProofStatus::Malformed {
+                reason: "require_real proof for `extern \"c\"` ops must bind non-empty `extern_inputs` digests".into(),
+            });
+        }
+        for sym in &declared_externs {
+            if !resolved_inputs
+                .iter()
+                .any(|bytes| bytes_contain_ident(bytes, sym))
+            {
+                return Ok(ProofStatus::Malformed {
+                    reason: format!(
+                        "require_real proof does not bind declared extern symbol `{sym}` in any recorded extern input"
+                    ),
+                });
+            }
         }
     }
 

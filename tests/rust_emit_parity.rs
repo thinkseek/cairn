@@ -1099,3 +1099,48 @@ fn main() {
     let run = Command::new(&bin_path).output().expect("run binary");
     assert!(run.status.success(), "binary assertion failed: {:?}", run);
 }
+
+#[test]
+fn shadowed_dead_reassignment_emits_no_uninitialized_unused_let() {
+    let tmp = TempDir::new("shadow_dead");
+    fs::write(
+        tmp.path().join("shadow.ca"),
+        r#"
+unit shadow_dead v1
+op f(c: bool) -> i32
+  budget mem <= 0B, steps <= 100
+{
+  let a: i32 = 0;
+  let b: i32 = 0;
+  if c {
+    let a: i32 = 7;
+    a = 8;
+  }
+  b = a;
+  return a + b;
+}
+"#,
+    )
+    .unwrap();
+    let out = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            "shadow.ca",
+            "--out",
+            "out",
+            "--emit-rust",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&out, "build shadowed dead reassignment with --emit-rust");
+    let emitted =
+        fs::read_to_string(tmp.path().join("out/cairn_verified.rs")).expect("read emitted rust");
+    assert!(
+        !emitted.contains("let a: i32;"),
+        "dead shadowed assignment must not emit an uninitialized `let`:\n{emitted}"
+    );
+    compile_rust_both_editions(&tmp.path().join("out/cairn_verified.rs"), tmp.path());
+}

@@ -609,7 +609,13 @@ impl<'a> RustFnGen<'a> {
                         .expect("checked let type");
                     let rest = &prefix[idx + 1..];
                     let init_live = after.contains(name);
-                    let writes_in_rest = max_live_writes(name, rest, live_out);
+                    // Liveness at the point just after this `let` already
+                    // accounts for same-block shadowing: names bound in this
+                    // block go out of scope here instead of inheriting an outer
+                    // binding's `live_out`. Using it (not raw `live_out`) keeps
+                    // dead assignments to a shadowed local from emitting an
+                    // uninitialized `let`.
+                    let writes_in_rest = max_live_writes(name, rest, after);
                     locals.insert(name.clone(), rty.clone());
                     if !init_live && writes_in_rest == 0 {
                         continue;

@@ -1566,6 +1566,46 @@ impl<'a> FnCodegen<'a> {
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    // Short-circuit `&&` / `||` via real CFG blocks: the RHS is
+                    // evaluated iff the LHS does not determine the result, and
+                    // both paths merge with a `phi i1`.
+                    let (lv, _) = self.emit_expr(lhs);
+                    let lhs_join = self.fresh_lbl("sc_lhs");
+                    let rhs_lbl = self.fresh_lbl("sc_rhs");
+                    let rhs_join = self.fresh_lbl("sc_rhs_end");
+                    let merge_lbl = self.fresh_lbl("sc_merge");
+                    let _ = writeln!(self.body, "  br label %{lhs_join}");
+                    let _ = writeln!(self.body, "{lhs_join}:");
+                    if matches!(op, BinOp::And) {
+                        let _ = writeln!(
+                            self.body,
+                            "  br i1 {lv}, label %{rhs_lbl}, label %{merge_lbl}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.body,
+                            "  br i1 {lv}, label %{merge_lbl}, label %{rhs_lbl}"
+                        );
+                    }
+                    let _ = writeln!(self.body, "{rhs_lbl}:");
+                    let (rv, _) = self.emit_expr(rhs);
+                    let _ = writeln!(self.body, "  br label %{rhs_join}");
+                    let _ = writeln!(self.body, "{rhs_join}:");
+                    let _ = writeln!(self.body, "  br label %{merge_lbl}");
+                    let _ = writeln!(self.body, "{merge_lbl}:");
+                    let short = if matches!(op, BinOp::And) {
+                        "false"
+                    } else {
+                        "true"
+                    };
+                    let tmp = self.fresh();
+                    let _ = writeln!(
+                        self.body,
+                        "  {tmp} = phi i1 [ {short}, %{lhs_join} ], [ {rv}, %{rhs_join} ]"
+                    );
+                    return (tmp, ResolvedType::Bool);
+                }
                 let (lv, lty) = self.emit_expr(lhs);
                 let (rv, _) = self.emit_expr(rhs);
                 if matches!(op, BinOp::Eq | BinOp::Ne)
@@ -1738,16 +1778,25 @@ impl<'a> FnCodegen<'a> {
                     .struct_fields(self.unit, name)
                     .expect("checked struct fields");
                 let struct_ty = llvm_struct_type(owner, name);
-                let mut emitted: Vec<(usize, String, String)> = Vec::with_capacity(fields.len());
-                for (fname, fexpr) in fields {
-                    let (fv, fty) = self.emit_expr(fexpr);
-                    let idx = field_decls
+                // Evaluate field expressions in canonical declaration order,
+                // matching C99 designated initializers and the Rust/Go/TS/Py
+                // emitters, so side effects never depend on field source order.
+                let decl_order: Vec<(usize, String)> = field_decls
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, f)| (idx, f.name.clone()))
+                    .collect();
+                let mut emitted: Vec<(usize, String, String)> =
+                    Vec::with_capacity(decl_order.len());
+                for (idx, fname) in decl_order {
+                    let fexpr = fields
                         .iter()
-                        .position(|f| &f.name == fname)
+                        .find(|(n, _)| n == &fname)
+                        .map(|(_, e)| e)
                         .expect("checked struct field");
+                    let (fv, fty) = self.emit_expr(fexpr);
                     emitted.push((idx, fv, llvm_value_ty_resolved(&fty)));
                 }
-                emitted.sort_by_key(|(idx, _, _)| *idx);
                 let mut agg = "undef".to_string();
                 for (idx, fv, fty) in emitted {
                     let tmp = self.fresh();

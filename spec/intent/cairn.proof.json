@@ -6,14 +6,15 @@
     {"path": "kernel.ca", "sha256": "1f7a6cce44e4b5769c2b2a67425162cde9480d7dfba783f12164215fd462db55"}
   ],
   "canonical_ir_sha256": "69d1ae5544b53f71fe54fa71d59647d750296a6830d09fe743c2369f92ce4631",
-  "verify_llvm_ir_sha256": "a4ee23e5361ebfded0f5594062cf58aa0d4c77a377e66fe5a037f62fe220e27a",
-  "release_llvm_ir_sha256": "c3c467153c3e7bb2cbea4c40d377c9cf12ee1fd266b2786cef2d4d45cc35a7f7",
+  "verify_llvm_ir_sha256": "72809fb9db6fbb0c96f876035b4ce0fce329b7440dc83256517d4862179c8a1f",
+  "release_llvm_ir_sha256": "0ea81eeeca6cb1f36f11b6cafc5dd2ea591ab06a559aa13a7633444cc5050a21",
   "header_sha256": "ad7e1430bafb5de559f1b343ad11e3c805284bd267307988b37d6e0d80185ad9",
   "emitted_targets": ["rust"],
   "rust_sha256": "1eab6f9ffb012f982a2cd3c8ba0fdfe5083ba365c18e4c4226d9710821e8e774",
-  "native_archive_sha256": "097bb847ba6849ee221d824cdba9ba29a7b73dd06a4b0935d281618fb4c30122",
+  "native_archive_sha256": "8482140f05f1f4d1c63edaf4d2dc44d95ecd1a5e1fb4d3e41b8e0157665f3b97",
   "verified_cases": 697,
   "extern_policy": "require_real",
   "extern_stubbed": [],
+  "extern_inputs": [],
   "extern_bindings": []
 }

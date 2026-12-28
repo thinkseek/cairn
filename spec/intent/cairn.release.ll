@@ -17,33 +17,57 @@ entry:
   store i32 %p_max_steps, ptr %slot_max_steps
   %t0 = load i32, ptr %slot_used_mem
   %t1 = icmp slt i32 %t0, 0
+  br label %sc_lhs_0
+sc_lhs_0:
+  br i1 %t1, label %sc_merge_3, label %sc_rhs_1
+sc_rhs_1:
   %t2 = load i32, ptr %slot_max_mem
   %t3 = icmp slt i32 %t2, 0
-  %t4 = or i1 %t1, %t3
+  br label %sc_rhs_end_2
+sc_rhs_end_2:
+  br label %sc_merge_3
+sc_merge_3:
+  %t4 = phi i1 [ true, %sc_lhs_0 ], [ %t3, %sc_rhs_end_2 ]
+  br label %sc_lhs_4
+sc_lhs_4:
+  br i1 %t4, label %sc_merge_7, label %sc_rhs_5
+sc_rhs_5:
   %t5 = load i32, ptr %slot_used_steps
   %t6 = icmp slt i32 %t5, 0
-  %t7 = or i1 %t4, %t6
+  br label %sc_rhs_end_6
+sc_rhs_end_6:
+  br label %sc_merge_7
+sc_merge_7:
+  %t7 = phi i1 [ true, %sc_lhs_4 ], [ %t6, %sc_rhs_end_6 ]
+  br label %sc_lhs_8
+sc_lhs_8:
+  br i1 %t7, label %sc_merge_11, label %sc_rhs_9
+sc_rhs_9:
   %t8 = load i32, ptr %slot_max_steps
   %t9 = icmp slt i32 %t8, 0
-  %t10 = or i1 %t7, %t9
-  br i1 %t10, label %then_0, label %merge_2
-then_0:
+  br label %sc_rhs_end_10
+sc_rhs_end_10:
+  br label %sc_merge_11
+sc_merge_11:
+  %t10 = phi i1 [ true, %sc_lhs_8 ], [ %t9, %sc_rhs_end_10 ]
+  br i1 %t10, label %then_12, label %merge_14
+then_12:
   ret i32 3
-merge_2:
+merge_14:
   %t11 = load i32, ptr %slot_used_mem
   %t12 = load i32, ptr %slot_max_mem
   %t13 = icmp sgt i32 %t11, %t12
-  br i1 %t13, label %then_3, label %merge_5
-then_3:
+  br i1 %t13, label %then_15, label %merge_17
+then_15:
   ret i32 1
-merge_5:
+merge_17:
   %t14 = load i32, ptr %slot_used_steps
   %t15 = load i32, ptr %slot_max_steps
   %t16 = icmp sgt i32 %t14, %t15
-  br i1 %t16, label %then_6, label %merge_8
-then_6:
+  br i1 %t16, label %then_18, label %merge_20
+then_18:
   ret i32 2
-merge_8:
+merge_20:
   ret i32 0
 }
 
@@ -57,9 +81,17 @@ entry:
   store i1 %p_has_stubs, ptr %slot_has_stubs
   %t0 = load i32, ptr %slot_policy
   %t1 = icmp ne i32 %t0, 0
+  br label %sc_lhs_0
+sc_lhs_0:
+  br i1 %t1, label %sc_merge_3, label %sc_rhs_1
+sc_rhs_1:
   %t2 = load i1, ptr %slot_has_stubs
   %t3 = xor i1 %t2, true
-  %t4 = or i1 %t1, %t3
+  br label %sc_rhs_end_2
+sc_rhs_end_2:
+  br label %sc_merge_3
+sc_merge_3:
+  %t4 = phi i1 [ true, %sc_lhs_0 ], [ %t3, %sc_rhs_end_2 ]
   ret i1 %t4
 }
 
@@ -79,31 +111,55 @@ entry:
   store i1 %p_cases_ok, ptr %slot_cases_ok
   %t0 = load i1, ptr %slot_ir_ok
   %t1 = xor i1 %t0, true
+  br label %sc_lhs_0
+sc_lhs_0:
+  br i1 %t1, label %sc_merge_3, label %sc_rhs_1
+sc_rhs_1:
   %t2 = load i1, ptr %slot_archive_ok
   %t3 = xor i1 %t2, true
-  %t4 = or i1 %t1, %t3
+  br label %sc_rhs_end_2
+sc_rhs_end_2:
+  br label %sc_merge_3
+sc_merge_3:
+  %t4 = phi i1 [ true, %sc_lhs_0 ], [ %t3, %sc_rhs_end_2 ]
+  br label %sc_lhs_4
+sc_lhs_4:
+  br i1 %t4, label %sc_merge_7, label %sc_rhs_5
+sc_rhs_5:
   %t5 = load i1, ptr %slot_header_ok
   %t6 = xor i1 %t5, true
-  %t7 = or i1 %t4, %t6
+  br label %sc_rhs_end_6
+sc_rhs_end_6:
+  br label %sc_merge_7
+sc_merge_7:
+  %t7 = phi i1 [ true, %sc_lhs_4 ], [ %t6, %sc_rhs_end_6 ]
+  br label %sc_lhs_8
+sc_lhs_8:
+  br i1 %t7, label %sc_merge_11, label %sc_rhs_9
+sc_rhs_9:
   %t8 = load i1, ptr %slot_rust_ok
   %t9 = xor i1 %t8, true
-  %t10 = or i1 %t7, %t9
-  br i1 %t10, label %then_0, label %merge_2
-then_0:
+  br label %sc_rhs_end_10
+sc_rhs_end_10:
+  br label %sc_merge_11
+sc_merge_11:
+  %t10 = phi i1 [ true, %sc_lhs_8 ], [ %t9, %sc_rhs_end_10 ]
+  br i1 %t10, label %then_12, label %merge_14
+then_12:
   ret i32 1
-merge_2:
+merge_14:
   %t11 = load i1, ptr %slot_extern_ok
   %t12 = xor i1 %t11, true
-  br i1 %t12, label %then_3, label %merge_5
-then_3:
+  br i1 %t12, label %then_15, label %merge_17
+then_15:
   ret i32 3
-merge_5:
+merge_17:
   %t13 = load i1, ptr %slot_cases_ok
   %t14 = xor i1 %t13, true
-  br i1 %t14, label %then_6, label %merge_8
-then_6:
+  br i1 %t14, label %then_18, label %merge_20
+then_18:
   ret i32 4
-merge_8:
+merge_20:
   ret i32 0
 }
 
