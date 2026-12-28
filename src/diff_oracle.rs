@@ -17,7 +17,7 @@ use std::process::Command;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::go_emit::{
-    go_field_name, go_op_name_in_program, go_type_for_resolved, go_type_name, go_variant_name,
+    go_field_name_for, go_op_name_in_program, go_type_for_resolved, go_type_name, go_variant_name,
 };
 use crate::llvm::{c_ident, cairn_type_base};
 use crate::rust_emit::{rust_ident, rust_op_name, rust_type_name};
@@ -878,7 +878,13 @@ fn go_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
         ConcreteVal::Struct { unit, name, fields } => {
             let inner: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| format!("{}: {}", go_field_name(k), go_literal(prog, v)))
+                .map(|(k, v)| {
+                    format!(
+                        "{}: {}",
+                        go_field_name_for(prog, unit, name, k),
+                        go_literal(prog, v)
+                    )
+                })
                 .collect();
             format!("{}{{{}}}", go_type_name(unit, name), inner.join(", "))
         }
@@ -935,7 +941,11 @@ fn run_go_target(
             if i > 0 {
                 src.push_str("\tbuf.WriteByte(',')\n");
             }
-            emit_go_print(&mut src, &format!("v.{}", go_field_name(field)), ty);
+            emit_go_print(
+                &mut src,
+                &format!("v.{}", go_field_name_for(prog, unit, name, field)),
+                ty,
+            );
         }
         src.push_str("\tbuf.WriteByte('}')\n}\n");
     }

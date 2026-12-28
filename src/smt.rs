@@ -466,6 +466,12 @@ fn op_is_lia_eligible(
 /// pathological loop bounds instead of hanging.
 pub const MAX_SMT_REPEAT_UNROLL: u32 = 1024;
 
+/// Cumulative bound on total `Stmt::Repeat` iterations unrolled by one SMT
+/// builder (across nested loops and recursive helper calls). Prevents
+/// `repeat 256 { repeat 256 { ... } }` from hanging even though each loop is
+/// individually under [`MAX_SMT_REPEAT_UNROLL`].
+pub const MAX_SMT_TOTAL_UNROLL: u32 = 2048;
+
 /// Prefix for alpha-renamed `let` bindings in the SMT encoder. `$` is legal in
 /// SMT-LIB2 simple symbols but cannot appear in a Cairn identifier, so these
 /// names never collide with user params/locals.
@@ -625,6 +631,7 @@ struct SmtBuilder<'a> {
     logic: SmtLogic,
     decls: String,
     next_id: usize,
+    repeat_budget: u32,
     error: Option<String>,
 }
 
@@ -635,6 +642,7 @@ impl<'a> SmtBuilder<'a> {
             logic,
             decls: String::new(),
             next_id: 0,
+            repeat_budget: MAX_SMT_TOTAL_UNROLL,
             error: None,
         }
     }
@@ -1231,6 +1239,14 @@ impl<'a> SmtBuilder<'a> {
                         ));
                         break;
                     }
+                    if *count > self.repeat_budget {
+                        self.set_error(format!(
+                            "cumulative repeat unroll budget exhausted: loop count {count} exceeds remaining {remaining} of {MAX_SMT_TOTAL_UNROLL} total iterations",
+                            remaining = self.repeat_budget
+                        ));
+                        break;
+                    }
+                    self.repeat_budget -= *count;
                     let outer_keys: Vec<String> = env.keys().cloned().collect();
                     let mut loop_assigned = BTreeSet::new();
                     for _ in 0..*count {
@@ -1409,49 +1425,69 @@ impl<'a> SmtBuilder<'a> {
     }
 }
 
+/// Injectively encode a leaf path into an SMT-LIB simple symbol. Components
+/// are separated by `$` (illegal in Cairn identifiers) and every non-alnum
+/// byte is `_xx`-escaped, so a scalar parameter `s__x` can never collide with
+/// struct parameter `s`'s flattened field `x`.
+fn smt_symbol_for_path(path: &[String]) -> String {
+    let mut out = String::from("p_");
+    for (i, comp) in path.iter().enumerate() {
+        if i > 0 {
+            out.push('$');
+        }
+        for b in comp.bytes() {
+            if b.is_ascii_alphanumeric() {
+                out.push(b as char);
+            } else {
+                let _ = write!(out, "_{b:02x}");
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn declare_param(
     prog: &ResolvedProgram,
     unit: &Unit,
-    prefix: &str,
+    label_prefix: &str,
+    sym_path: &[String],
     ty: &ResolvedType,
     logic: SmtLogic,
     decls: &mut String,
     leaves: &mut Vec<(String, String, ResolvedType)>,
 ) -> SmtVal {
+    let sym = smt_symbol_for_path(sym_path);
     match ty {
         ResolvedType::Bool => {
-            let sym = format!("p_{prefix}");
             let _ = writeln!(decls, "(declare-const {sym} Bool)");
-            leaves.push((prefix.to_string(), sym.clone(), ResolvedType::Bool));
+            leaves.push((label_prefix.to_string(), sym.clone(), ResolvedType::Bool));
             SmtVal::Bool(sym)
         }
         ResolvedType::I32 => {
-            let sym = format!("p_{prefix}");
             if logic.is_int() {
                 let _ = writeln!(decls, "(declare-const {sym} Int)");
                 let _ = writeln!(decls, "(assert (_in32 {sym}))");
             } else {
                 let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 32))");
             }
-            leaves.push((prefix.to_string(), sym.clone(), ResolvedType::I32));
+            leaves.push((label_prefix.to_string(), sym.clone(), ResolvedType::I32));
             SmtVal::I32(sym)
         }
         ResolvedType::I64 => {
-            let sym = format!("p_{prefix}");
             if logic.is_int() {
                 let _ = writeln!(decls, "(declare-const {sym} Int)");
                 let _ = writeln!(decls, "(assert (_in64 {sym}))");
             } else {
                 let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 64))");
             }
-            leaves.push((prefix.to_string(), sym.clone(), ResolvedType::I64));
+            leaves.push((label_prefix.to_string(), sym.clone(), ResolvedType::I64));
             SmtVal::I64(sym)
         }
         ResolvedType::Enum {
             unit: eunit,
             name: ename,
         } => {
-            let sym = format!("p_{prefix}");
             let u = prog.units.iter().find(|u| &u.name == eunit).unwrap_or(unit);
             let vs = prog.enum_variants(u, ename).expect("enum variants");
             if logic.is_int() {
@@ -1465,7 +1501,7 @@ fn declare_param(
                     vs.len() as u32
                 );
             }
-            leaves.push((prefix.to_string(), sym.clone(), ty.clone()));
+            leaves.push((label_prefix.to_string(), sym.clone(), ty.clone()));
             SmtVal::Enum {
                 unit: eunit.clone(),
                 name: ename.clone(),
@@ -1481,8 +1517,14 @@ fn declare_param(
             let mut fields = BTreeMap::new();
             for fd in fdecls {
                 let fty = prog.resolve_type(u, &fd.ty).expect("field ty");
-                let fp = format!("{prefix}__{}", fd.name);
-                let fv = declare_param(prog, u, &fp, &fty, logic, decls, leaves);
+                let fp = if label_prefix.is_empty() {
+                    fd.name.clone()
+                } else {
+                    format!("{label_prefix}__{}", fd.name)
+                };
+                let mut child_path = sym_path.to_vec();
+                child_path.push(fd.name.clone());
+                let fv = declare_param(prog, u, &fp, &child_path, &fty, logic, decls, leaves);
                 fields.insert(fd.name.clone(), fv);
             }
             SmtVal::Struct {
@@ -1582,6 +1624,7 @@ fn verify_op_smt_with_logic(
             prog,
             unit,
             &p.name,
+            std::slice::from_ref(&p.name),
             &pty,
             logic,
             &mut header,
@@ -1619,6 +1662,7 @@ fn verify_op_smt_with_logic(
             prog,
             unit,
             &format!("taut{idx}_out"),
+            &[format!("$taut{idx}$out")],
             &out_ty,
             logic,
             &mut builder.decls,
@@ -2293,6 +2337,7 @@ fn verify_protocol_smt_with_logic(
             prog,
             init.0,
             &format!("init_{}", p.name),
+            &["$init".to_string(), p.name.clone()],
             &pty,
             logic,
             &mut header,
@@ -2330,6 +2375,7 @@ fn verify_protocol_smt_with_logic(
                     prog,
                     su,
                     &format!("t{t}_s{si}_{}", p.name),
+                    &[format!("$step$t{t}$s{si}"), p.name.clone()],
                     &pty,
                     logic,
                     &mut header,
@@ -2382,6 +2428,7 @@ fn verify_protocol_smt_with_logic(
         prog,
         unit,
         "ind_state",
+        &["$ind$state".to_string()],
         &state_ty,
         logic,
         &mut header,
@@ -2398,6 +2445,7 @@ fn verify_protocol_smt_with_logic(
                 prog,
                 su,
                 &format!("ind_s{si}_{}", p.name),
+                &[format!("$ind$s{si}"), p.name.clone()],
                 &pty,
                 logic,
                 &mut header,

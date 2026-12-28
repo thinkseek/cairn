@@ -39,9 +39,12 @@ fn lease_protocol_src() -> String {
 }
 
 fn proof_command(dir: &Path, action: &str) -> Output {
+    // Proofs containing rule-bearing ops/protocols require semantic SMT
+    // re-verification; disabling SMT must fail closed instead of returning
+    // VALID (F2), so protocol proof verification runs with the solver enabled.
     Command::new(env!("CARGO_BIN_EXE_cairnc"))
         .current_dir(dir)
-        .env("CAIRN_DISABLE_SMT", "1")
+        .env_remove("CAIRN_DISABLE_SMT")
         .args(["proof", action, "cairn.proof.json", "--out", ".", "--json"])
         .output()
         .unwrap()

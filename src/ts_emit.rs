@@ -526,7 +526,15 @@ impl<'a> TsFnGen<'a> {
                             .find(|(n, _)| n == &fd.name)
                             .map(|(_, e)| e)
                             .expect("checked field");
-                        format!("{}: {}", fd.name, self.emit_expr(fe, scope, PREC_TOP))
+                        // `__proto__: x` in an object literal mutates the
+                        // prototype instead of defining an own property; a
+                        // computed key always creates an own data property.
+                        let key = if fd.name == "__proto__" {
+                            "[\"__proto__\"]".to_string()
+                        } else {
+                            fd.name.clone()
+                        };
+                        format!("{key}: {}", self.emit_expr(fe, scope, PREC_TOP))
                     })
                     .collect();
                 format!("{{ {} }}", inits.join(", "))
@@ -542,7 +550,15 @@ impl<'a> TsFnGen<'a> {
                     return format!("{}.{}", ts_type_name(&unit, &name), field);
                 }
                 let base_s = self.emit_expr(base, scope, PREC_TOP);
-                if matches!(base.as_ref(), Expr::StructLit { .. }) {
+                if field == "__proto__" {
+                    // Never read the inherited `Object.prototype.__proto__`
+                    // accessor for a generated `__proto__` field.
+                    if matches!(base.as_ref(), Expr::StructLit { .. }) {
+                        format!("({base_s})[\"__proto__\"]")
+                    } else {
+                        format!("{base_s}[\"__proto__\"]")
+                    }
+                } else if matches!(base.as_ref(), Expr::StructLit { .. }) {
                     format!("({base_s}).{field}")
                 } else {
                     format!("{base_s}.{field}")
@@ -576,7 +592,14 @@ fn emit_eq_fns(prog: &ResolvedProgram, needed: &BTreeSet<ResolvedType>) -> Strin
             let fty = prog
                 .resolve_type(owner, &fd.ty)
                 .expect("checked field type");
-            let (a, b) = (format!("a.{}", fd.name), format!("b.{}", fd.name));
+            let (a, b) = if fd.name == "__proto__" {
+                (
+                    "a[\"__proto__\"]".to_string(),
+                    "b[\"__proto__\"]".to_string(),
+                )
+            } else {
+                (format!("a.{}", fd.name), format!("b.{}", fd.name))
+            };
             conds.push(match fty {
                 nested @ ResolvedType::Struct { .. } => {
                     queue.push(nested.clone());
@@ -652,7 +675,14 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                     let body: Vec<String> = variants
                         .iter()
                         .enumerate()
-                        .map(|(idx, v)| format!("    {v}: {idx},"))
+                        .map(|(idx, v)| {
+                            let key = if v == "__proto__" {
+                                "[\"__proto__\"]".to_string()
+                            } else {
+                                v.clone()
+                            };
+                            format!("    {key}: {idx},")
+                        })
                         .collect();
                     let _ = writeln!(
                         out,

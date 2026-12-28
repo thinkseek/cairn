@@ -71,6 +71,13 @@ pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
 }
 
 pub(crate) fn rust_ident(name: &str) -> String {
+    // Injective escaping: every escaped spelling starts with `cairn_`, so
+    // user identifiers already starting with `cairn_` are prefixed with
+    // `cairn_u_` first. That keeps `self`/`cairn_self` and `type`/`cairn_u_...`
+    // distinct instead of colliding on the escape prefix.
+    if name.starts_with("cairn_") {
+        return format!("cairn_u_{name}");
+    }
     match name {
         "self" | "Self" | "super" | "crate" => format!("cairn_{name}"),
         "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum"
@@ -616,6 +623,14 @@ impl<'a> RustFnGen<'a> {
                     // dead assignments to a shadowed local from emitting an
                     // uninitialized `let`.
                     let writes_in_rest = max_live_writes(name, rest, after);
+                    // Emit the initializer against the PRIOR `locals` map so a
+                    // type-changing shadow (`let x: i64 = i64(x);`) still sees
+                    // the outer `x` binding instead of the new shadowed type.
+                    let init_val = if init_live {
+                        Some(self.emit_expr(expr, locals, PREC_TOP, false))
+                    } else {
+                        None
+                    };
                     locals.insert(name.clone(), rty.clone());
                     if !init_live && writes_in_rest == 0 {
                         continue;
@@ -623,8 +638,7 @@ impl<'a> RustFnGen<'a> {
                     let lname = rust_ident(name);
                     let needs_mut = (u8::from(init_live) + writes_in_rest) >= 2;
                     let kw = if needs_mut { "mut " } else { "" };
-                    if init_live {
-                        let val = self.emit_expr(expr, locals, PREC_TOP, false);
+                    if let Some(val) = init_val {
                         let _ = writeln!(
                             out,
                             "{pad}let {kw}{lname}: {} = {val};",
@@ -857,9 +871,18 @@ impl<'a> RustFnGen<'a> {
                     }
                     (CastTarget::I32, true) => {
                         let inner = self.emit_expr(expr, locals, PREC_TOP, false);
-                        format!(
+                        let block = format!(
                             "{{ let _b = ({inner}).to_le_bytes(); i32::from_le_bytes([_b[0], _b[1], _b[2], _b[3]]) }}"
-                        )
+                        );
+                        // Block expressions need parentheses as operands of
+                        // binary/unary/field expressions; at top-level value
+                        // positions (`return`, `let`, call args) extra parens
+                        // would trip rustc's `unused_parens` under -D warnings.
+                        if parent_prec > PREC_TOP {
+                            format!("({block})")
+                        } else {
+                            block
+                        }
                     }
                     _ => self.emit_expr(expr, locals, parent_prec, in_if_cond),
                 }

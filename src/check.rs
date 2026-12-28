@@ -2413,6 +2413,20 @@ pub fn program_uses_i64(prog: &ResolvedProgram) -> bool {
     })
 }
 
+/// Resolve the nominal struct `(unit, name)` of a checked expression.
+pub fn expr_struct_type(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    expr: &Expr,
+    env: &BTreeMap<String, ResolvedType>,
+) -> Option<(String, String)> {
+    let mut dummy = Vec::new();
+    match check_expr_collecting(prog, unit, env, expr, &mut dummy).ok()? {
+        ResolvedType::Struct { unit, name } => Some((unit, name)),
+        _ => None,
+    }
+}
+
 /// Resolve the nominal enum `(unit, name)` of a checked expression.
 pub fn expr_enum_type(
     prog: &ResolvedProgram,

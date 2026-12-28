@@ -424,6 +424,12 @@ fn verify_and_build_with_targets_inner(
         for op in &u.ops {
             if op_exceeds_concrete_cap(prog, u, op) {
                 any_compacted = true;
+                if !op.traces.is_empty() && !all_traces_statically_proven(prog, u, op) {
+                    return Err(format!(
+                        "op `{}.{}` exceeds concrete enumeration cap ({CONCRETE_EXHAUSTIVE_CAP} cases) and declares runtime trace contract(s) that cannot be exhaustively checked on the compacted smoke domain or statically proved (SMT proves rule clauses only, never runtime trace contracts)",
+                        u.name, op.name
+                    ));
+                }
                 if smt_solver.is_none() {
                     return Err(format!(
                         "op `{}.{}` exceeds concrete enumeration cap ({CONCRETE_EXHAUSTIVE_CAP} cases) and no SMT solver (`z3`/`bitwuzla`) was found; install `z3` to formally verify large-arity ops",
@@ -1658,6 +1664,140 @@ fn build_param_domains_with_reps(
         .collect()
 }
 
+/// Collect the qualified names of `op` plus every op transitively invoked from
+/// its native body (calls inside `rule` / `trace` predicates are not traced by
+/// the verifier's runtime trace window).
+fn reachable_trace_ops(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> BTreeSet<String> {
+    fn scan_expr(prog: &ResolvedProgram, unit: &Unit, expr: &Expr, out: &mut BTreeSet<String>) {
+        match expr {
+            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+                scan_expr(prog, unit, expr, out);
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                scan_expr(prog, unit, lhs, out);
+                scan_expr(prog, unit, rhs, out);
+            }
+            Expr::Call { callee, args } => {
+                if let Some(q) = prog.resolve_callee(unit, callee) {
+                    out.insert(q);
+                }
+                for a in args {
+                    scan_expr(prog, unit, a, out);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, e) in fields {
+                    scan_expr(prog, unit, e, out);
+                }
+            }
+        }
+    }
+    fn scan_stmts(prog: &ResolvedProgram, unit: &Unit, stmts: &[Stmt], out: &mut BTreeSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                    scan_expr(prog, unit, expr, out);
+                }
+                Stmt::Repeat { body, .. } => scan_stmts(prog, unit, body, out),
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    scan_expr(prog, unit, cond, out);
+                    scan_stmts(prog, unit, then_body, out);
+                    scan_stmts(prog, unit, else_body, out);
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    scan_expr(prog, unit, scrutinee, out);
+                    for arm in arms {
+                        scan_stmts(prog, unit, &arm.body, out);
+                    }
+                }
+            }
+        }
+    }
+    let mut reachable = BTreeSet::new();
+    let mut stack = vec![format!("{}.{}", unit.name, op.name)];
+    while let Some(q) = stack.pop() {
+        if !reachable.insert(q.clone()) {
+            continue;
+        }
+        let Some((owner_name, _)) = prog.op_index.get(&q) else {
+            continue;
+        };
+        let Some(owner) = prog.units.iter().find(|u| &u.name == owner_name) else {
+            continue;
+        };
+        let Some(target) = prog.find_op(&q) else {
+            continue;
+        };
+        if let OpBody::Native(stmts) = &target.body {
+            let mut callees = BTreeSet::new();
+            scan_stmts(prog, owner, stmts, &mut callees);
+            for callee in callees {
+                if !reachable.contains(&callee) {
+                    stack.push(callee);
+                }
+            }
+        }
+    }
+    reachable
+}
+
+/// Conservative static proof of one runtime `trace` clause for a compacted op.
+/// Only clauses that hold independent of any concrete parameter value are
+/// accepted: `forbid io` over a call graph with zero IO-source trace events,
+/// or forbidding/ordering an op that is unreachable from the op body.
+fn trace_clause_statically_proven(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    reachable: &BTreeSet<String>,
+    clause: &TraceClause,
+) -> bool {
+    match clause {
+        TraceClause::Forbid { target, .. } => {
+            if target == "io" {
+                reachable.iter().all(|q| {
+                    prog.find_op(q)
+                        .map(|target_op| !op_is_io_source(target_op))
+                        .unwrap_or(false)
+                })
+            } else {
+                let Some(q) = prog.resolve_callee(unit, target) else {
+                    return false;
+                };
+                !reachable.contains(&q)
+            }
+        }
+        TraceClause::Require { .. } => false,
+        TraceClause::Order { second, .. } => {
+            let Some(q) = prog.resolve_callee(unit, second) else {
+                return false;
+            };
+            !reachable.contains(&q)
+        }
+        TraceClause::When { clauses, .. } => clauses
+            .iter()
+            .all(|cl| trace_clause_statically_proven(prog, unit, reachable, cl)),
+    }
+}
+
+pub(crate) fn all_traces_statically_proven(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+) -> bool {
+    let reachable = reachable_trace_ops(prog, unit, op);
+    op.traces
+        .iter()
+        .all(|tr| trace_clause_statically_proven(prog, unit, &reachable, tr))
+}
+
 /// True when `op`'s uncompacted concrete Cartesian domain exceeds
 /// [`CONCRETE_EXHAUSTIVE_CAP`] (requiring SMT verification).
 pub fn op_exceeds_concrete_cap(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
@@ -1867,8 +2007,10 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
         );
         let _ = writeln!(
             out,
-            "void cairn_rt_extern_fail(int32_t sym_id, int32_t rule_idx);\n"
+            "void cairn_rt_extern_fail(int32_t sym_id, int32_t rule_idx);"
         );
+        let _ = writeln!(out, "void cairn_rt_suspend_rule_effects(void);");
+        let _ = writeln!(out, "void cairn_rt_resume_rule_effects(void);\n");
     }
     if has_extern_exec(prog) {
         let _ = writeln!(
@@ -1924,7 +2066,10 @@ fn emit_struct_eq_helpers(out: &mut String, prog: &ResolvedProgram) {
             } else {
                 fields
                     .iter()
-                    .map(|f| format!("(_a.{} == _b.{})", f.name, f.name))
+                    .map(|f| {
+                        let fname = c_ident(&f.name);
+                        format!("(_a.{fname} == _b.{fname})")
+                    })
                     .collect::<Vec<_>>()
                     .join(" && ")
             };
@@ -1947,11 +2092,12 @@ fn driver_arg(name: &str) -> String {
 
 type CValueEnv = BTreeMap<String, (String, ResolvedType)>;
 
-fn op_value_env(
+fn op_value_env_with_out(
     prog: &ResolvedProgram,
     unit: &Unit,
     op: &OpDecl,
     param: fn(&str) -> String,
+    out_ident: &str,
 ) -> CValueEnv {
     let mut env: CValueEnv = op
         .params
@@ -1962,8 +2108,17 @@ fn op_value_env(
         })
         .collect();
     let ret_rty = prog.resolve_type(unit, &op.ret).expect("checked ret type");
-    env.insert("out".to_string(), ("out".into(), ret_rty));
+    env.insert("out".to_string(), (out_ident.to_string(), ret_rty));
     env
+}
+
+fn op_value_env(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    param: fn(&str) -> String,
+) -> CValueEnv {
+    op_value_env_with_out(prog, unit, op, param, "out")
 }
 
 fn field_resolved_type(
@@ -2062,23 +2217,34 @@ fn emit_extern_wrapper_c(
         .map(|p| c_ident(&p.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let _ = writeln!(out, "  {ret_c} out = {symbol}({call_args});");
+    let out_ident = if op.params.iter().any(|p| c_ident(&p.name) == "out") {
+        "_cairn_out"
+    } else {
+        "out"
+    };
+    let _ = writeln!(out, "  {ret_c} {out_ident} = {symbol}({call_args});");
 
-    let op_env = op_value_env(prog, unit, op, c_ident);
+    let op_env = op_value_env_with_out(prog, unit, op, c_ident, out_ident);
     for (ridx, rule) in op.rules.iter().enumerate() {
         let when = expr_to_c(prog, unit, &op_env, &rule.when);
         let assert = expr_to_c(prog, unit, &op_env, &rule.assert);
         if mode == CCodeMode::Verify {
+            let _ = writeln!(out, "  cairn_rt_suspend_rule_effects();");
             let _ = writeln!(
                 out,
-                "  if (({when}) && !({assert})) cairn_rt_extern_fail({trace_id}, {ridx});"
+                "  bool _cairn_rule_bad_{ridx} = (({when}) && !({assert}));"
+            );
+            let _ = writeln!(out, "  cairn_rt_resume_rule_effects();");
+            let _ = writeln!(
+                out,
+                "  if (_cairn_rule_bad_{ridx}) cairn_rt_extern_fail({trace_id}, {ridx});"
             );
         } else {
             let _ = writeln!(out, "  if (({when}) && !({assert})) abort();");
         }
     }
 
-    let _ = writeln!(out, "  return out;");
+    let _ = writeln!(out, "  return {out_ident};");
     let _ = writeln!(out, "}}\n");
 }
 
@@ -2124,9 +2290,15 @@ fn emit_extern_exec_c(
         let when = expr_to_c(prog, unit, &op_env, &rule.when);
         let assert = expr_to_c(prog, unit, &op_env, &rule.assert);
         if mode == CCodeMode::Verify {
+            let _ = writeln!(out, "  cairn_rt_suspend_rule_effects();");
             let _ = writeln!(
                 out,
-                "  if (({when}) && !({assert})) cairn_rt_extern_fail({trace_id}, {ridx});"
+                "  bool _cairn_rule_bad_{ridx} = (({when}) && !({assert}));"
+            );
+            let _ = writeln!(out, "  cairn_rt_resume_rule_effects();");
+            let _ = writeln!(
+                out,
+                "  if (_cairn_rule_bad_{ridx}) cairn_rt_extern_fail({trace_id}, {ridx});"
             );
         } else {
             let _ = writeln!(out, "  if (({when}) && !({assert})) abort();");
@@ -2249,11 +2421,17 @@ impl<'a> CGen<'a> {
                             let _ = writeln!(out, "{pad}default: {{");
                         } else {
                             for pat in &arm.patterns {
-                                if let Ok(Some((disc, _))) = self
+                                match self
                                     .prog
                                     .resolve_match_pattern(self.unit, &enum_unit, &enum_name, pat)
                                 {
-                                    let _ = writeln!(out, "{pad}case {disc}:");
+                                    Ok(Some((disc, _))) => {
+                                        let _ = writeln!(out, "{pad}case {disc}:");
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        panic!("checked match pattern resolution failed: {err}")
+                                    }
                                 }
                             }
                             let _ = writeln!(out, "{pad}{{");
@@ -2461,21 +2639,15 @@ impl<'a> CGen<'a> {
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
                     && !env.contains_key(tname)
-                    && let Some((resolved_t, disc)) = self
+                    && let Some((rty, disc)) = self
                         .prog
-                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
+                        .resolve_variant_resolved(self.unit, &format!("{tname}.{field}"))
                 {
-                    return (
-                        format!("((int32_t){disc})"),
-                        ResolvedType::Enum {
-                            unit: String::new(),
-                            name: resolved_t,
-                        },
-                    );
+                    return (format!("((int32_t){disc})"), rty);
                 }
                 let (base_c, base_ty) = self.lower_expr(out, pad, base, env);
                 let fty = field_resolved_type(self.prog, &base_ty, field);
-                (format!("({base_c}).{field}"), fty)
+                (format!("({base_c}).{}", c_ident(field)), fty)
             }
             Expr::StructLit { name, fields, .. } => {
                 let owner = self
@@ -2497,7 +2669,7 @@ impl<'a> CGen<'a> {
                         .map(|(_, e)| e)
                         .expect("checked struct field");
                     let (v, _) = self.lower_expr(out, pad, value_expr, env);
-                    inits.push(format!(".{fname} = {v}"));
+                    inits.push(format!(".{} = {v}", c_ident(&fname)));
                 }
                 (
                     format!("(({cty}){{ {} }})", inits.join(", ")),
@@ -2600,6 +2772,9 @@ static int g_trace_overflow = 0;
 static int g_extern_failed = 0;
 static int32_t g_extern_fail_sym = 0;
 static int32_t g_extern_fail_rule = 0;
+static uint64_t g_rule_saved_steps = 0;
+static int g_rule_saved_trace_len = 0;
+static int g_rule_saved_trace_overflow = 0;
 
 static void cairn_rt_reset(void) {
   g_steps = 0;
@@ -2629,6 +2804,16 @@ void cairn_rt_extern_fail(int32_t sym_id, int32_t rule_idx) {
     g_extern_fail_sym = sym_id;
     g_extern_fail_rule = rule_idx;
   }
+}
+void cairn_rt_suspend_rule_effects(void) {
+  g_rule_saved_steps = g_steps;
+  g_rule_saved_trace_len = g_trace_len;
+  g_rule_saved_trace_overflow = g_trace_overflow;
+}
+void cairn_rt_resume_rule_effects(void) {
+  g_steps = g_rule_saved_steps;
+  g_trace_len = g_rule_saved_trace_len;
+  g_trace_overflow = g_rule_saved_trace_overflow;
 }
 
 static int trace_first_idx(int32_t id) {
@@ -3155,14 +3340,8 @@ fn expr_to_c_typed(
             if let Some(binding) = env.get(name) {
                 return binding.clone();
             }
-            if let Some((tname, disc)) = prog.resolve_variant(unit, name) {
-                return (
-                    format!("((int32_t){disc})"),
-                    ResolvedType::Enum {
-                        unit: String::new(),
-                        name: tname,
-                    },
-                );
+            if let Some((rty, disc)) = prog.resolve_variant_resolved(unit, name) {
+                return (format!("((int32_t){disc})"), rty);
             }
             (name.clone(), ResolvedType::I32)
         }
@@ -3291,21 +3470,15 @@ fn expr_to_c_typed(
             // Qualified closed-enum variant `TypeName.VariantName`.
             if let Expr::Ident(tname) = base.as_ref()
                 && !env.contains_key(tname)
-                && let Some((resolved_t, disc)) =
-                    prog.resolve_variant(unit, &format!("{tname}.{field}"))
+                && let Some((rty, disc)) =
+                    prog.resolve_variant_resolved(unit, &format!("{tname}.{field}"))
             {
-                return (
-                    format!("((int32_t){disc})"),
-                    ResolvedType::Enum {
-                        unit: String::new(),
-                        name: resolved_t,
-                    },
-                );
+                return (format!("((int32_t){disc})"), rty);
             }
             // Struct field projection; `out.field` / `param.field` are valid C.
             let (base_c, base_ty) = expr_to_c_typed(prog, unit, env, base);
             let fty = field_resolved_type(prog, &base_ty, field);
-            (format!("({base_c}).{field}"), fty)
+            (format!("({base_c}).{}", c_ident(field)), fty)
         }
         Expr::StructLit { name, fields, .. } => {
             let owner = prog
@@ -3324,7 +3497,7 @@ fn expr_to_c_typed(
                     .expect("checked struct field");
                 inits.push(format!(
                     ".{} = {}",
-                    fd.name,
+                    c_ident(&fd.name),
                     expr_to_c(prog, unit, env, expr)
                 ));
             }

@@ -126,9 +126,54 @@ pub fn go_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
+/// Deterministic, collision-free PascalCase for Go exported field/op
+/// identifiers. Canonical lowercase `snake_case` spellings keep the familiar
+/// `GrantMb` / `ComplexPolicy` spelling; any other spelling (for example
+/// camelCase `aB` that would collide with `a_b`'s `AB`, or names with
+/// leading/double separators) is escaped with an underscore marker plus hex
+/// bytes. Canonical outputs never contain `_`, so the two classes cannot
+/// collide and the mapping is injective over raw names.
+fn go_pascal_ident(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut canonical = !bytes.is_empty() && bytes[0].is_ascii_lowercase();
+    let mut prev_sep = false;
+    if canonical {
+        for (i, &b) in bytes.iter().enumerate() {
+            if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                prev_sep = false;
+            } else if b == b'_' && i > 0 && i + 1 < bytes.len() && !prev_sep {
+                prev_sep = true;
+            } else {
+                canonical = false;
+                break;
+            }
+        }
+    }
+    if canonical {
+        return to_pascal_case(raw);
+    }
+    let base = to_pascal_case(raw);
+    let mut out = String::new();
+    if base.starts_with(|c: char| c.is_ascii_uppercase()) {
+        out.push_str(&base);
+    } else {
+        out.push('X');
+        out.push_str(&base);
+    }
+    out.push('_');
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 /// Deterministic exported Go function name for a native Cairn op.
 pub fn go_op_name(unit_name: &str, op_name: &str) -> String {
-    format!("{}{}", rust_unit_prefix(unit_name), to_pascal_case(op_name))
+    format!(
+        "{}{}",
+        rust_unit_prefix(unit_name),
+        go_pascal_ident(op_name)
+    )
 }
 
 /// Collision-safe exported Go function name for a native Cairn op in `prog`.
@@ -150,16 +195,71 @@ pub fn go_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &
             }
         }
     }
-    let mut cand = go_op_name(unit_name, op_name);
-    while reserved.contains(&cand) {
-        cand.push_str("Op");
+    // Assign every op a package-unique exported name in deterministic
+    // `(unit, op)` order so PascalCase collisions (`a_b` vs `aB`) and
+    // type/op collisions are both resolved consistently at every call site.
+    let mut ops: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            if matches!(op.body, OpBody::Native(_)) {
+                ops.push((u.name.clone(), op.name.clone()));
+            }
+        }
     }
-    cand
+    ops.sort_unstable();
+    let mut used = reserved;
+    let mut assigned: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (uname, oname) in ops {
+        let mut cand = go_op_name(&uname, &oname);
+        while !used.insert(cand.clone()) {
+            cand.push_str("Op");
+        }
+        assigned.insert((uname, oname), cand);
+    }
+    assigned
+        .get(&(unit_name.to_string(), op_name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| go_op_name(unit_name, op_name))
 }
 
 /// Exported Go struct field name for a Cairn product field.
 pub fn go_field_name(field_name: &str) -> String {
-    to_pascal_case(field_name)
+    go_pascal_ident(field_name)
+}
+
+/// Collision-safe exported Go field names for one product struct declaration
+/// in declaration order (e.g. `a_b` and `aB` both PascalCase to `AB`, so the
+/// second receives a deterministic `_2` suffix).
+pub fn go_field_names_in_decl(fields: &[FieldDecl]) -> BTreeMap<String, String> {
+    let mut used = BTreeSet::new();
+    let mut assigned = BTreeMap::new();
+    for fd in fields {
+        let base = go_field_name(&fd.name);
+        let mut cand = base.clone();
+        let mut n = 1usize;
+        while !used.insert(cand.clone()) {
+            n += 1;
+            cand = format!("{base}_{n}");
+        }
+        assigned.insert(fd.name.clone(), cand);
+    }
+    assigned
+}
+
+/// Context-aware Go field spelling for a nominal struct owned by `unit`.
+pub fn go_field_name_for(
+    prog: &ResolvedProgram,
+    unit: &str,
+    type_name: &str,
+    field: &str,
+) -> String {
+    if let Some(fields) = prog.structs.get(&(unit.to_string(), type_name.to_string())) {
+        return go_field_names_in_decl(fields)
+            .get(field)
+            .cloned()
+            .unwrap_or_else(|| go_field_name(field));
+    }
+    go_field_name(field)
 }
 
 /// Exported Go enum constant name for a Cairn variant.
@@ -482,15 +582,16 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                         let _ = writeln!(out, "type {tname} struct{{}}\n");
                         continue;
                     }
+                    let field_names = go_field_names_in_decl(fields);
                     let max_len = fields
                         .iter()
-                        .map(|f| go_field_name(&f.name).len())
+                        .map(|f| field_names[&f.name].len())
                         .max()
                         .unwrap_or(0);
                     let _ = writeln!(out, "type {tname} struct {{");
                     for f in fields {
                         let rty = prog.resolve_type(u, &f.ty).expect("checked field type");
-                        let fname = go_field_name(&f.name);
+                        let fname = field_names[&f.name].clone();
                         let _ = writeln!(
                             out,
                             "\t{fname:<width$} {}",
@@ -873,6 +974,7 @@ impl GoFnGen<'_> {
                     .prog
                     .struct_fields(self.unit, name)
                     .expect("checked struct fields");
+                let field_names = go_field_names_in_decl(decls);
                 let inits: Vec<String> = decls
                     .iter()
                     .map(|fd| {
@@ -883,7 +985,7 @@ impl GoFnGen<'_> {
                             .expect("checked field");
                         format!(
                             "{}: {}",
-                            go_field_name(&fd.name),
+                            field_names[&fd.name],
                             self.emit_expr(fe, locals, PREC_TOP, false)
                         )
                     })
@@ -904,10 +1006,13 @@ impl GoFnGen<'_> {
                 {
                     return self.emit_enum_variant(&resolved_t, field);
                 }
+                let fname = crate::check::expr_struct_type(self.prog, self.unit, base, locals)
+                    .map(|(owner, sname)| go_field_name_for(self.prog, &owner, &sname, field))
+                    .unwrap_or_else(|| go_field_name(field));
                 format!(
                     "{}.{}",
                     self.emit_expr(base, locals, PREC_ATOM, in_if_cond),
-                    go_field_name(field)
+                    fname
                 )
             }
         }
