@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::{self, Write};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,6 +26,7 @@ use crate::llvm::{
     EmitMode, c_ident, c_type_name, cairn_type_base, emit_c_header, emit_llvm_ir,
     extern_wrapper_name, has_extern_exec,
 };
+use crate::proof::extern_symbol_defined_in_input;
 use crate::py_emit::emit_py_module;
 use crate::rust_emit::emit_rust_module;
 use crate::sha256::sha256_hex;
@@ -116,6 +117,7 @@ pub struct LockFile {
     pub archive_sha256: String,
     pub sources: Vec<LockSource>,
     pub header_sha256: Option<String>,
+    pub proof_sha256: Option<String>,
     pub rust_sha256: Option<String>,
     pub go_package: Option<String>,
     pub go_sha256: Option<String>,
@@ -278,7 +280,7 @@ pub fn evaluate_extern_coverage(
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    if extern_c_ops.is_empty() || !extern_inputs.is_empty() {
+    if extern_c_ops.is_empty() {
         return Ok(ExternCoverage {
             policy,
             linked_inputs,
@@ -286,14 +288,39 @@ pub fn evaluate_extern_coverage(
         });
     }
 
+    let input_bytes: Vec<Vec<u8>> = extern_inputs
+        .iter()
+        .map(|p| {
+            read_regular_file_bounded(p, MAX_EXTERN_INPUT_BYTES, "extern input").unwrap_or_default()
+        })
+        .collect();
+    let missing: Vec<(String, String)> = extern_c_ops
+        .iter()
+        .filter(|(_, symbol)| {
+            !input_bytes
+                .iter()
+                .any(|bytes| extern_symbol_defined_in_input(bytes, symbol))
+        })
+        .cloned()
+        .collect();
+
     match policy {
-        ExternPolicy::RequireReal => Err(extern_c_ops
-            .into_iter()
-            .map(|(op, symbol)| ExternRefusal::Uncovered { op, symbol })
-            .collect()),
+        ExternPolicy::RequireReal => {
+            if missing.is_empty() {
+                Ok(ExternCoverage {
+                    policy,
+                    linked_inputs,
+                    stubbed_symbols: Vec::new(),
+                })
+            } else {
+                Err(missing
+                    .into_iter()
+                    .map(|(op, symbol)| ExternRefusal::Uncovered { op, symbol })
+                    .collect())
+            }
+        }
         ExternPolicy::AllowStubs => {
-            let stubbed: BTreeSet<String> =
-                extern_c_ops.into_iter().map(|(_, symbol)| symbol).collect();
+            let stubbed: BTreeSet<String> = missing.into_iter().map(|(_, symbol)| symbol).collect();
             Ok(ExternCoverage {
                 policy,
                 linked_inputs,
@@ -365,6 +392,128 @@ const GENERATED_OUT_ARTIFACTS: &[&str] = &[
     "cairn_exec_rt_release.o",
 ];
 
+/// Reject control/option-like filesystem paths before they reach `clang`,
+/// `cc`, `ar`, or file openers. A leading `-` or `@` could be interpreted as a
+/// compiler response file or option; NUL bytes can never name a real path.
+pub fn validate_safe_path(path: &Path, label: &str) -> Result<(), String> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| format!("{label} path `{}` is not valid UTF-8", path.display()))?;
+    if s.is_empty() {
+        return Err(format!("{label} path must not be empty"));
+    }
+    if s.contains('\0') {
+        return Err(format!("{label} path contains a NUL byte"));
+    }
+    if s.starts_with('-') || s.starts_with('@') {
+        return Err(format!("{label} path `{s}` must not start with `-` or `@`"));
+    }
+    Ok(())
+}
+
+/// Normalize a filesystem path for passing as a standalone argument to an
+/// external compiler/archiver: absolute paths pass through, relative paths are
+/// prefixed with `./` so they can never be mistaken for an option.
+pub fn tool_path_arg(path: &Path) -> String {
+    let s = path.to_string_lossy().into_owned();
+    if path.is_absolute() || s.starts_with("./") {
+        s
+    } else {
+        format!("./{s}")
+    }
+}
+
+const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EXTERN_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_LOCK_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn nofollow_nonblock_flags() -> i32 {
+    // O_NOFOLLOW | O_NONBLOCK (asm-generic fcntl.h)
+    0o400000 | 0o4000
+}
+
+#[cfg(target_os = "macos")]
+fn nofollow_nonblock_flags() -> i32 {
+    // O_NOFOLLOW | O_NONBLOCK
+    0x0100 | 0x0004
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn nofollow_nonblock_flags() -> i32 {
+    0
+}
+
+/// Open `path` as a regular file without following symlinks or blocking on
+/// FIFOs/devices, and read at most `max_bytes` bytes.
+pub fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to read {label} `{}`: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to follow symlink {label} `{}`",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to read non-regular {label} `{}`",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} `{}` exceeds size limit of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow_nonblock_flags())
+            .open(path)
+            .map_err(|e| format!("failed to read {label} `{}`: {e}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)
+        .map_err(|e| format!("failed to read {label} `{}`: {e}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to read {label} `{}`: {e}", path.display()))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to read non-regular {label} `{}`",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} `{}`: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} `{}` exceeds size limit of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Whether the caller requested emitted-target parity verification via
+/// `--verify-emitted` or `CAIRN_VERIFY_EMITTED=1`.
+pub fn verify_emitted_requested(targets: &EmitTargets) -> bool {
+    targets.verify_emitted
+        || env::var("CAIRN_VERIFY_EMITTED")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 fn cleanup_generated_artifacts(out_dir: &Path) {
     for name in GENERATED_OUT_ARTIFACTS {
         let _ = fs::remove_file(out_dir.join(name));
@@ -377,6 +526,47 @@ pub fn verify_and_build_with_targets(
     policy: ExternPolicy,
     targets: &EmitTargets,
 ) -> Result<BuildReport, String> {
+    validate_safe_path(&opts.out_dir, "out directory")?;
+    for ext in &opts.extern_inputs {
+        validate_safe_path(ext, "extern input")?;
+        let meta = fs::symlink_metadata(ext)
+            .map_err(|e| format!("failed to inspect extern input `{}`: {e}", ext.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to follow symlink extern input `{}`",
+                ext.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to use non-regular extern input `{}`",
+                ext.display()
+            ));
+        }
+    }
+    match fs::symlink_metadata(&opts.out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to use symlink as out directory `{}`",
+                    opts.out_dir.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "out path `{}` exists and is not a directory",
+                    opts.out_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect out directory `{}`: {e}",
+                opts.out_dir.display()
+            ));
+        }
+    }
     cleanup_generated_artifacts(&opts.out_dir);
     let result = verify_and_build_with_targets_inner(prog, opts, policy, targets);
     if result.is_err() {
@@ -523,18 +713,18 @@ fn verify_and_build_with_targets_inner(
                 "-O1".to_string(),
                 "-fwrapv".to_string(),
                 "-c".to_string(),
-                native_c_path.to_string_lossy().into_owned(),
+                tool_path_arg(&native_c_path),
                 "-o".to_string(),
-                native_obj_path.to_string_lossy().into_owned(),
+                tool_path_arg(&native_obj_path),
             ],
         )?;
 
         let mut link_args: Vec<String> = vec![
             "-O1".to_string(),
             "-I".to_string(),
-            opts.out_dir.to_string_lossy().into_owned(),
-            driver_c_path.to_string_lossy().into_owned(),
-            native_obj_path.to_string_lossy().into_owned(),
+            tool_path_arg(&opts.out_dir),
+            tool_path_arg(&driver_c_path),
+            tool_path_arg(&native_obj_path),
         ];
         if has_exec {
             let rt_obj = opts.out_dir.join("cairn_exec_rt_verify.o");
@@ -545,18 +735,18 @@ fn verify_and_build_with_targets_inner(
                     "-O1".to_string(),
                     "-DCAIRN_VERIFY_EXEC".to_string(),
                     "-c".to_string(),
-                    exec_rt_c_path.to_string_lossy().into_owned(),
+                    tool_path_arg(&exec_rt_c_path),
                     "-o".to_string(),
-                    rt_obj.to_string_lossy().into_owned(),
+                    tool_path_arg(&rt_obj),
                 ],
             )?;
-            link_args.push(rt_obj.to_string_lossy().into_owned());
+            link_args.push(tool_path_arg(&rt_obj));
         }
         for ext in &opts.extern_inputs {
-            link_args.push(ext.to_string_lossy().into_owned());
+            link_args.push(tool_path_arg(ext));
         }
         link_args.push("-o".to_string());
-        link_args.push(driver_bin_path.to_string_lossy().into_owned());
+        link_args.push(tool_path_arg(&driver_bin_path));
         run_c(cc, &opts.out_dir, &link_args)?;
     } else {
         let verify_obj_path = opts.out_dir.join("verify.o");
@@ -568,17 +758,17 @@ fn verify_and_build_with_targets_inner(
                 "-O1",
                 "-Wno-override-module",
                 "-c",
-                verify_ll_path.to_str().unwrap(),
+                &tool_path_arg(&verify_ll_path),
                 "-o",
-                verify_obj_path.to_str().unwrap(),
+                &tool_path_arg(&verify_obj_path),
             ],
         )?;
 
         let mut link_args: Vec<String> = vec![
             "-O1".to_string(),
             "-I".to_string(),
-            opts.out_dir.to_string_lossy().into_owned(),
-            driver_c_path.to_string_lossy().into_owned(),
+            tool_path_arg(&opts.out_dir),
+            tool_path_arg(&driver_c_path),
             verify_obj_path.to_string_lossy().into_owned(),
         ];
         if has_exec {
@@ -589,18 +779,18 @@ fn verify_and_build_with_targets_inner(
                     "-O1",
                     "-DCAIRN_VERIFY_EXEC",
                     "-c",
-                    exec_rt_c_path.to_str().unwrap(),
+                    &tool_path_arg(&exec_rt_c_path),
                     "-o",
-                    rt_obj.to_str().unwrap(),
+                    &tool_path_arg(&rt_obj),
                 ],
             )?;
-            link_args.push(rt_obj.to_string_lossy().into_owned());
+            link_args.push(tool_path_arg(&rt_obj));
         }
         for ext in &opts.extern_inputs {
-            link_args.push(ext.to_string_lossy().into_owned());
+            link_args.push(tool_path_arg(ext));
         }
         link_args.push("-o".to_string());
-        link_args.push(driver_bin_path.to_string_lossy().into_owned());
+        link_args.push(tool_path_arg(&driver_bin_path));
         let link_refs: Vec<&str> = link_args.iter().map(|s| s.as_str()).collect();
         run_cc(&opts.out_dir, &link_refs)?;
     }
@@ -682,9 +872,9 @@ fn verify_and_build_with_targets_inner(
                 "-O2".to_string(),
                 "-fwrapv".to_string(),
                 "-c".to_string(),
-                release_c_path.to_string_lossy().into_owned(),
+                tool_path_arg(&release_c_path),
                 "-o".to_string(),
-                release_obj_path.to_string_lossy().into_owned(),
+                tool_path_arg(&release_obj_path),
             ],
         )?;
         if has_exec {
@@ -695,9 +885,9 @@ fn verify_and_build_with_targets_inner(
                 &[
                     "-O2".to_string(),
                     "-c".to_string(),
-                    exec_rt_c_path.to_string_lossy().into_owned(),
+                    tool_path_arg(&exec_rt_c_path),
                     "-o".to_string(),
-                    rt_obj.to_string_lossy().into_owned(),
+                    tool_path_arg(&rt_obj),
                 ],
             )?;
             exec_rt_release_obj = Some(rt_obj);
@@ -711,9 +901,9 @@ fn verify_and_build_with_targets_inner(
                 "-O2",
                 "-Wno-override-module",
                 "-c",
-                release_ll_path.to_str().unwrap(),
+                &tool_path_arg(&release_ll_path),
                 "-o",
-                release_obj_path.to_str().unwrap(),
+                &tool_path_arg(&release_obj_path),
             ],
         )?;
         if has_exec {
@@ -723,9 +913,9 @@ fn verify_and_build_with_targets_inner(
                 &[
                     "-O2",
                     "-c",
-                    exec_rt_c_path.to_str().unwrap(),
+                    &tool_path_arg(&exec_rt_c_path),
                     "-o",
-                    rt_obj.to_str().unwrap(),
+                    &tool_path_arg(&rt_obj),
                 ],
             )?;
             exec_rt_release_obj = Some(rt_obj);
@@ -737,11 +927,7 @@ fn verify_and_build_with_targets_inner(
     }
     create_deterministic_archive(&archive_path, &ar_objects)?;
 
-    let verify_emitted = targets.verify_emitted
-        || env::var("CAIRN_VERIFY_EMITTED")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if verify_emitted {
+    if verify_emitted_requested(targets) {
         let diff_res = crate::diff_oracle::verify_emitted_parity(
             prog,
             &opts.out_dir,
@@ -858,11 +1044,14 @@ fn validate_verifier_output(stdout: &str, expected_cases: u64) -> Result<(), Str
 /// Uses `ar rcsD` (GNU/LLVM deterministic mode) and falls back to `ar rcs`
 /// with `ZERO_AR_DATE=1` when `D` is unsupported (e.g. BSD/macOS `ar`).
 fn create_deterministic_archive(archive_path: &Path, objects: &[&Path]) -> Result<(), String> {
+    validate_safe_path(archive_path, "archive")?;
+    let archive_arg = tool_path_arg(archive_path);
+    let object_args: Vec<String> = objects.iter().map(|p| tool_path_arg(p)).collect();
     let _ = fs::remove_file(archive_path);
     let out = Command::new("ar")
         .arg("rcsD")
-        .arg(archive_path)
-        .args(objects)
+        .arg(&archive_arg)
+        .args(&object_args)
         .output()
         .map_err(|e| format!("failed to spawn `ar`: {e}"))?;
     if out.status.success() {
@@ -873,8 +1062,8 @@ fn create_deterministic_archive(archive_path: &Path, objects: &[&Path]) -> Resul
     let fallback = Command::new("ar")
         .env("ZERO_AR_DATE", "1")
         .arg("rcs")
-        .arg(archive_path)
-        .args(objects)
+        .arg(&archive_arg)
+        .args(&object_args)
         .output()
         .map_err(|e| format!("failed to spawn `ar`: {e}"))?;
     if fallback.status.success() {
@@ -3017,7 +3206,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                         }
                         _ => unreachable!("param domain must match struct field type"),
                     };
-                    field_values.push((f.name.clone(), value));
+                    field_values.push((c_ident(&f.name), value));
                 }
                 // Assemble the struct at the innermost field-loop leaf.
                 let pad = "  ".repeat(level);
@@ -3187,11 +3376,11 @@ fn dump_counterexample_inputs(
             && let Some(fields) = prog.struct_fields(unit, tname)
         {
             for f in fields {
+                let fname = c_ident(&f.name);
                 let _ = writeln!(
                     out,
-                    "{pad}  fprintf(stderr, \"  param {}.{name} = %lld\\n\", (long long){cname}.{name});",
-                    p.name,
-                    name = f.name
+                    "{pad}  fprintf(stderr, \"  param {}.{fname} = %lld\\n\", (long long){cname}.{fname});",
+                    p.name
                 );
             }
         } else {
@@ -3207,12 +3396,12 @@ fn dump_counterexample_inputs(
     {
         let fmt = fields
             .iter()
-            .map(|f| format!("{}=%lld", f.name))
+            .map(|f| format!("{}=%lld", c_ident(&f.name)))
             .collect::<Vec<_>>()
             .join(", ");
         let args = fields
             .iter()
-            .map(|f| format!("(long long)out.{}", f.name))
+            .map(|f| format!("(long long)out.{}", c_ident(&f.name)))
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(
@@ -3665,8 +3854,10 @@ pub fn load_units_from_paths(paths: &[PathBuf]) -> Result<LoadedUnits, String> {
                 p.display()
             ));
         }
-        let content =
-            fs::read_to_string(p).map_err(|e| format!("failed to read `{}`: {e}", p.display()))?;
+        validate_safe_path(p, "source")?;
+        let bytes = read_regular_file_bounded(p, MAX_SOURCE_BYTES, "source")?;
+        let content = String::from_utf8(bytes)
+            .map_err(|e| format!("failed to read `{}`: {e}", p.display()))?;
         let sha = sha256_hex(content.as_bytes());
         let unit =
             crate::parser::parse_unit(&content).map_err(|e| format!("{}:{e}", p.display()))?;
@@ -3694,8 +3885,8 @@ pub fn hash_extern_inputs(paths: &[PathBuf]) -> Result<Vec<(String, String)>, St
                 p.display()
             ));
         }
-        let bytes = fs::read(p)
-            .map_err(|e| format!("failed to read extern input `{}`: {e}", p.display()))?;
+        validate_safe_path(p, "extern input")?;
+        let bytes = read_regular_file_bounded(p, MAX_EXTERN_INPUT_BYTES, "extern input")?;
         by_name.insert(name, sha256_hex(&bytes));
     }
     Ok(by_name.into_iter().collect())
@@ -3805,6 +3996,18 @@ pub fn write_lock_spec_with_targets(
     if let Some(s) = emitted.py_sha256 {
         let _ = writeln!(extra, "  \"py_sha256\": \"{}\",", esc(s));
     }
+    let proof_path = spec
+        .archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("cairn.proof.json");
+    let proof_sha256 = read_regular_file_bounded(&proof_path, MAX_LOCK_BYTES, "proof")
+        .ok()
+        .map(|bytes| sha256_hex(&bytes));
+    if let Some(s) = &proof_sha256 {
+        let _ = writeln!(extra, "  \"proof_sha256\": \"{}\",", esc(s));
+    }
     let out = format!(
         "{{\n  \"schema\": \"{LOCK_SCHEMA}\",\n  \"canonical_ir_sha256\": \"{}\",\n  \"archive_sha256\": \"{}\",\n  \"header_sha256\": \"{}\",\n{extra}  \"extern_policy\": \"{}\",\n  \"sources\": {},\n  \"extern_inputs\": {}\n}}\n",
         esc(spec.ir_sha256),
@@ -3849,7 +4052,9 @@ fn parse_lock_sources(val: &Json, field: &str) -> Result<Vec<LockSource>, String
 /// Read a lock file into [`LockFile`]; any parse/shape error is returned so the
 /// caller can classify it as a safe `CacheMiss`.
 pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
-    let text = fs::read_to_string(lock_path)
+    validate_safe_path(lock_path, "lock")?;
+    let bytes = read_regular_file_bounded(lock_path, MAX_LOCK_BYTES, "lock")?;
+    let text = String::from_utf8(bytes)
         .map_err(|e| format!("read lock `{}`: {e}", lock_path.display()))?;
     let root =
         parse_json(&text).map_err(|e| format!("parse lock `{}`: {e}", lock_path.display()))?;
@@ -3892,6 +4097,7 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
         }
     };
     let header_sha256 = opt_str("header_sha256")?;
+    let proof_sha256 = opt_str("proof_sha256")?;
     let rust_sha256 = opt_str("rust_sha256")?;
     let go_package = opt_str("go_package")?;
     let go_sha256 = opt_str("go_sha256")?;
@@ -3922,6 +4128,7 @@ pub fn read_lock_file(lock_path: &Path) -> Result<LockFile, String> {
         archive_sha256,
         sources,
         header_sha256,
+        proof_sha256,
         rust_sha256,
         go_package,
         go_sha256,
@@ -4016,6 +4223,26 @@ fn evaluate_lock_core(
     };
     if sha256_hex(&bytes) != lock.archive_sha256 {
         return Some(tampered("libcairn.a"));
+    }
+    if let Some(expected_proof) = &lock.proof_sha256 {
+        let out_dir = archive_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let proof_path = out_dir.join("cairn.proof.json");
+        if !proof_path.is_file() {
+            return Some(cache_miss(format!(
+                "proof `{}` is missing",
+                proof_path.display()
+            )));
+        }
+        let bytes = match read_regular_file_bounded(&proof_path, MAX_LOCK_BYTES, "proof") {
+            Ok(bytes) => bytes,
+            Err(e) => return Some(cache_miss(format!("cannot read {e}"))),
+        };
+        if sha256_hex(&bytes) != *expected_proof {
+            return Some(tampered("cairn.proof.json"));
+        }
     }
     None
 }

@@ -230,21 +230,49 @@ fn enumerate_values(
     }
 }
 
+/// Hard caps shared across the fail-closed C subset interpreter so crafted or
+/// enormous extern C inputs fail closed cleanly instead of exhausting the host
+/// stack or CPU.
+const C_MAX_RECURSION: usize = 128;
+const C_MAX_TOKENS: usize = 100_000;
+const MAX_PARAM_COUNT: usize = 64;
+const SEMANTIC_FUEL: usize = 5_000_000;
+
 fn walk_param_cases(
     per_param: &[Vec<Value>],
-    idx: usize,
-    current: &mut Vec<Value>,
     cb: &mut dyn FnMut(&[Value]) -> Result<(), String>,
 ) -> Result<(), String> {
-    if idx == per_param.len() {
-        return cb(current);
+    if per_param.len() > MAX_PARAM_COUNT {
+        return Err(format!(
+            "semantic re-verification: op has {} parameters exceeding the cap of {MAX_PARAM_COUNT}",
+            per_param.len()
+        ));
     }
-    for v in &per_param[idx] {
-        current.push(v.clone());
-        walk_param_cases(per_param, idx + 1, current, cb)?;
-        current.pop();
+    if per_param.iter().any(|vals| vals.is_empty()) {
+        return Ok(());
     }
-    Ok(())
+    if per_param.is_empty() {
+        return cb(&[]);
+    }
+    let mut idx = vec![0usize; per_param.len()];
+    let mut current: Vec<Value> = per_param.iter().map(|vals| vals[0].clone()).collect();
+    loop {
+        cb(&current)?;
+        let mut k = per_param.len();
+        loop {
+            if k == 0 {
+                return Ok(());
+            }
+            k -= 1;
+            idx[k] += 1;
+            if idx[k] < per_param[k].len() {
+                current[k] = per_param[k][idx[k]].clone();
+                break;
+            }
+            idx[k] = 0;
+            current[k] = per_param[k][0].clone();
+        }
+    }
 }
 
 /// Re-verify every rule and runtime trace contract that is not already fully
@@ -254,7 +282,8 @@ pub fn verify_proof_semantics(
     stubbed_symbols: &BTreeSet<String>,
     extern_inputs: &[Vec<u8>],
 ) -> Result<(), String> {
-    let mut sem = Semantics::new(prog, extern_inputs);
+    let sem = Semantics::new(prog, extern_inputs);
+    let mut fuel = SEMANTIC_FUEL;
 
     for unit in &prog.units {
         for op in &unit.ops {
@@ -276,9 +305,8 @@ pub fn verify_proof_semantics(
             for (p, pd) in op.params.iter().zip(&domains) {
                 per_param.push(enumerate_values(prog, unit, &p.ty, &pd.domain)?);
             }
-            let mut current = Vec::with_capacity(op.params.len());
-            walk_param_cases(&per_param, 0, &mut current, &mut |args| {
-                let mut interp = Interp::new(&sem, stubbed_symbols);
+            walk_param_cases(&per_param, &mut |args| {
+                let mut interp = Interp::new(&sem, stubbed_symbols, &mut fuel);
                 interp.record_traces = needs_trace_check;
                 let out = interp.exec_op(unit, op, args.to_vec())?;
                 if needs_trace_check {
@@ -297,7 +325,6 @@ pub fn verify_proof_semantics(
             })?;
         }
     }
-    let _ = &mut sem;
     Ok(())
 }
 
@@ -309,28 +336,32 @@ struct Interp<'s, 'p> {
     trace: Vec<i32>,
     trace_overflow: bool,
     record_traces: bool,
-    fuel: usize,
+    fuel: &'s mut usize,
     depth: usize,
 }
 
 impl<'s, 'p> Interp<'s, 'p> {
-    fn new(sem: &'s Semantics<'p>, stubbed_symbols: &'s BTreeSet<String>) -> Self {
+    fn new(
+        sem: &'s Semantics<'p>,
+        stubbed_symbols: &'s BTreeSet<String>,
+        fuel: &'s mut usize,
+    ) -> Self {
         Self {
             sem,
             stubbed_symbols,
             trace: Vec::new(),
             trace_overflow: false,
             record_traces: false,
-            fuel: 4_000_000,
+            fuel,
             depth: 0,
         }
     }
 
     fn burn(&mut self, n: usize) -> Result<(), String> {
-        self.fuel = self
-            .fuel
+        let remaining = (*self.fuel)
             .checked_sub(n)
             .ok_or_else(|| "semantic evaluation fuel exhausted".to_string())?;
+        *self.fuel = remaining;
         Ok(())
     }
 
@@ -414,9 +445,9 @@ impl<'s, 'p> Interp<'s, 'p> {
                             .iter()
                             .map(|v| value_to_loose_cval(self.sem.prog, v))
                             .collect::<Result<_, String>>()?;
-                        let ret_cval =
-                            self.sem
-                                .call_c_function(symbol, &cargs, &mut self.fuel, self.depth)?;
+                        let ret_cval = self
+                            .sem
+                            .call_c_function(symbol, &cargs, self.fuel, self.depth, None)?;
                         cval_to_value(self.sem.prog, &ret_cval, &ret_rty)?
                     };
                     // The generated extern wrapper enforces boundary rules at
@@ -1124,6 +1155,11 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
     let mut out = Vec::new();
     let mut line_start = true;
     while i < bytes.len() {
+        if out.len() >= C_MAX_TOKENS {
+            return Err(format!(
+                "line {line}: C token count exceeds cap of {C_MAX_TOKENS} tokens"
+            ));
+        }
         let b = bytes[i];
         if b == b'\n' {
             line += 1;
@@ -1131,20 +1167,75 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             i += 1;
             continue;
         }
+        if b == b'\r' {
+            i += 1;
+            continue;
+        }
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
+        if b == b'\\' {
+            return Err(format!(
+                "line {line}: backslash line continuation / character is not supported in C source"
+            ));
+        }
         if line_start && b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
             }
+            let dstart = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let directive = &text[dstart..j];
+            if directive != "include" {
+                return Err(format!(
+                    "line {line}: unsupported C preprocessor directive `#{directive}`"
+                ));
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k] != b'\n' {
+                if bytes[k] == b'\\' {
+                    return Err(format!(
+                        "line {line}: backslash line continuation in C preprocessor directive is not supported"
+                    ));
+                }
+                k += 1;
+            }
+            let rest = text[j..k].trim();
+            let valid_include = if let Some(after) = rest.strip_prefix('<') {
+                after.find('>').is_some_and(|pos| {
+                    let tail = after[pos + 1..].trim();
+                    tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")
+                })
+            } else if let Some(after) = rest.strip_prefix('"') {
+                after.find('"').is_some_and(|pos| {
+                    let tail = after[pos + 1..].trim();
+                    tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")
+                })
+            } else {
+                false
+            };
+            if !valid_include {
+                return Err(format!(
+                    "line {line}: malformed C `#include` directive `{rest}`"
+                ));
+            }
+            i = k;
             continue;
         }
         line_start = false;
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\n' | b'\r')
+                {
+                    return Err(format!(
+                        "line {line}: backslash line continuation in C comment is not supported"
+                    ));
+                }
                 i += 1;
             }
             continue;
@@ -1155,6 +1246,12 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             while i + 1 < bytes.len() {
                 if bytes[i] == b'\n' {
                     line += 1;
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\n' | b'\r')
+                {
+                    return Err(format!(
+                        "line {line}: backslash line continuation in C comment is not supported"
+                    ));
                 }
                 if bytes[i] == b'*' && bytes[i + 1] == b'/' {
                     i += 2;
@@ -1175,6 +1272,11 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        return Err(format!(
+                            "line {line}: backslash line continuation in C string literal is not supported"
+                        ));
+                    }
                     i += 2;
                     continue;
                 }
@@ -1212,7 +1314,13 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
                     b'0' => 0,
                     b'\\' => b'\\',
                     b'\'' => b'\'',
-                    other => other,
+                    b'"' => b'"',
+                    other => {
+                        return Err(format!(
+                            "line {line}: unsupported C character escape `\\{}`",
+                            other as char
+                        ));
+                    }
                 }
             } else {
                 let c = *bytes
@@ -1234,40 +1342,89 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
         if b.is_ascii_digit() {
             let start = i;
             let mut is_hex = false;
+            let mut digit_start = i;
             if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X') {
                 is_hex = true;
                 i += 2;
+                digit_start = i;
                 while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
                     i += 1;
+                }
+                if i == digit_start {
+                    return Err(format!("line {line}: invalid C hex integer literal"));
                 }
             } else {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-            }
-            let digits = if is_hex {
-                &text[start + 2..i]
-            } else {
-                &text[start..i]
-            };
-            let radix = if is_hex { 16 } else { 10 };
-            let mut val = i128::from_str_radix(digits, radix)
-                .map_err(|_| format!("line {line}: invalid C integer literal `{digits}`"))?;
-            let mut suffix_l = false;
-            while i < bytes.len() && matches!(bytes[i], b'u' | b'U' | b'l' | b'L') {
-                if matches!(bytes[i], b'l' | b'L') {
-                    suffix_l = true;
+                if bytes[start] == b'0' && i - start > 1 {
+                    return Err(format!(
+                        "line {line}: octal C integer literal `{}` is not supported",
+                        &text[start..i]
+                    ));
                 }
+            }
+            let digits = &text[digit_start..i];
+            let suffix_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if val > i128::from(i64::MAX) {
-                val = i128::from(val as u64);
-                if val > i128::from(i64::MAX) {
-                    return Err(format!("line {line}: C integer literal out of i64 range"));
+            let suffix = &text[suffix_start..i];
+            let mut suffix_l = false;
+            for ch in suffix.chars() {
+                match ch {
+                    'l' | 'L' => {
+                        if suffix_l {
+                            return Err(format!(
+                                "line {line}: invalid C integer suffix `{suffix}`"
+                            ));
+                        }
+                        suffix_l = true;
+                    }
+                    'u' | 'U' => {
+                        return Err(format!(
+                            "line {line}: unsigned C integer suffix `{suffix}` is not supported"
+                        ));
+                    }
+                    other => {
+                        return Err(format!(
+                            "line {line}: unsupported C integer suffix `{suffix}` (saw `{other}`)"
+                        ));
+                    }
                 }
             }
+            let radix = if is_hex { 16 } else { 10 };
+            let raw_val = u128::from_str_radix(digits, radix)
+                .map_err(|_| format!("line {line}: invalid C integer literal `{digits}`"))?;
+            let val: i64 = if is_hex {
+                if suffix_l {
+                    if raw_val > i64::MAX as u128 {
+                        return Err(format!(
+                            "line {line}: C hex integer literal `{}` out of i64 range",
+                            &text[start..suffix_start]
+                        ));
+                    }
+                    raw_val as i64
+                } else {
+                    if raw_val > i32::MAX as u128 {
+                        return Err(format!(
+                            "line {line}: C hex literal `{}` exceeds signed 32-bit int range; unsigned/long hex promotion is not supported",
+                            &text[start..suffix_start]
+                        ));
+                    }
+                    raw_val as i64
+                }
+            } else {
+                if raw_val > i64::MAX as u128 {
+                    return Err(format!(
+                        "line {line}: C integer literal `{}` out of i64 range",
+                        &text[start..suffix_start]
+                    ));
+                }
+                raw_val as i64
+            };
             out.push(CTok {
-                kind: CTokKind::Num(val as i64, suffix_l),
+                kind: CTokKind::Num(val, suffix_l),
                 line,
             });
             continue;
@@ -1325,11 +1482,18 @@ struct CFunction {
     params: Vec<(String, CType)>,
     body: Vec<CTok>,
     line: usize,
+    is_static: bool,
+    tu_id: usize,
 }
 
 struct Semantics<'a> {
     prog: &'a ResolvedProgram,
+    /// Non-`static` C function definitions, globally linkable from extern "c".
     cfuncs: BTreeMap<String, CFunction>,
+    /// Per-translation-unit `static` functions (internal linkage).
+    tu_statics: Vec<BTreeMap<String, CFunction>>,
+    /// Fail-closed diagnostics for duplicate or invalid global definitions.
+    c_name_errors: BTreeMap<String, String>,
     macros: BTreeMap<String, i64>,
     c_errors: Vec<String>,
     binary_input_present: bool,
@@ -1359,6 +1523,8 @@ impl<'a> Semantics<'a> {
         let mut sem = Self {
             prog,
             cfuncs: BTreeMap::new(),
+            tu_statics: Vec::new(),
+            c_name_errors: BTreeMap::new(),
             macros,
             c_errors: Vec::new(),
             binary_input_present: false,
@@ -1375,10 +1541,39 @@ impl<'a> Semantics<'a> {
                 continue;
             };
             sem.c_input_present = true;
-            match sem.parse_c_translation_unit(text) {
+            let tu_id = sem.tu_statics.len();
+            sem.tu_statics.push(BTreeMap::new());
+            match sem.parse_c_translation_unit(text, tu_id) {
                 Ok(funcs) => {
                     for f in funcs {
-                        sem.cfuncs.insert(f.name.clone(), f);
+                        if f.is_static {
+                            if sem.tu_statics[tu_id].contains_key(&f.name) {
+                                sem.c_errors.push(format!(
+                                    "duplicate static C definition of `{}` in the same translation unit (line {})",
+                                    f.name, f.line
+                                ));
+                                sem.c_name_errors.insert(
+                                    f.name.clone(),
+                                    format!(
+                                        "duplicate static C definition of `{}` in the same translation unit (line {})",
+                                        f.name, f.line
+                                    ),
+                                );
+                            } else {
+                                sem.tu_statics[tu_id].insert(f.name.clone(), f);
+                            }
+                        } else if sem.cfuncs.contains_key(&f.name)
+                            || sem.c_name_errors.contains_key(&f.name)
+                        {
+                            let msg = format!(
+                                "duplicate non-static C definition of `{}` across extern inputs (line {})",
+                                f.name, f.line
+                            );
+                            sem.c_errors.push(msg.clone());
+                            sem.c_name_errors.insert(f.name.clone(), msg);
+                        } else {
+                            sem.cfuncs.insert(f.name.clone(), f);
+                        }
                     }
                 }
                 Err(e) => sem.c_errors.push(e),
@@ -1410,10 +1605,10 @@ impl<'a> Semantics<'a> {
         let joined = idents.join(" ");
         match joined.as_str() {
             "bool" => return Ok(CType::Bool),
-            "int" | "int32_t" | "uint32_t" | "unsigned" | "unsigned int" | "signed" => {
+            "int" | "int32_t" | "signed" => {
                 return Ok(CType::I32);
             }
-            "int64_t" | "long" | "long long" | "int64" | "uint64_t" => {
+            "int64_t" | "long" | "long long" | "int64" => {
                 return Ok(CType::I64);
             }
             _ => {}
@@ -1435,7 +1630,11 @@ impl<'a> Semantics<'a> {
         Err(format!("unsupported C type `{joined}`"))
     }
 
-    fn parse_c_translation_unit(&mut self, text: &str) -> Result<Vec<CFunction>, String> {
+    fn parse_c_translation_unit(
+        &mut self,
+        text: &str,
+        tu_id: usize,
+    ) -> Result<Vec<CFunction>, String> {
         let toks = lex_c(text)?;
         let mut funcs = Vec::new();
         let mut i = 0usize;
@@ -1505,6 +1704,7 @@ impl<'a> Semantics<'a> {
                     toks[at].line
                 )
             })?;
+            let is_static = header[..open - 1].iter().any(|t| t.is_ident("static"));
             let ret_type = self.resolve_c_type(&header[..open - 1])?;
             let params_toks = &header[open + 1..close];
             let params = if params_toks.is_empty()
@@ -1539,6 +1739,8 @@ impl<'a> Semantics<'a> {
                 params,
                 body,
                 line: toks[at].line,
+                is_static,
+                tu_id,
             });
             i = j;
         }
@@ -1575,34 +1777,65 @@ impl<'a> Semantics<'a> {
         Ok(params)
     }
 
+    fn resolve_c_function(
+        &self,
+        name: &str,
+        caller_tu: Option<usize>,
+    ) -> Result<CFunction, String> {
+        if let Some(err) = self.c_name_errors.get(name) {
+            return Err(format!(
+                "semantic re-verification cannot cover extern symbol `{name}`: {err}"
+            ));
+        }
+        if let Some(tu) = caller_tu
+            && let Some(f) = self.tu_statics.get(tu).and_then(|m| m.get(name))
+        {
+            return Ok(f.clone());
+        }
+        if let Some(f) = self.cfuncs.get(name) {
+            return Ok(f.clone());
+        }
+        if self
+            .tu_statics
+            .iter()
+            .any(|m| m.get(name).is_some_and(|f| f.is_static))
+        {
+            return Err(format!(
+                "semantic re-verification cannot cover extern symbol `{name}`: definition is `static` (internal linkage) and not externally visible"
+            ));
+        }
+        Err(if self.binary_input_present {
+            format!(
+                "semantic re-verification cannot cover extern symbol `{name}` from binary/object input"
+            )
+        } else if !self.c_errors.is_empty() {
+            format!(
+                "semantic re-verification cannot cover extern symbol `{name}`: {}",
+                self.c_errors[0]
+            )
+        } else if !self.c_input_present {
+            format!(
+                "semantic re-verification cannot cover extern symbol `{name}`: no extern C source is bound"
+            )
+        } else {
+            format!(
+                "semantic re-verification cannot find C definition of `{name}` in bound extern inputs"
+            )
+        })
+    }
+
     fn call_c_function(
         &self,
         name: &str,
         args: &[CVal],
         fuel: &mut usize,
         depth: usize,
+        caller_tu: Option<usize>,
     ) -> Result<CVal, String> {
-        if depth > 128 {
+        if depth > C_MAX_RECURSION {
             return Err("semantic C interpreter recursion depth exceeded".into());
         }
-        let f = self.cfuncs.get(name).cloned().ok_or_else(|| {
-            if self.binary_input_present {
-                format!(
-                    "semantic re-verification cannot cover extern symbol `{name}` from binary/object input"
-                )
-            } else if !self.c_errors.is_empty() {
-                format!(
-                    "semantic re-verification cannot cover extern symbol `{name}`: {}",
-                    self.c_errors[0]
-                )
-            } else if !self.c_input_present {
-                format!(
-                    "semantic re-verification cannot cover extern symbol `{name}`: no extern C source is bound"
-                )
-            } else {
-                format!("semantic re-verification cannot find C definition of `{name}` in bound extern inputs")
-            }
-        })?;
+        let f = self.resolve_c_function(name, caller_tu)?;
         if args.len() != f.params.len() {
             return Err(format!(
                 "C function `{name}` expects {} args, got {} (line {})",
@@ -1620,6 +1853,9 @@ impl<'a> Semantics<'a> {
             pos: 0,
             scopes: vec![frame],
             fuel,
+            evaluate: true,
+            rec_depth: depth,
+            tu_id: f.tu_id,
         };
         let flow = cx.exec_stmts(self, &f.ret_type, depth + 1)?;
         match flow {
@@ -1657,20 +1893,43 @@ impl<'a> Semantics<'a> {
 
 // ===================== C expression/statement interpreter =====================
 
+const MAX_CAST_LOOKAHEAD: usize = 32;
+
 struct Cx<'a> {
     toks: &'a [CTok],
     pos: usize,
     scopes: Vec<BTreeMap<String, (CType, CVal)>>,
     fuel: &'a mut usize,
+    evaluate: bool,
+    rec_depth: usize,
+    tu_id: usize,
+}
+
+fn c_dummy() -> CVal {
+    CVal::Int(0, CType::I32)
 }
 
 impl<'a> Cx<'a> {
     fn burn(&mut self) -> Result<(), String> {
-        *self.fuel = self
-            .fuel
+        let remaining = (*self.fuel)
             .checked_sub(1)
             .ok_or_else(|| "semantic C evaluation fuel exhausted".to_string())?;
+        *self.fuel = remaining;
         Ok(())
+    }
+
+    fn enter_rec(&mut self) -> Result<(), String> {
+        if self.rec_depth >= C_MAX_RECURSION {
+            return Err(format!(
+                "semantic C interpreter recursion depth limit ({C_MAX_RECURSION}) exceeded"
+            ));
+        }
+        self.rec_depth += 1;
+        Ok(())
+    }
+
+    fn leave_rec(&mut self) {
+        self.rec_depth -= 1;
     }
 
     fn peek(&self) -> Option<&CTok> {
@@ -1732,6 +1991,7 @@ impl<'a> Cx<'a> {
             if tok.is_punct("}") {
                 return Ok(Flow::Normal);
             }
+            self.burn()?;
             if let Flow::Return(v) = self.exec_stmt(sem, ret_type, depth)? {
                 return Ok(Flow::Return(v));
             }
@@ -1745,6 +2005,18 @@ impl<'a> Cx<'a> {
         ret_type: &CType,
         depth: usize,
     ) -> Result<CFlow, String> {
+        self.enter_rec()?;
+        let r = self.exec_stmt_inner(sem, ret_type, depth);
+        self.leave_rec();
+        r
+    }
+
+    fn exec_stmt_inner(
+        &mut self,
+        sem: &Semantics<'_>,
+        ret_type: &CType,
+        depth: usize,
+    ) -> Result<CFlow, String> {
         self.burn()?;
         if self.take_punct(";") {
             return Ok(Flow::Normal);
@@ -1753,8 +2025,9 @@ impl<'a> Cx<'a> {
             self.scopes.push(BTreeMap::new());
             let flow = self.exec_stmts(sem, ret_type, depth);
             self.scopes.pop();
+            let flow = flow?;
             self.expect_punct("}")?;
-            return flow;
+            return Ok(flow);
         }
         if let Some(kw) = self.peek().and_then(CTok::ident).map(str::to_string) {
             match kw.as_str() {
@@ -1934,12 +2207,21 @@ impl<'a> Cx<'a> {
     }
 
     fn skip_stmt(&mut self) -> Result<(), String> {
+        self.enter_rec()?;
+        let r = self.skip_stmt_inner();
+        self.leave_rec();
+        r
+    }
+
+    fn skip_stmt_inner(&mut self) -> Result<(), String> {
+        self.burn()?;
         if self.take_punct(";") {
             return Ok(());
         }
         if self.peek_punct("{") {
             let mut depth = 0i32;
             while let Some(tok) = self.peek().cloned() {
+                self.burn()?;
                 self.pos += 1;
                 if tok.is_punct("{") {
                     depth += 1;
@@ -1974,7 +2256,8 @@ impl<'a> Cx<'a> {
         }
         let mut paren = 0i32;
         let mut brace = 0i32;
-        while let Some(tok) = self.peek() {
+        while let Some(tok) = self.peek().cloned() {
+            self.burn()?;
             if tok.is_punct("(") {
                 paren += 1;
             } else if tok.is_punct(")") {
@@ -1998,6 +2281,7 @@ impl<'a> Cx<'a> {
     fn skip_balanced_parens(&mut self) -> Result<(), String> {
         let mut depth = 1i32;
         while let Some(tok) = self.peek().cloned() {
+            self.burn()?;
             self.pos += 1;
             if tok.is_punct("(") {
                 depth += 1;
@@ -2034,7 +2318,11 @@ impl<'a> Cx<'a> {
         }
         let val = if self.take_punct("=") {
             let v = self.parse_expr(sem, depth)?;
-            convert_cval(&v, &cty)?
+            if self.evaluate {
+                convert_cval(&v, &cty)?
+            } else {
+                default_cval(sem.prog, &cty)?
+            }
         } else {
             default_cval(sem.prog, &cty)?
         };
@@ -2069,17 +2357,46 @@ impl<'a> Cx<'a> {
     }
 
     fn parse_expr(&mut self, sem: &Semantics<'_>, depth: usize) -> Result<CVal, String> {
-        self.parse_ternary(sem, depth)
+        self.enter_rec()?;
+        let r = self.parse_ternary(sem, depth);
+        self.leave_rec();
+        r
+    }
+
+    fn parse_with_eval(
+        &mut self,
+        sem: &Semantics<'_>,
+        depth: usize,
+        eval: bool,
+    ) -> Result<CVal, String> {
+        let saved = self.evaluate;
+        self.evaluate = eval && saved;
+        let r = self.parse_expr(sem, depth);
+        self.evaluate = saved;
+        r
     }
 
     fn parse_ternary(&mut self, sem: &Semantics<'_>, depth: usize) -> Result<CVal, String> {
+        self.enter_rec()?;
+        let r = self.parse_ternary_inner(sem, depth);
+        self.leave_rec();
+        r
+    }
+
+    fn parse_ternary_inner(&mut self, sem: &Semantics<'_>, depth: usize) -> Result<CVal, String> {
         let cond = self.parse_binary(sem, depth, 0)?;
         if self.take_punct("?") {
+            if !self.evaluate {
+                let _ = self.parse_with_eval(sem, depth, false)?;
+                self.expect_punct(":")?;
+                let _ = self.parse_with_eval(sem, depth, false)?;
+                return Ok(c_dummy());
+            }
             let truthy = cval_truthy(&cond)?;
-            let then_val = self.parse_expr(sem, depth)?;
+            let then_val = self.parse_with_eval(sem, depth, truthy)?;
             self.expect_punct(":")?;
-            let else_val = self.parse_expr(sem, depth)?;
-            if truthy { Ok(then_val) } else { Ok(else_val) }
+            let else_val = self.parse_with_eval(sem, depth, !truthy)?;
+            Ok(if truthy { then_val } else { else_val })
         } else {
             Ok(cond)
         }
@@ -2099,9 +2416,18 @@ impl<'a> Cx<'a> {
             self.pos += 1;
             self.burn()?;
             if op == "&&" {
+                if !self.evaluate {
+                    let _ = self.parse_binary(sem, depth, prec + 1)?;
+                    lhs = c_dummy();
+                    continue;
+                }
                 let lt = cval_truthy(&lhs)?;
                 if !lt {
-                    let _ = self.parse_binary(sem, depth, prec + 1)?;
+                    let saved = self.evaluate;
+                    self.evaluate = false;
+                    let r = self.parse_binary(sem, depth, prec + 1);
+                    self.evaluate = saved;
+                    r?;
                     lhs = CVal::Bool(false);
                     continue;
                 }
@@ -2110,9 +2436,18 @@ impl<'a> Cx<'a> {
                 continue;
             }
             if op == "||" {
+                if !self.evaluate {
+                    let _ = self.parse_binary(sem, depth, prec + 1)?;
+                    lhs = c_dummy();
+                    continue;
+                }
                 let lt = cval_truthy(&lhs)?;
                 if lt {
-                    let _ = self.parse_binary(sem, depth, prec + 1)?;
+                    let saved = self.evaluate;
+                    self.evaluate = false;
+                    let r = self.parse_binary(sem, depth, prec + 1);
+                    self.evaluate = saved;
+                    r?;
                     lhs = CVal::Bool(true);
                     continue;
                 }
@@ -2121,7 +2456,11 @@ impl<'a> Cx<'a> {
                 continue;
             }
             let rhs = self.parse_binary(sem, depth, prec + 1)?;
-            lhs = apply_c_binop(op, lhs, rhs)?;
+            lhs = if self.evaluate {
+                apply_c_binop(op, lhs, rhs)?
+            } else {
+                c_dummy()
+            };
         }
         Ok(lhs)
     }
@@ -2158,34 +2497,62 @@ impl<'a> Cx<'a> {
     }
 
     fn parse_unary(&mut self, sem: &Semantics<'_>, depth: usize) -> Result<CVal, String> {
+        self.enter_rec()?;
+        let r = self.parse_unary_inner(sem, depth);
+        self.leave_rec();
+        r
+    }
+
+    fn parse_unary_inner(&mut self, sem: &Semantics<'_>, depth: usize) -> Result<CVal, String> {
         self.burn()?;
         if self.peek_punct("(") {
             // Try a cast `(type) unary`; otherwise parse parenthesized expr.
             let start = self.pos + 1;
-            let mut depth_p = 1i32;
-            let mut j = start;
-            while j < self.toks.len() {
-                if self.toks[j].is_punct("(") {
-                    depth_p += 1;
-                } else if self.toks[j].is_punct(")") {
-                    depth_p -= 1;
-                    if depth_p == 0 {
+            let looks_like_cast = self.toks.get(start).and_then(CTok::ident).is_some();
+            if looks_like_cast {
+                let mut depth_p = 1i32;
+                let mut j = start;
+                let mut scanned = 0usize;
+                while j < self.toks.len() && scanned < MAX_CAST_LOOKAHEAD {
+                    let t = &self.toks[j];
+                    if t.is_punct("(") {
+                        depth_p += 1;
+                    } else if t.is_punct(")") {
+                        depth_p -= 1;
+                        if depth_p == 0 {
+                            break;
+                        }
+                    } else if t.is_punct(";")
+                        || t.is_punct("{")
+                        || t.is_punct("}")
+                        || t.is_punct(",")
+                        || t.is_punct("?")
+                        || t.is_punct(":")
+                    {
+                        depth_p = -1;
                         break;
                     }
+                    j += 1;
+                    scanned += 1;
                 }
-                j += 1;
-            }
-            if depth_p == 0
-                && let Ok(cty) = sem.resolve_c_type(&self.toks[start..j])
-            {
-                self.pos = j + 1;
-                let inner = self.parse_unary(sem, depth)?;
-                return convert_cval(&inner, &cty);
+                if depth_p == 0
+                    && scanned <= MAX_CAST_LOOKAHEAD
+                    && let Ok(cty) = sem.resolve_c_type(&self.toks[start..j])
+                {
+                    self.pos = j + 1;
+                    let inner = self.parse_unary(sem, depth)?;
+                    return if self.evaluate {
+                        convert_cval(&inner, &cty)
+                    } else {
+                        Ok(c_dummy())
+                    };
+                }
             }
             self.pos += 1;
             let inner = self.parse_expr(sem, depth)?;
             self.expect_punct(")")?;
-            return self.parse_postfix(sem, inner);
+            let projected = self.parse_postfix(inner)?;
+            return Ok(if self.evaluate { projected } else { c_dummy() });
         }
         if let Some(CTok {
             kind: CTokKind::Punct(p),
@@ -2196,6 +2563,9 @@ impl<'a> Cx<'a> {
             if matches!(op.as_str(), "!" | "~" | "-" | "+") {
                 self.pos += 1;
                 let inner = self.parse_unary(sem, depth)?;
+                if !self.evaluate {
+                    return Ok(c_dummy());
+                }
                 return match (op.as_str(), inner) {
                     ("!", v) => Ok(CVal::Bool(!cval_truthy(&v)?)),
                     ("+", v) => Ok(v),
@@ -2223,14 +2593,18 @@ impl<'a> Cx<'a> {
             }
         }
         let primary = self.parse_primary(sem, depth)?;
-        self.parse_postfix(sem, primary)
+        let projected = self.parse_postfix(primary)?;
+        Ok(if self.evaluate { projected } else { c_dummy() })
     }
 
-    fn parse_postfix(&mut self, sem: &Semantics<'_>, mut val: CVal) -> Result<CVal, String> {
+    fn parse_postfix(&mut self, mut val: CVal) -> Result<CVal, String> {
         while self.take_punct(".") {
             let field = self
                 .take_ident()
                 .ok_or_else(|| "expected field name after `.`".to_string())?;
+            if !self.evaluate {
+                continue;
+            }
             let CVal::Struct(mut fields) = val else {
                 return Err("field projection `.` on non-struct".to_string());
             };
@@ -2241,7 +2615,6 @@ impl<'a> Cx<'a> {
         if self.peek_punct("(") {
             return Err("call of non-function value is not supported".into());
         }
-        let _ = sem;
         Ok(val)
     }
 
@@ -2253,6 +2626,9 @@ impl<'a> Cx<'a> {
         match tok.kind {
             CTokKind::Num(v, is64) => {
                 self.pos += 1;
+                if !self.evaluate {
+                    return Ok(c_dummy());
+                }
                 if is64 || v < i64::from(i32::MIN) || v > i64::from(i32::MAX) {
                     Ok(CVal::Int(v, CType::I64))
                 } else {
@@ -2261,23 +2637,36 @@ impl<'a> Cx<'a> {
             }
             CTokKind::Char(c) => {
                 self.pos += 1;
-                Ok(CVal::Int(c, CType::I32))
+                Ok(if self.evaluate {
+                    CVal::Int(c, CType::I32)
+                } else {
+                    c_dummy()
+                })
             }
             CTokKind::Str => Err("C string literals are not supported in expressions".into()),
             CTokKind::Punct(p) if p == "(" => {
                 self.pos += 1;
                 let v = self.parse_expr(sem, depth)?;
                 self.expect_punct(")")?;
-                Ok(v)
+                Ok(if self.evaluate { v } else { c_dummy() })
             }
             CTokKind::Punct(p) => Err(format!("unexpected C token `{p}` in expression")),
             CTokKind::Ident(name) => {
                 self.pos += 1;
+                self.burn()?;
                 if name == "true" {
-                    return Ok(CVal::Bool(true));
+                    return Ok(if self.evaluate {
+                        CVal::Bool(true)
+                    } else {
+                        c_dummy()
+                    });
                 }
                 if name == "false" {
-                    return Ok(CVal::Bool(false));
+                    return Ok(if self.evaluate {
+                        CVal::Bool(false)
+                    } else {
+                        c_dummy()
+                    });
                 }
                 if self.take_punct("(") {
                     let mut args = Vec::new();
@@ -2290,21 +2679,42 @@ impl<'a> Cx<'a> {
                             self.expect_punct(",")?;
                         }
                     }
-                    return sem.call_c_function(&name, &args, self.fuel, depth + 1);
+                    if self.evaluate {
+                        return sem.call_c_function(
+                            &name,
+                            &args,
+                            self.fuel,
+                            depth + 1,
+                            Some(self.tu_id),
+                        );
+                    }
+                    let f = sem.resolve_c_function(&name, Some(self.tu_id))?;
+                    if args.len() != f.params.len() {
+                        return Err(format!(
+                            "C function `{name}` expects {} args, got {} (line {})",
+                            f.params.len(),
+                            args.len(),
+                            f.line
+                        ));
+                    }
+                    return Ok(c_dummy());
                 }
                 if let Some(v) = self.lookup(&name) {
-                    return Ok(v.1);
+                    return Ok(if self.evaluate { v.1 } else { c_dummy() });
                 }
                 let const_val = match name.as_str() {
                     "INT32_MIN" => Some((i64::from(i32::MIN), CType::I32)),
                     "INT32_MAX" => Some((i64::from(i32::MAX), CType::I32)),
                     "INT64_MIN" => Some((i64::MIN, CType::I64)),
                     "INT64_MAX" => Some((i64::MAX, CType::I64)),
-                    "UINT32_MAX" => Some((i64::from(u32::MAX), CType::I64)),
                     _ => sem.macros.get(&name).map(|v| (*v, CType::I32)),
                 };
                 if let Some((v, ty)) = const_val {
-                    return Ok(CVal::Int(v, ty));
+                    return Ok(if self.evaluate {
+                        CVal::Int(v, ty)
+                    } else {
+                        c_dummy()
+                    });
                 }
                 Err(format!(
                     "semantic C interpreter: unresolved identifier `{name}` (line {})",

@@ -38,7 +38,7 @@ op clamp_pos(x: i32) -> i32
 
 const EXTERN_CA: &str = r#"unit extlock v1
 
-op extern "c" ext_norm as "cairn_obj20_norm"(x: i32) -> i32
+op extern "c" ext_norm as "ext_obj20_norm"(x: i32) -> i32
   budget mem <= 16B, steps <= 8
   rule when true => out >= 0
 
@@ -52,14 +52,14 @@ op call_norm(x: i32) -> i32
 
 const EXTERN_IMPL_C: &str = r#"#include <stdint.h>
 
-int32_t cairn_obj20_norm(int32_t x) {
+int32_t ext_obj20_norm(int32_t x) {
   return x >= 0 ? x : 0;
 }
 "#;
 
 const EXTERN_IMPL_C_ALT: &str = r#"#include <stdint.h>
 
-int32_t cairn_obj20_norm(int32_t x) {
+int32_t ext_obj20_norm(int32_t x) {
   return x > 0 ? x : 1;
 }
 "#;

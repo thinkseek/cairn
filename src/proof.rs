@@ -921,12 +921,133 @@ fn strip_c_comments_and_strings(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Remove preprocessor directives and blank out inactive `#if 0` / unknown
+/// conditional regions from comment/string-stripped C text so symbol scanning
+/// can never accept definitions that the compiler would discard.
+fn strip_preprocessor_inactive(stripped: &str) -> String {
+    struct Frame {
+        parent_active: bool,
+        unknown: bool,
+        taken: bool,
+        branch_active: bool,
+    }
+    let mut out = String::with_capacity(stripped.len());
+    let mut frames: Vec<Frame> = Vec::new();
+    let blank_line = |out: &mut String, line: &str| {
+        for ch in line.chars() {
+            out.push(if ch == '\n' { '\n' } else { ' ' });
+        }
+    };
+    let eval_cond = |arg: &str| -> Option<bool> {
+        match arg {
+            "0" | "(0)" | "false" => Some(false),
+            "1" | "(1)" | "true" => Some(true),
+            _ => None,
+        }
+    };
+    for line in stripped.split_inclusive('\n') {
+        let parent_active = frames.iter().all(|f| f.branch_active);
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let rest = rest.trim_start();
+            let dir_end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(rest.len());
+            let dir = &rest[..dir_end];
+            let arg = rest[dir_end..].trim();
+            match dir {
+                "if" | "ifdef" | "ifndef" => {
+                    let cond = if dir == "if" { eval_cond(arg) } else { None };
+                    let branch_active = match cond {
+                        Some(true) => parent_active,
+                        Some(false) => false,
+                        // Unknown guards are excluded (fail closed).
+                        None => false,
+                    };
+                    let taken = match cond {
+                        Some(false) => false,
+                        Some(true) => true,
+                        None => true,
+                    };
+                    frames.push(Frame {
+                        parent_active,
+                        unknown: cond.is_none(),
+                        taken,
+                        branch_active,
+                    });
+                }
+                "elif" => {
+                    if let Some(f) = frames.last_mut() {
+                        let cond = eval_cond(arg);
+                        let parent = f.parent_active;
+                        let was_unknown = f.unknown;
+                        let was_taken = f.taken;
+                        let branch_active =
+                            matches!(cond, Some(true) if parent && !was_unknown && !was_taken);
+                        if cond == Some(true) && !was_unknown {
+                            f.taken = true;
+                        }
+                        if cond.is_none() {
+                            f.unknown = true;
+                        }
+                        f.branch_active = branch_active;
+                    }
+                }
+                "else" => {
+                    if let Some(f) = frames.last_mut() {
+                        let parent = f.parent_active;
+                        let unknown = f.unknown;
+                        let was_taken = f.taken;
+                        f.branch_active = parent && !unknown && !was_taken;
+                        f.taken = true;
+                    }
+                }
+                "endif" => {
+                    frames.pop();
+                }
+                _ => {}
+            }
+            blank_line(&mut out, line);
+            continue;
+        }
+        if parent_active {
+            out.push_str(line);
+        } else {
+            blank_line(&mut out, line);
+        }
+    }
+    out
+}
+
+fn prefix_has_static(prefix: &str) -> bool {
+    let b = prefix.as_bytes();
+    let is_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0usize;
+    while i < b.len() {
+        if !is_start(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_ident(b[i]) {
+            i += 1;
+        }
+        if &prefix[start..i] == "static" {
+            return true;
+        }
+    }
+    false
+}
+
 fn text_defines_symbol(stripped: &str, sym: &str) -> bool {
-    let b = stripped.as_bytes();
+    let text = strip_preprocessor_inactive(stripped);
+    let b = text.as_bytes();
     let is_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut i = 0usize;
     let mut brace_depth = 0i32;
+    let mut stmt_start = 0usize;
     while i < b.len() {
         if b[i] == b'{' {
             brace_depth += 1;
@@ -936,6 +1057,17 @@ fn text_defines_symbol(stripped: &str, sym: &str) -> bool {
         if b[i] == b'}' {
             brace_depth -= 1;
             i += 1;
+            if brace_depth <= 0 {
+                brace_depth = 0;
+                stmt_start = i;
+            }
+            continue;
+        }
+        if b[i] == b';' {
+            i += 1;
+            if brace_depth == 0 {
+                stmt_start = i;
+            }
             continue;
         }
         if !is_start(b[i]) {
@@ -946,8 +1078,11 @@ fn text_defines_symbol(stripped: &str, sym: &str) -> bool {
         while i < b.len() && is_ident(b[i]) {
             i += 1;
         }
-        let tok = &stripped[start..i];
+        let tok = &text[start..i];
         if tok != sym || brace_depth != 0 {
+            continue;
+        }
+        if prefix_has_static(&text[stmt_start..start]) {
             continue;
         }
         let mut j = i;
@@ -1006,7 +1141,8 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
     }
     let le = data == 1;
     let rd16 = |off: usize| -> Option<u16> {
-        let s = bytes.get(off..off + 2)?;
+        let end = off.checked_add(2)?;
+        let s = bytes.get(off..end)?;
         Some(if le {
             u16::from_le_bytes([s[0], s[1]])
         } else {
@@ -1014,7 +1150,8 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
         })
     };
     let rd32 = |off: usize| -> Option<u32> {
-        let s = bytes.get(off..off + 4)?;
+        let end = off.checked_add(4)?;
+        let s = bytes.get(off..end)?;
         Some(if le {
             u32::from_le_bytes([s[0], s[1], s[2], s[3]])
         } else {
@@ -1022,7 +1159,8 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
         })
     };
     let rd64 = |off: usize| -> Option<u64> {
-        let s = bytes.get(off..off + 8)?;
+        let end = off.checked_add(8)?;
+        let s = bytes.get(off..end)?;
         let mut a = [0u8; 8];
         a.copy_from_slice(s);
         Some(if le {
@@ -1051,26 +1189,29 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
     }
     for idx in 0..shnum {
         let sh = shoff.checked_add(idx.checked_mul(shentsize)?)?;
-        if sh + shentsize > bytes.len() {
+        if sh
+            .checked_add(shentsize)
+            .is_none_or(|end| end > bytes.len())
+        {
             return Some(false);
         }
-        let sh_type = rd32(sh + 4)?;
+        let sh_type = rd32(sh.checked_add(4)?)?;
         if sh_type != 2 && sh_type != 11 {
             continue;
         }
         let (sh_offset, sh_size, sh_link, sh_entsize) = if class == 2 {
             (
-                rd64(sh + 0x18)? as usize,
-                rd64(sh + 0x20)? as usize,
-                rd32(sh + 0x28)? as usize,
-                rd64(sh + 0x38)? as usize,
+                rd64(sh.checked_add(0x18)?)? as usize,
+                rd64(sh.checked_add(0x20)?)? as usize,
+                rd32(sh.checked_add(0x28)?)? as usize,
+                rd64(sh.checked_add(0x38)?)? as usize,
             )
         } else {
             (
-                rd32(sh + 0x10)? as usize,
-                rd32(sh + 0x14)? as usize,
-                rd32(sh + 0x18)? as usize,
-                rd32(sh + 0x24)? as usize,
+                rd32(sh.checked_add(0x10)?)? as usize,
+                rd32(sh.checked_add(0x14)?)? as usize,
+                rd32(sh.checked_add(0x18)?)? as usize,
+                rd32(sh.checked_add(0x24)?)? as usize,
             )
         };
         if sh_entsize == 0 || sh_size > bytes.len() || sh_offset > bytes.len() {
@@ -1082,13 +1223,22 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
         else {
             continue;
         };
-        if strsh + shentsize > bytes.len() {
+        if strsh
+            .checked_add(shentsize)
+            .is_none_or(|end| end > bytes.len())
+        {
             continue;
         }
         let (str_off, str_size) = if class == 2 {
-            (rd64(strsh + 0x18)? as usize, rd64(strsh + 0x20)? as usize)
+            (
+                rd64(strsh.checked_add(0x18)?)? as usize,
+                rd64(strsh.checked_add(0x20)?)? as usize,
+            )
         } else {
-            (rd32(strsh + 0x10)? as usize, rd32(strsh + 0x14)? as usize)
+            (
+                rd32(strsh.checked_add(0x10)?)? as usize,
+                rd32(strsh.checked_add(0x14)?)? as usize,
+            )
         };
         if str_off > bytes.len() || str_size > bytes.len() - str_off {
             continue;
@@ -1098,7 +1248,10 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
             let Some(entry) = sh_offset.checked_add(j.checked_mul(sh_entsize)?) else {
                 continue;
             };
-            if entry + sh_entsize > bytes.len() {
+            if entry
+                .checked_add(sh_entsize)
+                .is_none_or(|end| end > bytes.len())
+            {
                 break;
             }
             let st_name = rd32(entry)? as usize;
@@ -1112,12 +1265,19 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
             if &raw[st_name..st_name + end] != sym.as_bytes() {
                 continue;
             }
-            let st_shndx = if class == 2 {
-                rd16(entry + 6)? as usize
+            let (st_info, st_shndx) = if class == 2 {
+                (
+                    *bytes.get(entry.checked_add(4)?)?,
+                    rd16(entry.checked_add(6)?)? as usize,
+                )
             } else {
-                rd16(entry + 14)? as usize
+                (
+                    *bytes.get(entry.checked_add(12)?)?,
+                    rd16(entry.checked_add(14)?)? as usize,
+                )
             };
-            if st_shndx != 0 {
+            let bind = st_info >> 4;
+            if st_shndx != 0 && (bind == 1 || bind == 2) {
                 return Some(true);
             }
         }
@@ -1125,7 +1285,7 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
     Some(false)
 }
 
-fn extern_symbol_defined_in_input(bytes: &[u8], sym: &str) -> bool {
+pub fn extern_symbol_defined_in_input(bytes: &[u8], sym: &str) -> bool {
     if sym.is_empty() {
         return false;
     }

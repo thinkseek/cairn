@@ -644,39 +644,50 @@ impl ResolvedProgram {
             }
         }
 
-        // 0 = unvisited, 1 = visiting, 2 = done.
+        // 0 = unvisited, 1 = visiting, 2 = done. Iterative explicit-stack DFS
+        // so deep (thousands of ops) call chains never overflow the host stack.
         let mut state: BTreeMap<String, u8> = BTreeMap::new();
-        let mut stack: Vec<String> = Vec::new();
-        fn dfs(
-            node: &str,
-            graph: &BTreeMap<String, BTreeSet<String>>,
-            state: &mut BTreeMap<String, u8>,
-            stack: &mut Vec<String>,
-        ) -> Result<(), CallCycle> {
-            match state.get(node).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => {
-                    let pos = stack.iter().position(|n| n == node).unwrap_or(stack.len());
-                    let mut cycle = stack[pos..].to_vec();
-                    cycle.push(node.to_string());
-                    return Err(CallCycle { cycle });
-                }
-                _ => {}
+        for root in graph.keys() {
+            if state.get(root).copied().unwrap_or(0) != 0 {
+                continue;
             }
-            state.insert(node.to_string(), 1);
-            stack.push(node.to_string());
-            if let Some(callees) = graph.get(node) {
-                for callee in callees {
-                    dfs(callee, graph, state, stack)?;
+            let root_callees: Vec<String> = graph
+                .get(root)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            state.insert(root.clone(), 1);
+            let mut stack: Vec<(String, Vec<String>, usize)> =
+                vec![(root.clone(), root_callees, 0)];
+            while let Some((_node, callees, idx)) = stack.last_mut() {
+                if *idx < callees.len() {
+                    let callee = callees[*idx].clone();
+                    *idx += 1;
+                    match state.get(&callee).copied().unwrap_or(0) {
+                        2 => continue,
+                        1 => {
+                            let pos = stack
+                                .iter()
+                                .position(|(n, _, _)| n == &callee)
+                                .unwrap_or(stack.len());
+                            let mut cycle: Vec<String> =
+                                stack[pos..].iter().map(|(n, _, _)| n.clone()).collect();
+                            cycle.push(callee);
+                            return Err(CallCycle { cycle });
+                        }
+                        _ => {
+                            state.insert(callee.clone(), 1);
+                            let next: Vec<String> = graph
+                                .get(&callee)
+                                .map(|s| s.iter().cloned().collect())
+                                .unwrap_or_default();
+                            stack.push((callee, next, 0));
+                        }
+                    }
+                } else {
+                    let (done, _, _) = stack.pop().expect("non-empty DFS stack");
+                    state.insert(done, 2);
                 }
             }
-            stack.pop();
-            state.insert(node.to_string(), 2);
-            Ok(())
-        }
-
-        for node in graph.keys() {
-            dfs(node, &graph, &mut state, &mut stack)?;
         }
         Ok(())
     }
@@ -1127,27 +1138,36 @@ fn check_protocol(prog: &ResolvedProgram, unit: &Unit, proto: &ProtocolDecl) -> 
 fn topo_sort(by_name: &BTreeMap<String, Unit>) -> Result<Vec<String>, String> {
     let mut state: BTreeMap<String, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
     let mut order = Vec::new();
-    fn visit(
-        name: &str,
-        by_name: &BTreeMap<String, Unit>,
-        state: &mut BTreeMap<String, u8>,
-        order: &mut Vec<String>,
-    ) -> Result<(), String> {
-        match state.get(name).copied().unwrap_or(0) {
-            2 => return Ok(()),
-            1 => return Err(format!("cyclic `uses` dependency involving unit `{name}`")),
-            _ => {}
+    for root in by_name.keys() {
+        if state.get(root).copied().unwrap_or(0) != 0 {
+            continue;
         }
-        state.insert(name.to_string(), 1);
-        for dep in &by_name[name].uses {
-            visit(dep, by_name, state, order)?;
+        let root_uses: Vec<String> = by_name[root].uses.clone();
+        state.insert(root.clone(), 1);
+        let mut stack: Vec<(String, Vec<String>, usize)> = vec![(root.clone(), root_uses, 0)];
+        while let Some((name, uses, idx)) = stack.last_mut() {
+            if *idx < uses.len() {
+                let dep = uses[*idx].clone();
+                *idx += 1;
+                match state.get(&dep).copied().unwrap_or(0) {
+                    2 => continue,
+                    1 => {
+                        return Err(format!("cyclic `uses` dependency involving unit `{name}`"));
+                    }
+                    _ => {
+                        let Some(dep_unit) = by_name.get(&dep) else {
+                            return Err(format!("uses unknown unit `{dep}`"));
+                        };
+                        state.insert(dep.clone(), 1);
+                        stack.push((dep, dep_unit.uses.clone(), 0));
+                    }
+                }
+            } else {
+                let (done, _, _) = stack.pop().expect("non-empty topo stack");
+                state.insert(done.clone(), 2);
+                order.push(done);
+            }
         }
-        state.insert(name.to_string(), 2);
-        order.push(name.to_string());
-        Ok(())
-    }
-    for name in by_name.keys() {
-        visit(name, by_name, &mut state, &mut order)?;
     }
     Ok(order)
 }
@@ -1464,7 +1484,14 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
         .map_err(|err| format!("{}:{}: {}", op.span.line, op.span.col, err.message()))?;
 
     // Body + compositional checks.
-    if let OpBody::ExternExec { command } = &op.body {
+    if let OpBody::ExternC { symbol } = &op.body {
+        validate_extern_c_symbol(symbol).map_err(|msg| {
+            format!(
+                "{}:{}: extern \"c\" op `{}`: {msg}",
+                op.span.line, op.span.col, op.name
+            )
+        })?;
+    } else if let OpBody::ExternExec { command } = &op.body {
         if !op.params.is_empty() {
             return Err(format!(
                 "{}:{}: extern \"exec\" op `{}` takes no parameters, got {}",
@@ -1535,6 +1562,96 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
         check_op_budget(prog, unit, op).map_err(|err| format_budget_diagnostic(op.span, &err))?;
     }
 
+    Ok(())
+}
+
+/// C99/C11 keywords: never valid as an `extern "c"` C symbol name.
+const C_RESERVED_KEYWORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "_Alignas",
+    "_Alignof",
+    "_Atomic",
+    "_Bool",
+    "_Complex",
+    "_Generic",
+    "_Imaginary",
+    "_Noreturn",
+    "_Static_assert",
+    "_Thread_local",
+    "alignas",
+    "alignof",
+    "bool",
+    "false",
+    "true",
+    "NULL",
+];
+
+/// Validate an `extern "c"` symbol name so it can be spliced verbatim into
+/// generated LLVM IR / C99 declarations without injection or collisions.
+///
+/// Accepts only `^[A-Za-z_][A-Za-z0-9_]*$`, rejects C keywords, compiler-reserved
+/// `__`-prefixed names, and the generator-owned `cairn_` prefix (used for
+/// synthesized native op symbols, wrappers, and runtime helpers).
+pub fn validate_extern_c_symbol(symbol: &str) -> Result<(), String> {
+    if symbol.is_empty() {
+        return Err("C symbol name must not be empty".to_string());
+    }
+    let bytes = symbol.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(format!(
+            "C symbol `{symbol}` must match [A-Za-z_][A-Za-z0-9_]*"
+        ));
+    }
+    if C_RESERVED_KEYWORDS.contains(&symbol) {
+        return Err(format!("C symbol `{symbol}` is a reserved C keyword/macro"));
+    }
+    if symbol.starts_with("__") {
+        return Err(format!(
+            "C symbol `{symbol}` uses the compiler-reserved `__` prefix"
+        ));
+    }
+    if symbol.starts_with("cairn_") {
+        return Err(format!(
+            "C symbol `{symbol}` collides with the generated `cairn_` symbol namespace"
+        ));
+    }
     Ok(())
 }
 
