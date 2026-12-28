@@ -26,8 +26,8 @@ use cairn::smt::ProtocolProofRecord;
 use cairn::verify::{
     BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
     LockStatus, evaluate_lock_spec, evaluate_lock_spec_with_targets, hash_extern_inputs,
-    load_units_from_paths, lock_status_message, verify_and_build_with_policy,
-    verify_and_build_with_targets, write_lock_spec_with_targets,
+    load_units_from_paths, lock_status_message, validate_safe_path, verify_and_build_with_policy,
+    verify_and_build_with_targets, verify_emitted_requested, write_lock_spec_with_targets,
 };
 
 pub const CLI_SCHEMA: &str = "cairn.cli.v1";
@@ -588,13 +588,16 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         } else if build_flags
             && let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")?
         {
+            validate_safe_path(&v, "--out").map_err(CliError::usage)?;
             out_dir = Some(v);
         } else if build_flags
             && let Some(v) = take_or_eq(args, &mut i, "--lock", "a lock file path")?
         {
+            validate_safe_path(&v, "--lock").map_err(CliError::usage)?;
             lock_path = Some(v);
         } else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--extern", "a file path")?
         {
+            validate_safe_path(&v, "--extern").map_err(CliError::usage)?;
             extern_inputs.push(v);
         } else if build_flags && arg == "--allow-extern-stubs" {
             extern_policy = ExternPolicy::AllowStubs;
@@ -623,7 +626,9 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         } else if arg.starts_with('-') {
             return Err(unknown_flag_error(arg));
         } else {
-            files.push(PathBuf::from(arg));
+            let p = PathBuf::from(arg);
+            validate_safe_path(&p, "source").map_err(CliError::usage)?;
+            files.push(p);
         }
         i += 1;
     }
@@ -700,13 +705,17 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
         } else if arg == "--require-real-externs" {
             require_real_externs = true;
         } else if let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")? {
+            validate_safe_path(&v, "--out").map_err(CliError::usage)?;
             out_dir = Some(v);
         } else if let Some(v) = take_or_eq(args, &mut i, "--source-root", "a directory path")? {
+            validate_safe_path(&v, "--source-root").map_err(CliError::usage)?;
             source_root = Some(v);
         } else if arg.starts_with('-') {
             return Err(unknown_flag_error(arg));
         } else if proof_path.is_none() {
-            proof_path = Some(PathBuf::from(arg));
+            let p = PathBuf::from(arg);
+            validate_safe_path(&p, "proof").map_err(CliError::usage)?;
+            proof_path = Some(p);
         } else {
             return Err(CliError::usage(format!(
                 "unexpected argument `{arg}`\n{}",
@@ -873,7 +882,9 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     has_extern_c,
                 };
                 let status = evaluate_lock_spec_with_targets(lock, &spec, &emit_targets);
-                if matches!(status, LockStatus::CacheHit {}) {
+                if matches!(status, LockStatus::CacheHit {})
+                    && !verify_emitted_requested(&emit_targets)
+                {
                     let line = format!(
                         "cairnc build: CACHE HIT (lock={}, {} source(s), ir={}, archive={}) — no rebuild",
                         lock.display(),
@@ -890,10 +901,16 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     ));
                 }
                 if !json {
-                    eprintln!(
-                        "cairnc build: lock miss — {}; verifying and rebuilding",
-                        lock_status_message(&status, lock)
-                    );
+                    if matches!(status, LockStatus::CacheHit {}) {
+                        eprintln!(
+                            "cairnc build: --verify-emitted/CAIRN_VERIFY_EMITTED requested — bypassing cache hit to run emitted parity verification"
+                        );
+                    } else {
+                        eprintln!(
+                            "cairnc build: lock miss — {}; verifying and rebuilding",
+                            lock_status_message(&status, lock)
+                        );
+                    }
                 }
                 Some(digests)
             } else {

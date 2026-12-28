@@ -96,6 +96,59 @@ pub fn ts_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
 }
 
+/// Program-wide injective, collision-free TypeScript function names for all
+/// native ops, preserving legacy spellings when collision-free.
+pub fn ts_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for u in &prog.units {
+        for td in &u.types {
+            let t = ts_type_name(&u.name, &td.name);
+            used.insert(format!("cairnEq{t}"));
+            used.insert(t);
+        }
+    }
+    for helper in [
+        "cairnI32Div",
+        "cairnI32Rem",
+        "cairnI64Div",
+        "cairnI64Rem",
+        "_cairn_i32",
+        "_cairn_i64",
+    ] {
+        used.insert(helper.to_string());
+    }
+    let mut ops: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            if matches!(op.body, OpBody::Native(_)) {
+                ops.push((u.name.clone(), op.name.clone()));
+            }
+        }
+    }
+    ops.sort_unstable();
+    let mut assigned: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (uname, oname) in ops {
+        let base = ts_op_name(&uname, &oname);
+        let mut cand = base.clone();
+        let mut n = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{base}__{n}");
+            n += 1;
+        }
+        assigned.insert((uname, oname), cand);
+    }
+    assigned
+}
+
+/// Injective, collision-free TypeScript function name for a native op across
+/// the whole program, preserving legacy spellings when collision-free.
+pub fn ts_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &str) -> String {
+    ts_op_name_map(prog)
+        .get(&(unit_name.to_string(), op_name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| ts_op_name(unit_name, op_name))
+}
+
 fn ts_type(ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "boolean".to_string(),
@@ -127,6 +180,8 @@ struct Scope {
 struct TsFnGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
+    /// Program-wide injective op name allocation.
+    op_names: &'a BTreeMap<(String, String), String>,
     /// Struct types compared with `==`/`!=` in the current function.
     eq_structs: BTreeSet<ResolvedType>,
 }
@@ -141,11 +196,7 @@ impl<'a> TsFnGen<'a> {
             .keys()
             .chain(self.prog.structs.keys())
             .any(|(u, t)| ts_type_name(u, t) == name);
-        let shadows_op = self
-            .prog
-            .units
-            .iter()
-            .any(|u| u.ops.iter().any(|op| ts_op_name(&u.name, &op.name) == name));
+        let shadows_op = self.op_names.values().any(|n| n == name);
         let escape = name.trim_start_matches('_').starts_with("cairn")
             || shadows_type
             || shadows_op
@@ -369,17 +420,18 @@ impl<'a> TsFnGen<'a> {
             Expr::Int64(n) => format!("{n}n"),
             Expr::Ident(name) => match scope.bindings.get(name) {
                 Some((_, ts_name)) => ts_name.clone(),
-                None => match self.resolve(&TypeRef::Named(
-                    self.prog
-                        .resolve_variant(self.unit, name)
-                        .expect("checked variant")
-                        .0,
-                )) {
-                    ResolvedType::Enum { unit, name: tname } => {
-                        format!("{}.{}", ts_type_name(&unit, &tname), name)
+                None => {
+                    let (rty, _) = self
+                        .prog
+                        .resolve_variant_resolved(self.unit, name)
+                        .expect("checked variant");
+                    match rty {
+                        ResolvedType::Enum { unit, name: tname } => {
+                            format!("{}.{}", ts_type_name(&unit, &tname), name)
+                        }
+                        _ => panic!("checked enum variant `{name}`"),
                     }
-                    _ => panic!("checked enum variant `{name}`"),
-                },
+                }
             },
             Expr::Unary {
                 op: UnOp::Not,
@@ -507,11 +559,13 @@ impl<'a> TsFnGen<'a> {
                     .iter()
                     .map(|a| self.emit_expr(a, scope, PREC_TOP))
                     .collect();
-                format!(
-                    "{}({})",
-                    ts_op_name(&self.prog.op_index[&q].0, &target.name),
-                    rendered.join(", ")
-                )
+                let owner = &self.prog.op_index[&q].0;
+                let fname = self
+                    .op_names
+                    .get(&(owner.clone(), target.name.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| ts_op_name(owner, &target.name));
+                format!("{fname}({})", rendered.join(", "))
             }
             Expr::StructLit { name, fields, .. } => {
                 let decls = self
@@ -706,6 +760,7 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
 
     let mut body = String::new();
     let mut eq_structs = BTreeSet::new();
+    let op_names = ts_op_name_map(prog);
     for u in &prog.units {
         for op in &u.ops {
             let OpBody::Native(stmts) = &op.body else {
@@ -716,6 +771,7 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
             let mut fn_gen = TsFnGen {
                 prog,
                 unit: u,
+                op_names: &op_names,
                 eq_structs: BTreeSet::new(),
             };
             let mut scope = Scope {
@@ -743,10 +799,13 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                 scope.taken.insert(pname.clone());
                 scope.bindings.insert(p.name.clone(), (rty, pname));
             }
+            let fname = op_names
+                .get(&(u.name.clone(), op.name.clone()))
+                .cloned()
+                .unwrap_or_else(|| ts_op_name(&u.name, &op.name));
             let _ = write!(
                 body,
-                "export function {}({}): {} {{\n{norms}",
-                ts_op_name(&u.name, &op.name),
+                "export function {fname}({}): {} {{\n{norms}",
                 params.join(", "),
                 ts_type(&fn_gen.resolve(&op.ret))
             );

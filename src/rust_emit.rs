@@ -70,6 +70,58 @@ pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
 }
 
+/// Program-wide injective, collision-free Rust function names for all native
+/// ops, keeping legacy `rust_op_name` spellings when collision-free.
+pub fn rust_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for u in &prog.units {
+        for td in &u.types {
+            used.insert(rust_type_name(&u.name, &td.name));
+        }
+    }
+    for helper in [
+        "cairn_i32_div",
+        "cairn_i32_rem",
+        "cairn_i64_div",
+        "cairn_i64_rem",
+        "_cairn_i32",
+        "_cairn_i64",
+    ] {
+        used.insert(helper.to_string());
+    }
+    let mut ops: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            if matches!(op.body, OpBody::Native(_)) {
+                ops.push((u.name.clone(), op.name.clone()));
+            }
+        }
+    }
+    ops.sort_unstable();
+    let mut assigned: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (uname, oname) in ops {
+        let base = rust_op_name(&uname, &oname);
+        let mut cand = base.clone();
+        let mut n = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{base}__{n}");
+            n += 1;
+        }
+        assigned.insert((uname, oname), cand);
+    }
+    assigned
+}
+
+/// Injective, collision-free Rust function name for a native op across the
+/// whole program. Single-unit/non-colliding programs keep the legacy
+/// `rust_op_name` spelling; collisions receive a deterministic `__N` suffix.
+pub fn rust_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &str) -> String {
+    rust_op_name_map(prog)
+        .get(&(unit_name.to_string(), op_name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| rust_op_name(unit_name, op_name))
+}
+
 pub(crate) fn rust_ident(name: &str) -> String {
     // Injective escaping: every escaped spelling starts with `cairn_`, so
     // user identifiers already starting with `cairn_` are prefixed with
@@ -240,6 +292,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
     }
 
     let divrem_flags: Cell<(bool, bool, bool, bool)> = Cell::new((false, false, false, false));
+    let op_names = rust_op_name_map(prog);
     let mut ops_out = String::new();
     for u in &prog.units {
         for op in &u.ops {
@@ -288,10 +341,13 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                 })
                 .collect();
             let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
+            let fname = op_names
+                .get(&(u.name.clone(), op.name.clone()))
+                .cloned()
+                .unwrap_or_else(|| rust_op_name(&u.name, &op.name));
             let _ = writeln!(
                 ops_out,
-                "pub fn {}({}) -> {} {{",
-                rust_op_name(&u.name, &op.name),
+                "pub fn {fname}({}) -> {} {{",
                 params.join(", "),
                 rust_type_for_resolved(&ret_rty)
             );
@@ -299,6 +355,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
             RustFnGen {
                 prog,
                 unit: u,
+                op_names: &op_names,
                 divrem: &divrem_flags,
             }
             .emit_stmts(
@@ -590,6 +647,7 @@ pub(crate) fn max_live_writes(target: &str, stmts: &[Stmt], live_out: &BTreeSet<
 struct RustFnGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
+    op_names: &'a BTreeMap<(String, String), String>,
     divrem: &'a Cell<(bool, bool, bool, bool)>,
 }
 
@@ -801,16 +859,8 @@ impl<'a> RustFnGen<'a> {
         }
     }
 
-    fn emit_enum_variant(&self, tname: &str, variant: &str) -> String {
-        match self
-            .prog
-            .resolve_type(self.unit, &TypeRef::Named(tname.to_string()))
-        {
-            Ok(ResolvedType::Enum { unit, name }) => {
-                format!("{}::{}", rust_type_name(&unit, &name), rust_ident(variant))
-            }
-            _ => panic!("checked enum variant `{tname}.{variant}`"),
-        }
+    fn emit_enum_variant(&self, unit: &str, name: &str, variant: &str) -> String {
+        format!("{}::{}", rust_type_name(unit, name), rust_ident(variant))
     }
 
     fn emit_expr(
@@ -834,11 +884,14 @@ impl<'a> RustFnGen<'a> {
             Expr::Int64(n) => format_rust_i64(*n),
             Expr::Ident(name) if locals.contains_key(name) => rust_ident(name),
             Expr::Ident(name) => {
-                let (tname, _) = self
+                let (rty, _) = self
                     .prog
-                    .resolve_variant(self.unit, name)
+                    .resolve_variant_resolved(self.unit, name)
                     .expect("checked variant");
-                self.emit_enum_variant(&tname, name)
+                let ResolvedType::Enum { unit, name: tname } = rty else {
+                    panic!("checked variant `{name}` is not an enum")
+                };
+                self.emit_enum_variant(&unit, &tname, name)
             }
             Expr::Unary {
                 op: UnOp::Not,
@@ -1023,11 +1076,12 @@ impl<'a> RustFnGen<'a> {
                     .iter()
                     .map(|a| self.emit_expr(a, locals, PREC_TOP, false))
                     .collect();
-                format!(
-                    "{}({})",
-                    rust_op_name(owner, &target.name),
-                    rendered.join(", ")
-                )
+                let fname = self
+                    .op_names
+                    .get(&(owner.clone(), target.name.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| rust_op_name(owner, &target.name));
+                format!("{fname}({})", rendered.join(", "))
             }
             Expr::StructLit { name, fields, .. } => {
                 let owner = self
@@ -1063,11 +1117,14 @@ impl<'a> RustFnGen<'a> {
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
                     && !locals.contains_key(tname)
-                    && let Some((resolved_t, _)) = self
+                    && let Some((rty, _)) = self
                         .prog
-                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
+                        .resolve_variant_resolved(self.unit, &format!("{tname}.{field}"))
                 {
-                    return self.emit_enum_variant(&resolved_t, field);
+                    let ResolvedType::Enum { unit, name } = rty else {
+                        panic!("checked variant `{tname}.{field}` is not an enum")
+                    };
+                    return self.emit_enum_variant(&unit, &name, field);
                 }
                 format!(
                     "{}.{}",

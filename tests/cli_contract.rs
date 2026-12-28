@@ -60,7 +60,7 @@ op mismatch(x: i32) -> bool
 const EXTERN_CA: &str = r#"
 unit extdemo v1
 
-op extern "c" ext_id as "cairn_test_ext_id"(x: i32) -> i32
+op extern "c" ext_id as "ext_test_id"(x: i32) -> i32
   budget mem <= 0B, steps <= 4
   rule   when x >= 0 => out >= 0
 "#;

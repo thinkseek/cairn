@@ -60,7 +60,7 @@ op bump(x: i32) -> i32
 
 const EXTERN_CA: &str = r#"unit extdemo v1
 
-op extern "c" ext_norm as "cairn_summary_ext_norm"(x: i32) -> i32
+op extern "c" ext_norm as "ext_summary_norm"(x: i32) -> i32
   budget mem <= 16B, steps <= 8
   rule when true => out >= 0
 
@@ -74,7 +74,7 @@ op call_norm(x: i32) -> i32
 
 const EXTERN_IMPL_C: &str = r#"#include <stdint.h>
 
-int32_t cairn_summary_ext_norm(int32_t x) {
+int32_t ext_summary_norm(int32_t x) {
   return x >= 0 ? x : 0;
 }
 "#;
@@ -598,7 +598,7 @@ fn require_real_externs_rejects_stubbed_proof_and_accepts_real_extern() {
     );
     assert_eq!(
         json_str_vec(&js_ok, "extern_stubbed"),
-        vec!["cairn_summary_ext_norm"]
+        vec!["ext_summary_norm"]
     );
     assert_eq!(js_ok.get("ops_count").and_then(Json::as_u64), Some(1));
     assert_eq!(js_ok.get("exhaustive_ops").and_then(Json::as_u64), Some(0));
@@ -629,7 +629,7 @@ fn require_real_externs_rejects_stubbed_proof_and_accepts_real_extern() {
     );
     assert_eq!(
         json_str_vec(&js_ref, "extern_stubbed"),
-        vec!["cairn_summary_ext_norm"]
+        vec!["ext_summary_norm"]
     );
     assert_eq!(
         js_ref.get("error_kind").and_then(Json::as_str),

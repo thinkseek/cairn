@@ -189,8 +189,8 @@ pub fn go_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &
             reserved.insert(tname.clone());
             if let TypeKind::Enum { variants } = &td.kind {
                 reserved.insert(format!("{tname}FromI32"));
-                for v in variants {
-                    reserved.insert(go_variant_name(&u.name, &td.name, v));
+                for vname in go_variant_names_in_decl(&u.name, &td.name, variants).values() {
+                    reserved.insert(vname.clone());
                 }
             }
         }
@@ -263,12 +263,62 @@ pub fn go_field_name_for(
 }
 
 /// Exported Go enum constant name for a Cairn variant.
+///
+/// Clean PascalCase variant spellings (e.g. `Low`, `L0`) keep their familiar
+/// name; every other spelling is encoded with the injective `go_pascal_ident`
+/// so snake_case (`a_b`) and camelCase (`aB`) can never collide.
 pub fn go_variant_name(unit_name: &str, type_name: &str, variant: &str) -> String {
-    format!(
-        "{}{}",
-        go_type_name(unit_name, type_name),
-        to_pascal_case(variant)
-    )
+    let bytes = variant.as_bytes();
+    let clean_pascal = !bytes.is_empty()
+        && bytes[0].is_ascii_uppercase()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric());
+    let component = if clean_pascal {
+        variant.to_string()
+    } else {
+        go_pascal_ident(variant)
+    };
+    format!("{}{component}", go_type_name(unit_name, type_name))
+}
+
+/// Collision-safe exported Go enum constant names for one enum declaration in
+/// declaration order (so a per-enum allocator resolves any base collision).
+pub fn go_variant_names_in_decl(
+    unit_name: &str,
+    type_name: &str,
+    variants: &[String],
+) -> BTreeMap<String, String> {
+    let mut used = BTreeSet::new();
+    let mut assigned = BTreeMap::new();
+    for v in variants {
+        let base = go_variant_name(unit_name, type_name, v);
+        let mut cand = base.clone();
+        let mut n = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{base}_{n}");
+            n += 1;
+        }
+        assigned.insert(v.clone(), cand);
+    }
+    assigned
+}
+
+/// Context-aware Go enum constant name for a variant of `unit_name.type_name`.
+pub fn go_variant_name_for(
+    prog: &ResolvedProgram,
+    unit_name: &str,
+    type_name: &str,
+    variant: &str,
+) -> String {
+    if let Some(variants) = prog
+        .enums
+        .get(&(unit_name.to_string(), type_name.to_string()))
+    {
+        return go_variant_names_in_decl(unit_name, type_name, variants)
+            .get(variant)
+            .cloned()
+            .unwrap_or_else(|| go_variant_name(unit_name, type_name, variant));
+    }
+    go_variant_name(unit_name, type_name, variant)
 }
 
 fn go_local_ident(name: &str) -> String {
@@ -551,14 +601,11 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
             global_names.insert(tname.clone());
             match &td.kind {
                 TypeKind::Enum { variants } => {
-                    let max_vlen = variants
-                        .iter()
-                        .map(|v| go_variant_name(&u.name, &td.name, v).len())
-                        .max()
-                        .unwrap_or(0);
+                    let vnames = go_variant_names_in_decl(&u.name, &td.name, variants);
+                    let max_vlen = variants.iter().map(|v| vnames[v].len()).max().unwrap_or(0);
                     let _ = writeln!(out, "type {tname} int32\n\nconst (");
                     for (idx, v) in variants.iter().enumerate() {
-                        let vname = go_variant_name(&u.name, &td.name, v);
+                        let vname = &vnames[v];
                         global_names.insert(vname.clone());
                         let _ =
                             writeln!(out, "\t{vname:<width$} {tname} = {idx}", width = max_vlen);
@@ -569,11 +616,7 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                         ")\n\nfunc {tname}FromI32(v int32) ({tname}, bool) {{\n\tswitch v {{"
                     );
                     for (idx, v) in variants.iter().enumerate() {
-                        let _ = writeln!(
-                            out,
-                            "\tcase {idx}:\n\t\treturn {}, true",
-                            go_variant_name(&u.name, &td.name, v)
-                        );
+                        let _ = writeln!(out, "\tcase {idx}:\n\t\treturn {}, true", vnames[v]);
                     }
                     let _ = writeln!(out, "\tdefault:\n\t\treturn 0, false\n\t}}\n}}\n");
                 }
@@ -802,9 +845,9 @@ impl GoFnGen<'_> {
                                     match self.prog.resolve_match_pattern(
                                         self.unit, &enum_unit, &enum_name, pat,
                                     ) {
-                                        Ok(Some((_, vname))) => {
-                                            go_variant_name(&enum_unit, &enum_name, &vname)
-                                        }
+                                        Ok(Some((_, vname))) => go_variant_name_for(
+                                            self.prog, &enum_unit, &enum_name, &vname,
+                                        ),
                                         _ => panic!("checked match pattern"),
                                     }
                                 })
@@ -831,14 +874,8 @@ impl GoFnGen<'_> {
         }
     }
 
-    fn emit_enum_variant(&self, tname: &str, variant: &str) -> String {
-        match self
-            .prog
-            .resolve_type(self.unit, &TypeRef::Named(tname.to_string()))
-        {
-            Ok(ResolvedType::Enum { unit, name }) => go_variant_name(&unit, &name, variant),
-            _ => panic!("checked enum variant `{tname}.{variant}`"),
-        }
+    fn emit_enum_variant(&self, unit: &str, name: &str, variant: &str) -> String {
+        go_variant_name_for(self.prog, unit, name, variant)
     }
 
     fn emit_expr(
@@ -861,11 +898,14 @@ impl GoFnGen<'_> {
             }
             Expr::Ident(name) if locals.contains_key(name) => name.clone(),
             Expr::Ident(name) => {
-                let (tname, _) = self
+                let (rty, _) = self
                     .prog
-                    .resolve_variant(self.unit, name)
+                    .resolve_variant_resolved(self.unit, name)
                     .expect("checked variant");
-                self.emit_enum_variant(&tname, name)
+                let ResolvedType::Enum { unit, name: tname } = rty else {
+                    panic!("checked variant `{name}` is not an enum")
+                };
+                self.emit_enum_variant(&unit, &tname, name)
             }
             Expr::Unary {
                 op: UnOp::Not,
@@ -1000,11 +1040,14 @@ impl GoFnGen<'_> {
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
                     && !locals.contains_key(tname)
-                    && let Some((resolved_t, _)) = self
+                    && let Some((rty, _)) = self
                         .prog
-                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
+                        .resolve_variant_resolved(self.unit, &format!("{tname}.{field}"))
                 {
-                    return self.emit_enum_variant(&resolved_t, field);
+                    let ResolvedType::Enum { unit, name } = rty else {
+                        panic!("checked variant `{tname}.{field}` is not an enum")
+                    };
+                    return self.emit_enum_variant(&unit, &name, field);
                 }
                 let fname = crate::check::expr_struct_type(self.prog, self.unit, base, locals)
                     .map(|(owner, sname)| go_field_name_for(self.prog, &owner, &sname, field))

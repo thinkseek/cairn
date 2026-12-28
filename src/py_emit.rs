@@ -34,6 +34,57 @@ pub fn py_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
 }
 
+/// Program-wide injective, collision-free Python function names for all native
+/// ops, preserving legacy spellings when collision-free.
+pub fn py_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for u in &prog.units {
+        for td in &u.types {
+            used.insert(py_type_name(&u.name, &td.name));
+        }
+    }
+    for helper in [
+        "_cairn_i32",
+        "_cairn_i32_div",
+        "_cairn_i32_rem",
+        "_cairn_i64",
+        "_cairn_i64_div",
+        "_cairn_i64_rem",
+    ] {
+        used.insert(helper.to_string());
+    }
+    let mut ops: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            if matches!(op.body, OpBody::Native(_)) {
+                ops.push((u.name.clone(), op.name.clone()));
+            }
+        }
+    }
+    ops.sort_unstable();
+    let mut assigned: BTreeMap<(String, String), String> = BTreeMap::new();
+    for (uname, oname) in ops {
+        let base = py_op_name(&uname, &oname);
+        let mut cand = base.clone();
+        let mut n = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{base}__{n}");
+            n += 1;
+        }
+        assigned.insert((uname, oname), cand);
+    }
+    assigned
+}
+
+/// Injective, collision-free Python function name for a native op across the
+/// whole program. Preserves legacy spellings when collision-free.
+pub fn py_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &str) -> String {
+    py_op_name_map(prog)
+        .get(&(unit_name.to_string(), op_name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| py_op_name(unit_name, op_name))
+}
+
 fn py_ident(name: &str) -> String {
     // `_` is reserved for throwaway loop counters and `_cairn*`/`cairn_*`
     // names are reserved for emitter helpers/temporaries or escape output.
@@ -276,6 +327,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
         out.push_str("def _cairn_i64_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = abs(a) % abs(b)\n    return -r if a < 0 else r\n\n");
     }
 
+    let op_names = py_op_name_map(prog);
     for u in &prog.units {
         for td in &u.types {
             let pname = py_type_name(&u.name, &td.name);
@@ -312,8 +364,10 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             }
         }
         for op in &u.ops {
-            if matches!(op.body, OpBody::Native(_)) {
-                global_names.insert(py_op_name(&u.name, &op.name));
+            if matches!(op.body, OpBody::Native(_))
+                && let Some(name) = op_names.get(&(u.name.clone(), op.name.clone()))
+            {
+                global_names.insert(name.clone());
             }
         }
     }
@@ -340,10 +394,13 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             let empty_live = BTreeSet::new();
             let (live_in, _) = compute_stmts_liveness(&stmts, &empty_live);
             let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
+            let fname = op_names
+                .get(&(u.name.clone(), op.name.clone()))
+                .cloned()
+                .unwrap_or_else(|| py_op_name(&u.name, &op.name));
             let _ = writeln!(
                 out,
-                "def {}({}) -> {}:",
-                py_op_name(&u.name, &op.name),
+                "def {fname}({}) -> {}:",
                 params.join(", "),
                 py_type_for_resolved(&ret_rty)
             );
@@ -359,6 +416,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             let mut py_gen = PyFnGen {
                 prog,
                 unit: u,
+                op_names: &op_names,
                 used: &mut used,
             };
             py_gen.emit_stmts(
@@ -381,6 +439,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
 struct PyFnGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
+    op_names: &'a BTreeMap<(String, String), String>,
     used: &'a mut BTreeSet<String>,
 }
 
@@ -564,16 +623,8 @@ impl<'a> PyFnGen<'a> {
         }
     }
 
-    fn emit_enum_variant(&self, tname: &str, variant: &str) -> String {
-        match self
-            .prog
-            .resolve_type(self.unit, &TypeRef::Named(tname.to_string()))
-        {
-            Ok(ResolvedType::Enum { unit, name }) => {
-                format!("{}.{}", py_type_name(&unit, &name), py_ident(variant))
-            }
-            _ => panic!("checked enum variant `{tname}.{variant}`"),
-        }
+    fn emit_enum_variant(&self, unit: &str, name: &str, variant: &str) -> String {
+        format!("{}.{}", py_type_name(unit, name), py_ident(variant))
     }
 
     fn emit_expr(
@@ -591,11 +642,14 @@ impl<'a> PyFnGen<'a> {
             Expr::Int64(n) => format!("{n}"),
             Expr::Ident(name) if in_scope.contains(name) => name.clone(),
             Expr::Ident(name) => {
-                let (tname, _) = self
+                let (rty, _) = self
                     .prog
-                    .resolve_variant(self.unit, name)
+                    .resolve_variant_resolved(self.unit, name)
                     .expect("checked variant");
-                self.emit_enum_variant(&tname, name)
+                let ResolvedType::Enum { unit, name: tname } = rty else {
+                    panic!("checked variant `{name}` is not an enum")
+                };
+                self.emit_enum_variant(&unit, &tname, name)
             }
             Expr::Unary {
                 op: UnOp::Not,
@@ -744,11 +798,12 @@ impl<'a> PyFnGen<'a> {
                     .iter()
                     .map(|a| self.emit_expr(a, in_scope, var_types, PREC_TOP))
                     .collect();
-                format!(
-                    "{}({})",
-                    py_op_name(owner, &target.name),
-                    rendered.join(", ")
-                )
+                let fname = self
+                    .op_names
+                    .get(&(owner.clone(), target.name.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| py_op_name(owner, &target.name));
+                format!("{fname}({})", rendered.join(", "))
             }
             Expr::StructLit { name, fields, .. } => {
                 let owner = self
@@ -779,11 +834,14 @@ impl<'a> PyFnGen<'a> {
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
                     && !in_scope.contains(tname)
-                    && let Some((resolved_t, _)) = self
+                    && let Some((rty, _)) = self
                         .prog
-                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
+                        .resolve_variant_resolved(self.unit, &format!("{tname}.{field}"))
                 {
-                    return self.emit_enum_variant(&resolved_t, field);
+                    let ResolvedType::Enum { unit, name } = rty else {
+                        panic!("checked variant `{tname}.{field}` is not an enum")
+                    };
+                    return self.emit_enum_variant(&unit, &name, field);
                 }
                 format!(
                     "{}.{}",

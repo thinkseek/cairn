@@ -836,10 +836,13 @@ impl<'a> SmtBuilder<'a> {
                 if let Some(v) = env.get(name) {
                     return v.clone();
                 }
-                if let Some((tname, disc)) = self.prog.resolve_variant(unit, name) {
-                    let owner = match self.prog.resolve_type(unit, &TypeRef::Named(tname.clone())) {
-                        Ok(ResolvedType::Enum { unit: u, .. }) => u,
-                        _ => unit.name.clone(),
+                if let Some((rty, disc)) = self.prog.resolve_variant_resolved(unit, name) {
+                    let ResolvedType::Enum {
+                        unit: owner,
+                        name: tname,
+                    } = rty
+                    else {
+                        panic!("variant `{name}` is not an enum in SMT encoder");
                     };
                     return SmtVal::Enum {
                         unit: owner,
@@ -1136,15 +1139,16 @@ impl<'a> SmtBuilder<'a> {
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
                     && !env.contains_key(tname)
-                    && let Some((resolved_t, disc)) =
-                        self.prog.resolve_variant(unit, &format!("{tname}.{field}"))
-                {
-                    let owner = match self
+                    && let Some((rty, disc)) = self
                         .prog
-                        .resolve_type(unit, &TypeRef::Named(resolved_t.clone()))
-                    {
-                        Ok(ResolvedType::Enum { unit: u, .. }) => u,
-                        _ => unit.name.clone(),
+                        .resolve_variant_resolved(unit, &format!("{tname}.{field}"))
+                {
+                    let ResolvedType::Enum {
+                        unit: owner,
+                        name: resolved_t,
+                    } = rty
+                    else {
+                        panic!("variant `{tname}.{field}` is not an enum in SMT encoder");
                     };
                     return SmtVal::Enum {
                         unit: owner,
@@ -2065,6 +2069,19 @@ fn run_smt_solver_raw(solver: &SmtSolver, script: &str, timeout_ms: u64) -> Resu
     }
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!(
+            "SMT solver `{}` failed (status {:?}): {}{}",
+            solver.name,
+            out.status.code(),
+            stderr,
+            if stderr.trim().is_empty() && !stdout.trim().is_empty() {
+                format!(" stdout={}", stdout.trim())
+            } else {
+                String::new()
+            }
+        ));
+    }
     if !stderr.trim().is_empty() && stdout.trim().is_empty() {
         return Err(format!(
             "SMT solver `{}` failed (status {:?}): {stderr}",

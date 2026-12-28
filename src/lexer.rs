@@ -120,18 +120,25 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         if b == b'"' {
             i += 1;
             col += 1;
-            let mut s = String::new();
+            let start = i;
             while i < bytes.len() && bytes[i] != b'"' {
-                if bytes[i] == b'\n' {
+                let ch = src[i..].chars().next().expect("valid UTF-8 char boundary");
+                if ch == '\n' {
                     return Err(format!("{line}:{col}: unterminated string literal"));
                 }
-                s.push(bytes[i] as char);
-                i += 1;
+                if (ch as u32) < 0x20 || ch as u32 == 0x7f {
+                    return Err(format!(
+                        "{line}:{col}: raw ASCII control character (0x{:02x}) in string literal",
+                        ch as u32
+                    ));
+                }
+                i += ch.len_utf8();
                 col += 1;
             }
             if i >= bytes.len() {
                 return Err(format!("{line}:{col}: unterminated string literal"));
             }
+            let s = src[start..i].to_string();
             i += 1;
             col += 1;
             out.push(Token {

@@ -17,10 +17,11 @@ use std::process::Command;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::go_emit::{
-    go_field_name_for, go_op_name_in_program, go_type_for_resolved, go_type_name, go_variant_name,
+    go_field_name_for, go_op_name_in_program, go_type_for_resolved, go_type_name,
+    go_variant_name_for,
 };
 use crate::llvm::{c_ident, cairn_type_base};
-use crate::rust_emit::{rust_ident, rust_op_name, rust_type_name};
+use crate::rust_emit::{rust_ident, rust_op_name_in_program, rust_type_name};
 
 const MAX_BOUNDARY_VECTORS_PER_OP: usize = 96;
 const PRNG_VECTORS_PER_OP: usize = 128;
@@ -629,10 +630,11 @@ fn run_c_oracle(
     let cc = find_tool("clang", &["/usr/bin/clang"])
         .or_else(|| find_tool("cc", &["/usr/bin/cc"]))
         .ok_or_else(|| "diff-oracle: no C compiler (`clang` or `cc`) found".to_string())?;
+    let archive_arg = crate::verify::tool_path_arg(archive_path);
     let comp = Command::new(&cc)
         .args(["-std=c99", "-O1"])
         .arg(&c_path)
-        .arg(archive_path)
+        .arg(&archive_arg)
         .arg("-o")
         .arg(&bin_path)
         .output()
@@ -773,7 +775,7 @@ fn run_rust_target(
         src.push_str("    buf.push('}');\n}\n");
     }
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
-        let fn_name = rust_op_name(&u.name, &op.name);
+        let fn_name = rust_op_name_in_program(prog, &u.name, &op.name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
         let _ = writeln!(src, "#[inline(never)]\nfn run_op_{oi}(buf: &mut String) {{");
         if op.params.is_empty() {
@@ -873,7 +875,7 @@ fn go_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
         }
         ConcreteVal::Enum { unit, name, idx } => {
             let v = enum_variant_name(prog, unit, name, *idx);
-            go_variant_name(unit, name, &v)
+            go_variant_name_for(prog, unit, name, &v)
         }
         ConcreteVal::Struct { unit, name, fields } => {
             let inner: Vec<String> = fields

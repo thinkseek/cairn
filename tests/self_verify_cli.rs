@@ -33,7 +33,7 @@ op clamp_pos(x: i32) -> i32
 
 const EXTERN_CA: &str = r#"unit ext_prec v1
 
-op extern "c" ext_norm as "cairn_sv_ext_norm"(x: i32) -> i32
+op extern "c" ext_norm as "ext_sv_norm"(x: i32) -> i32
   budget mem <= 16B, steps <= 8
   rule when true => out >= 0
 
