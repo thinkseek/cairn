@@ -228,6 +228,17 @@ fn emit_exec_runtime_c_is_shell_free_and_compiles_strictly_c99() {
 }
 
 #[test]
+fn exec_child_stdout_is_diagnostic_not_verifier_output() {
+    let dir = TempDir::new("stdout");
+    let helper = compile_c_helper(dir.path(), "message", "#include <stdio.h>\nint main(void) { puts(\"child diagnostic\"); return 0; }\n");
+    verify_spec_to(dir.path(), &exec_rule_spec("exec_output", &helper, 0)).unwrap();
+    let run = Command::new(dir.path().join("verify_runner")).output().unwrap();
+    assert!(run.status.success());
+    assert_eq!(run.stdout, b"CAIRN_VERIFY_OK cases=1\n");
+    assert_eq!(run.stderr, b"child diagnostic\n");
+}
+
+#[test]
 fn missing_executable_yields_spawn_error_minus_127_not_0_or_127() {
     let dir = TempDir::new("enoent");
     let missing = dir.path().join("does_not_exist");
