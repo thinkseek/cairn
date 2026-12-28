@@ -394,3 +394,83 @@ op id(x: i32) -> i32
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn proof_verify_rejects_forged_protocol_statuses_with_solver_recheck() {
+    assert!(
+        find_smt_solver().is_some(),
+        "an SMT solver (z3/bitwuzla) is required for protocol proof re-verification"
+    );
+    let src = r#"unit demo.forged v1
+type Flags = { armed: bool, error: bool, ready: bool }
+op start() -> Flags
+  budget mem <= 16, steps <= 8
+{
+  return Flags { armed: false, error: false, ready: true };
+}
+op advance(s: Flags) -> Flags
+  budget mem <= 16, steps <= 8
+{
+  return Flags { error: s.armed, ..s };
+}
+protocol Partial {
+  state: Flags
+  init: start
+  bound: 4
+  step: advance
+  invariant stable: state.ready
+  invariant safe: !state.error
+}
+"#;
+    let dir = tmp_dir("forged_status");
+    fs::write(dir.join("forged.ca"), src).unwrap();
+    let build = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(&dir)
+        .args(["build", "forged.ca", "--out", ".", "--json"])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+
+    let verify_with_solver = || {
+        Command::new(env!("CARGO_BIN_EXE_cairnc"))
+            .current_dir(&dir)
+            .env_remove("CAIRN_DISABLE_SMT")
+            .args([
+                "proof",
+                "verify",
+                "cairn.proof.json",
+                "--out",
+                ".",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let ok = verify_with_solver();
+    assert!(
+        ok.status.success(),
+        "valid proof with solver recheck: {ok:?}"
+    );
+
+    let path = dir.join("cairn.proof.json");
+    let proof = fs::read_to_string(&path).unwrap();
+    // Forge all invariant statuses to `unsat` and protocol inductive true so
+    // the proof parses as internally consistent; only SMT re-verification can
+    // detect that `safe` is not actually inductive.
+    let forged = proof
+        .replace("\"sat\"", "\"unsat\"")
+        .replace("\"inductive\":false", "\"inductive\":true");
+    assert_ne!(forged, proof);
+    let _ = parse_proof(&forged).expect("forged statuses must still parse consistently");
+    fs::write(&path, forged).unwrap();
+    let bad = verify_with_solver();
+    assert_eq!(bad.status.code(), Some(5), "{bad:?}");
+    let stdout = String::from_utf8_lossy(&bad.stdout);
+    assert!(
+        stdout.contains("protocol proof records do not match re-verified SMT results")
+            || stdout.contains("SMT re-verification"),
+        "expected solver mismatch diagnostic, got: {stdout}"
+    );
+    fs::write(&path, proof).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}

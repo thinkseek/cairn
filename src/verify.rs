@@ -432,7 +432,7 @@ fn verify_and_build_with_targets_inner(
                 }
                 if !crate::smt::op_is_smt_eligible(prog, u, op) {
                     return Err(format!(
-                        "op `{}.{}` exceeds concrete enumeration cap ({CONCRETE_EXHAUSTIVE_CAP} cases) and cannot be proved via SMT (uses extern or runtime trace clauses)",
+                        "op `{}.{}` exceeds concrete enumeration cap ({CONCRETE_EXHAUSTIVE_CAP} cases) and cannot be proved via SMT (uses extern or non-native callee)",
                         u.name, op.name
                     ));
                 }
@@ -789,6 +789,7 @@ fn verify_and_build_with_targets_inner(
         py_sha256: py_sha256.as_deref(),
     };
     let protocols = smt_report.map(|r| r.protocols).unwrap_or_default();
+    let extern_input_hashes = hash_extern_inputs(&opts.extern_inputs)?;
     let proof_json = build_proof_json(
         prog,
         opts,
@@ -802,6 +803,7 @@ fn verify_and_build_with_targets_inner(
         &archive_sha256,
         verified_cases,
         &extern_coverage,
+        &extern_input_hashes,
         &protocols,
     );
     fs::write(&proof_path, proof_json).map_err(|e| format!("write cairn.proof.json: {e}"))?;
@@ -1989,6 +1991,15 @@ fn field_resolved_type(
         .expect("checked field type")
 }
 
+fn c_type_for_resolved(ty: &ResolvedType) -> String {
+    match ty {
+        ResolvedType::Bool => "bool".to_string(),
+        ResolvedType::I32 | ResolvedType::Enum { .. } => "int32_t".to_string(),
+        ResolvedType::I64 => "int64_t".to_string(),
+        ResolvedType::Struct { unit, name } => cairn_type_base(unit, name),
+    }
+}
+
 fn emit_native_op_c(
     out: &mut String,
     prog: &ResolvedProgram,
@@ -2165,7 +2176,7 @@ impl<'a> CGen<'a> {
             }
             match stmt {
                 Stmt::Let { name, ty, expr, .. } => {
-                    let (value, _) = self.expr_to_c(expr, env);
+                    let (value, _) = self.lower_expr(out, &pad, expr, env);
                     let rty = self
                         .prog
                         .resolve_type(self.unit, ty)
@@ -2177,7 +2188,7 @@ impl<'a> CGen<'a> {
                 }
                 Stmt::Assign { name, expr, .. } => {
                     // Reassign the existing C binding (parameter or `let` slot).
-                    let (value, _) = self.expr_to_c(expr, env);
+                    let (value, _) = self.lower_expr(out, &pad, expr, env);
                     let cname = env
                         .get(name)
                         .map(|(c, _)| c.clone())
@@ -2198,7 +2209,7 @@ impl<'a> CGen<'a> {
                     let _ = writeln!(out, "{pad}}}");
                 }
                 Stmt::Return { expr, .. } => {
-                    let (value, _) = self.expr_to_c(expr, env);
+                    let (value, _) = self.lower_expr(out, &pad, expr, env);
                     let _ = writeln!(out, "{pad}return {value};");
                 }
                 Stmt::If {
@@ -2207,7 +2218,7 @@ impl<'a> CGen<'a> {
                     else_body,
                     ..
                 } => {
-                    let (cond_c, _) = self.expr_to_c(cond, env);
+                    let (cond_c, _) = self.lower_expr(out, &pad, cond, env);
                     let _ = writeln!(out, "{pad}if ({cond_c}) {{");
                     let mut then_env = env.clone();
                     self.emit_stmts(out, then_body, &mut then_env, indent + 1, mode);
@@ -2223,7 +2234,7 @@ impl<'a> CGen<'a> {
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
-                    let (scrut_c, st) = self.expr_to_c(scrutinee, env);
+                    let (scrut_c, st) = self.lower_expr(out, &pad, scrutinee, env);
                     let (enum_unit, enum_name) = match st {
                         ResolvedType::Enum { unit, name } => (unit, name),
                         _ => panic!("checked match scrutinee is enum"),
@@ -2258,8 +2269,10 @@ impl<'a> CGen<'a> {
         }
     }
 
-    fn expr_to_c(
-        &self,
+    fn lower_expr(
+        &mut self,
+        out: &mut String,
+        pad: &str,
         expr: &Expr,
         env: &BTreeMap<String, (String, ResolvedType)>,
     ) -> (String, ResolvedType) {
@@ -2286,7 +2299,7 @@ impl<'a> CGen<'a> {
                 (name.clone(), ResolvedType::I32)
             }
             Expr::Unary { op, expr } => {
-                let (inner, ty) = self.expr_to_c(expr, env);
+                let (inner, ty) = self.lower_expr(out, pad, expr, env);
                 match op {
                     UnOp::Not => (format!("(!({inner}))"), ResolvedType::Bool),
                     UnOp::Neg if ty == ResolvedType::I64 => {
@@ -2296,7 +2309,7 @@ impl<'a> CGen<'a> {
                 }
             }
             Expr::Cast { target, expr } => {
-                let (inner, _) = self.expr_to_c(expr, env);
+                let (inner, _) = self.lower_expr(out, pad, expr, env);
                 match target {
                     CastTarget::I64 => (format!("((int64_t)({inner}))"), ResolvedType::I64),
                     CastTarget::I32 => (
@@ -2306,8 +2319,34 @@ impl<'a> CGen<'a> {
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
-                let (l, lty) = self.expr_to_c(lhs, env);
-                let (r, _) = self.expr_to_c(rhs, env);
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    // Short-circuit `&&` / `||` with real control flow so RHS
+                    // side effects only execute when LHS does not decide.
+                    let (lc, _) = self.lower_expr(out, pad, lhs, env);
+                    let ltmp = self.fresh_local();
+                    let _ = writeln!(out, "{pad}bool {ltmp} = {lc};");
+                    let rtmp = self.fresh_local();
+                    let _ = writeln!(out, "{pad}bool {rtmp};");
+                    let inner_pad = format!("{pad}  ");
+                    if matches!(op, BinOp::And) {
+                        let _ = writeln!(out, "{pad}if ({ltmp}) {{");
+                        let (rc, _) = self.lower_expr(out, &inner_pad, rhs, env);
+                        let _ = writeln!(out, "{inner_pad}{rtmp} = {rc};");
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        let _ = writeln!(out, "{inner_pad}{rtmp} = false;");
+                        let _ = writeln!(out, "{pad}}}");
+                    } else {
+                        let _ = writeln!(out, "{pad}if ({ltmp}) {{");
+                        let _ = writeln!(out, "{inner_pad}{rtmp} = true;");
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        let (rc, _) = self.lower_expr(out, &inner_pad, rhs, env);
+                        let _ = writeln!(out, "{inner_pad}{rtmp} = {rc};");
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                    return (rtmp, ResolvedType::Bool);
+                }
+                let (l, lty) = self.lower_expr(out, pad, lhs, env);
+                let (r, _) = self.lower_expr(out, pad, rhs, env);
                 if matches!(op, BinOp::Eq | BinOp::Ne)
                     && let ResolvedType::Struct { unit: owner, name } = &lty
                 {
@@ -2401,13 +2440,23 @@ impl<'a> CGen<'a> {
                     }
                     OpBody::ExternC { .. } => extern_wrapper_name(owner_name, &target.name),
                 };
-                let mut rendered = Vec::with_capacity(args.len());
-                // Arity/types were checked; under the natural C ABI each argument
-                // (including product structs) is passed exactly as declared.
+                let mut arg_exprs = Vec::with_capacity(args.len());
+                let multi_arg = args.len() > 1;
                 for a in args {
-                    rendered.push(self.expr_to_c(a, env).0);
+                    let (av, aty) = self.lower_expr(out, pad, a, env);
+                    if multi_arg {
+                        let tmp = self.fresh_local();
+                        let cty = c_type_for_resolved(&aty);
+                        let _ = writeln!(out, "{pad}{cty} {tmp} = {av};");
+                        arg_exprs.push(tmp);
+                    } else {
+                        arg_exprs.push(av);
+                    }
                 }
-                (format!("{sym}({})", rendered.join(", ")), ret_rty)
+                let rtmp = self.fresh_local();
+                let rcty = c_type_for_resolved(&ret_rty);
+                let _ = writeln!(out, "{pad}{rcty} {rtmp} = {sym}({});", arg_exprs.join(", "));
+                (rtmp, ret_rty)
             }
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
@@ -2424,7 +2473,7 @@ impl<'a> CGen<'a> {
                         },
                     );
                 }
-                let (base_c, base_ty) = self.expr_to_c(base, env);
+                let (base_c, base_ty) = self.lower_expr(out, pad, base, env);
                 let fty = field_resolved_type(self.prog, &base_ty, field);
                 (format!("({base_c}).{field}"), fty)
             }
@@ -2438,18 +2487,17 @@ impl<'a> CGen<'a> {
                     .prog
                     .struct_fields(self.unit, name)
                     .expect("checked struct literal");
-                let mut inits = Vec::with_capacity(decls.len());
-                for fd in decls {
+                let decl_names: Vec<String> = decls.iter().map(|fd| fd.name.clone()).collect();
+                let mut inits = Vec::with_capacity(decl_names.len());
+                // Evaluate field initializers in canonical declaration order.
+                for fname in decl_names {
                     let value_expr = fields
                         .iter()
-                        .find(|(n, _)| n == &fd.name)
+                        .find(|(n, _)| n == &fname)
                         .map(|(_, e)| e)
                         .expect("checked struct field");
-                    inits.push(format!(
-                        ".{} = {}",
-                        fd.name,
-                        self.expr_to_c(value_expr, env).0
-                    ));
+                    let (v, _) = self.lower_expr(out, pad, value_expr, env);
+                    inits.push(format!(".{fname} = {v}"));
                 }
                 (
                     format!("(({cty}){{ {} }})", inits.join(", ")),
@@ -3305,6 +3353,7 @@ fn build_proof_json(
     archive_sha: &str,
     verified_cases: u64,
     extern_coverage: &ExternCoverage,
+    extern_inputs: &[(String, String)],
     protocols: &[crate::smt::ProtocolProofRecord],
 ) -> String {
     let mut out = String::new();
@@ -3381,6 +3430,19 @@ fn build_proof_json(
         .map(|s| format!("\"{}\"", esc(s)))
         .collect();
     let _ = writeln!(out, "  \"extern_stubbed\": [{}],", stubbed_json.join(", "));
+    out.push_str("  \"extern_inputs\": [");
+    for (i, (path, sha)) in extern_inputs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "{{\"path\": \"{}\", \"sha256\": \"{}\"}}",
+            esc(path),
+            esc(sha)
+        );
+    }
+    out.push_str("],\n");
     out.push_str("  \"extern_bindings\": [");
     let mut externs: Vec<String> = Vec::new();
     for u in &prog.units {

@@ -242,7 +242,7 @@ op native_wrapper(x: i32) -> i32
 }
 
 #[test]
-fn smt_eligibility_rejects_transitive_callee_with_runtime_trace_clauses() {
+fn smt_eligibility_ignores_runtime_trace_clauses() {
     let src = r#"
 unit callee_trace v1
 
@@ -284,7 +284,7 @@ op caller_pure(x: i32) -> i32
 "#;
     let prog = check_program(vec![parse_unit(src).expect("parse")]).expect("check");
     let unit = &prog.units[0];
-    assert!(!cairn::smt::op_is_smt_eligible(
+    assert!(cairn::smt::op_is_smt_eligible(
         &prog,
         unit,
         find_op(&prog, "callee_trace", "caller_impure_trace")
@@ -673,8 +673,15 @@ op eq_counted_calls(flag: bool) -> bool
             "missing Big eq helper in {c_mode:?}:\n{c_src}"
         );
         assert!(
-            c_src.contains("cairn_eq_cairn_struct_eq_ok_Pair(cairn_extwrap_struct_eq_ok__counted_pair(flag), cairn_extwrap_struct_eq_ok__counted_pair(true))"),
-            "call operands must be passed once each to cairn_eq helper in {c_mode:?}:\n{c_src}"
+            c_src.contains("cairn_eq_cairn_struct_eq_ok_Pair(_cairn_l0, _cairn_l1)"),
+            "call operands must be evaluated left-to-right once each into temps for cairn_eq helper in {c_mode:?}:\n{c_src}"
+        );
+        assert_eq!(
+            c_src
+                .matches("= cairn_extwrap_struct_eq_ok__counted_pair(")
+                .count(),
+            2,
+            "each counted_pair call must be emitted exactly once in {c_mode:?}:\n{c_src}"
         );
     }
 
@@ -1145,4 +1152,464 @@ op keep(p: P) -> i32
         ir.contains("\"field\": \"b\""),
         "desugared trace spread must retain base field `b`:\n{ir}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 5. P0-2: SMT rule/vacuity/tautology checks survive runtime trace clauses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn smt_verifies_rules_and_vacuity_on_ops_with_runtime_trace_clauses() {
+    assert!(
+        cairn::smt::find_smt_solver().is_some(),
+        "an SMT solver (z3/bitwuzla) is required for this regression test"
+    );
+    let dir = TempDir::new("smt_trace_rules");
+    let run_build = |name: &str, src: &str, extra: &[&str], extra_env: &[(&str, &str)]| {
+        let ca = dir.path().join(format!("{name}.ca"));
+        let out = dir.path().join(format!("out_{name}"));
+        fs::write(&ca, src).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairnc"));
+        cmd.env("CAIRN_REQUIRE_SMT", "1");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.arg("build").arg(&ca).arg("--out").arg(&out);
+        for a in extra {
+            cmd.arg(a);
+        }
+        cmd.output().expect("spawn cairnc")
+    };
+
+    // Genuine SMT counterexample on an op with `trace require helper`:
+    // representative grid literals never hit x in 1500..=1509, so only SMT
+    // (now enabled despite the runtime trace clause) catches this rule.
+    let false_rule = r#"
+unit tracesmt v1
+op helper(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+{
+  return x;
+}
+op bad(x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace require helper
+  rule when x / 10 == 150 => out == 100
+{
+  return helper(x);
+}
+"#;
+    let out = run_build("false_rule", false_rule, &[], &[]);
+    assert!(
+        !out.status.success(),
+        "false rule with trace must fail: {}",
+        combined_output(&out)
+    );
+    let text = combined_output(&out);
+    assert!(
+        text.contains("COUNTEREXAMPLE: rule #0 violated"),
+        "expected SMT counterexample for traced op, got:\n{text}"
+    );
+    assert_no_proof_or_archive(&dir.path().join("out_false_rule"), "traced false rule");
+
+    // Vacuity check still runs for traced ops.
+    let vacuous = r#"
+unit tracesmt_v v1
+op helper(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+{
+  return x;
+}
+op vac(x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace require helper
+  rule when x > 10 && x < 5 => out == 0
+{
+  return helper(x);
+}
+"#;
+    let out = run_build("vacuous", vacuous, &[], &[]);
+    assert!(
+        !out.status.success(),
+        "vacuous rule with trace must fail: {}",
+        combined_output(&out)
+    );
+    assert!(
+        combined_output(&out).contains("VACUOUS RULE:"),
+        "expected VACUOUS RULE for traced op, got:\n{}",
+        combined_output(&out)
+    );
+
+    // Tautology check still runs for traced ops.
+    let taut = r#"
+unit tracesmt_t v1
+op helper(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+{
+  return x;
+}
+op taut(x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace require helper
+  rule when x >= 0 => out == out + 0
+{
+  return helper(x);
+}
+"#;
+    let out = run_build("taut", taut, &[], &[]);
+    assert!(
+        !out.status.success(),
+        "tautological rule with trace must fail: {}",
+        combined_output(&out)
+    );
+    assert!(
+        combined_output(&out).contains("TAUTOLOGICAL RULE:"),
+        "expected TAUTOLOGICAL RULE for traced op, got:\n{}",
+        combined_output(&out)
+    );
+
+    // Valid rule + trace clause still verifies and builds.
+    let good = r#"
+unit tracesmt_g v1
+op helper(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+{
+  return x;
+}
+op ok(x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace require helper
+  rule when x >= 0 => out == x
+{
+  return helper(x);
+}
+"#;
+    let out = run_build("good", good, &[], &[]);
+    assert!(
+        out.status.success(),
+        "valid traced rule must pass: {}",
+        combined_output(&out)
+    );
+    assert!(dir.path().join("out_good/cairn.proof.json").is_file());
+
+    // CAIRN_REQUIRE_SMT=1 must fail closed when an op with rules cannot be
+    // SMT-verified (body calls an extern black box), instead of silently
+    // accepting only the representative grid.
+    let ext_rule = r#"
+unit tracesmt_ext v1
+op extern "c" bump as "smt_bump"(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+op call_bump(x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  rule when x >= 0 => out == x
+{
+  return bump(x);
+}
+"#;
+    let ext_c = dir.path().join("smt_ext.c");
+    fs::write(
+        &ext_c,
+        "#include <stdint.h>\nint32_t smt_bump(int32_t x) { return x; }\n",
+    )
+    .unwrap();
+    let out = run_build(
+        "ext_rule",
+        ext_rule,
+        &["--extern", ext_c.to_str().unwrap()],
+        &[],
+    );
+    assert!(
+        !out.status.success(),
+        "CAIRN_REQUIRE_SMT=1 must reject non-SMT-verifiable op with rules: {}",
+        combined_output(&out)
+    );
+    let text = combined_output(&out);
+    assert!(
+        text.contains("CAIRN_REQUIRE_SMT=1") && text.contains("cannot be verified via SMT"),
+        "expected fail-closed require-SMT diagnostic, got:\n{text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. P1-1: LLVM short-circuit `&&` / `||`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn llvm_short_circuit_and_c99_fallback_agree_on_extern_side_effects() {
+    let dir = TempDir::new("sc_side_effect");
+    let ca = dir.path().join("sc.ca");
+    let ext = dir.path().join("sc_ext.c");
+    fs::write(
+        &ca,
+        r#"
+unit sc_side v1
+op extern "c" bump as "sc_bump"() -> i32
+  budget mem <= 0B, steps <= 4
+op sc(x: i32) -> bool
+  budget mem <= 0B, steps <= 16
+{
+  return x != 0 && bump() > 0;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &ext,
+        r#"#include <stdint.h>
+static int32_t g_calls = 0;
+int32_t sc_bump(void) { g_calls += 1; return 1; }
+int32_t sc_count(void) { return g_calls; }
+"#,
+    )
+    .unwrap();
+    let harness_src = r#"
+#include <stdbool.h>
+#include <stdio.h>
+#include "cairn.h"
+int32_t sc_count(void);
+int main(void) {
+  if (cairn_sc_side__sc(0) != false) return 1;
+  if (sc_count() != 0) return 2;
+  if (cairn_sc_side__sc(7) != true) return 3;
+  if (sc_count() != 1) return 4;
+  printf("SC_OK\n");
+  return 0;
+}
+"#;
+    for mode in modes_to_test() {
+        let out_dir = dir.path().join(format!("out_{}", mode.label()));
+        let out = run_cairnc_build(mode, &[&ca], &out_dir, &[&ext], false);
+        let ctx = format!("short-circuit extern counter ({})", mode.label());
+        assert!(
+            out.status.success(),
+            "{ctx}: build failed:\n{}",
+            combined_output(&out)
+        );
+        let harness = dir.path().join(format!("harness_{}.c", mode.label()));
+        let bin = dir.path().join(format!("harness_{}", mode.label()));
+        fs::write(&harness, harness_src).unwrap();
+        let (driver, prefix) = c_driver_for(mode);
+        let link = Command::new(&driver)
+            .args(&prefix)
+            .args([
+                "-O2",
+                "-I",
+                out_dir.to_str().unwrap(),
+                harness.to_str().unwrap(),
+                ext.to_str().unwrap(),
+                out_dir.join("libcairn.a").to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("link harness");
+        assert!(
+            link.status.success(),
+            "{ctx}: link failed:\n{}",
+            combined_output(&link)
+        );
+        let run = Command::new(&bin).output().expect("run harness");
+        assert!(
+            run.status.success(),
+            "{ctx}: harness failed: code={:?} out={} err={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stdout).contains("SC_OK"));
+    }
+}
+
+#[test]
+fn trace_require_helper_short_circuit_agrees_on_llvm_and_c99_fallback() {
+    // `x == 0 && helper(x)` skips helper for x != 0, so the unconditional
+    // `trace require helper` must be violated on BOTH backends (an eager LLVM
+    // `and i1` would incorrectly call helper eagerly and accept).
+    let failing_src = r#"
+unit sc_trace_fail v1
+op helper(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+{
+  return x;
+}
+op maybe(x: i32) -> bool
+  budget mem <= 0B, steps <= 16
+  trace require helper
+{
+  return x == 0 && helper(x) > 0;
+}
+"#;
+    // Conditional form is satisfied on both backends.
+    let passing_src = r#"
+unit sc_trace_ok v1
+op helper(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+{
+  return x;
+}
+op maybe(x: i32) -> bool
+  budget mem <= 0B, steps <= 16
+  trace when x == 0 => require helper
+{
+  return x == 0 && helper(x) > 0;
+}
+"#;
+    for mode in modes_to_test() {
+        let dir = TempDir::new(&format!("sc_trace_{}", mode.label()));
+        let fail_ca = dir.path().join("fail.ca");
+        fs::write(&fail_ca, failing_src).unwrap();
+        let fail_out_dir = dir.path().join("out_fail");
+        let out = run_cairnc_build(mode, &[&fail_ca], &fail_out_dir, &[], false);
+        let ctx = format!("short-circuit trace require ({})", mode.label());
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "{ctx}: expected exit 4:\n{}",
+            combined_output(&out)
+        );
+        assert!(
+            combined_output(&out).contains("trace `require helper` violated"),
+            "{ctx}: wrong diagnostic:\n{}",
+            combined_output(&out)
+        );
+        assert_no_proof_or_archive(&fail_out_dir, &ctx);
+
+        let ok_ca = dir.path().join("ok.ca");
+        fs::write(&ok_ca, passing_src).unwrap();
+        let ok_out_dir = dir.path().join("out_ok");
+        let out = run_cairnc_build(mode, &[&ok_ca], &ok_out_dir, &[], false);
+        let ctx = format!("short-circuit trace when ({})", mode.label());
+        assert!(
+            out.status.success(),
+            "{ctx}: expected success:\n{}",
+            combined_output(&out)
+        );
+        assert_proof_backend(&ok_out_dir, mode, &ctx);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. P1-2: Canonical evaluation order across LLVM and C99 fallback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn struct_literal_and_call_argument_evaluation_order_match_across_backends() {
+    let dir = TempDir::new("eval_order");
+    let ca = dir.path().join("ord.ca");
+    let ext = dir.path().join("ord_ext.c");
+    fs::write(
+        &ca,
+        r#"
+unit ordcheck v1
+type Pair = { a: i32, b: i32 }
+
+op pair(x: i32, y: i32) -> i32
+  budget mem <= 0B, steps <= 8
+{
+  return x * 10 + y;
+}
+
+op extern "c" a_mark as "ord_a"(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+
+op extern "c" b_mark as "ord_b"(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+
+op extern "c" first_mark as "ord_first"(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+
+op extern "c" second_mark as "ord_second"(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+
+op build_pair(x: i32) -> Pair
+  budget mem <= 0B, steps <= 64
+  trace a_mark -> b_mark
+{
+  return Pair { b: b_mark(x), a: a_mark(x) };
+}
+
+op call_pair(x: i32) -> i32
+  budget mem <= 0B, steps <= 64
+  trace first_mark -> second_mark
+{
+  return pair(first_mark(x), second_mark(x));
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &ext,
+        r#"#include <stdint.h>
+static char g_log[32];
+static int g_n = 0;
+static void put(char c) { if (g_n < 31) g_log[g_n++] = c; }
+int32_t ord_a(int32_t x) { put('a'); return x * 0 + 1; }
+int32_t ord_b(int32_t x) { put('b'); return x * 0 + 2; }
+int32_t ord_first(int32_t x) { put('f'); return x * 0 + 1; }
+int32_t ord_second(int32_t x) { put('s'); return x * 0 + 2; }
+int32_t ord_len(void) { return g_n; }
+int32_t ord_at(int32_t i) { return (i >= 0 && i < g_n) ? (unsigned char)g_log[i] : 0; }
+"#,
+    )
+    .unwrap();
+    let harness_src = r#"
+#include <stdio.h>
+#include "cairn.h"
+int32_t ord_len(void);
+int32_t ord_at(int32_t i);
+int main(void) {
+  cairn_ordcheck_Pair p = cairn_ordcheck__build_pair(9);
+  if (p.a != 1 || p.b != 2) return 1;
+  if (ord_len() != 2 || ord_at(0) != 'a' || ord_at(1) != 'b') return 2;
+  if (cairn_ordcheck__call_pair(9) != 12) return 3;
+  if (ord_len() != 4 || ord_at(2) != 'f' || ord_at(3) != 's') return 4;
+  printf("EVAL_ORDER_OK\n");
+  return 0;
+}
+"#;
+    let mut results = Vec::new();
+    for mode in modes_to_test() {
+        let out_dir = dir.path().join(format!("out_{}", mode.label()));
+        let out = run_cairnc_build(mode, &[&ca], &out_dir, &[&ext], false);
+        let ctx = format!("evaluation order ({})", mode.label());
+        assert!(
+            out.status.success(),
+            "{ctx}: build failed:\n{}",
+            combined_output(&out)
+        );
+        assert_proof_backend(&out_dir, mode, &ctx);
+        let harness = dir.path().join(format!("harness_{}.c", mode.label()));
+        let bin = dir.path().join(format!("harness_{}", mode.label()));
+        fs::write(&harness, harness_src).unwrap();
+        let (driver, prefix) = c_driver_for(mode);
+        let link = Command::new(&driver)
+            .args(&prefix)
+            .args([
+                "-O2",
+                "-I",
+                out_dir.to_str().unwrap(),
+                harness.to_str().unwrap(),
+                ext.to_str().unwrap(),
+                out_dir.join("libcairn.a").to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("link harness");
+        assert!(
+            link.status.success(),
+            "{ctx}: link failed:\n{}",
+            combined_output(&link)
+        );
+        let run = Command::new(&bin).output().expect("run harness");
+        assert!(
+            run.status.success(),
+            "{ctx}: harness failed: code={:?} out={} err={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        results.push(String::from_utf8_lossy(&run.stdout).trim().to_string());
+    }
+    assert!(results.iter().all(|r| r == "EVAL_ORDER_OK"), "{results:?}");
 }
