@@ -955,6 +955,10 @@ impl<'a> SmtBuilder<'a> {
         returned: &mut String,
         ret_val: &mut SmtVal,
     ) {
+        // A let introduces a binding; an assignment updates the currently visible
+        // one. Save the value at declaration time (not at block entry) so writes
+        // to the outer binding before shadowing survive the block.
+        let mut bindings = Vec::new();
         for stmt in stmts {
             if returned == "true" {
                 break;
@@ -962,7 +966,7 @@ impl<'a> SmtBuilder<'a> {
             match stmt {
                 Stmt::Let { name, expr, .. } => {
                     let v = self.eval_expr(unit, env, expr);
-                    env.insert(name.clone(), v);
+                    bindings.push((name, env.insert(name.clone(), v)));
                 }
                 Stmt::Assign { name, expr, .. } => {
                     let new_v = self.eval_expr(unit, env, expr);
@@ -986,15 +990,8 @@ impl<'a> SmtBuilder<'a> {
                     *returned = "true".to_string();
                 }
                 Stmt::Repeat { count, body, .. } => {
-                    let outer_keys: Vec<String> = env.keys().cloned().collect();
                     for _ in 0..*count {
-                        let mut loop_env = env.clone();
-                        self.exec_stmts(unit, body, &mut loop_env, returned, ret_val);
-                        for k in &outer_keys {
-                            if let Some(v) = loop_env.get(k) {
-                                env.insert(k.clone(), v.clone());
-                            }
-                        }
+                        self.exec_stmts(unit, body, env, returned, ret_val);
                     }
                 }
                 Stmt::If {
@@ -1094,6 +1091,13 @@ impl<'a> SmtBuilder<'a> {
                     *ret_val = acc_val;
                     *returned = acc_ret;
                 }
+            }
+        }
+        for (name, previous) in bindings.into_iter().rev() {
+            if let Some(value) = previous {
+                env.insert(name.clone(), value);
+            } else {
+                env.remove(name);
             }
         }
     }

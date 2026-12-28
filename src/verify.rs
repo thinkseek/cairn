@@ -504,6 +504,7 @@ pub fn verify_and_build_with_targets(
                 &opts.out_dir,
                 &[
                     "-O1".to_string(),
+                    "-DCAIRN_VERIFY_EXEC".to_string(),
                     "-c".to_string(),
                     exec_rt_c_path.to_string_lossy().into_owned(),
                     "-o".to_string(),
@@ -547,6 +548,7 @@ pub fn verify_and_build_with_targets(
                 &opts.out_dir,
                 &[
                     "-O1",
+                    "-DCAIRN_VERIFY_EXEC",
                     "-c",
                     exec_rt_c_path.to_str().unwrap(),
                     "-o",
@@ -581,11 +583,9 @@ pub fn verify_and_build_with_targets(
         ));
     }
 
-    let verified_cases = stdout
-        .lines()
-        .find_map(|l| l.strip_prefix("CAIRN_VERIFY_OK cases="))
-        .and_then(|n| n.trim().parse::<u64>().ok())
-        .ok_or_else(|| format!("unexpected verifier output: {stdout}"))?;
+    let verified_cases = crate::proof::try_expected_verified_cases(prog)
+        .ok_or("expected verifier case count overflowed u64")?;
+    validate_verifier_output(&stdout, verified_cases)?;
 
     // Stage 3b: Full 2^32 QF_BV SMT proof for non-compacted programs (catches
     // relational counterexamples missed by representative grids before Stage 4).
@@ -625,6 +625,12 @@ pub fn verify_and_build_with_targets(
     } else {
         None
     };
+
+    // Keep target-specific unsupported-extern diagnostics above. The proof
+    // schema requires positive coverage; never publish an unverifiable proof.
+    if verified_cases == 0 {
+        return Err("no machine-code cases were verified; cannot emit a proof".into());
+    }
 
     let release_ll = emit_llvm_ir(prog, EmitMode::Release);
     let release_ll_sha256 = sha256_hex(release_ll.as_bytes());
@@ -795,6 +801,17 @@ pub fn verify_and_build_with_targets(
         py_sha256,
         extern_coverage,
     })
+}
+
+fn validate_verifier_output(stdout: &str, expected_cases: u64) -> Result<(), String> {
+    // A real C extern may print diagnostics too. Require exactly one protocol
+    // record, as the final line, with the independently derived case count.
+    let expected = format!("CAIRN_VERIFY_OK cases={expected_cases}");
+    let mut lines = stdout.lines();
+    if lines.next_back() != Some(expected.as_str()) || lines.any(|l| l.starts_with("CAIRN_VERIFY_OK")) {
+        return Err(format!("unexpected verifier output (expected `{expected}`): {stdout}"));
+    }
+    Ok(())
 }
 
 /// Create a deterministic static archive at `archive_path` from `objects`.
@@ -1173,6 +1190,15 @@ int32_t cairn_rt_exec(const char *path, char *const argv[]) {
         _exit(127);
       }
     }
+#ifdef CAIRN_VERIFY_EXEC
+    /* Child output is diagnostic, never part of the verifier stdout protocol. */
+    int rc;
+    do { rc = dup2(STDERR_FILENO, STDOUT_FILENO); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+      cairn_write_exec_errno(err_pipe[1], errno);
+      _exit(127);
+    }
+#endif
     execv(path, argv);
     int err_val = errno != 0 ? errno : ENOENT;
     cairn_write_exec_errno(err_pipe[1], err_val);
@@ -1846,17 +1872,25 @@ fn emit_struct_eq_helpers(out: &mut String, prog: &ResolvedProgram) {
     }
 }
 
-fn op_value_env(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> BTreeMap<String, ResolvedType> {
-    let mut env: BTreeMap<String, ResolvedType> = op
+// Source identifiers are already valid identifier tails. Prefix the raw name
+// (not its keyword-escaped spelling) to keep this mapping injective.
+fn driver_arg(name: &str) -> String {
+    format!("drv_arg_{name}")
+}
+
+type CValueEnv = BTreeMap<String, (String, ResolvedType)>;
+
+fn op_value_env(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl, param: fn(&str) -> String) -> CValueEnv {
+    let mut env: CValueEnv = op
         .params
         .iter()
         .map(|p| {
             let rty = prog.resolve_type(unit, &p.ty).expect("checked param type");
-            (p.name.clone(), rty)
+            (p.name.clone(), (param(&p.name), rty))
         })
         .collect();
     let ret_rty = prog.resolve_type(unit, &op.ret).expect("checked ret type");
-    env.insert("out".to_string(), ret_rty);
+    env.insert("out".to_string(), ("out".into(), ret_rty));
     env
 }
 
@@ -1949,7 +1983,7 @@ fn emit_extern_wrapper_c(
         .join(", ");
     let _ = writeln!(out, "  {ret_c} out = {symbol}({call_args});");
 
-    let op_env = op_value_env(prog, unit, op);
+    let op_env = op_value_env(prog, unit, op, c_ident);
     for (ridx, rule) in op.rules.iter().enumerate() {
         let when = expr_to_c(prog, unit, &op_env, &rule.when);
         let assert = expr_to_c(prog, unit, &op_env, &rule.assert);
@@ -1997,7 +2031,7 @@ fn emit_extern_exec_c(
     }
     let _ = writeln!(out, "  char *_cairn_argv[] = {{ {} }};", argv_lits.join(", "));
     let _ = writeln!(out, "  int32_t out = cairn_rt_exec({prog_lit}, _cairn_argv);");
-    let op_env = op_value_env(prog, unit, op);
+    let op_env = op_value_env(prog, unit, op, c_ident);
     for (ridx, rule) in op.rules.iter().enumerate() {
         let when = expr_to_c(prog, unit, &op_env, &rule.when);
         let assert = expr_to_c(prog, unit, &op_env, &rule.assert);
@@ -2477,7 +2511,7 @@ static void print_trace(void) {
                     let params_c: Vec<String> = op
                         .params
                         .iter()
-                        .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), p.name))
+                        .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), driver_arg(&p.name)))
                         .collect();
                     let sig = if params_c.is_empty() {
                         "void".to_string()
@@ -2498,7 +2532,7 @@ static void print_trace(void) {
                     };
                     let _ = writeln!(out, "{ret_c} {symbol}({sig}) {{");
                     for p in &op.params {
-                        let _ = writeln!(out, "  (void){};", p.name);
+                        let _ = writeln!(out, "  (void){};", driver_arg(&p.name));
                     }
                     let _ = writeln!(out, "  return {default_val};\n}}\n");
                 }
@@ -2550,7 +2584,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                     out,
                     "{ind}for (int _b_{pi} = 0; _b_{pi} <= 1; _b_{pi}++) {{"
                 );
-                let _ = writeln!(out, "{ind}  bool {} = (_b_{pi} != 0);", c_ident(&p.name));
+                let _ = writeln!(out, "{ind}  bool {} = (_b_{pi} != 0);", driver_arg(&p.name));
                 header_indents.push(level);
                 level += 1;
             }
@@ -2643,7 +2677,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                 // Assemble the struct at the innermost field-loop leaf.
                 let pad = "  ".repeat(level);
                 let cty = c_type_name(prog, unit, &p.ty);
-                let cname = c_ident(&p.name);
+                let cname = driver_arg(&p.name);
                 let _ = writeln!(out, "{pad}{cty} {cname};");
                 for (fname, fval) in &field_values {
                     let _ = writeln!(out, "{pad}{cname}.{fname} = {fval};");
@@ -2651,7 +2685,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
             }
             (TypeRef::Named(_), Domain::Exhaustive { variants }) => {
                 let ind = "  ".repeat(level);
-                let cname = c_ident(&p.name);
+                let cname = driver_arg(&p.name);
                 let _ = writeln!(
                     out,
                     "{ind}for (int32_t {cname} = 0; {cname} < {variants}; {cname}++) {{"
@@ -2672,7 +2706,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                     out,
                     "{ind}for (int _vi_{pi} = 0; _vi_{pi} < {len}; _vi_{pi}++) {{"
                 );
-                let _ = writeln!(out, "{ind}  int32_t {} = _vals_{pi}[_vi_{pi}];", c_ident(&p.name));
+                let _ = writeln!(out, "{ind}  int32_t {} = _vals_{pi}[_vi_{pi}];", driver_arg(&p.name));
                 header_indents.push(level);
                 level += 1;
             }
@@ -2689,7 +2723,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                     out,
                     "{ind}for (int _vi_{pi} = 0; _vi_{pi} < {len}; _vi_{pi}++) {{"
                 );
-                let _ = writeln!(out, "{ind}  int64_t {} = _vals_{pi}[_vi_{pi}];", c_ident(&p.name));
+                let _ = writeln!(out, "{ind}  int64_t {} = _vals_{pi}[_vi_{pi}];", driver_arg(&p.name));
                 header_indents.push(level);
                 level += 1;
             }
@@ -2700,7 +2734,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
     let pad = "  ".repeat(level);
     let _ = writeln!(out, "{pad}cairn_rt_reset();");
     let ret_c = c_type_name(prog, unit, &op.ret);
-    let call_args: Vec<String> = op.params.iter().map(|p| c_ident(&p.name)).collect();
+    let call_args: Vec<String> = op.params.iter().map(|p| driver_arg(&p.name)).collect();
     let _ = writeln!(out, "{pad}{ret_c} out = {sym}({});", call_args.join(", "));
     let _ = writeln!(out, "{pad}total_cases++;");
 
@@ -2740,7 +2774,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
     dump_inputs(out, &pad);
     let _ = writeln!(out, "{pad}  return 1;\n{pad}}}");
 
-    let op_env = op_value_env(prog, unit, op);
+    let op_env = op_value_env(prog, unit, op, driver_arg);
 
     // 3. Check every `trace` BEFORE running `rule` predicates (which may call pure helper ops).
     for tr in &op.traces {
@@ -2795,7 +2829,7 @@ fn dump_counterexample_inputs(
         let _ = writeln!(out, "{pad}  fprintf(stderr, \"  domain: exhaustive\\n\");");
     }
     for p in &op.params {
-        let cname = c_ident(&p.name);
+        let cname = driver_arg(&p.name);
         if let TypeRef::Named(tname) = &p.ty
             && let Some(fields) = prog.struct_fields(unit, tname)
         {
@@ -2847,7 +2881,7 @@ fn emit_trace_check<F>(
     out: &mut String,
     prog: &ResolvedProgram,
     unit: &Unit,
-    env: &BTreeMap<String, ResolvedType>,
+    env: &CValueEnv,
     tr: &TraceClause,
     pad: &str,
     dump_inputs: &F,
@@ -2926,7 +2960,7 @@ fn emit_trace_check<F>(
 fn expr_to_c(
     prog: &ResolvedProgram,
     unit: &Unit,
-    env: &BTreeMap<String, ResolvedType>,
+    env: &CValueEnv,
     expr: &Expr,
 ) -> String {
     expr_to_c_typed(prog, unit, env, expr).0
@@ -2935,7 +2969,7 @@ fn expr_to_c(
 fn expr_to_c_typed(
     prog: &ResolvedProgram,
     unit: &Unit,
-    env: &BTreeMap<String, ResolvedType>,
+    env: &CValueEnv,
     expr: &Expr,
 ) -> (String, ResolvedType) {
     match expr {
@@ -2946,8 +2980,8 @@ fn expr_to_c_typed(
         Expr::Int(n) => (format!("((int32_t){})", c_i32_literal(*n)), ResolvedType::I32),
         Expr::Int64(n) => (format!("((int64_t){})", c_i64_literal(*n)), ResolvedType::I64),
         Expr::Ident(name) => {
-            if let Some(rty) = env.get(name) {
-                return (c_ident(name), rty.clone());
+            if let Some(binding) = env.get(name) {
+                return binding.clone();
             }
             if let Some((tname, disc)) = prog.resolve_variant(unit, name) {
                 return (
@@ -3170,6 +3204,10 @@ fn build_proof_json(
     let _ = writeln!(out, "  \"verify_llvm_ir_sha256\": \"{verify_ll_sha}\",");
     let _ = writeln!(out, "  \"release_llvm_ir_sha256\": \"{release_ll_sha}\",");
     let _ = writeln!(out, "  \"header_sha256\": \"{header_sha}\",");
+    let targets = [("rust", emitted.rust_sha256), ("go", emitted.go_sha256),
+                   ("ts", emitted.ts_sha256), ("py", emitted.py_sha256)]
+        .into_iter().filter_map(|(name, digest)| digest.map(|_| Json::String(name.into()))).collect();
+    let _ = writeln!(out, "  \"emitted_targets\": {},", Json::Array(targets).to_json());
     if let Some(rs) = emitted.rust_sha256 {
         let _ = writeln!(out, "  \"rust_sha256\": \"{rs}\",");
     }
@@ -3817,6 +3855,16 @@ mod c_fallback_tests {
 
     fn resolved(src: &str) -> ResolvedProgram {
         check_program(vec![parse_unit(src).expect("parse")]).expect("check")
+    }
+
+    #[test]
+    fn verifier_requires_one_final_record_with_expected_case_count() {
+        let ok = "CAIRN_VERIFY_OK cases=2\n";
+        assert!(validate_verifier_output(&format!("ordinary diagnostic\n{ok}"), 2).is_ok());
+        for invalid in [String::new(), ok.repeat(2), format!("{ok}trailing\n"),
+                        "CAIRN_VERIFY_OK cases=0".into(), "CAIRN_VERIFY_OK cases=3".into()] {
+            assert!(validate_verifier_output(&invalid, 2).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

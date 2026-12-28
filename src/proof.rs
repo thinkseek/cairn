@@ -6,7 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::OpBody;
+use crate::ast::{OpBody, Unit};
 use crate::check::{ResolvedProgram, check_program};
 use crate::go_emit::{DEFAULT_GO_PACKAGE, emit_go_module, validate_go_package_name};
 use crate::ir::emit_canonical_ir;
@@ -21,7 +21,7 @@ use crate::verified_kernel::{
     CairnKernelPolicyMode, CairnKernelProofStatus, cairn_kernel_check_extern_policy,
     cairn_kernel_decide_proof_verdict, embedded_kernel_sha256, verify_kernel_invariants,
 };
-use crate::verify::{Domain, ExternPolicy, load_units_from_paths, op_param_domains};
+use crate::verify::{Domain, ExternPolicy, op_param_domains};
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
 pub const PROOF_SUMMARY_SCHEMA: &str = "cairn.proof-summary.v1";
@@ -45,11 +45,13 @@ pub struct ProofChain {
     pub py_sha256: Option<String>,
     pub extern_policy: Option<ExternPolicy>,
     pub extern_stubbed: Vec<String>,
+    has_stub_list: bool,
     pub protocols: Vec<ProtocolProofRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofField {
+    ProofDigest,
     Sources,
     Protocols,
     Backend,
@@ -70,6 +72,7 @@ pub enum ProofField {
 impl ProofField {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ProofDigest => "proof_sha256",
             Self::Sources => "sources",
             Self::Protocols => "protocols",
             Self::Backend => "backend",
@@ -108,6 +111,14 @@ fn req_str(obj: &Json, key: &str, ctx: &str) -> Result<String, String> {
         Some(s) if !s.is_empty() => Ok(s.to_owned()),
         _ => Err(format!("missing or invalid non-empty string field {ctx}")),
     }
+}
+
+fn req_digest(obj: &Json, key: &str, ctx: &str) -> Result<String, String> {
+    let digest = req_str(obj, key, ctx)?;
+    if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!("invalid SHA-256 digest in {ctx}: expected 64 lowercase hex digits"));
+    }
+    Ok(digest)
 }
 
 fn validate_source_path(raw: &str, idx: usize) -> Result<PathBuf, String> {
@@ -229,10 +240,10 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         if !seen_paths.insert(normalized) {
             return Err(format!("duplicate {} entry `path` `{path}`", ProofField::Sources));
         }
-        let sha = req_str(item, "sha256", &format!("{} entry #{idx} `sha256`", ProofField::Sources))?;
+        let sha = req_digest(item, "sha256", &format!("{} entry #{idx} `sha256`", ProofField::Sources))?;
         sources.push((path, sha));
     }
-    let req_field = |f: ProofField| req_str(&root, f.as_str(), &f.to_string());
+    let req_field = |f: ProofField| req_digest(&root, f.as_str(), &f.to_string());
     let canonical_ir_sha256 = req_field(ProofField::CanonicalIr)?;
     let verify_llvm_ir_sha256 = req_field(ProofField::VerifyLlvmIr)?;
     let release_llvm_ir_sha256 = req_field(ProofField::ReleaseLlvmIr)?;
@@ -240,11 +251,7 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     let verified_cases = root.get(ProofField::VerifiedCases.as_str()).and_then(Json::as_u64)
         .filter(|&n| n > 0)
         .ok_or_else(|| format!("missing, zero, or non-integer field {}", ProofField::VerifiedCases))?;
-    let opt_field = |f: ProofField| match root.get(f.as_str()) {
-        None => Ok(None),
-        Some(Json::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
-        Some(_) => Err(format!("invalid or empty string field {f}")),
-    };
+    let opt_field = |f: ProofField| root.get(f.as_str()).map(|_| req_field(f)).transpose();
     let header_sha256 = opt_field(ProofField::Header)?;
     let rust_sha256 = opt_field(ProofField::RustModule)?;
     let go_package = match root.get("go_package") {
@@ -258,6 +265,28 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     let go_sha256 = opt_field(ProofField::GoModule)?;
     let ts_sha256 = opt_field(ProofField::TsModule)?;
     let py_sha256 = opt_field(ProofField::PyModule)?;
+    // Target selection is a build option, not derivable from the Cairn source.
+    // Never infer an empty selection from missing digests or missing files.
+    let targets = root.get("emitted_targets").and_then(Json::as_array)
+        .ok_or("missing or invalid `emitted_targets` (rebuild pre-manifest proofs)")?;
+    let mut declared = BTreeSet::new();
+    for target in targets {
+        match target.as_str() {
+            Some(t @ ("rust" | "go" | "ts" | "py")) if declared.insert(t) => (),
+            _ => return Err("unknown or duplicate entry in `emitted_targets`".into()),
+        }
+    }
+    for (target, digest, field) in [
+        ("rust", &rust_sha256, ProofField::RustModule), ("go", &go_sha256, ProofField::GoModule),
+        ("ts", &ts_sha256, ProofField::TsModule), ("py", &py_sha256, ProofField::PyModule),
+    ] {
+        if declared.contains(target) != digest.is_some() {
+            return Err(format!("`emitted_targets` inconsistent with {field}"));
+        }
+    }
+    if go_sha256.is_some() != go_package.is_some() {
+        return Err("Go target requires both `go_sha256` and `go_package`".into());
+    }
     let extern_policy = match root.get(ProofField::ExternPolicy.as_str()) {
         None => None,
         Some(Json::String(s)) if s == ExternPolicy::RequireReal.as_str() => {
@@ -319,6 +348,7 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         py_sha256,
         extern_policy,
         extern_stubbed,
+        has_stub_list: root.get("extern_stubbed").is_some(),
     })
 }
 
@@ -333,7 +363,7 @@ fn domain_case_count(domain: &Domain) -> Option<u64> {
     }
 }
 
-fn try_expected_verified_cases(prog: &ResolvedProgram) -> Option<u64> {
+pub(crate) fn try_expected_verified_cases(prog: &ResolvedProgram) -> Option<u64> {
     let mut total = 0u64;
     for unit in &prog.units {
         for op in &unit.ops {
@@ -422,10 +452,24 @@ pub fn verify_proof_with_chain(
     source_root: &Path,
     policy: ExternPolicy,
 ) -> Result<(ProofStatus, Option<ProofChain>), String> {
+    verify_proof_with_pin(proof_path, out_dir, source_root, policy, None)
+}
+
+/// Pin the exact manifest bytes to a digest obtained independently of the
+/// bundle. Hash and parse the same read; a second open could verify other bytes.
+pub fn verify_proof_with_pin(
+    proof_path: &Path, out_dir: &Path, source_root: &Path, policy: ExternPolicy,
+    trusted_sha256: Option<&str>,
+) -> Result<(ProofStatus, Option<ProofChain>), String> {
     let proof_bytes = match read_bytes(proof_path)? {
         Ok(bytes) => bytes,
         Err(missing) => return Ok((missing, None)),
     };
+    if let Some(pin) = trusted_sha256
+        && let Some(status) = check_digest(ProofField::ProofDigest, pin, sha256_hex(&proof_bytes))
+    {
+        return Ok((status, None));
+    }
     let proof_text = match String::from_utf8(proof_bytes) {
         Ok(s) => s,
         Err(e) => return Ok((ProofStatus::Malformed { reason: format!("proof file is not valid UTF-8: {e}") }, None)),
@@ -439,6 +483,28 @@ pub fn verify_proof_with_chain(
     Ok((status, Some(chain)))
 }
 
+/// Parse the same source bytes that passed the digest check (no second open).
+fn read_verified_sources(chain: &ProofChain, root: &Path) -> Result<Result<Vec<Unit>, ProofStatus>, String> {
+    let mut units = Vec::with_capacity(chain.sources.len());
+    let mut names = BTreeSet::new();
+    for (path, expected) in &chain.sources {
+        let full = root.join(path);
+        if !names.insert(Path::new(path).file_name()) {
+            return Ok(Err(ProofStatus::Malformed { reason: format!("duplicate source filename `{path}`") }));
+        }
+        let bytes = match read_bytes(&full)? {
+            Ok(bytes) => bytes,
+            Err(missing) => return Ok(Err(missing)),
+        };
+        if let Some(status) = check_digest(ProofField::Sources, expected, sha256_hex(&bytes)) {
+            return Ok(Err(status));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|e| format!("{path}: {e}"))?;
+        units.push(crate::parser::parse_unit(text).map_err(|e| format!("{path}: {e}"))?);
+    }
+    Ok(Ok(units))
+}
+
 fn verify_chain(
     chain: &ProofChain,
     proof_path: &Path,
@@ -446,16 +512,10 @@ fn verify_chain(
     source_root: &Path,
     policy: ExternPolicy,
 ) -> Result<ProofStatus, String> {
-    let mut source_paths: Vec<PathBuf> = Vec::with_capacity(chain.sources.len());
-    for (rel_path, expected_sha) in &chain.sources {
-        let full = source_root.join(rel_path);
-        if let Some(err_status) = check_file_digest(&full, ProofField::Sources, expected_sha)? {
-            return Ok(err_status);
-        }
-        source_paths.push(full);
-    }
-
-    let (units, _) = load_units_from_paths(&source_paths)?;
+    let units = match read_verified_sources(chain, source_root)? {
+        Ok(units) => units,
+        Err(status) => return Ok(status),
+    };
     let prog = check_program(units)?;
     let mut records = chain.protocols.iter();
     for unit in &prog.units {
@@ -505,6 +565,18 @@ fn verify_chain(
         &mut header_mismatch,
     )? {
         return Ok(missing);
+    }
+    for (file, digest) in [
+        ("cairn_verified.rs", &chain.rust_sha256), ("cairn_verified.go", &chain.go_sha256),
+        ("cairn_verified.ts", &chain.ts_sha256), ("cairn_verified.py", &chain.py_sha256),
+    ] {
+        if digest.is_none() {
+            match fs::symlink_metadata(out_dir.join(file)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(format!("cannot inspect {file}: {e}")),
+                Ok(_) => return Ok(ProofStatus::Malformed { reason: format!("undeclared emitted file `{file}`") }),
+            }
+        }
     }
     if let Some(expected_rust) = &chain.rust_sha256 {
         let regen_rust = match emit_rust_module(&prog) {
@@ -617,6 +689,13 @@ fn verify_chain(
     };
     let cases_ok = chain.verified_cases == expected_cases;
 
+    if prog.units.iter().flat_map(|u| &u.ops).any(|op| !matches!(op.body, OpBody::Native(_)))
+        && (chain.extern_policy.is_none() || !chain.has_stub_list)
+    {
+        return Ok(ProofStatus::Malformed {
+            reason: "extern declarations require both `extern_policy` and `extern_stubbed`".into(),
+        });
+    }
     let mut declared_externs: BTreeSet<&str> = BTreeSet::new();
     for unit in &prog.units {
         for op in &unit.ops {
@@ -720,16 +799,8 @@ pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String
         return Err("self-verify malformed: `sources` must include `kernel.ca`".to_owned());
     }
 
-    let mut source_paths = Vec::with_capacity(chain.sources.len());
-    for (rel_path, expected_sha) in &chain.sources {
-        let full = spec_dir.join(rel_path);
-        if let Some(status) = check_file_digest(&full, ProofField::Sources, expected_sha)? {
-            return Err(format_proof_status_error(status, "self-verify"));
-        }
-        source_paths.push(full);
-    }
-
-    let (units, _) = load_units_from_paths(&source_paths)?;
+    let units = read_verified_sources(&chain, spec_dir)?
+        .map_err(|status| format_proof_status_error(status, "self-verify"))?;
     let prog = check_program(units)?;
     let (mut ir_mismatch, mut header_mismatch, mut rust_mismatch) = (None, None, None);
 
@@ -987,16 +1058,7 @@ fn load_verified_sources_stats(
     chain: &ProofChain,
     source_root: &Path,
 ) -> Option<(Vec<String>, u64, u64, u64)> {
-    let mut source_paths = Vec::with_capacity(chain.sources.len());
-    for (rel_path, expected_sha) in &chain.sources {
-        let full = source_root.join(rel_path);
-        let bytes = fs::read(&full).ok()?;
-        if sha256_hex(&bytes) != *expected_sha {
-            return None;
-        }
-        source_paths.push(full);
-    }
-    let (units, _) = load_units_from_paths(&source_paths).ok()?;
+    let units = read_verified_sources(chain, source_root).ok()?.ok()?;
     let prog = check_program(units).ok()?;
     Some(summarize_program(&prog))
 }

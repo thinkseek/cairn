@@ -2,7 +2,7 @@
 //!   cairnc check <file.ca...> [--json]
 //!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]
 //!   cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
-//!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]
+//!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
 //!   cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
 //!   cairnc self-verify [--json]
 //!   cairnc --help | -h
@@ -18,7 +18,7 @@ use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
 use cairn::proof::{
-    PROOF_SCHEMA, ProofStatus, ProofSummary, protocols_json, summarize_proof, verify_proof_with_chain,
+    PROOF_SCHEMA, ProofStatus, ProofSummary, protocols_json, summarize_proof, verify_proof_with_pin,
     verify_self_bootstrap,
 };
 use cairn::sha256::sha256_hex;
@@ -104,7 +104,7 @@ pub enum Command {
         lock_path: Option<PathBuf>,
         json: bool,
     },
-    ProofVerify { proof_path: PathBuf, out_dir: PathBuf, source_root: PathBuf, require_real_externs: bool, json: bool },
+    ProofVerify { proof_path: PathBuf, out_dir: PathBuf, source_root: PathBuf, proof_sha256: Option<String>, require_real_externs: bool, json: bool },
     ProofSummary { proof_path: PathBuf, out_dir: PathBuf, source_root: PathBuf, require_real_externs: bool, json: bool },
     SelfVerify { json: bool },
     Help { json: bool },
@@ -304,7 +304,7 @@ fn emit_error(command: &str, err: &CliError, json: bool) {
 }
 
 fn is_value_flag(arg: &str) -> bool {
-    matches!(arg, "--out" | "--lock" | "--extern" | "--source-root" | "--go-package")
+    matches!(arg, "--out" | "--lock" | "--extern" | "--source-root" | "--go-package" | "--proof-sha256")
 }
 
 fn detect_json_flag(args: &[String]) -> bool {
@@ -452,10 +452,18 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
     i += 1;
     let (mut proof_path, mut out_dir, mut source_root) = (None, None, None);
     let mut require_real_externs = false;
+    let mut proof_sha256 = None;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--json" { json = true; }
         else if matches!(arg, "--help" | "-h") { return Ok(Command::Help { json }); }
+        else if subcmd == "verify" && let Some(v) = take_or_eq(args, &mut i, "--proof-sha256", "a SHA-256 digest")? {
+            let pin = v.to_string_lossy();
+            if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) || proof_sha256.is_some() {
+                return Err(CliError::usage("--proof-sha256 requires a single 64-digit hexadecimal digest"));
+            }
+            proof_sha256 = Some(pin.to_ascii_lowercase());
+        }
         else if arg == "--require-real-externs" { require_real_externs = true; }
         else if let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")? { out_dir = Some(v); }
         else if let Some(v) = take_or_eq(args, &mut i, "--source-root", "a directory path")? { source_root = Some(v); }
@@ -477,7 +485,7 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
         return Ok(Command::ProofSummary { proof_path, out_dir, source_root, require_real_externs, json });
     }
     let out_dir = out_dir.ok_or_else(|| CliError::usage(format!("--out is required\n{}", usage())))?;
-    Ok(Command::ProofVerify { proof_path, out_dir, source_root, require_real_externs, json })
+    Ok(Command::ProofVerify { proof_path, out_dir, source_root, proof_sha256, require_real_externs, json })
 }
 
 pub fn classify_lock_status(status: &LockStatus, lock_path: &Path) -> Result<(), CliError> {
@@ -637,9 +645,9 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     .with_telemetry(Some(report.backend.as_str().to_owned()), Some(report.extern_coverage.policy.as_str().to_owned()), Some(false)),
             ))
         }
-        Command::ProofVerify { proof_path, out_dir, source_root, require_real_externs, .. } => {
+        Command::ProofVerify { proof_path, out_dir, source_root, proof_sha256, require_real_externs, .. } => {
             let policy = if require_real_externs { ExternPolicy::RequireReal } else { ExternPolicy::AllowStubs };
-            let (status, chain) = verify_proof_with_chain(&proof_path, &out_dir, &source_root, policy).map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
+            let (status, chain) = verify_proof_with_pin(&proof_path, &out_dir, &source_root, policy, proof_sha256.as_deref()).map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
             let (cases, ir) = classify_proof_status(status)?;
             let protocols = chain.expect("valid proof has a chain").protocols;
             let line = format!("cairnc proof: VALID (schema={PROOF_SCHEMA}, cases={cases}, ir={ir}{})", protocol_status(&protocols));
@@ -670,7 +678,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -730,11 +738,11 @@ mod tests {
         assert_eq!(parse_args(&args(&["verify", "a.ca"])).unwrap(), Command::Verify { files: vec!["a.ca".into()], out_dir: "cairn-out".into(), extern_inputs: vec![], extern_policy: ExternPolicy::RequireReal, lock_path: None, json: false });
         assert_eq!(
             parse_args(&args(&["proof", "--json", "verify", "p.json", "--out", "out", "--source-root=src_root"])).unwrap(),
-            Command::ProofVerify { proof_path: "p.json".into(), out_dir: "out".into(), source_root: "src_root".into(), require_real_externs: false, json: true }
+            Command::ProofVerify { proof_path: "p.json".into(), proof_sha256: None, out_dir: "out".into(), source_root: "src_root".into(), require_real_externs: false, json: true }
         );
         assert_eq!(
             parse_args(&args(&["proof", "verify", "p.json", "--out", "out", "--require-real-externs"])).unwrap(),
-            Command::ProofVerify { proof_path: "p.json".into(), out_dir: "out".into(), source_root: ".".into(), require_real_externs: true, json: false }
+            Command::ProofVerify { proof_path: "p.json".into(), proof_sha256: None, out_dir: "out".into(), source_root: ".".into(), require_real_externs: true, json: false }
         );
         assert!(usage().contains("--require-real-externs"));
         assert!(usage().contains("proof summary"));

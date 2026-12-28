@@ -157,6 +157,10 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 
 ---
 
+**What `VALID` means.** `proof verify` checks artifact consistency. It does not recompile the archive, rerun native tests or SMT, or authenticate the producer. For bundles from an untrusted location, pass `--proof-sha256 <hex>` with the SHA-256 of the **exact proof file** obtained from a trusted build or release channel, not from the bundle itself. This binds the archive and recorded verification results to that build; it does not replace trust in the build. Without a trusted pin, coordinated changes to a manifest and its inputs can pass.
+
+Proofs must list `emitted_targets` (an empty list means no optional sources); each selected target requires its digest and file. Rebuild older proofs without this list. For units declaring externs, both `extern_policy` and `extern_stubbed` are required.
+
 ## CLI Contract & Environment Controls
 
 ```text
@@ -166,7 +170,7 @@ cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern
              [--emit-ts] [--emit-py] [--emit-all] [--json]
 cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs]
               [--lock <cairn.lock.json>] [--json]
-cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--json]
+cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
 cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
 cairnc self-verify [--json]
 ```

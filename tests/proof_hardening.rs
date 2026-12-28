@@ -306,6 +306,67 @@ fn header_verification_catches_tampered_missing_and_optional_digest() {
 }
 
 #[test]
+fn proof_requires_well_formed_source_ir_and_archive_bindings() {
+    let fx = build_native_fixture("required_bindings");
+    for field in ["sources", "canonical_ir_sha256", "release_llvm_ir_sha256",
+                  "verify_llvm_ir_sha256", "native_archive_sha256"] {
+        let reason = parse_proof(&without_proof_field(&fx.proof_text, field)).unwrap_err();
+        assert!(reason.contains(field), "{reason}");
+        if field != "sources" {
+            let bad = with_proof_field(&fx.proof_text, field, Json::String("not a digest".into()));
+            assert!(parse_proof(&bad).unwrap_err().contains(field));
+        }
+    }
+}
+
+#[test]
+fn pinned_proof_checks_the_manifest_and_all_downstream_bindings() {
+    let fx = build_native_fixture("pinned");
+    let pin = sha256_hex(fx.proof_text.as_bytes());
+    let check = || Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .args(["proof", "verify"]).arg(&fx.proof_path)
+        .arg("--out").arg(&fx.out_dir).arg("--source-root").arg(&fx.src_dir)
+        .arg("--proof-sha256").arg(&pin).output().unwrap();
+    assert!(check().status.success());
+    // A different, even semantically equivalent, manifest is not the pin.
+    fs::write(&fx.proof_path, format!("{}\n", fx.proof_text)).unwrap();
+    let changed = check();
+    assert_eq!(changed.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("proof_sha256"));
+    fs::write(&fx.proof_path, &fx.proof_text).unwrap();
+    fs::remove_file(fx.out_dir.join("libcairn.a")).unwrap();
+    let missing = check();
+    assert_eq!(missing.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("libcairn.a"));
+}
+
+#[test]
+fn emitted_target_inventory_requires_each_selected_digest() {
+    let tmp = TempDir::new("inventory");
+    fs::write(tmp.path().join("base.ca"), BASE_CA).unwrap();
+    let out = tmp.path().join("out");
+    let build = Command::new(env!("CARGO_BIN_EXE_cairnc")).current_dir(tmp.path())
+        .args(["build", "base.ca", "--out", "out", "--emit-all"]).output().unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let path = out.join("cairn.proof.json");
+    let original = fs::read_to_string(&path).unwrap();
+    for (ext, field) in [("rs", "rust_sha256"), ("go", "go_sha256"), ("ts", "ts_sha256"), ("py", "py_sha256")] {
+        fs::remove_file(out.join(format!("cairn_verified.{ext}"))).unwrap();
+        fs::write(&path, without_proof_field(&original, field)).unwrap();
+        assert!(matches!(verify_proof(&path, &out, tmp.path()).unwrap(),
+            ProofStatus::Malformed { reason } if reason.contains(field)));
+    }
+    fs::write(&path, without_proof_field(&original, "emitted_targets")).unwrap();
+    assert!(matches!(verify_proof(&path, &out, tmp.path()).unwrap(),
+        ProofStatus::Malformed { reason } if reason.contains("emitted_targets")));
+    // A leftover output from another build is not part of a no-target proof.
+    let fx = build_native_fixture("unlisted");
+    fs::write(fx.out_dir.join("cairn_verified.rs"), "// stale").unwrap();
+    assert!(matches!(verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
+        ProofStatus::Malformed { reason } if reason.contains("undeclared")));
+}
+
+#[test]
 fn canonical_ir_on_disk_tampered_forged_and_missing_detected() {
     let fx = build_native_fixture("ir_disk");
     let ir_path = fx.out_dir.join("cairn.ir.json");
@@ -443,26 +504,6 @@ fn extern_policy_verification_real_vs_stubbed_and_malformed_metadata() {
         ProofStatus::Valid { .. }
     ));
 
-    // Legacy proof omitting extern_policy and extern_stubbed remains Valid under RequireReal.
-    let legacy = without_proof_field(
-        &without_proof_field(&real_fx.proof_text, "extern_policy"),
-        "extern_stubbed",
-    );
-    let parsed_legacy = parse_proof(&legacy).unwrap();
-    assert_eq!(parsed_legacy.extern_policy, None);
-    assert!(parsed_legacy.extern_stubbed.is_empty());
-    fs::write(&real_fx.proof_path, &legacy).unwrap();
-    assert!(matches!(
-        verify_proof_with_policy(
-            &real_fx.proof_path,
-            &real_fx.out_dir,
-            &real_fx.src_dir,
-            ExternPolicy::RequireReal,
-        )
-        .unwrap(),
-        ProofStatus::Valid { .. }
-    ));
-
     // Stubbed proof: accepted by verify_proof and AllowStubs, rejected by RequireReal.
     let stub_fx = build_extern_fixture("ext_stub", ExternPolicy::AllowStubs, false);
     let parsed_stub = parse_proof(&stub_fx.proof_text).unwrap();
@@ -497,33 +538,21 @@ fn extern_policy_verification_real_vs_stubbed_and_malformed_metadata() {
         }
     );
 
-    // Omitted extern_policy with non-empty valid extern_stubbed is still refused under RequireReal.
-    let omitted_policy = without_proof_field(&stub_fx.proof_text, "extern_policy");
-    fs::write(&stub_fx.proof_path, &omitted_policy).unwrap();
-    assert!(matches!(
-        verify_proof_with_policy(
-            &stub_fx.proof_path,
-            &stub_fx.out_dir,
-            &stub_fx.src_dir,
-            ExternPolicy::AllowStubs,
-        )
-        .unwrap(),
-        ProofStatus::Valid { .. }
-    ));
-    assert_eq!(
-        verify_proof_with_policy(
-            &stub_fx.proof_path,
-            &stub_fx.out_dir,
-            &stub_fx.src_dir,
-            ExternPolicy::RequireReal,
-        )
-        .unwrap(),
-        ProofStatus::DigestMismatch {
-            field: ProofField::ExternPolicy,
-            expected: "require_real".to_owned(),
-            actual: "allow_stubs".to_owned(),
+    // Neither build mode can infer absent policy or stub coverage from the
+    // remaining fields. Require each field independently, under either policy.
+    for fx in [&real_fx, &stub_fx] {
+        for incomplete in [
+            without_proof_field(&fx.proof_text, "extern_policy"),
+            without_proof_field(&fx.proof_text, "extern_stubbed"),
+            without_proof_field(&without_proof_field(&fx.proof_text, "extern_policy"), "extern_stubbed"),
+        ] {
+            fs::write(&fx.proof_path, incomplete).unwrap();
+            for policy in [ExternPolicy::RequireReal, ExternPolicy::AllowStubs] {
+                assert!(matches!(verify_proof_with_policy(&fx.proof_path, &fx.out_dir, &fx.src_dir, policy).unwrap(),
+                    ProofStatus::Malformed { reason } if reason.contains("extern_policy") && reason.contains("extern_stubbed")));
+            }
         }
-    );
+    }
 
     // Contradictory require_real + non-empty extern_stubbed => Malformed.
     let contradictory = with_proof_field(

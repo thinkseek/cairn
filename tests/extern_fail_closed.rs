@@ -195,6 +195,36 @@ fn run_cairnc(
 }
 
 #[test]
+fn driver_parameters_are_disjoint_from_accounting_and_result_names() {
+    let dir = TempDir::new("driver_names");
+    let src = r#"unit names v1
+        type Tag = Only
+        type Pair = { n: i32, ok: bool }
+        op identity(g_extern_failed: Tag, g_trace_overflow: bool, g_mem: Pair,
+                    g_steps: i64, total_cases: i32, out: i32) -> i32
+          budget mem <= 0B, steps <= 16
+          rule when g_trace_overflow && g_mem.ok => out == total_cases
+        { return total_cases; }"#;
+    fs::write(dir.path().join("names.ca"), src).unwrap();
+    let build = run_cairnc(dir.path(), &["build", "names.ca", "--out", "output"], None, None);
+    assert!(build.status.success(), "{}", stderr_lossy(&build));
+    let driver = fs::read_to_string(dir.path().join("output/verify_driver.c")).unwrap();
+    for name in ["g_extern_failed", "g_trace_overflow", "g_mem", "g_steps", "total_cases", "out"] {
+        assert!(driver.contains(&format!("drv_arg_{name}")), "{name} must be namespaced");
+    }
+    let proof = run_cairnc(dir.path(), &["proof", "verify", "output/cairn.proof.json", "--out", "output"], None, None);
+    assert!(proof.status.success(), "{}", stderr_lossy(&proof));
+
+    fs::write(dir.path().join("names.ca"), src.replace("out == total_cases", "out != total_cases")).unwrap();
+    let rejected = run_cairnc(dir.path(), &["build", "names.ca", "--out", "output"], None, None);
+    assert_eq!(rejected.status.code(), Some(4));
+    let diagnostic = stderr_lossy(&rejected);
+    assert!(diagnostic.contains("rule #0 violated"), "{diagnostic}");
+    assert!(diagnostic.contains("param g_trace_overflow = 1"), "{diagnostic}");
+    assert!(!dir.path().join("output/cairn.proof.json").exists());
+}
+
+#[test]
 fn extern_c_without_inputs_fails_closed_names_symbols_and_removes_stale_artifacts() {
     let dir = TempDir::new("refuse");
     let out = dir.path().join("out");

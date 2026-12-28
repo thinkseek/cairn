@@ -26,7 +26,7 @@ thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零�
 │   │             ├── 双后端选择：`clang-llvm` (`clang`) / `zig-cc-llvm` (`zig cc`) / `c99-fallback` (`cc`/`gcc`)，支持环境变量 `CAIRN_REQUIRE_LLVM=1`、`CAIRN_FORCE_C99_FALLBACK=1`
 │   │             ├── 多后端差分模糊验证 (`tests/smt_and_arith.rs` + `tests/polyglot_emit.rs`)：200 组确定性随机 op 覆盖 Reference Interpreter / LLVM `-O2` / C99 / `--emit-rust` (`-D warnings`) / `--emit-go` (`CGO_ENABLED=0` + `go vet`) / `--emit-ts` (Node 原生运行) / `--emit-py` (Python 3) 全位级一致
 │   │             └── 字节可复现产物：`cairn.ir.json`、`verify.ll`、`release.ll`、`cairn.h`、`libcairn.a`（以及按需生成的 `cairn_verified.{rs,go,ts,py}` 与 `go_package`/`{rust,go,ts,py}_sha256`）及 `sources` 按 `(path, sha256)` 规范排序的 `cairn.proof.json` (`cairn.proof.v1`)；100% 通过后才落盘
-│   └── ProofVerify ──> `json.rs` (纯标准库严格 JSON 解析/序列化) + `proof.rs` (`cairnc proof verify` 独立可证伪证明校验：零编译器/归档器子进程，校验 `cairn.proof.v1`、源码 SHA-256、重算 `cairn.ir.v2`、`verify.ll`/`release.ll` 与全部已发射零 FFI 源码摘要并核对磁盘产物)
+│   └── ProofVerify ──> `json.rs` (纯标准库严格 JSON 解析/序列化) + `proof.rs` (`cairnc proof verify` 独立可证伪证明校验：零编译器/归档器子进程，校验 `cairn.proof.v1`、源码 SHA-256、重算 `cairn.ir.v2`、`verify.ll`/`release.ll` 与全部已发射零 FFI 源码摘要并核对磁盘产物；`emitted_targets` 显式列出发射目标；不重跑求解器或重新编译归档，未签名清单本身只证明一致性，验证外来包应使用来自可信构建渠道的 `--proof-sha256 <hex>`）
 │
 ├── 2_CLI_And_Lock_Contract (`src/main.rs`)
 │   ├── Commands    ──> `check` / `build` / `verify` / `proof verify` / `proof summary` / `self-verify` / `--help|-h`；标志 `--out`、`--extern`、`--allow-extern-stubs`、`--lock`、`--source-root`、`--emit-rust`、`--emit-go`、`--go-package`、`--emit-ts`、`--emit-py`、`--emit-all`、`--json`

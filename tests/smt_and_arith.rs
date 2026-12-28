@@ -86,6 +86,31 @@ fn build_src(label: &str, src: &str, emit_rust: bool) -> Result<(TempDir, cairn:
 }
 
 #[test]
+fn smt_block_shadowing_preserves_outer_assignments() {
+    let Some(solver) = find_smt_solver() else { return };
+    // Assign before shadowing; a second let, nested block, and subsequent
+    // assignment must all affect only the inner binding. Test the solver
+    // directly so representative-domain checks cannot mask a wrong model.
+    let body = "x = x + 1; let x: bool = false; let x: i32 = 4; if true { x = 9; }";
+    for (block, increment) in [
+        (format!("if true {{ {body} }}"), 1),
+        (format!("match color {{ Red => {{ {body} }} Blue => {{ x = x + 1; }} }}"), 1),
+        (format!("repeat 2 {{ {body} }}"), 2),
+    ] {
+        let src = format!("unit scope v1\ntype Color = Red | Blue\n\
+            op run(x: i32, color: Color) -> i32 budget mem <= 0B, steps <= 32\n\
+            rule when true => out == x + {increment} {{ {block} return x; }}");
+        let check = |s: &str| {
+            let prog = check_program(vec![parse_unit(s).unwrap()]).unwrap();
+            cairn::smt::verify_program_smt(&prog, &solver)
+        };
+        check(&src).expect("assignment to outer binding survives block exit");
+        let err = check(&src.replace("out ==", "out !=")).unwrap_err();
+        assert!(err.contains("COUNTEREXAMPLE"), "{err}");
+    }
+}
+
+#[test]
 fn smt_catches_relational_counterexample_missed_by_representatives() {
     if find_smt_solver().is_none() {
         eprintln!("skipping SMT test: no z3/bitwuzla installed");
