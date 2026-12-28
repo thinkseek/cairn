@@ -559,11 +559,14 @@ impl<'a> RustFnGen<'a> {
                     let _ = writeln!(out, "{pad}}}");
                 }
                 Stmt::If { cond, then_body, else_body, .. } => {
+                    let chain_returns = !else_body.is_empty()
+                        && stmts_rust_always_return(then_body)
+                        && stmts_rust_always_return(else_body);
+                    let branch_tail = is_tail && chain_returns;
                     let mut cur_cond = cond;
                     let mut cur_then = then_body;
                     let mut cur_else = else_body;
                     let mut first = true;
-                    let mut branch_returns = false;
                     loop {
                         let c = self.emit_expr(cur_cond, locals, PREC_TOP, true);
                         if first {
@@ -572,10 +575,6 @@ impl<'a> RustFnGen<'a> {
                         } else {
                             let _ = writeln!(out, "{pad}}} else if {c} {{");
                         }
-                        let both_return = !cur_else.is_empty()
-                            && stmts_rust_always_return(cur_then)
-                            && stmts_rust_always_return(cur_else);
-                        let branch_tail = is_tail && both_return;
                         self.emit_stmts(
                             out,
                             cur_then,
@@ -604,10 +603,9 @@ impl<'a> RustFnGen<'a> {
                             after,
                         );
                         let _ = writeln!(out, "{pad}}}");
-                        branch_returns = both_return;
                         break;
                     }
-                    if branch_returns {
+                    if chain_returns {
                         break;
                     }
                 }
@@ -700,13 +698,17 @@ impl<'a> RustFnGen<'a> {
             }
             Expr::Cast { target, expr } => {
                 let src_i64 = crate::check::expr_is_i64(self.prog, self.unit, expr, locals);
-                let inner = self.emit_expr(expr, locals, PREC_TOP, false);
                 match (target, src_i64) {
-                    (CastTarget::I64, false) => format!("i64::from({inner})"),
-                    (CastTarget::I32, true) => format!(
-                        "{{ let _b = ({inner}).to_le_bytes(); i32::from_le_bytes([_b[0], _b[1], _b[2], _b[3]]) }}"
-                    ),
-                    _ => inner,
+                    (CastTarget::I64, false) => {
+                        format!("i64::from({})", self.emit_expr(expr, locals, PREC_TOP, false))
+                    }
+                    (CastTarget::I32, true) => {
+                        let inner = self.emit_expr(expr, locals, PREC_TOP, false);
+                        format!(
+                            "{{ let _b = ({inner}).to_le_bytes(); i32::from_le_bytes([_b[0], _b[1], _b[2], _b[3]]) }}"
+                        )
+                    }
+                    _ => self.emit_expr(expr, locals, parent_prec, in_if_cond),
                 }
             }
             Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), lhs, rhs } => {
