@@ -35,10 +35,12 @@ pub fn py_op_name(unit_name: &str, op_name: &str) -> String {
 }
 
 fn py_ident(name: &str) -> String {
-    // `_` is reserved for throwaway loop counters and `_cairn*` names are
-    // reserved for emitter helpers/temporaries; escape user identifiers so
-    // they can never collide with generated code.
-    if name == "_" || name.starts_with("_cairn") {
+    // `_` is reserved for throwaway loop counters and `_cairn*`/`cairn_*`
+    // names are reserved for emitter helpers/temporaries or escape output.
+    // Escaping is injective: all escaped names start with `cairn_`, so user
+    // identifiers already starting with `cairn_` or `_cairn` receive a
+    // `cairn_u_` prefix that can never be produced by another raw name.
+    if name == "_" || name.starts_with("_cairn") || name.starts_with("cairn_") {
         return format!("cairn_u_{name}");
     }
     match name {

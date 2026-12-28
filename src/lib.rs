@@ -10,6 +10,7 @@ pub mod lexer;
 pub mod llvm;
 pub mod parser;
 pub mod proof;
+pub mod proof_semantics;
 pub mod py_emit;
 pub mod rust_emit;
 pub mod sha256;

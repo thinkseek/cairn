@@ -322,14 +322,44 @@ struct SigPlan {
     ret_token: String,
 }
 
+/// Allocate a collision-free set of LLVM SSA argument names. Keeps the
+/// natural `%p_<name>` / `%p_<name>_c<k>` spellings for non-colliding
+/// signatures (stable tests and readable IR) and appends a deterministic
+/// numeric suffix only when a user parameter name would otherwise collide
+/// with another parameter's chunked-struct spelling.
+fn alloc_llvm_arg_names(wanted: &[String], used: &mut BTreeSet<String>) -> Vec<String> {
+    let mut suffix = 0usize;
+    loop {
+        let candidate: Vec<String> = wanted
+            .iter()
+            .map(|w| {
+                if suffix == 0 {
+                    w.clone()
+                } else {
+                    format!("{w}_{suffix}")
+                }
+            })
+            .collect();
+        if candidate.iter().all(|c| !used.contains(c)) {
+            for c in &candidate {
+                used.insert(c.clone());
+            }
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
     let mut decls = Vec::new();
     let mut args = Vec::new();
     let mut sret = None;
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
     let ret_token = match ret_abi(prog, unit, &op.ret) {
         RetAbi::Direct(t) => t,
         RetAbi::Sret(abi) => {
             let name = "%__cairn_sret".to_string();
+            used_names.insert(name.clone());
             decls.push(format!(
                 "ptr sret({}) align {} {name}",
                 abi.ll_ty, abi.layout.align
@@ -342,13 +372,15 @@ fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
         let base = format!("p_{}", p.name);
         match param_abi(prog, unit, &p.ty) {
             ParamAbi::Scalar(tok) => {
-                let name = format!("%{base}");
+                let name = alloc_llvm_arg_names(&[format!("%{base}")], &mut used_names);
+                let name = name[0].clone();
                 decls.push(format!("{tok} {name}"));
                 args.push(vec![name]);
             }
             ParamAbi::DirectStruct(abi) => {
                 if IS_AAPCS64 {
-                    let name = format!("%{base}_c0");
+                    let name =
+                        alloc_llvm_arg_names(&[format!("%{base}_c0")], &mut used_names)[0].clone();
                     let ty_tok = if abi.chunks.len() == 1 {
                         "i64"
                     } else {
@@ -357,17 +389,20 @@ fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
                     decls.push(format!("{ty_tok} {name}"));
                     args.push(vec![name]);
                 } else {
-                    let mut names = Vec::new();
-                    for (k, c) in abi.chunks.iter().enumerate() {
-                        let name = format!("%{base}_c{k}");
+                    let wanted: Vec<String> = (0..abi.chunks.len())
+                        .map(|k| format!("%{base}_c{k}"))
+                        .collect();
+                    let names = alloc_llvm_arg_names(&wanted, &mut used_names);
+                    let mut arg_names = Vec::new();
+                    for (c, name) in abi.chunks.iter().zip(names) {
                         decls.push(format!("{} {name}", c.ll_ty));
-                        names.push(name);
+                        arg_names.push(name);
                     }
-                    args.push(names);
+                    args.push(arg_names);
                 }
             }
             ParamAbi::ByValStruct(abi) => {
-                let name = format!("%{base}");
+                let name = alloc_llvm_arg_names(&[format!("%{base}")], &mut used_names)[0].clone();
                 decls.push(format!("{} {name}", indirect_param_decl(&abi)));
                 args.push(vec![name]);
             }
@@ -551,6 +586,14 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
         let _ = writeln!(out, "declare void @cairn_rt_trace(i32)");
         let _ = writeln!(out, "declare void @cairn_rt_extern_budget(i64, i64)");
         let _ = writeln!(out, "declare void @cairn_rt_extern_fail(i32, i32)");
+        let has_boundary_rules = prog.units.iter().flat_map(|u| &u.ops).any(|op| {
+            matches!(op.body, OpBody::ExternC { .. } | OpBody::ExternExec { .. })
+                && !op.rules.is_empty()
+        });
+        if has_boundary_rules {
+            let _ = writeln!(out, "declare void @cairn_rt_suspend_rule_effects()");
+            let _ = writeln!(out, "declare void @cairn_rt_resume_rule_effects()");
+        }
     } else {
         let _ = writeln!(out, "declare void @llvm.trap() noreturn nounwind");
     }
@@ -806,7 +849,7 @@ fn emit_extern_wrapper(
                 (sig.sret.clone().expect("sret name"), out_rty.clone()),
             );
         } else {
-            let out_slot = "%slot_out".to_string();
+            let out_slot = cg.fresh_slot("out");
             let out_val = out_value.clone().expect("direct out value");
             let _ = writeln!(cg.body, "  {out_slot} = alloca {rty}");
             let _ = writeln!(cg.body, "  store {rty} {out_val}, ptr {out_slot}");
@@ -829,14 +872,40 @@ fn emit_extern_wrapper(
 
 fn emit_boundary_rules(cg: &mut FnCodegen<'_>, op: &OpDecl, trace_id: i32, mode: EmitMode) {
     for (ridx, rule) in op.rules.iter().enumerate() {
-        let (wv, _) = cg.emit_expr(&rule.when);
-        let (av, _) = cg.emit_expr(&rule.assert);
-        let not_a = cg.fresh();
-        let bad = cg.fresh();
+        let when_true_lbl = cg.fresh_lbl("ext_rule_when");
+        let when_false_lbl = cg.fresh_lbl("ext_rule_false");
+        let eval_done_lbl = cg.fresh_lbl("ext_rule_done");
         let fail_lbl = cg.fresh_lbl("ext_rule_fail");
         let ok_lbl = cg.fresh_lbl("ext_rule_ok");
+        if mode == EmitMode::Verify {
+            // Pure helpers called from rule predicates must not consume the
+            // op's step budget or pollute its runtime trace.
+            let _ = writeln!(cg.body, "  call void @cairn_rt_suspend_rule_effects()");
+        }
+        let (wv, _) = cg.emit_expr(&rule.when);
+        let bad_slot = cg.fresh();
+        let _ = writeln!(cg.body, "  {bad_slot} = alloca i1");
+        let _ = writeln!(cg.body, "  store i1 false, ptr {bad_slot}");
+        let _ = writeln!(
+            cg.body,
+            "  br i1 {wv}, label %{when_true_lbl}, label %{when_false_lbl}"
+        );
+        let _ = writeln!(cg.body, "{when_true_lbl}:");
+        // Short-circuit: only evaluate `assert` when `when` is true, matching
+        // the C99 fallback's `if ((when) && !(assert))`.
+        let (av, _) = cg.emit_expr(&rule.assert);
+        let not_a = cg.fresh();
         let _ = writeln!(cg.body, "  {not_a} = xor i1 {av}, true");
-        let _ = writeln!(cg.body, "  {bad} = and i1 {wv}, {not_a}");
+        let _ = writeln!(cg.body, "  store i1 {not_a}, ptr {bad_slot}");
+        let _ = writeln!(cg.body, "  br label %{eval_done_lbl}");
+        let _ = writeln!(cg.body, "{when_false_lbl}:");
+        let _ = writeln!(cg.body, "  br label %{eval_done_lbl}");
+        let _ = writeln!(cg.body, "{eval_done_lbl}:");
+        if mode == EmitMode::Verify {
+            let _ = writeln!(cg.body, "  call void @cairn_rt_resume_rule_effects()");
+        }
+        let bad = cg.fresh();
+        let _ = writeln!(cg.body, "  {bad} = load i1, ptr {bad_slot}");
         let _ = writeln!(cg.body, "  br i1 {bad}, label %{fail_lbl}, label %{ok_lbl}");
         let _ = writeln!(cg.body, "{fail_lbl}:");
         if mode == EmitMode::Verify {
@@ -902,12 +971,11 @@ fn emit_extern_exec_op(
         "  {out_val} = call i32 @cairn_rt_exec(ptr @.exec.str.{c_sym}.0, ptr {argv_name})"
     );
     if !op.rules.is_empty() {
-        let _ = writeln!(cg.body, "  %slot_out = alloca i32");
-        let _ = writeln!(cg.body, "  store i32 {out_val}, ptr %slot_out");
-        cg.locals.insert(
-            "out".to_string(),
-            ("%slot_out".to_string(), ResolvedType::I32),
-        );
+        let out_slot = cg.fresh_slot("out");
+        let _ = writeln!(cg.body, "  {out_slot} = alloca i32");
+        let _ = writeln!(cg.body, "  store i32 {out_val}, ptr {out_slot}");
+        cg.locals
+            .insert("out".to_string(), (out_slot, ResolvedType::I32));
         emit_boundary_rules(&mut cg, op, trace_id, mode);
     }
     let _ = writeln!(cg.body, "  ret i32 {out_val}");
@@ -1004,11 +1072,24 @@ impl<'a> FnCodegen<'a> {
         format!("{prefix}_{id}")
     }
 
+    /// Allocate a `%slot_<base>` alloca name not already used by any local
+    /// parameter slot (keeps `%slot_x` for the common case, disambiguates a
+    /// user parameter literally named `out` against the rule `out` slot).
+    fn fresh_slot(&mut self, base: &str) -> String {
+        let mut cand = format!("%slot_{base}");
+        let mut n = 1usize;
+        while self.locals.values().any(|(s, _)| s == &cand) {
+            cand = format!("%slot_{base}_{n}");
+            n += 1;
+        }
+        cand
+    }
+
     /// Materialize one incoming ABI parameter into its named `%slot_<name>`
     /// alloca. Scalars are stored directly; direct structs are rebuilt from
     /// their integer chunks; indirect structs are copied from the `byval` ptr.
     fn spill_param(&mut self, p: &Param, incoming: &[String]) {
-        let slot = format!("%slot_{}", p.name);
+        let slot = self.fresh_slot(&p.name);
         let lty = llvm_value_ty(self.prog, self.unit, &p.ty);
         let _ = writeln!(self.body, "  {slot} = alloca {lty}");
         if let Some(abi) = struct_abi_for_ty(self.prog, self.unit, &p.ty) {
@@ -1513,24 +1594,11 @@ impl<'a> FnCodegen<'a> {
                     );
                     return (tmp, ty);
                 }
-                let (tname, disc) = self
+                let (rty, disc) = self
                     .prog
-                    .resolve_variant(self.unit, name)
+                    .resolve_variant_resolved(self.unit, name)
                     .expect("checked variant");
-                let enum_owner = match self
-                    .prog
-                    .resolve_type(self.unit, &TypeRef::Named(tname.clone()))
-                {
-                    Ok(ResolvedType::Enum { unit, .. }) => unit,
-                    _ => String::new(),
-                };
-                (
-                    disc.to_string(),
-                    ResolvedType::Enum {
-                        unit: enum_owner,
-                        name: tname,
-                    },
-                )
+                (disc.to_string(), rty)
             }
             Expr::Unary { op, expr } => {
                 let (v, ty) = self.emit_expr(expr);
@@ -1818,24 +1886,11 @@ impl<'a> FnCodegen<'a> {
                 // Qualified closed-enum variant `TypeName.VariantName`.
                 if let Expr::Ident(tname) = base.as_ref()
                     && !self.locals.contains_key(tname)
-                    && let Some((resolved_t, disc)) = self
+                    && let Some((rty, disc)) = self
                         .prog
-                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
+                        .resolve_variant_resolved(self.unit, &format!("{tname}.{field}"))
                 {
-                    let enum_owner = match self
-                        .prog
-                        .resolve_type(self.unit, &TypeRef::Named(resolved_t.clone()))
-                    {
-                        Ok(ResolvedType::Enum { unit, .. }) => unit,
-                        _ => String::new(),
-                    };
-                    return (
-                        disc.to_string(),
-                        ResolvedType::Enum {
-                            unit: enum_owner,
-                            name: resolved_t,
-                        },
-                    );
+                    return (disc.to_string(), rty);
                 }
                 // Struct field projection: load/derive the aggregate then extract.
                 let (bv, bty) = self.emit_expr(base);
@@ -1876,12 +1931,19 @@ impl<'a> FnCodegen<'a> {
 
 /// Escape C99/C11 keywords so generated `cairn.h` and C harnesses stay valid C99.
 pub(crate) fn c_ident(name: &str) -> String {
+    // Injective escaping: generated identifiers/temporaries live under the
+    // `cairn_` / `_cairn` prefixes, so escape user identifiers that already
+    // start with either prefix to `cairn_u_...` before keyword escaping. This
+    // keeps `int` vs `cairn_int` and `_cairn_l0` vs generated locals distinct.
+    if name.starts_with("cairn_") || name.starts_with("_cairn") {
+        return format!("cairn_u_{name}");
+    }
     match name {
         "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double"
         | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
         | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
         | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
-        | "volatile" | "while" => format!("cairn_{name}"),
+        | "volatile" | "while" => format!("cairn_k_{name}"),
         _ => name.to_string(),
     }
 }
@@ -1907,7 +1969,7 @@ pub fn emit_c_header(prog: &ResolvedProgram) -> String {
                 let _ = writeln!(out, "typedef struct {tbase} {{");
                 for f in fields {
                     let fty = c_type_name(prog, u, &f.ty);
-                    let _ = writeln!(out, "    {fty} {name};", name = f.name);
+                    let _ = writeln!(out, "    {fty} {name};", name = c_ident(&f.name));
                 }
                 let _ = writeln!(out, "}} {tbase};");
                 let _ = writeln!(out);

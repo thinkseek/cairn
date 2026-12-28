@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
 
 use crate::ast::{OpBody, Unit};
@@ -577,14 +577,90 @@ pub fn expected_verified_cases(prog: &ResolvedProgram) -> u64 {
     try_expected_verified_cases(prog).expect("expected verified case count overflowed u64")
 }
 
-fn read_bytes(path: &Path) -> Result<Result<Vec<u8>, ProofStatus>, String> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Ok(bytes)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Err(ProofStatus::MissingArtifact {
-            path: path.display().to_string(),
-        })),
-        Err(e) => Err(format!("failed to read `{}`: {e}", path.display())),
+/// Maximum size of any proof/source/artifact/extern input read by the
+/// independent verifier. Prevents accidental or adversarial OOM from huge
+/// files or special devices.
+const MAX_PROOF_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read a regular file without following symlinks, rejecting FIFOs, sockets,
+/// devices, and oversized inputs before opening/reading them.
+fn read_regular_bytes(path: &Path, max_bytes: u64) -> Result<Result<Vec<u8>, ProofStatus>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(Err(ProofStatus::MissingArtifact {
+                path: path.display().to_string(),
+            }));
+        }
+        Err(e) => return Err(format!("failed to inspect `{}`: {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(Err(ProofStatus::Malformed {
+            reason: format!("refusing to follow symlink `{}`", path.display()),
+        }));
     }
+    if !meta.file_type().is_file() {
+        return Ok(Err(ProofStatus::Malformed {
+            reason: format!(
+                "refusing to read non-regular file `{}` (FIFO/device/socket/directory)",
+                path.display()
+            ),
+        }));
+    }
+    if meta.len() > max_bytes {
+        return Ok(Err(ProofStatus::Malformed {
+            reason: format!(
+                "file `{}` is {} bytes, exceeding maximum allowed size {max_bytes} bytes",
+                path.display(),
+                meta.len()
+            ),
+        }));
+    }
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(Err(ProofStatus::MissingArtifact {
+                path: path.display().to_string(),
+            }));
+        }
+        Err(e) => return Err(format!("failed to open `{}`: {e}", path.display())),
+    };
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("failed to inspect opened `{}`: {e}", path.display()))?;
+    if !fmeta.file_type().is_file() {
+        return Ok(Err(ProofStatus::Malformed {
+            reason: format!(
+                "refusing to read non-regular opened file `{}`",
+                path.display()
+            ),
+        }));
+    }
+    if fmeta.len() > max_bytes {
+        return Ok(Err(ProofStatus::Malformed {
+            reason: format!(
+                "file `{}` exceeds maximum allowed size {max_bytes} bytes",
+                path.display()
+            ),
+        }));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Ok(Err(ProofStatus::Malformed {
+            reason: format!(
+                "file `{}` grew beyond maximum allowed size {max_bytes} bytes",
+                path.display()
+            ),
+        }));
+    }
+    Ok(Ok(bytes))
+}
+
+fn read_bytes(path: &Path) -> Result<Result<Vec<u8>, ProofStatus>, String> {
+    read_regular_bytes(path, MAX_PROOF_INPUT_BYTES)
 }
 
 fn check_digest(field: ProofField, expected: &str, actual: String) -> Option<ProofStatus> {
@@ -718,8 +794,21 @@ fn read_verified_sources(
         }
         let bytes = match read_bytes(&full)? {
             Ok(bytes) => bytes,
-            Err(missing) => return Ok(Err(missing)),
+            Err(status) => return Ok(Err(status)),
         };
+        let canon_root = fs::canonicalize(root)
+            .map_err(|e| format!("failed to resolve source root `{}`: {e}", root.display()))?;
+        let canon_full = fs::canonicalize(&full)
+            .map_err(|e| format!("failed to resolve source `{}`: {e}", full.display()))?;
+        if !canon_full.starts_with(&canon_root) {
+            return Ok(Err(ProofStatus::Malformed {
+                reason: format!(
+                    "source `{path}` resolves to `{}` outside source root `{}`",
+                    canon_full.display(),
+                    canon_root.display()
+                ),
+            }));
+        }
         if let Some(status) = check_digest(ProofField::Sources, expected, sha256_hex(&bytes)) {
             return Ok(Err(status));
         }
@@ -773,17 +862,281 @@ fn protocol_semantics_match(
         })
 }
 
-fn bytes_contain_ident(haystack: &[u8], needle: &str) -> bool {
-    let n = needle.as_bytes();
-    if n.is_empty() || haystack.len() < n.len() {
+fn strip_c_comments_and_strings(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            if i + 1 < b.len() {
+                out.push(b' ');
+                out.push(b' ');
+                i += 2;
+            } else {
+                i = b.len();
+            }
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            let quote = b[i];
+            out.push(b' ');
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    out.push(b' ');
+                    i += 1;
+                    if i < b.len() {
+                        out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b[i] == quote {
+                    out.push(b' ');
+                    i += 1;
+                    break;
+                }
+                out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn text_defines_symbol(stripped: &str, sym: &str) -> bool {
+    let b = stripped.as_bytes();
+    let is_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0usize;
+    let mut brace_depth = 0i32;
+    while i < b.len() {
+        if b[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            brace_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if !is_start(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_ident(b[i]) {
+            i += 1;
+        }
+        let tok = &stripped[start..i];
+        if tok != sym || brace_depth != 0 {
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        // Assembly label definition: `sym:` (not `::`).
+        if j < b.len() && b[j] == b':' && b.get(j + 1) != Some(&b':') {
+            return true;
+        }
+        // C function definition: `sym(<params>) { ... }` (not a prototype ending `;`).
+        if j < b.len() && b[j] == b'(' {
+            let mut depth = 0i32;
+            let mut k = j;
+            let mut closed = false;
+            while k < b.len() {
+                match b[k] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            k += 1;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+            if closed {
+                while k < b.len() && b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < b.len() && b[k] == b'{' {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn elf_defined_symbol(bytes: &[u8], sym: &str) -> bool {
+    elf_defined_symbol_inner(bytes, sym).unwrap_or(false)
+}
+
+fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
+    if bytes.len() < 52 || &bytes[..4] != b"\x7fELF" {
+        return Some(false);
+    }
+    let class = bytes[4];
+    let data = bytes[5];
+    if data != 1 && data != 2 {
+        return Some(false);
+    }
+    let le = data == 1;
+    let rd16 = |off: usize| -> Option<u16> {
+        let s = bytes.get(off..off + 2)?;
+        Some(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let rd32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off + 4)?;
+        Some(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+    let rd64 = |off: usize| -> Option<u64> {
+        let s = bytes.get(off..off + 8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(s);
+        Some(if le {
+            u64::from_le_bytes(a)
+        } else {
+            u64::from_be_bytes(a)
+        })
+    };
+    let (shoff, shentsize, shnum) = if class == 2 {
+        (
+            rd64(0x28)? as usize,
+            rd16(0x3a)? as usize,
+            rd16(0x3c)? as usize,
+        )
+    } else if class == 1 {
+        (
+            rd32(0x20)? as usize,
+            rd16(0x2e)? as usize,
+            rd16(0x30)? as usize,
+        )
+    } else {
+        return Some(false);
+    };
+    if shentsize == 0 || shnum == 0 {
+        return Some(false);
+    }
+    for idx in 0..shnum {
+        let sh = shoff.checked_add(idx.checked_mul(shentsize)?)?;
+        if sh + shentsize > bytes.len() {
+            return Some(false);
+        }
+        let sh_type = rd32(sh + 4)?;
+        if sh_type != 2 && sh_type != 11 {
+            continue;
+        }
+        let (sh_offset, sh_size, sh_link, sh_entsize) = if class == 2 {
+            (
+                rd64(sh + 0x18)? as usize,
+                rd64(sh + 0x20)? as usize,
+                rd32(sh + 0x28)? as usize,
+                rd64(sh + 0x38)? as usize,
+            )
+        } else {
+            (
+                rd32(sh + 0x10)? as usize,
+                rd32(sh + 0x14)? as usize,
+                rd32(sh + 0x18)? as usize,
+                rd32(sh + 0x24)? as usize,
+            )
+        };
+        if sh_entsize == 0 || sh_size > bytes.len() || sh_offset > bytes.len() {
+            continue;
+        }
+        let Some(strsh) = sh_link
+            .checked_mul(shentsize)
+            .and_then(|x| shoff.checked_add(x))
+        else {
+            continue;
+        };
+        if strsh + shentsize > bytes.len() {
+            continue;
+        }
+        let (str_off, str_size) = if class == 2 {
+            (rd64(strsh + 0x18)? as usize, rd64(strsh + 0x20)? as usize)
+        } else {
+            (rd32(strsh + 0x10)? as usize, rd32(strsh + 0x14)? as usize)
+        };
+        if str_off > bytes.len() || str_size > bytes.len() - str_off {
+            continue;
+        }
+        let count = sh_size / sh_entsize;
+        for j in 0..count {
+            let Some(entry) = sh_offset.checked_add(j.checked_mul(sh_entsize)?) else {
+                continue;
+            };
+            if entry + sh_entsize > bytes.len() {
+                break;
+            }
+            let st_name = rd32(entry)? as usize;
+            if st_name >= str_size {
+                continue;
+            }
+            let raw = &bytes[str_off..str_off + str_size];
+            let Some(end) = raw[st_name..].iter().position(|&c| c == 0) else {
+                continue;
+            };
+            if &raw[st_name..st_name + end] != sym.as_bytes() {
+                continue;
+            }
+            let st_shndx = if class == 2 {
+                rd16(entry + 6)? as usize
+            } else {
+                rd16(entry + 14)? as usize
+            };
+            if st_shndx != 0 {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+fn extern_symbol_defined_in_input(bytes: &[u8], sym: &str) -> bool {
+    if sym.is_empty() {
         return false;
     }
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    haystack.windows(n.len()).enumerate().any(|(i, w)| {
-        w == n
-            && (i == 0 || !is_ident(haystack[i - 1]))
-            && (i + n.len() >= haystack.len() || !is_ident(haystack[i + n.len()]))
-    })
+    if bytes.starts_with(b"\x7fELF") {
+        return elf_defined_symbol(bytes, sym);
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let stripped = strip_c_comments_and_strings(text);
+    text_defines_symbol(&stripped, sym)
 }
 
 fn verify_chain(
@@ -1061,10 +1414,10 @@ fn verify_chain(
         }
     }
 
-    // Re-verify SMT rules and protocol BMC/induction proofs when a solver is
-    // available. Hash-only consistency cannot detect forged rule bodies or
-    // forged protocol statuses whose digests were recomputed. Static `trace`
-    // checks were already re-run by `check_program` above.
+    // Re-verify SMT rules and protocol BMC/induction proofs. Hash-only
+    // consistency cannot detect forged rule bodies or forged protocol statuses
+    // whose digests were recomputed, so fail closed when a solver is required
+    // (including CAIRN_DISABLE_SMT=1 or an empty PATH) instead of skipping.
     let hashes_clean = ir_mismatch.is_none()
         && header_mismatch.is_none()
         && rust_mismatch.is_none()
@@ -1072,28 +1425,32 @@ fn verify_chain(
         && ts_mismatch.is_none()
         && py_mismatch.is_none()
         && archive_mismatch.is_none();
-    if hashes_clean && let Some(solver) = crate::smt::find_smt_solver() {
-        let needs_smt = prog.units.iter().any(|u| {
-            u.ops
-                .iter()
-                .any(|op| !op.rules.is_empty() && crate::smt::op_is_smt_eligible(&prog, u, op))
-                || !u.protocols.is_empty()
-        });
-        if needs_smt {
-            match crate::smt::verify_program_smt(&prog, &solver) {
-                Ok(report) => {
-                    if !protocol_semantics_match(&report.protocols, &chain.protocols) {
-                        return Ok(ProofStatus::Malformed {
-                            reason: "protocol proof records do not match re-verified SMT results"
-                                .into(),
-                        });
-                    }
-                }
-                Err(reason) => {
+    let needs_smt = prog.units.iter().any(|u| {
+        u.ops
+            .iter()
+            .any(|op| !op.rules.is_empty() && crate::smt::op_is_smt_eligible(&prog, u, op))
+            || !u.protocols.is_empty()
+    });
+    if hashes_clean && needs_smt {
+        let Some(solver) = crate::smt::find_smt_solver() else {
+            return Ok(ProofStatus::Malformed {
+                reason: "SMT re-verification required for rule-bearing native ops/protocols, but no SMT solver (`z3`/`bitwuzla`) is available (CAIRN_DISABLE_SMT/PATH); refusing to return VALID without semantic re-verification"
+                    .into(),
+            });
+        };
+        match crate::smt::verify_program_smt(&prog, &solver) {
+            Ok(report) => {
+                if !protocol_semantics_match(&report.protocols, &chain.protocols) {
                     return Ok(ProofStatus::Malformed {
-                        reason: format!("SMT re-verification of rules/protocols failed: {reason}"),
+                        reason: "protocol proof records do not match re-verified SMT results"
+                            .into(),
                     });
                 }
+            }
+            Err(reason) => {
+                return Ok(ProofStatus::Malformed {
+                    reason: format!("SMT re-verification of rules/protocols failed: {reason}"),
+                });
             }
         }
     }
@@ -1103,15 +1460,41 @@ fn verify_chain(
     let require_real_chain = chain.extern_policy == Some(ExternPolicy::RequireReal);
     let mut resolved_inputs: Vec<Vec<u8>> = Vec::new();
     for (name, expected) in &chain.extern_inputs {
-        let mut found: Option<PathBuf> = None;
+        let rel = validate_source_path(name, 0)?;
+        let mut found: Option<(PathBuf, PathBuf)> = None;
         for base in [source_root, out_dir] {
-            let candidate = base.join(name);
-            if candidate.is_file() {
-                found = Some(candidate);
-                break;
+            let candidate = base.join(&rel);
+            match fs::symlink_metadata(&candidate) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to inspect extern input `{}`: {e}",
+                        candidate.display()
+                    ));
+                }
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Ok(ProofStatus::Malformed {
+                            reason: format!(
+                                "refusing to follow symlink extern input `{name}` (`{}`)",
+                                candidate.display()
+                            ),
+                        });
+                    }
+                    if !meta.file_type().is_file() {
+                        return Ok(ProofStatus::Malformed {
+                            reason: format!(
+                                "refusing to read non-regular extern input `{name}` (`{}`)",
+                                candidate.display()
+                            ),
+                        });
+                    }
+                    found = Some((base.to_path_buf(), candidate));
+                    break;
+                }
             }
         }
-        let Some(path) = found else {
+        let Some((base, path)) = found else {
             if require_real_chain && !declared_externs.is_empty() {
                 return Ok(ProofStatus::Malformed {
                     reason: format!(
@@ -1121,8 +1504,21 @@ fn verify_chain(
             }
             continue;
         };
-        let bytes = fs::read(&path)
-            .map_err(|e| format!("failed to read extern input `{}`: {e}", path.display()))?;
+        let bytes = match read_regular_bytes(&path, MAX_PROOF_INPUT_BYTES)? {
+            Ok(bytes) => bytes,
+            Err(status) => return Ok(status),
+        };
+        if let (Ok(canon_base), Ok(canon_path)) = (fs::canonicalize(&base), fs::canonicalize(&path))
+            && !canon_path.starts_with(&canon_base)
+        {
+            return Ok(ProofStatus::Malformed {
+                reason: format!(
+                    "extern input `{name}` resolves to `{}` outside base directory `{}`",
+                    canon_path.display(),
+                    canon_base.display()
+                ),
+            });
+        }
         let actual = sha256_hex(&bytes);
         if actual != *expected {
             return Ok(ProofStatus::DigestMismatch {
@@ -1142,14 +1538,32 @@ fn verify_chain(
         for sym in &declared_externs {
             if !resolved_inputs
                 .iter()
-                .any(|bytes| bytes_contain_ident(bytes, sym))
+                .any(|bytes| extern_symbol_defined_in_input(bytes, sym))
             {
                 return Ok(ProofStatus::Malformed {
                     reason: format!(
-                        "require_real proof does not bind declared extern symbol `{sym}` in any recorded extern input"
+                        "require_real proof does not bind declared extern symbol `{sym}` as a real C/asm definition or ELF symbol in any recorded extern input"
                     ),
                 });
             }
+        }
+    }
+
+    // Independently re-verify rules, runtime trace contracts, extern boundary
+    // rules, and native ops calling extern callees over the same deterministic
+    // representative domains used by the native verifier (in-process, zero
+    // compiler spawns). Anything not coverable fails closed.
+    if hashes_clean {
+        let stubbed: BTreeSet<String> = chain.extern_stubbed.iter().cloned().collect();
+        if let Err(reason) =
+            crate::proof_semantics::verify_proof_semantics(&prog, &stubbed, &resolved_inputs)
+        {
+            let reason = if reason.contains("semantic re-verification") {
+                reason
+            } else {
+                format!("semantic re-verification failed: {reason}")
+            };
+            return Ok(ProofStatus::Malformed { reason });
         }
     }
 
