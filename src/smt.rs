@@ -9,9 +9,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
@@ -1319,9 +1320,8 @@ fn verify_op_smt_with_logic(
         }
     }
 
-    let raw_out = run_smt_solver_raw(solver, &batch).map_err(|e| {
-        format!("{e} (while verifying `{}.{}`)", unit.name, op.name)
-    })?;
+    let raw_out = run_smt_solver_raw(solver, &batch, timeout_ms)
+        .map_err(|e| format!("{e} (while verifying `{}.{}`)", unit.name, op.name))?;
     let statuses: Vec<&str> = raw_out
         .lines()
         .map(str::trim)
@@ -1349,7 +1349,7 @@ fn verify_op_smt_with_logic(
                 if !get_syms.is_empty() {
                     let _ = writeln!(q, "(get-value ({}))", get_syms.join(" "));
                 }
-                let witness_out = run_smt_solver(solver, &q).unwrap_or_default();
+                let witness_out = run_smt_solver(solver, &q, timeout_ms).unwrap_or_default();
                 let witness = format_witness(&witness_out, &param_leaves, &out_leaves);
                 return Err(format!(
                     "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
@@ -1431,27 +1431,162 @@ fn verify_op_smt_with_logic(
     Ok(())
 }
 
-fn run_smt_solver_raw(solver: &SmtSolver, script: &str) -> Result<String, String> {
+fn solver_command(solver: &SmtSolver, timeout_ms: u64) -> Command {
     let mut cmd = Command::new(&solver.path);
     if solver.name == "bitwuzla" {
-        cmd.args(["--smt2", "--produce-models"]);
+        // Bitwuzla's CLI supports `--time-limit <ms>` (alias `-t`) as a
+        // process-wide solver time limit (verified in bitwuzla
+        // `src/main/options.cpp`); pass it alongside the SMT-LIB2 front end.
+        cmd.args(["--smt2", "--produce-models"])
+            .arg("--time-limit")
+            .arg(timeout_ms.to_string());
     } else {
+        // Z3 receives per-query `(set-option :timeout <ms>)` from
+        // `emit_check_sat`.
         cmd.arg("-in");
     }
+    cmd
+}
+
+struct WatchedOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    status: std::process::ExitStatus,
+    timed_out: bool,
+}
+
+/// Run `cmd` with a wall-clock deadline while concurrently draining stdin,
+/// stdout, and stderr so large SMT scripts or responses never deadlock on the
+/// OS pipe buffer (typically 64 KiB).
+fn run_command_with_watchdog(
+    mut cmd: Command,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<WatchedOutput, String> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    cmd.stdin(if stdin_data.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to launch SMT solver `{}`: {e}", solver.path.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .map_err(|e| format!("failed writing SMT query: {e}"))?;
+        .map_err(|e| format!("failed to launch `{program}`: {e}"))?;
+
+    let stdin_handle = match stdin_data {
+        Some(data) => {
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("stdin pipe unavailable for `{program}`"));
+            };
+            let data = data.to_vec();
+            Some(std::thread::spawn(move || -> std::io::Result<()> {
+                let res = stdin.write_all(&data);
+                drop(stdin);
+                res
+            }))
+        }
+        None => {
+            drop(child.stdin.take());
+            None
+        }
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("stdout pipe unavailable for `{program}`"));
+    };
+    let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_handle.join();
+        return Err(format!("stderr pipe unavailable for `{program}`"));
+    };
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    match child.wait() {
+                        Ok(status) => break status,
+                        Err(e) => {
+                            let _ = stdout_handle.join();
+                            let _ = stderr_handle.join();
+                            if let Some(h) = stdin_handle {
+                                let _ = h.join();
+                            }
+                            return Err(format!("`{program}` wait failed after kill: {e}"));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("`{program}` wait failed: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let stdin_err = stdin_handle
+        .and_then(|h| h.join().ok())
+        .and_then(|r| r.err());
+    if !timed_out
+        && let Some(e) = stdin_err
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(format!("failed writing query to `{program}`: {e}"));
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("SMT solver wait failed: {e}"))?;
+
+    Ok(WatchedOutput {
+        stdout,
+        stderr,
+        status,
+        timed_out,
+    })
+}
+
+fn run_smt_solver_raw(solver: &SmtSolver, script: &str, timeout_ms: u64) -> Result<String, String> {
+    let out = run_command_with_watchdog(
+        solver_command(solver, timeout_ms),
+        Some(script.as_bytes()),
+        Duration::from_millis(timeout_ms),
+    )
+    .map_err(|e| format!("SMT solver `{}`: {e}", solver.name))?;
+    if out.timed_out {
+        return Err(format!(
+            "SMT solver `{}` exceeded wall-clock timeout of {timeout_ms}ms and was killed; override via CAIRN_SMT_TIMEOUT_MS",
+            solver.name
+        ));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !stderr.trim().is_empty() && stdout.trim().is_empty() {
@@ -1464,8 +1599,8 @@ fn run_smt_solver_raw(solver: &SmtSolver, script: &str) -> Result<String, String
     Ok(stdout)
 }
 
-fn run_smt_solver(solver: &SmtSolver, script: &str) -> Result<String, String> {
-    let stdout = run_smt_solver_raw(solver, script)?;
+fn run_smt_solver(solver: &SmtSolver, script: &str, timeout_ms: u64) -> Result<String, String> {
+    let stdout = run_smt_solver_raw(solver, script, timeout_ms)?;
     let first = stdout.lines().next().unwrap_or("").trim();
     if first == "unsat" || first == "sat" {
         return Ok(stdout);
@@ -1832,8 +1967,12 @@ fn verify_protocol_smt_with_logic(
     emit_check_sat(&mut batch, solver, timeout_ms);
     let _ = writeln!(batch, "(pop 1)");
 
-    let raw_out = run_smt_solver_raw(solver, &batch)
-        .map_err(|e| format!("{e} (while verifying protocol `{}.{}`)", unit.name, proto.name))?;
+    let raw_out = run_smt_solver_raw(solver, &batch, timeout_ms).map_err(|e| {
+        format!(
+            "{e} (while verifying protocol `{}.{}`)",
+            unit.name, proto.name
+        )
+    })?;
     let statuses: Vec<&str> = raw_out
         .lines()
         .map(str::trim)
@@ -1877,7 +2016,7 @@ fn verify_protocol_smt_with_logic(
                 if !get_syms.is_empty() {
                     let _ = writeln!(q, "(get-value ({}))", get_syms.join(" "));
                 }
-                let witness_out = run_smt_solver(solver, &q).unwrap_or_default();
+                let witness_out = run_smt_solver(solver, &q, timeout_ms).unwrap_or_default();
                 let vals = parse_smt_values(&witness_out);
 
                 let mut trace = String::new();
@@ -1969,7 +2108,7 @@ fn verify_protocol_smt_with_logic(
             emit_check_sat(&mut batch, solver, timeout_ms);
             let _ = writeln!(batch, "(pop 1)");
         }
-        let answers = run_smt_solver_raw(solver, &batch)?;
+        let answers = run_smt_solver_raw(solver, &batch, timeout_ms)?;
         for (inv, status) in invariants.iter_mut().zip(answers.lines().map(str::trim).filter(|s| !s.is_empty())) {
             if matches!(status, "sat" | "unsat") {
                 inv.inductive = status.into();
@@ -1985,4 +2124,61 @@ fn verify_protocol_smt_with_logic(
         inductive,
         invariants,
     })
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_times_out_promptly_and_kills_child() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let start = Instant::now();
+        let out = run_command_with_watchdog(cmd, None, Duration::from_millis(100))
+            .expect("watchdog should return a status after timeout");
+        let elapsed = start.elapsed();
+        assert!(out.timed_out, "expected watchdog to flag timeout");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "watchdog timeout took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn watchdog_drains_large_stdin_and_stdout_without_pipe_deadlock() {
+        // 200 KiB exceeds the typical 64 KiB pipe buffer in both directions.
+        let data = vec![b'x'; 200_000];
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat"]);
+        let out = run_command_with_watchdog(cmd, Some(&data), Duration::from_secs(5))
+            .expect("watchdog should complete");
+        assert!(!out.timed_out, "cat must finish before deadline");
+        assert_eq!(out.stdout, data);
+    }
+
+    #[test]
+    fn bitwuzla_command_includes_verified_time_limit() {
+        let solver = SmtSolver {
+            name: "bitwuzla",
+            path: PathBuf::from("bitwuzla"),
+        };
+        let args: Vec<String> = solver_command(&solver, 1234)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["--smt2", "--produce-models", "--time-limit", "1234"]
+        );
+        let z3 = SmtSolver {
+            name: "z3",
+            path: PathBuf::from("z3"),
+        };
+        let args: Vec<String> = solver_command(&z3, 1234)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["-in"]);
+    }
 }
