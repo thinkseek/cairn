@@ -731,9 +731,21 @@ impl Parser {
         self.with_depth(Self::parse_or)
     }
 
+    fn check_chain_depth(&self, chain_ops: usize) -> Result<(), String> {
+        if self.depth.saturating_add(chain_ops) >= MAX_PARSE_DEPTH {
+            return Err(self.err(&format!(
+                "maximum nesting depth exceeded (limit {MAX_PARSE_DEPTH})"
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_or(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_and()?;
+        let mut chain = 0usize;
         while self.peek_kind() == &TokenKind::OrOr {
+            chain += 1;
+            self.check_chain_depth(chain)?;
             self.next();
             let rhs = self.parse_and()?;
             lhs = Expr::Binary {
@@ -747,7 +759,10 @@ impl Parser {
 
     fn parse_and(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_cmp()?;
+        let mut chain = 0usize;
         while self.peek_kind() == &TokenKind::AndAnd {
+            chain += 1;
+            self.check_chain_depth(chain)?;
             self.next();
             let rhs = self.parse_cmp()?;
             lhs = Expr::Binary {
@@ -761,6 +776,7 @@ impl Parser {
 
     fn parse_cmp(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_add()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::EqEq => BinOp::Eq,
@@ -771,6 +787,8 @@ impl Parser {
                 TokenKind::Ge => BinOp::Ge,
                 _ => break,
             };
+            chain += 1;
+            self.check_chain_depth(chain)?;
             self.next();
             let rhs = self.parse_add()?;
             lhs = Expr::Binary {
@@ -784,12 +802,15 @@ impl Parser {
 
     fn parse_add(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_mul()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::Plus => BinOp::Add,
                 TokenKind::Minus => BinOp::Sub,
                 _ => break,
             };
+            chain += 1;
+            self.check_chain_depth(chain)?;
             self.next();
             let rhs = self.parse_mul()?;
             lhs = Expr::Binary {
@@ -803,6 +824,7 @@ impl Parser {
 
     fn parse_mul(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::Star => BinOp::Mul,
@@ -810,6 +832,8 @@ impl Parser {
                 TokenKind::Percent => BinOp::Rem,
                 _ => break,
             };
+            chain += 1;
+            self.check_chain_depth(chain)?;
             self.next();
             let rhs = self.parse_unary()?;
             lhs = Expr::Binary {
@@ -921,8 +945,14 @@ impl Parser {
     /// Split the lexer's folded `base.field[.field]` identifier into a chain
     /// of [`Expr::Field`] nodes. Qualified closed-enum variants
     /// (`Type.Variant`) share this shape and are resolved by the checker.
-    fn parse_dotted_path(s: &str) -> Expr {
-        let mut parts = s.split('.');
+    fn parse_dotted_path(&self, s: &str) -> Result<Expr, String> {
+        let segments: Vec<&str> = s.split('.').collect();
+        if self.depth.saturating_add(segments.len()) >= MAX_PARSE_DEPTH {
+            return Err(self.err(&format!(
+                "maximum nesting depth exceeded (limit {MAX_PARSE_DEPTH})"
+            )));
+        }
+        let mut parts = segments.into_iter();
         let first = parts.next().unwrap_or("");
         let mut expr = Expr::Ident(first.to_string());
         for segment in parts {
@@ -931,7 +961,7 @@ impl Parser {
                 field: segment.to_string(),
             };
         }
-        expr
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
@@ -1004,7 +1034,7 @@ impl Parser {
                     } else if self.at_struct_literal_brace() {
                         self.parse_struct_literal(s)
                     } else {
-                        Ok(Self::parse_dotted_path(&s))
+                        self.parse_dotted_path(&s)
                     }
                 }
             },
@@ -1289,10 +1319,37 @@ mod depth_guard_tests {
             "when x => (".repeat(depth),
             ")".repeat(depth)
         );
-        let err = parse_unit(&paren).expect_err("deep parenthesized trace clauses must be rejected");
+        let err =
+            parse_unit(&paren).expect_err("deep parenthesized trace clauses must be rejected");
         assert!(
             err.contains("maximum nesting depth exceeded"),
             "expected depth-limit error for parenthesized trace, got: {err}"
+        );
+    }
+
+    #[test]
+    fn long_left_assoc_operator_chain_returns_clean_error() {
+        let terms = vec!["1"; 10_000].join(" + ");
+        let src = format!(
+            "unit u v1\nop f() -> i32\n  budget mem <= 64B, steps <= 64\n{{\n  return {terms};\n}}\n"
+        );
+        let err = parse_unit(&src).expect_err("long operator chain must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn long_dotted_path_returns_clean_error() {
+        let path = format!("p{}", ".a".repeat(10_000));
+        let src = format!(
+            "unit u v1\nop f(p: i32) -> i32\n  budget mem <= 64B, steps <= 64\n{{\n  return {path};\n}}\n"
+        );
+        let err = parse_unit(&src).expect_err("long dotted path must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error, got: {err}"
         );
     }
 

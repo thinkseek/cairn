@@ -6,7 +6,7 @@
 //! - `EmitMode::Release`: zero-runtime-dependency `-O2` LLVM IR suitable for
 //!   linking directly into Rust, Swift, Kotlin/JNI, and C via `libcairn.a`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -118,11 +118,6 @@ fn struct_layout_by_owner(
     })
 }
 
-pub fn struct_layout(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Option<StructLayout> {
-    let owner = prog.struct_owner(unit, type_name)?;
-    struct_layout_by_owner(prog, owner, type_name)
-}
-
 /// One integer register chunk of the SysV integer-only coercion of a struct.
 #[derive(Debug, Clone)]
 pub struct ChunkAbi {
@@ -147,11 +142,7 @@ pub struct StructAbi {
     pub chunks: Vec<ChunkAbi>,
 }
 
-fn struct_abi_by_owner(
-    prog: &ResolvedProgram,
-    owner: &str,
-    type_name: &str,
-) -> Option<StructAbi> {
+fn struct_abi_by_owner(prog: &ResolvedProgram, owner: &str, type_name: &str) -> Option<StructAbi> {
     let layout = struct_layout_by_owner(prog, owner, type_name)?;
     let ll_ty = llvm_struct_type(owner, type_name);
     let indirect = layout.size > 16;
@@ -358,7 +349,11 @@ fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
             ParamAbi::DirectStruct(abi) => {
                 if IS_AAPCS64 {
                     let name = format!("%{base}_c0");
-                    let ty_tok = if abi.chunks.len() == 1 { "i64" } else { "[2 x i64]" };
+                    let ty_tok = if abi.chunks.len() == 1 {
+                        "i64"
+                    } else {
+                        "[2 x i64]"
+                    };
                     decls.push(format!("{ty_tok} {name}"));
                     args.push(vec![name]);
                 } else {
@@ -395,9 +390,11 @@ pub(crate) fn extern_wrapper_name(unit_name: &str, op_name: &str) -> String {
 
 /// True when any op in the resolved program is an `extern "exec"` binding.
 pub(crate) fn has_extern_exec(prog: &ResolvedProgram) -> bool {
-    prog.units
-        .iter()
-        .any(|u| u.ops.iter().any(|op| matches!(op.body, OpBody::ExternExec { .. })))
+    prog.units.iter().any(|u| {
+        u.ops
+            .iter()
+            .any(|op| matches!(op.body, OpBody::ExternExec { .. }))
+    })
 }
 
 /// Format raw UTF-8 bytes as a NUL-terminated LLVM IR `c"..."` constant.
@@ -413,6 +410,135 @@ fn llvm_c_string(s: &str) -> (usize, String) {
     }
     out.push_str("\\00");
     (s.len() + 1, out)
+}
+
+fn collect_expr_llvm_callees(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            collect_expr_llvm_callees(expr, out)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            collect_expr_llvm_callees(lhs, out);
+            collect_expr_llvm_callees(rhs, out);
+        }
+        Expr::Call { callee, args } => {
+            out.push(callee.clone());
+            for a in args {
+                collect_expr_llvm_callees(a, out);
+            }
+        }
+        Expr::StructLit { fields, spread, .. } => {
+            for (_, e) in fields {
+                collect_expr_llvm_callees(e, out);
+            }
+            if let Some(base) = spread {
+                collect_expr_llvm_callees(base, out);
+            }
+        }
+    }
+}
+
+fn collect_stmts_llvm_callees(stmts: &[Stmt], out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                collect_expr_llvm_callees(expr, out);
+            }
+            Stmt::Repeat { body, .. } => collect_stmts_llvm_callees(body, out),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_expr_llvm_callees(cond, out);
+                collect_stmts_llvm_callees(then_body, out);
+                collect_stmts_llvm_callees(else_body, out);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                collect_expr_llvm_callees(scrutinee, out);
+                for arm in arms {
+                    collect_stmts_llvm_callees(&arm.body, out);
+                }
+            }
+        }
+    }
+}
+
+fn op_llvm_readnone_eligible(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    memo: &mut BTreeMap<String, bool>,
+    visiting: &mut BTreeSet<String>,
+) -> bool {
+    let q = format!("{}.{}", unit.name, op.name);
+    if let Some(&known) = memo.get(&q) {
+        return known;
+    }
+    if !visiting.insert(q.clone()) {
+        return false;
+    }
+    let own_ok = matches!(op.body, OpBody::Native(_))
+        && op
+            .traces
+            .iter()
+            .any(|t| matches!(t, TraceClause::Forbid { target, .. } if target == "io"))
+        && !op_has_indirect_struct_abi(prog, unit, op);
+    let mut ok = own_ok;
+    if ok {
+        let mut callees = Vec::new();
+        if let OpBody::Native(stmts) = &op.body {
+            collect_stmts_llvm_callees(stmts, &mut callees);
+        }
+        for rule in &op.rules {
+            collect_expr_llvm_callees(&rule.when, &mut callees);
+            collect_expr_llvm_callees(&rule.assert, &mut callees);
+        }
+        for raw in callees {
+            let Some(tq) = prog.resolve_callee(unit, &raw) else {
+                ok = false;
+                break;
+            };
+            let Some(target) = prog.find_op(&tq) else {
+                ok = false;
+                break;
+            };
+            if !matches!(target.body, OpBody::Native(_)) {
+                ok = false;
+                break;
+            }
+            let (owner_name, _) = &prog.op_index[&tq];
+            let Some(owner_unit) = prog.units.iter().find(|u| &u.name == owner_name) else {
+                ok = false;
+                break;
+            };
+            if !op_llvm_readnone_eligible(prog, owner_unit, target, memo, visiting) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    visiting.remove(&q);
+    memo.insert(q, ok);
+    ok
+}
+
+fn compute_llvm_readnone_ops(prog: &ResolvedProgram) -> BTreeSet<String> {
+    let mut memo = BTreeMap::new();
+    let mut set = BTreeSet::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            let mut visiting = BTreeSet::new();
+            if op_llvm_readnone_eligible(prog, u, op, &mut memo, &mut visiting) {
+                set.insert(format!("{}.{}", u.name, op.name));
+            }
+        }
+    }
+    set
 }
 
 pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
@@ -572,10 +698,15 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
     }
 
     // 3. Emit native ops.
+    let readnone_ops = if mode == EmitMode::Release {
+        compute_llvm_readnone_ops(prog)
+    } else {
+        BTreeSet::new()
+    };
     for u in &prog.units {
         for op in &u.ops {
             if let OpBody::Native(stmts) = &op.body {
-                emit_native_op(&mut out, prog, u, op, stmts, mode);
+                emit_native_op(&mut out, prog, u, op, stmts, mode, &readnone_ops);
             }
         }
     }
@@ -597,9 +728,14 @@ fn emit_extern_wrapper(
     let sig = plan_signature(prog, unit, op);
     let is_sret = matches!(ret_abi(prog, unit, &op.ret), RetAbi::Sret(_));
 
+    let linkage = if mode == EmitMode::Verify {
+        ""
+    } else {
+        "internal "
+    };
     let _ = writeln!(
         out,
-        "define internal {} @{}({}) {{",
+        "define {linkage}{} @{}({}) {{",
         sig.ret_token,
         wrap_name,
         sig.decls.join(", ")
@@ -674,7 +810,8 @@ fn emit_extern_wrapper(
             let out_val = out_value.clone().expect("direct out value");
             let _ = writeln!(cg.body, "  {out_slot} = alloca {rty}");
             let _ = writeln!(cg.body, "  store {rty} {out_val}, ptr {out_slot}");
-            cg.locals.insert("out".to_string(), (out_slot, out_rty.clone()));
+            cg.locals
+                .insert("out".to_string(), (out_slot, out_rty.clone()));
         }
 
         emit_boundary_rules(&mut cg, op, trace_id, mode);
@@ -767,8 +904,10 @@ fn emit_extern_exec_op(
     if !op.rules.is_empty() {
         let _ = writeln!(cg.body, "  %slot_out = alloca i32");
         let _ = writeln!(cg.body, "  store i32 {out_val}, ptr %slot_out");
-        cg.locals
-            .insert("out".to_string(), ("%slot_out".to_string(), ResolvedType::I32));
+        cg.locals.insert(
+            "out".to_string(),
+            ("%slot_out".to_string(), ResolvedType::I32),
+        );
         emit_boundary_rules(&mut cg, op, trace_id, mode);
     }
     let _ = writeln!(cg.body, "  ret i32 {out_val}");
@@ -783,19 +922,14 @@ fn emit_native_op(
     op: &OpDecl,
     stmts: &[Stmt],
     mode: EmitMode,
+    readnone_ops: &BTreeSet<String>,
 ) {
     let qname = format!("{}.{}", unit.name, op.name);
     let c_sym = &prog.c_symbols[&qname];
     let trace_id = prog.trace_ids[&qname];
 
     let sig = plan_signature(prog, unit, op);
-    let pure_attr = if mode == EmitMode::Release
-        && op
-            .traces
-            .iter()
-            .any(|t| matches!(t, TraceClause::Forbid { target, .. } if target == "io"))
-        && !op_has_indirect_struct_abi(prog, unit, op)
-    {
+    let pure_attr = if mode == EmitMode::Release && readnone_ops.contains(&qname) {
         " nounwind readnone"
     } else {
         " nounwind"
@@ -884,7 +1018,11 @@ impl<'a> FnCodegen<'a> {
                 let _ = writeln!(self.body, "  {tmp} = load {lty}, ptr {ptr}");
                 let _ = writeln!(self.body, "  store {lty} {tmp}, ptr {slot}");
             } else if IS_AAPCS64 {
-                let raw_ty = if abi.chunks.len() == 1 { "i64" } else { "[2 x i64]" };
+                let raw_ty = if abi.chunks.len() == 1 {
+                    "i64"
+                } else {
+                    "[2 x i64]"
+                };
                 let buf = self.fresh();
                 let tmp = self.fresh();
                 let _ = writeln!(self.body, "  {buf} = alloca {raw_ty}");
@@ -932,8 +1070,7 @@ impl<'a> FnCodegen<'a> {
     /// performing struct chunk packing or `sret` storage as required.
     fn emit_return_value(&mut self, val: &str, ty: &ResolvedType) {
         if let ResolvedType::Struct { unit, name } = ty {
-            let abi =
-                struct_abi_by_owner(self.prog, unit, name).expect("checked struct abi");
+            let abi = struct_abi_by_owner(self.prog, unit, name).expect("checked struct abi");
             if abi.indirect {
                 let sret = self
                     .sret
@@ -1011,8 +1148,16 @@ impl<'a> FnCodegen<'a> {
             ParamAbi::Scalar(tok) => args.push(format!("{tok} {val}")),
             ParamAbi::DirectStruct(abi) => {
                 if IS_AAPCS64 {
-                    let raw_ty = if abi.chunks.len() == 1 { "i64" } else { "[2 x i64]" };
-                    let zero = if abi.chunks.len() == 1 { "0" } else { "zeroinitializer" };
+                    let raw_ty = if abi.chunks.len() == 1 {
+                        "i64"
+                    } else {
+                        "[2 x i64]"
+                    };
+                    let zero = if abi.chunks.len() == 1 {
+                        "0"
+                    } else {
+                        "zeroinitializer"
+                    };
                     let pack = self.fresh();
                     let cv = self.fresh();
                     let _ = writeln!(self.body, "  {pack} = alloca {raw_ty}");
@@ -1147,10 +1292,7 @@ impl<'a> FnCodegen<'a> {
                     let cur = self.fresh();
                     let done = self.fresh();
                     let _ = writeln!(self.body, "  {cur} = load i64, ptr {counter}");
-                    let _ = writeln!(
-                        self.body,
-                        "  {done} = icmp sge i64 {cur}, {count}"
-                    );
+                    let _ = writeln!(self.body, "  {done} = icmp sge i64 {cur}, {count}");
                     let _ = writeln!(
                         self.body,
                         "  br i1 {done}, label %{exit_lbl}, label %{body_lbl}"
@@ -1263,9 +1405,9 @@ impl<'a> FnCodegen<'a> {
                             continue;
                         }
                         for pat in &arm.patterns {
-                            if let Ok(Some((disc, _))) =
-                                self.prog
-                                    .resolve_match_pattern(self.unit, &enum_unit, &enum_name, pat)
+                            if let Ok(Some((disc, _))) = self
+                                .prog
+                                .resolve_match_pattern(self.unit, &enum_unit, &enum_name, pat)
                             {
                                 let _ = write!(cases, "\n    i32 {disc}, label %{}", arm_lbls[idx]);
                             }
@@ -1432,13 +1574,12 @@ impl<'a> FnCodegen<'a> {
                         name: struct_name,
                     } = &lty
                 {
-                    let eq = if self.prog.struct_owner(self.unit, struct_name)
-                        == Some(owner.as_str())
-                    {
-                        self.emit_struct_eq(struct_name, &lv, &rv)
-                    } else {
-                        self.emit_struct_eq_resolved(owner, struct_name, &lv, &rv)
-                    };
+                    let eq =
+                        if self.prog.struct_owner(self.unit, struct_name) == Some(owner.as_str()) {
+                            self.emit_struct_eq(struct_name, &lv, &rv)
+                        } else {
+                            self.emit_struct_eq_resolved(owner, struct_name, &lv, &rv)
+                        };
                     if matches!(op, BinOp::Ne) {
                         let tmp = self.fresh();
                         let _ = writeln!(self.body, "  {tmp} = xor i1 {eq}, true");
@@ -1544,7 +1685,9 @@ impl<'a> FnCodegen<'a> {
                     self.push_call_arg(owner_unit, &p.ty, &av, &mut eval_args);
                 }
                 let sym = match &target_op.body {
-                    OpBody::Native(_) | OpBody::ExternExec { .. } => self.prog.c_symbols[&q].clone(),
+                    OpBody::Native(_) | OpBody::ExternExec { .. } => {
+                        self.prog.c_symbols[&q].clone()
+                    }
                     OpBody::ExternC { .. } => extern_wrapper_name(owner_name, &target_op.name),
                 };
 
@@ -1685,9 +1828,9 @@ impl<'a> FnCodegen<'a> {
 /// Escape C99/C11 keywords so generated `cairn.h` and C harnesses stay valid C99.
 pub(crate) fn c_ident(name: &str) -> String {
     match name {
-        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do"
-        | "double" | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline"
-        | "int" | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double"
+        | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
+        | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
         | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
         | "volatile" | "while" => format!("cairn_{name}"),
         _ => name.to_string(),

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::check::check_program;
 use cairn::json::{Json, parse as parse_json};
-use cairn::proof::{PROOF_SCHEMA, ProofField, ProofStatus, verify_proof};
+use cairn::proof::{PROOF_SCHEMA, ProofField, ProofStatus, parse_proof, verify_proof};
 use cairn::sha256::sha256_hex;
 use cairn::verify::{BuildOptions, BuildReport, load_units_from_paths, verify_and_build};
 
@@ -49,10 +49,8 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cairn-proof-{label}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("cairn-proof-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -154,7 +152,8 @@ fn replace_source_sha(proof_text: &str, name: &str, new_sha: &str) -> String {
                         .iter()
                         .any(|(fk, fv)| fk == "path" && fv.as_str() == Some(name));
                     if matches
-                        && let Some((_, sha_slot)) = fields.iter_mut().find(|(fk, _)| fk == "sha256")
+                        && let Some((_, sha_slot)) =
+                            fields.iter_mut().find(|(fk, _)| fk == "sha256")
                     {
                         *sha_slot = Json::String(new_sha.to_string());
                     }
@@ -208,7 +207,10 @@ fn json_parser_serializer_strict_rules_and_accessors() {
         r#" { "z": [null, true, false, -7, 42], "a": "hi\n\"\\/\b\f\r\t\u0041\uD83D\uDE00" } "#,
     )
     .unwrap();
-    assert_eq!(parsed.get("a").and_then(Json::as_str), Some("hi\n\"\\/\u{0008}\u{000c}\r\tA\u{1f600}"));
+    assert_eq!(
+        parsed.get("a").and_then(Json::as_str),
+        Some("hi\n\"\\/\u{0008}\u{000c}\r\tA\u{1f600}")
+    );
     let arr = parsed.get("z").and_then(Json::as_array).unwrap();
     assert_eq!(arr[0], Json::Null);
     assert_eq!(arr[1], Json::Bool(true));
@@ -279,10 +281,13 @@ fn proof_chain_valid_and_unknown_extra_field_ignored() {
     for backend in ["zig-cc-llvm", "c99-fallback"] {
         let updated = with_proof_field(&fx.proof_text, "backend", Json::String(backend.into()));
         fs::write(&fx.proof_path, updated).unwrap();
-        assert!(matches!(
-            verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-            ProofStatus::Valid { .. }
-        ), "backend `{backend}` must be accepted");
+        assert!(
+            matches!(
+                verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
+                ProofStatus::Valid { .. }
+            ),
+            "backend `{backend}` must be accepted"
+        );
     }
 }
 
@@ -298,19 +303,29 @@ fn proof_chain_detects_tampered_and_missing_ll_files() {
     fs::write(&release_path, &bad_release).unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::ReleaseLlvmIr, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::ReleaseLlvmIr,
+            ..
+        }
     ));
 
     // Even rewriting proof digest to match tampered release.ll fails regeneration check.
     let forged_sha = sha256_hex(&bad_release);
     fs::write(
         &fx.proof_path,
-        with_proof_field(&fx.proof_text, "release_llvm_ir_sha256", Json::String(forged_sha)),
+        with_proof_field(
+            &fx.proof_text,
+            "release_llvm_ir_sha256",
+            Json::String(forged_sha),
+        ),
     )
     .unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::ReleaseLlvmIr, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::ReleaseLlvmIr,
+            ..
+        }
     ));
 
     // Restore release.ll and proof; flip one byte in verify.ll.
@@ -322,7 +337,10 @@ fn proof_chain_detects_tampered_and_missing_ll_files() {
     fs::write(&verify_path, &bad_verify).unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::VerifyLlvmIr, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::VerifyLlvmIr,
+            ..
+        }
     ));
 
     // Delete verify.ll => MissingArtifact.
@@ -343,15 +361,25 @@ fn proof_chain_detects_source_ir_and_archive_tampering() {
     fs::write(&base_path, &edited_base).unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::Sources, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::Sources,
+            ..
+        }
     ));
 
     // Update source digest to match edited file => DigestMismatch CanonicalIr.
     let edited_sha = sha256_hex(edited_base.as_bytes());
-    fs::write(&fx.proof_path, replace_source_sha(&fx.proof_text, "base.ca", &edited_sha)).unwrap();
+    fs::write(
+        &fx.proof_path,
+        replace_source_sha(&fx.proof_text, "base.ca", &edited_sha),
+    )
+    .unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::CanonicalIr, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::CanonicalIr,
+            ..
+        }
     ));
 
     // Delete source => MissingArtifact.
@@ -368,7 +396,10 @@ fn proof_chain_detects_source_ir_and_archive_tampering() {
     fs::write(&archive_path, b"corrupted archive bytes").unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::NativeArchive, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::NativeArchive,
+            ..
+        }
     ));
 
     // Delete libcairn.a => MissingArtifact.
@@ -381,7 +412,9 @@ fn proof_chain_detects_source_ir_and_archive_tampering() {
     // Missing proof file => MissingArtifact.
     let absent = fx.out_dir.join("does-not-exist.proof.json");
     match verify_proof(&absent, &fx.out_dir, &fx.src_dir).unwrap() {
-        ProofStatus::MissingArtifact { path } => assert!(path.contains("does-not-exist.proof.json")),
+        ProofStatus::MissingArtifact { path } => {
+            assert!(path.contains("does-not-exist.proof.json"))
+        }
         other => panic!("expected MissingArtifact for proof, got {other:?}"),
     }
 }
@@ -392,15 +425,47 @@ fn proof_chain_rejects_malformed_proofs() {
     let cases: Vec<(String, &str)> = vec![
         ("{not valid json".to_string(), ""),
         (format!("{} garbage", fx.proof_text), "trailing"),
-        (with_proof_field(&fx.proof_text, "schema", Json::String("cairn.proof.v0".into())), "schema"),
+        (
+            with_proof_field(
+                &fx.proof_text,
+                "schema",
+                Json::String("cairn.proof.v0".into()),
+            ),
+            "schema",
+        ),
         (without_proof_field(&fx.proof_text, "schema"), "schema"),
-        (format!("{{\"schema\":\"{PROOF_SCHEMA}\",\"schema\":\"{PROOF_SCHEMA}\"}}"), "duplicate"),
-        (with_proof_field(&fx.proof_text, "canonical_ir_sha256", Json::Number(42)), "canonical_ir_sha256"),
-        (with_proof_field(&fx.proof_text, "native_archive_sha256", Json::String(String::new())), "native_archive_sha256"),
-        (with_proof_field(&fx.proof_text, "verified_cases", Json::Number(0)), "verified_cases"),
-        (without_proof_field(&fx.proof_text, "verified_cases"), "verified_cases"),
-        (with_proof_field(&fx.proof_text, "backend", Json::String("gcc".into())), "Backend"),
-        (with_proof_field(&fx.proof_text, "compiler", Json::String("   ".into())), "Compiler"),
+        (
+            format!("{{\"schema\":\"{PROOF_SCHEMA}\",\"schema\":\"{PROOF_SCHEMA}\"}}"),
+            "duplicate",
+        ),
+        (
+            with_proof_field(&fx.proof_text, "canonical_ir_sha256", Json::Number(42)),
+            "canonical_ir_sha256",
+        ),
+        (
+            with_proof_field(
+                &fx.proof_text,
+                "native_archive_sha256",
+                Json::String(String::new()),
+            ),
+            "native_archive_sha256",
+        ),
+        (
+            with_proof_field(&fx.proof_text, "verified_cases", Json::Number(0)),
+            "verified_cases",
+        ),
+        (
+            without_proof_field(&fx.proof_text, "verified_cases"),
+            "verified_cases",
+        ),
+        (
+            with_proof_field(&fx.proof_text, "backend", Json::String("gcc".into())),
+            "Backend",
+        ),
+        (
+            with_proof_field(&fx.proof_text, "compiler", Json::String("   ".into())),
+            "Compiler",
+        ),
     ];
     for (body, needle) in cases {
         fs::write(&fx.proof_path, &body).unwrap();
@@ -538,4 +603,42 @@ fn cli_proof_verify_never_spawns_clang_or_ar_and_reports_failures() {
     );
     assert!(!bad_backend.status.success());
     assert!(String::from_utf8_lossy(&bad_backend.stderr).contains("Backend"));
+}
+
+#[test]
+fn zero_op_type_only_program_builds_and_roundtrips_proof_verify() {
+    let tmp = TempDir::new("zeroops");
+    let src_dir = tmp.path().join("src");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&src_dir).unwrap();
+    let ca_path = src_dir.join("types.ca");
+    fs::write(&ca_path, "unit types_only v1\n\ntype Color = Red | Green\n").unwrap();
+
+    let (units, source_digests) = load_units_from_paths(&[ca_path]).unwrap();
+    let prog = check_program(units).unwrap();
+    let report = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: out_dir.clone(),
+            extern_inputs: Vec::new(),
+            source_digests,
+        },
+    )
+    .expect("type-only zero-op program must build");
+
+    assert_eq!(report.verified_cases, 0);
+    let proof_text = fs::read_to_string(&report.proof_path).unwrap();
+    assert!(
+        proof_text.contains("\"verified_cases\": 0"),
+        "proof:\n{proof_text}"
+    );
+    let chain = parse_proof(&proof_text).expect("zero verified_cases must parse");
+    assert_eq!(chain.verified_cases, 0);
+    assert!(matches!(
+        verify_proof(&report.proof_path, &out_dir, &src_dir).unwrap(),
+        ProofStatus::Valid {
+            verified_cases: 0,
+            ..
+        }
+    ));
 }

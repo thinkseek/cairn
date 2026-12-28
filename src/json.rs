@@ -16,7 +16,11 @@ pub enum Json {
 }
 
 pub fn parse(text: &str) -> Result<Json, String> {
-    let mut p = Parser { text, bytes: text.as_bytes(), pos: 0 };
+    let mut p = Parser {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
     p.skip_ws();
     let value = p.parse_value(0)?;
     p.skip_ws();
@@ -28,23 +32,42 @@ pub fn parse(text: &str) -> Result<Json, String> {
 
 impl Json {
     pub fn get(&self, key: &str) -> Option<&Json> {
-        self.as_object()?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        self.as_object()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
     }
 
     pub fn as_str(&self) -> Option<&str> {
-        if let Self::String(s) = self { Some(s.as_str()) } else { None }
+        if let Self::String(s) = self {
+            Some(s.as_str())
+        } else {
+            None
+        }
     }
 
     pub fn as_u64(&self) -> Option<u64> {
-        if let Self::Number(n) = self { u64::try_from(*n).ok() } else { None }
+        if let Self::Number(n) = self {
+            u64::try_from(*n).ok()
+        } else {
+            None
+        }
     }
 
     pub fn as_array(&self) -> Option<&[Json]> {
-        if let Self::Array(items) = self { Some(items.as_slice()) } else { None }
+        if let Self::Array(items) = self {
+            Some(items.as_slice())
+        } else {
+            None
+        }
     }
 
     pub fn as_object(&self) -> Option<&[(String, Json)]> {
-        if let Self::Object(entries) = self { Some(entries.as_slice()) } else { None }
+        if let Self::Object(entries) = self {
+            Some(entries.as_slice())
+        } else {
+            None
+        }
     }
 
     pub fn to_json(&self) -> String {
@@ -57,12 +80,16 @@ impl Json {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Number(n) => { let _ = write!(out, "{n}"); }
+            Self::Number(n) => {
+                let _ = write!(out, "{n}");
+            }
             Self::String(s) => write_escaped_str(out, s),
             Self::Array(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
-                    if i > 0 { out.push(','); }
+                    if i > 0 {
+                        out.push(',');
+                    }
                     item.write_to(out);
                 }
                 out.push(']');
@@ -72,7 +99,9 @@ impl Json {
                 sorted.sort_by(|a, b| a.0.cmp(&b.0));
                 out.push('{');
                 for (i, (k, v)) in sorted.into_iter().enumerate() {
-                    if i > 0 { out.push(','); }
+                    if i > 0 {
+                        out.push(',');
+                    }
                     write_escaped_str(out, k);
                     out.push(':');
                     v.write_to(out);
@@ -94,17 +123,25 @@ fn write_escaped_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); }
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
     out.push('"');
 }
 
-struct Parser<'a> { text: &'a str, bytes: &'a [u8], pos: usize }
+struct Parser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
 
 impl<'a> Parser<'a> {
-    fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
 
     fn skip_ws(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
@@ -133,14 +170,19 @@ impl<'a> Parser<'a> {
             Some(b'[') => self.parse_array(depth + 1),
             Some(b'{') => self.parse_object(depth + 1),
             Some(b'-' | b'0'..=b'9') => self.parse_number().map(Json::Number),
-            Some(b) => Err(format!("unexpected byte `{}` at byte {}", b as char, self.pos)),
+            Some(b) => Err(format!(
+                "unexpected byte `{}` at byte {}",
+                b as char, self.pos
+            )),
             None => Err("unexpected end of JSON input".to_string()),
         }
     }
 
     fn parse_number(&mut self) -> Result<i64, String> {
         let start = self.pos;
-        if self.peek() == Some(b'-') { self.pos += 1; }
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
         match self.peek() {
             Some(b'0') => {
                 self.pos += 1;
@@ -150,25 +192,32 @@ impl<'a> Parser<'a> {
             }
             Some(b'1'..=b'9') => {
                 self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
             }
             _ => return Err(format!("invalid number at byte {start}")),
         }
         if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
             return Err(format!("non-integer number at byte {start}"));
         }
-        self.text[start..self.pos].parse::<i64>()
+        self.text[start..self.pos]
+            .parse::<i64>()
             .map_err(|e| format!("invalid i64 at byte {start}: {e}"))
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err("incomplete \\uXXXX escape".to_string());
+        };
+        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
+            let shown = String::from_utf8_lossy(slice);
+            return Err(format!(
+                "invalid \\uXXXX escape `{shown}` at byte {}",
+                self.pos
+            ));
         }
-        let hex = &self.text[self.pos..self.pos + 4];
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("invalid \\uXXXX escape `{hex}` at byte {}", self.pos));
-        }
+        let hex = std::str::from_utf8(slice).expect("ASCII hex bytes are valid UTF-8");
         self.pos += 4;
         u16::from_str_radix(hex, 16).map_err(|e| format!("invalid \\uXXXX escape `{hex}`: {e}"))
     }
@@ -182,7 +231,9 @@ impl<'a> Parser<'a> {
             self.pos += 2;
             let low = self.parse_hex4()?;
             if !(0xDC00..=0xDFFF).contains(&low) {
-                return Err(format!("invalid low surrogate 0x{low:04x} after 0x{first:04x}"));
+                return Err(format!(
+                    "invalid low surrogate 0x{low:04x} after 0x{first:04x}"
+                ));
             }
             0x10000 + (((first - 0xD800) as u32) << 10) + ((low - 0xDC00) as u32)
         } else if (0xDC00..=0xDFFF).contains(&first) {
@@ -202,11 +253,16 @@ impl<'a> Parser<'a> {
                 return Ok(out);
             }
             if b < 0x20 {
-                return Err(format!("unescaped control byte 0x{b:02x} at byte {}", self.pos));
+                return Err(format!(
+                    "unescaped control byte 0x{b:02x} at byte {}",
+                    self.pos
+                ));
             }
             if b == b'\\' {
                 self.pos += 1;
-                let esc = self.peek().ok_or_else(|| "unterminated escape sequence".to_string())?;
+                let esc = self
+                    .peek()
+                    .ok_or_else(|| "unterminated escape sequence".to_string())?;
                 self.pos += 1;
                 let ch = match esc {
                     b'"' => '"',
@@ -218,11 +274,19 @@ impl<'a> Parser<'a> {
                     b'r' => '\r',
                     b't' => '\t',
                     b'u' => self.parse_unicode_escape()?,
-                    other => return Err(format!("invalid escape `\\{}` at byte {}", other as char, self.pos - 1)),
+                    other => {
+                        return Err(format!(
+                            "invalid escape `\\{}` at byte {}",
+                            other as char,
+                            self.pos - 1
+                        ));
+                    }
                 };
                 out.push(ch);
             } else {
-                let ch = self.text[self.pos..].chars().next()
+                let ch = self.text[self.pos..]
+                    .chars()
+                    .next()
                     .ok_or_else(|| "unexpected end of JSON string".to_string())?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
@@ -235,14 +299,20 @@ impl<'a> Parser<'a> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
-        if self.peek() == Some(b']') { self.pos += 1; return Ok(Json::Array(items)); }
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Json::Array(items));
+        }
         loop {
             self.skip_ws();
             items.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
-                Some(b']') => { self.pos += 1; return Ok(Json::Array(items)); }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Json::Array(items));
+                }
                 _ => return Err(format!("expected `,` or `]` at byte {}", self.pos)),
             }
         }
@@ -253,7 +323,10 @@ impl<'a> Parser<'a> {
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         self.skip_ws();
-        if self.peek() == Some(b'}') { self.pos += 1; return Ok(Json::Object(entries)); }
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Json::Object(entries));
+        }
         loop {
             self.skip_ws();
             if self.peek() != Some(b'"') {
@@ -265,7 +338,10 @@ impl<'a> Parser<'a> {
             }
             self.skip_ws();
             if self.peek() != Some(b':') {
-                return Err(format!("expected `:` after key `{key}` at byte {}", self.pos));
+                return Err(format!(
+                    "expected `:` after key `{key}` at byte {}",
+                    self.pos
+                ));
             }
             self.pos += 1;
             self.skip_ws();
@@ -274,9 +350,33 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
-                Some(b'}') => { self.pos += 1; return Ok(Json::Object(entries)); }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(Json::Object(entries));
+                }
                 _ => return Err(format!("expected `,` or `}}` at byte {}", self.pos)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_unicode_escape_on_utf8_boundary_returns_clean_error() {
+        for input in [r#""\u€€€""#, r#""\u€A""#, r#""\u-12""#, r#""\u{""#] {
+            let err = parse(input).expect_err("malformed \\u escape must be rejected");
+            assert!(
+                err.contains("\\uXXXX escape"),
+                "expected clean escape error for {input:?}, got: {err}"
+            );
+        }
+        // Sanity check that valid escapes still decode.
+        assert_eq!(
+            parse(r#""\u0041\u2603""#).unwrap(),
+            Json::String("A☃".to_string())
+        );
     }
 }

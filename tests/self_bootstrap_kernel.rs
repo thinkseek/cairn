@@ -1,5 +1,6 @@
 //! Zero-drift self-bootstrap verification tests for `spec/intent/kernel.ca`.
 
+#[rustfmt::skip]
 #[path = "../spec/intent/cairn_verified.rs"]
 mod verified_kernel;
 
@@ -104,12 +105,18 @@ fn assert_ok(out: &Output, label: &str) {
 
 fn parse_single_json_line(out: &Output) -> Json {
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.is_empty(), "expected empty stderr with --json, got:\n{stderr}");
+    assert!(
+        stderr.is_empty(),
+        "expected empty stderr with --json, got:\n{stderr}"
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 JSON line, got:\n{stdout:?}");
     let parsed = parse_json(lines[0]).expect("valid JSON");
-    assert_eq!(parsed.get("schema").and_then(Json::as_str), Some(CLI_SCHEMA));
+    assert_eq!(
+        parsed.get("schema").and_then(Json::as_str),
+        Some(CLI_SCHEMA)
+    );
     for (k, v) in parsed.as_object().expect("object") {
         assert_ne!(*v, Json::Null, "JSON field `{k}` must not be null");
     }
@@ -162,8 +169,8 @@ fn committed_kernel_artifacts_have_zero_drift_and_pass_proof_verify() {
         fs::read(intent_dir.join("cairn.release.ll")).expect("read spec/intent/cairn.release.ll");
     let committed_rust =
         fs::read(intent_dir.join("cairn_verified.rs")).expect("read spec/intent/cairn_verified.rs");
-    let committed_proof_text =
-        fs::read_to_string(intent_dir.join("cairn.proof.json")).expect("read spec/intent/cairn.proof.json");
+    let committed_proof_text = fs::read_to_string(intent_dir.join("cairn.proof.json"))
+        .expect("read spec/intent/cairn.proof.json");
 
     let built_header = fs::read(out_dir.join("cairn.h")).expect("read built cairn.h");
     let built_ll = fs::read(out_dir.join("release.ll")).expect("read built release.ll");
@@ -182,15 +189,30 @@ fn committed_kernel_artifacts_have_zero_drift_and_pass_proof_verify() {
     let rust_sha = sha256_hex(&committed_rust);
 
     assert_eq!(build_json.get("ok"), Some(&Json::Bool(true)));
-    assert_eq!(build_json.get("verified_cases").and_then(Json::as_u64), Some(EXPECTED_CASES));
-    assert_eq!(build_json.get("extern_policy").and_then(Json::as_str), Some("require_real"));
-    assert_eq!(build_json.get("rust_sha256").and_then(Json::as_str), Some(rust_sha.as_str()));
+    assert_eq!(
+        build_json.get("verified_cases").and_then(Json::as_u64),
+        Some(EXPECTED_CASES)
+    );
+    assert_eq!(
+        build_json.get("extern_policy").and_then(Json::as_str),
+        Some("require_real")
+    );
+    assert_eq!(
+        build_json.get("rust_sha256").and_then(Json::as_str),
+        Some(rust_sha.as_str())
+    );
 
     let committed = parse_proof(&committed_proof_text).expect("parse committed proof");
     let built = parse_proof(&built_proof_text).expect("parse built proof");
 
-    assert_eq!(committed.sources, vec![("kernel.ca".to_string(), kernel_sha)]);
-    assert_eq!(committed.header_sha256.as_deref(), Some(header_sha.as_str()));
+    assert_eq!(
+        committed.sources,
+        vec![("kernel.ca".to_string(), kernel_sha)]
+    );
+    assert_eq!(
+        committed.header_sha256.as_deref(),
+        Some(header_sha.as_str())
+    );
     assert_eq!(committed.release_llvm_ir_sha256, ll_sha);
     assert_eq!(committed.rust_sha256.as_deref(), Some(rust_sha.as_str()));
     assert_eq!(committed.verified_cases, EXPECTED_CASES);
@@ -200,7 +222,10 @@ fn committed_kernel_artifacts_have_zero_drift_and_pass_proof_verify() {
     assert_eq!(committed.sources, built.sources);
     assert_eq!(committed.canonical_ir_sha256, built.canonical_ir_sha256);
     assert_eq!(committed.verify_llvm_ir_sha256, built.verify_llvm_ir_sha256);
-    assert_eq!(committed.release_llvm_ir_sha256, built.release_llvm_ir_sha256);
+    assert_eq!(
+        committed.release_llvm_ir_sha256,
+        built.release_llvm_ir_sha256
+    );
     assert_eq!(committed.header_sha256, built.header_sha256);
     assert_eq!(committed.rust_sha256, built.rust_sha256);
     assert_eq!(committed.verified_cases, built.verified_cases);
@@ -253,7 +278,10 @@ fn committed_kernel_artifacts_have_zero_drift_and_pass_proof_verify() {
     assert_ok(&pv_built, "cairnc proof verify built proof");
     let pv_json = parse_single_json_line(&pv_built);
     assert_eq!(pv_json.get("ok"), Some(&Json::Bool(true)));
-    assert_eq!(pv_json.get("verified_cases").and_then(Json::as_u64), Some(EXPECTED_CASES));
+    assert_eq!(
+        pv_json.get("verified_cases").and_then(Json::as_u64),
+        Some(EXPECTED_CASES)
+    );
     assert_eq!(
         pv_json.get("ir_sha256").and_then(Json::as_str),
         Some(committed.canonical_ir_sha256.as_str())
@@ -326,7 +354,9 @@ fn committed_verified_rust_kernel_enforces_tcb_invariants_and_zero_unsafe() {
                         CairnKernelBudgetVerdict::WithinBudget
                     };
                     assert_eq!(
-                        cairn_kernel_check_budget_envelope(used_mem, max_mem, used_steps, max_steps),
+                        cairn_kernel_check_budget_envelope(
+                            used_mem, max_mem, used_steps, max_steps
+                        ),
                         expected,
                         "check_budget_envelope({used_mem}, {max_mem}, {used_steps}, {max_steps})"
                     );
@@ -439,7 +469,10 @@ fn committed_rust_kernel_matches_llvm_archive_on_all_verified_cases() {
             .arg(rlib)
             .output()
             .expect("spawn rustc");
-        assert_ok(&out, &format!("rustc --edition {edition} cairn_verified.rs"));
+        assert_ok(
+            &out,
+            &format!("rustc --edition {edition} cairn_verified.rs"),
+        );
     }
 
     let harness_rs = tmp.path().join("parity_harness.rs");
@@ -546,6 +579,8 @@ fn main() {
         .output()
         .expect("compile parity harness");
     assert_ok(&compile, "compile parity harness");
-    let run = Command::new(&harness_bin).output().expect("run parity harness");
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run parity harness");
     assert_ok(&run, "run parity harness");
 }

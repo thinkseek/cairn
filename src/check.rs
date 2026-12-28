@@ -38,7 +38,12 @@ impl BudgetCost {
         Ok(Self { mem_bytes, steps })
     }
 
-    fn checked_add_steps(self, extra_steps: u64, unit: &str, op: &str) -> Result<Self, BudgetError> {
+    fn checked_add_steps(
+        self,
+        extra_steps: u64,
+        unit: &str,
+        op: &str,
+    ) -> Result<Self, BudgetError> {
         let steps = self
             .steps
             .checked_add(extra_steps)
@@ -415,7 +420,11 @@ impl ResolvedProgram {
         }
     }
 
-    pub fn resolve_type(&self, unit: &Unit, ty: &TypeRef) -> Result<ResolvedType, TypeResolveError> {
+    pub fn resolve_type(
+        &self,
+        unit: &Unit,
+        ty: &TypeRef,
+    ) -> Result<ResolvedType, TypeResolveError> {
         match ty {
             TypeRef::Bool => Ok(ResolvedType::Bool),
             TypeRef::I32 => Ok(ResolvedType::I32),
@@ -506,7 +515,11 @@ impl ResolvedProgram {
         }
     }
 
-    pub fn resolve_variant_resolved(&self, unit: &Unit, ident: &str) -> Option<(ResolvedType, i32)> {
+    pub fn resolve_variant_resolved(
+        &self,
+        unit: &Unit,
+        ident: &str,
+    ) -> Option<(ResolvedType, i32)> {
         // Qualified `TypeName.VariantName` form.
         if let Some((tname, vname)) = ident.split_once('.') {
             return match self.resolve_type(unit, &TypeRef::Named(tname.to_string())) {
@@ -596,7 +609,9 @@ impl ResolvedProgram {
             .collect();
         for dep in unique_deps {
             for ((u, tname), vs) in &self.enums {
-                if u == dep && !local_types.contains(tname.as_str()) && vs.iter().any(|v| v == ident)
+                if u == dep
+                    && !local_types.contains(tname.as_str())
+                    && vs.iter().any(|v| v == ident)
                 {
                     names.insert(tname.clone());
                 }
@@ -641,10 +656,7 @@ impl ResolvedProgram {
             match state.get(node).copied().unwrap_or(0) {
                 2 => return Ok(()),
                 1 => {
-                    let pos = stack
-                        .iter()
-                        .position(|n| n == node)
-                        .unwrap_or(stack.len());
+                    let pos = stack.iter().position(|n| n == node).unwrap_or(stack.len());
                     let mut cycle = stack[pos..].to_vec();
                     cycle.push(node.to_string());
                     return Err(CallCycle { cycle });
@@ -855,7 +867,8 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
 
     // 2c. Reject intra-unit/cross-unit op call cycles (including inside `repeat 0`)
     // before budget checks can mask recursion as an under-declared budget.
-    prog.check_call_graph_dag().map_err(|cycle| cycle.message())?;
+    prog.check_call_graph_dag()
+        .map_err(|cycle| cycle.message())?;
 
     // 3. Validate types, bodies, rules, traces, effect containment, and budget conservation.
     for u in &prog.units {
@@ -953,6 +966,19 @@ fn desugar_program_struct_spreads(prog: &mut ResolvedProgram) {
         }
     }
 
+    fn rewrite_trace(
+        unit: &Unit,
+        resolve_fields: &dyn Fn(&Unit, &str) -> Option<Vec<String>>,
+        tr: &mut TraceClause,
+    ) {
+        if let TraceClause::When { cond, clauses, .. } = tr {
+            rewrite_expr(unit, resolve_fields, cond);
+            for c in clauses {
+                rewrite_trace(unit, resolve_fields, c);
+            }
+        }
+    }
+
     fn rewrite_stmts(
         unit: &Unit,
         resolve_fields: &dyn Fn(&Unit, &str) -> Option<Vec<String>>,
@@ -995,6 +1021,9 @@ fn desugar_program_struct_spreads(prog: &mut ResolvedProgram) {
                 rewrite_expr(u_snap, &resolve_fields, &mut r.when);
                 rewrite_expr(u_snap, &resolve_fields, &mut r.assert);
             }
+            for tr in &mut op.traces {
+                rewrite_trace(u_snap, &resolve_fields, tr);
+            }
         }
         for proto in &mut u_mut.protocols {
             for inv in &mut proto.invariants {
@@ -1004,11 +1033,7 @@ fn desugar_program_struct_spreads(prog: &mut ResolvedProgram) {
     }
 }
 
-fn check_protocol(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    proto: &ProtocolDecl,
-) -> Result<(), String> {
+fn check_protocol(prog: &ResolvedProgram, unit: &Unit, proto: &ProtocolDecl) -> Result<(), String> {
     if proto.bound == 0 || proto.bound > 32 {
         return Err(format!(
             "{}:{}: protocol `{}` bound {} must be in 1..=32",
@@ -1305,6 +1330,47 @@ fn op_has_any_forbid_io(op: &OpDecl) -> bool {
     op.traces.iter().any(trace_clause_forbids_io)
 }
 
+/// True when `expr` is syntactically a tautology (`true`, `x == x`,
+/// `x <= x`, `x >= x`, `e || !e`-shaped Boolean constants, etc.). Used to
+/// reject rules that prove nothing before invoking SMT.
+fn expr_is_trivially_true(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(true) => true,
+        Expr::Unary {
+            op: UnOp::Not,
+            expr,
+        } => expr_is_trivially_false(expr),
+        Expr::Binary { op, lhs, rhs } => match op {
+            BinOp::Eq | BinOp::Le | BinOp::Ge => {
+                lhs == rhs || (expr_is_trivially_true(lhs) && expr_is_trivially_true(rhs))
+            }
+            BinOp::Or => expr_is_trivially_true(lhs) || expr_is_trivially_true(rhs),
+            BinOp::And => expr_is_trivially_true(lhs) && expr_is_trivially_true(rhs),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// True when `expr` is syntactically contradictory (`false`, `x != x`,
+/// `x < x`, `x > x`, Boolean constants that cannot hold).
+fn expr_is_trivially_false(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(false) => true,
+        Expr::Unary {
+            op: UnOp::Not,
+            expr,
+        } => expr_is_trivially_true(expr),
+        Expr::Binary { op, lhs, rhs } => match op {
+            BinOp::Ne | BinOp::Lt | BinOp::Gt => lhs == rhs,
+            BinOp::And => expr_is_trivially_false(lhs) || expr_is_trivially_false(rhs),
+            BinOp::Or => expr_is_trivially_false(lhs) && expr_is_trivially_false(rhs),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), String> {
     let mut param_types: Vec<(String, ResolvedType)> = Vec::with_capacity(op.params.len());
     for p in &op.params {
@@ -1330,8 +1396,14 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
     let self_q = format!("{}.{}", unit.name, op.name);
     for r in &op.rules {
         let mut rule_callees = Vec::new();
-        let wt = check_expr_collecting(prog, unit, &rule_env, &r.when, &mut rule_callees)
-            .map_err(|e| format!("{}:{}: in op `{}` rule: {e}", r.span.line, r.span.col, op.name))?;
+        let wt = check_expr_collecting(prog, unit, &rule_env, &r.when, &mut rule_callees).map_err(
+            |e| {
+                format!(
+                    "{}:{}: in op `{}` rule: {e}",
+                    r.span.line, r.span.col, op.name
+                )
+            },
+        )?;
         if wt != ResolvedType::Bool {
             return Err(format!(
                 "{}:{}: rule `when` condition must be `bool`, got `{}`",
@@ -1341,7 +1413,12 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
             ));
         }
         let at = check_expr_collecting(prog, unit, &rule_env, &r.assert, &mut rule_callees)
-            .map_err(|e| format!("{}:{}: in op `{}` rule: {e}", r.span.line, r.span.col, op.name))?;
+            .map_err(|e| {
+                format!(
+                    "{}:{}: in op `{}` rule: {e}",
+                    r.span.line, r.span.col, op.name
+                )
+            })?;
         if at != ResolvedType::Bool {
             return Err(format!(
                 "{}:{}: rule assertion must be `bool`, got `{}`",
@@ -1353,15 +1430,27 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
         for callee in &rule_callees {
             validate_rule_callee(prog, unit, &self_q, callee, r.span, &op.name)?;
         }
-        if matches!(r.assert, Expr::Bool(true)) {
+        if expr_is_trivially_false(&r.when) {
             return Err(format!(
-                "{}:{}: tautological rule in op `{}`: assertion is trivially `true`",
+                "{}:{}: VACUOUS RULE: vacuous rule in op `{}`: rule precondition `when` is trivially false and can never hold",
+                r.span.line, r.span.col, op.name
+            ));
+        }
+        if expr_is_trivially_true(&r.assert) {
+            return Err(format!(
+                "{}:{}: tautological rule in op `{}`: assertion is trivially true (TAUTOLOGICAL RULE: assertion holds for all inputs independent of `out`)",
                 r.span.line, r.span.col, op.name
             ));
         }
         if !expr_references_ident(&r.assert, "out") && !expr_references_ident(&r.when, "out") {
             return Err(format!(
                 "{}:{}: vacuous rule in op `{}`: rule must reference `out`",
+                r.span.line, r.span.col, op.name
+            ));
+        }
+        if r.assert == r.when {
+            return Err(format!(
+                "{}:{}: tautological rule in op `{}`: assertion repeats the `when` precondition (TAUTOLOGICAL RULE: assertion is unconditionally true)",
                 r.span.line, r.span.col, op.name
             ));
         }
@@ -1419,8 +1508,7 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
     } else if let OpBody::Native(stmts) = &op.body {
         let mut local_env = env;
         let mut callees = Vec::new();
-        let always_returns =
-            check_stmts(prog, unit, &ret_ty, &mut local_env, stmts, &mut callees)?;
+        let always_returns = check_stmts(prog, unit, &ret_ty, &mut local_env, stmts, &mut callees)?;
         if !always_returns {
             return Err(format!(
                 "{}:{}: op `{}` does not return on all control-flow paths",
@@ -1670,7 +1758,8 @@ fn check_stmts(
                         has_wildcard = true;
                     }
                     let mut arm_env = env.clone();
-                    let arm_ret = check_stmts(prog, unit, ret_ty, &mut arm_env, &arm.body, callees)?;
+                    let arm_ret =
+                        check_stmts(prog, unit, ret_ty, &mut arm_env, &arm.body, callees)?;
                     if !arm_ret {
                         all_arms_return = false;
                     }
@@ -1756,16 +1845,6 @@ fn check_expr_collecting(
                     unit.name,
                     ambig.join(", ")
                 ));
-            }
-            // The lexer folds `base.field[.field]` into one dotted identifier.
-            if let Some((prefix, _)) = name.split_once('.') {
-                if !env.contains_key(prefix)
-                    && let Err(err @ TypeResolveError::Ambiguous { .. }) =
-                        prog.resolve_type(unit, &TypeRef::Named(prefix.to_string()))
-                {
-                    return Err(err.message());
-                }
-                return resolve_field_projection(prog, unit, env, name);
             }
             Err(format!(
                 "unknown identifier or variant `{name}` in unit `{}`",
@@ -1919,65 +1998,6 @@ fn check_expr_collecting(
     }
 }
 
-/// Resolve a dotted field projection `root.field[.field]` against the value
-/// environment. `root` must name a struct-typed local/parameter; each segment
-/// must name a declared field of the current struct.
-fn resolve_field_projection(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    env: &BTreeMap<String, ResolvedType>,
-    dotted: &str,
-) -> Result<ResolvedType, String> {
-    let mut segments = dotted.split('.');
-    let root = segments.next().unwrap_or("");
-    let root_ty = env.get(root).ok_or_else(|| {
-        format!(
-            "unknown identifier or variant `{root}` in unit `{}`",
-            unit.name
-        )
-    })?;
-    let mut current = root_ty.clone();
-    let mut field = segments.next().unwrap_or("").to_string();
-    loop {
-        let ResolvedType::Struct {
-            unit: struct_unit,
-            name: struct_name,
-        } = &current
-        else {
-            return Err(format!(
-                "field projection `.{field}` requires a struct, got `{}`",
-                diag_type(&current)
-            ));
-        };
-        let fields = prog
-            .structs
-            .get(&(struct_unit.clone(), struct_name.clone()))
-            .ok_or_else(|| {
-                format!(
-                    "field projection `.{field}` requires a struct, got `{}`",
-                    diag_type(&current)
-                )
-            })?;
-        let Some(decl) = fields.iter().find(|f| f.name == field) else {
-            return Err(format!(
-                "unknown field `{field}` on struct `{struct_name}` in unit `{}`",
-                unit.name
-            ));
-        };
-        let owner_unit = prog
-            .find_unit(struct_unit)
-            .expect("checked struct owner unit");
-        current = prog
-            .resolve_type(owner_unit, &decl.ty)
-            .map_err(|err| err.message())?;
-        match segments.next() {
-            Some(next) => field = next.to_string(),
-            None => break,
-        }
-    }
-    Ok(current)
-}
-
 /// Type-check a struct literal `Name { field: expr, ... }`.
 /// Field names are order-independent; every declared field must be supplied
 /// exactly once and each value must match the declared field type.
@@ -2042,14 +2062,17 @@ fn check_struct_literal(
     spread: Option<&Expr>,
     callees: &mut Vec<String>,
 ) -> Result<ResolvedType, String> {
-    let (struct_unit, struct_name) = match prog.resolve_type(unit, &TypeRef::Named(name.to_string()))
-    {
-        Ok(ResolvedType::Struct { unit, name }) => (unit, name),
-        Err(err @ TypeResolveError::Ambiguous { .. }) => return Err(err.message()),
-        Ok(_) | Err(TypeResolveError::Unknown { .. }) => {
-            return Err(format!("unknown struct type `{name}` in unit `{}`", unit.name));
-        }
-    };
+    let (struct_unit, struct_name) =
+        match prog.resolve_type(unit, &TypeRef::Named(name.to_string())) {
+            Ok(ResolvedType::Struct { unit, name }) => (unit, name),
+            Err(err @ TypeResolveError::Ambiguous { .. }) => return Err(err.message()),
+            Ok(_) | Err(TypeResolveError::Unknown { .. }) => {
+                return Err(format!(
+                    "unknown struct type `{name}` in unit `{}`",
+                    unit.name
+                ));
+            }
+        };
     let decls = prog
         .structs
         .get(&(struct_unit.clone(), struct_name.clone()))
@@ -2125,11 +2148,8 @@ pub fn worst_case_path_budget(
         match stmt {
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => {
                 // Both `let` and reassignment cost one statement step plus their expression cost.
-                let cost = expr_budget(prog, unit, op_name, expr)?.checked_add_steps(
-                    1,
-                    &unit.name,
-                    op_name,
-                )?;
+                let cost = expr_budget(prog, unit, op_name, expr)?
+                    .checked_add_steps(1, &unit.name, op_name)?;
                 total = total.checked_add(cost, &unit.name, op_name)?;
             }
             Stmt::Repeat { count, body, .. } => {
@@ -2144,11 +2164,8 @@ pub fn worst_case_path_budget(
                 total = total.checked_add(repeat_cost, &unit.name, op_name)?;
             }
             Stmt::Return { expr, .. } => {
-                let cost = expr_budget(prog, unit, op_name, expr)?.checked_add_steps(
-                    1,
-                    &unit.name,
-                    op_name,
-                )?;
+                let cost = expr_budget(prog, unit, op_name, expr)?
+                    .checked_add_steps(1, &unit.name, op_name)?;
                 total = total.checked_add(cost, &unit.name, op_name)?;
                 break;
             }
@@ -2242,8 +2259,11 @@ pub(crate) fn expr_references_ident(expr: &Expr, target: &str) -> bool {
             expr_references_ident(lhs, target) || expr_references_ident(rhs, target)
         }
         Expr::Call { args, .. } => args.iter().any(|a| expr_references_ident(a, target)),
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, spread, .. } => {
             fields.iter().any(|(_, e)| expr_references_ident(e, target))
+                || spread
+                    .as_ref()
+                    .is_some_and(|base| expr_references_ident(base, target))
         }
     }
 }
@@ -2428,23 +2448,37 @@ pub fn expr_is_i64(
         }
         | Expr::StructLit { .. } => false,
         Expr::Ident(name) => env.get(name) == Some(&ResolvedType::I64),
-        Expr::Unary { op: UnOp::Neg, expr } => expr_is_i64(prog, unit, expr, env),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => expr_is_i64(prog, unit, expr, env),
         Expr::Unary { op: UnOp::Not, .. } => false,
         Expr::Binary { op, lhs, .. } => {
-            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem)
-                && expr_is_i64(prog, unit, lhs, env)
+            matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+            ) && expr_is_i64(prog, unit, lhs, env)
         }
         Expr::Call { callee, .. } => {
-            let Some(q) = prog.resolve_callee(unit, callee) else { return false };
-            let Some((owner, idx)) = prog.op_index.get(&q) else { return false };
-            let Some(ou) = prog.units.iter().find(|u| &u.name == owner) else { return false };
+            let Some(q) = prog.resolve_callee(unit, callee) else {
+                return false;
+            };
+            let Some((owner, idx)) = prog.op_index.get(&q) else {
+                return false;
+            };
+            let Some(ou) = prog.units.iter().find(|u| &u.name == owner) else {
+                return false;
+            };
             prog.resolve_type(ou, &ou.ops[*idx].ret) == Ok(ResolvedType::I64)
         }
         Expr::Field { base, field } => {
             let mut ty_env = env.clone();
             let base_ty = check_expr_collecting(prog, unit, &ty_env, base, &mut Vec::new()).ok();
             let _ = &mut ty_env;
-            if let Some(ResolvedType::Struct { unit: sunit, name: sname }) = base_ty
+            if let Some(ResolvedType::Struct {
+                unit: sunit,
+                name: sname,
+            }) = base_ty
                 && let Some(ou) = prog.units.iter().find(|u| u.name == sunit)
                 && let Some(fields) = prog.structs.get(&(sunit, sname))
                 && let Some(fd) = fields.iter().find(|f| &f.name == field)
@@ -2557,76 +2591,6 @@ pub fn program_bodies_use_div_rem_by_width(prog: &ResolvedProgram) -> (bool, boo
         }
     }
     flags
-}
-
-/// Returns `(uses_div, uses_rem)` across native op bodies only (excluding
-/// `rule`/`trace` predicates), used by `--emit-rust` so helper functions are
-/// never emitted as `dead_code` when `/` or `%` appears only in rules.
-pub fn program_bodies_use_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
-    fn scan_expr(expr: &Expr, div: &mut bool, rem: &mut bool) {
-        match expr {
-            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-                scan_expr(expr, div, rem)
-            }
-            Expr::Binary { op, lhs, rhs } => {
-                if *op == BinOp::Div {
-                    *div = true;
-                } else if *op == BinOp::Rem {
-                    *rem = true;
-                }
-                scan_expr(lhs, div, rem);
-                scan_expr(rhs, div, rem);
-            }
-            Expr::Call { args, .. } => {
-                for a in args {
-                    scan_expr(a, div, rem);
-                }
-            }
-            Expr::StructLit { fields, .. } => {
-                for (_, e) in fields {
-                    scan_expr(e, div, rem);
-                }
-            }
-        }
-    }
-    fn scan_stmts(stmts: &[Stmt], div: &mut bool, rem: &mut bool) {
-        for s in stmts {
-            match s {
-                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                    scan_expr(expr, div, rem);
-                }
-                Stmt::Repeat { body, .. } => scan_stmts(body, div, rem),
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    scan_expr(cond, div, rem);
-                    scan_stmts(then_body, div, rem);
-                    scan_stmts(else_body, div, rem);
-                }
-                Stmt::Match {
-                    scrutinee, arms, ..
-                } => {
-                    scan_expr(scrutinee, div, rem);
-                    for arm in arms {
-                        scan_stmts(&arm.body, div, rem);
-                    }
-                }
-            }
-        }
-    }
-    let (mut div, mut rem) = (false, false);
-    for u in &prog.units {
-        for op in &u.ops {
-            if let OpBody::Native(stmts) = &op.body {
-                scan_stmts(stmts, &mut div, &mut rem);
-            }
-        }
-    }
-    (div, rem)
 }
 
 #[cfg(test)]
@@ -2861,7 +2825,10 @@ op f() -> A
 }
 "#;
         let err = check(src).expect_err("ambiguous variant must fail with hint");
-        assert!(err.contains("ambiguous variant `InvalidInput`"), "got: {err}");
+        assert!(
+            err.contains("ambiguous variant `InvalidInput`"),
+            "got: {err}"
+        );
         assert!(err.contains("`A.InvalidInput`"), "got: {err}");
         assert!(err.contains("`B.InvalidInput`"), "got: {err}");
     }

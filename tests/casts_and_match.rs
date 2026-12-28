@@ -38,7 +38,9 @@ op f(c: Color) -> i32
 "#,
     );
     assert!(
-        err.contains("non-exhaustive match") && err.contains("Color.Green") && err.contains("Color.Blue"),
+        err.contains("non-exhaustive match")
+            && err.contains("Color.Green")
+            && err.contains("Color.Blue"),
         "unexpected error: {err}"
     );
 
@@ -60,7 +62,10 @@ op f(c: Color) -> i32
 }
 "#,
     );
-    assert!(err.contains("duplicate match pattern"), "unexpected error: {err}");
+    assert!(
+        err.contains("duplicate match pattern"),
+        "unexpected error: {err}"
+    );
 
     // Unreachable wildcard when all variants are covered
     let err = check_err(
@@ -80,7 +85,10 @@ op f(c: Color) -> i32
 }
 "#,
     );
-    assert!(err.contains("unreachable wildcard"), "unexpected error: {err}");
+    assert!(
+        err.contains("unreachable wildcard"),
+        "unexpected error: {err}"
+    );
 
     // Non-enum scrutinee rejected
     let err = check_err(
@@ -97,7 +105,10 @@ op f(x: i32) -> i32
 }
 "#,
     );
-    assert!(err.contains("must be a closed enum"), "unexpected error: {err}");
+    assert!(
+        err.contains("must be a closed enum"),
+        "unexpected error: {err}"
+    );
 
     // Invalid cast on bool rejected
     let err = check_err(
@@ -106,13 +117,16 @@ unit m.badcast v1
 op f(b: bool) -> i64
   budget mem <= 0B, steps <= 16
   trace forbid io
-  rule when true => out == out
+  rule when true => out >= 0i64
 {
   return i64(b);
 }
 "#,
     );
-    assert!(err.contains("invalid cast `i64(...)`"), "unexpected error: {err}");
+    assert!(
+        err.contains("invalid cast `i64(...)`"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
@@ -248,7 +262,11 @@ int main(void) {
         ])
         .output()
         .expect("compile C driver");
-    assert!(cc.status.success(), "cc failed: {}", String::from_utf8_lossy(&cc.stderr));
+    assert!(
+        cc.status.success(),
+        "cc failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
     let c_out = String::from_utf8(Command::new(&c_bin).output().expect("run C").stdout).unwrap();
 
     // 2. Rust (-D warnings)
@@ -267,7 +285,11 @@ int main(void) {
         ])
         .output()
         .expect("rustc lib");
-    assert!(rc_lib.status.success(), "rustc lib failed: {}", String::from_utf8_lossy(&rc_lib.stderr));
+    assert!(
+        rc_lib.status.success(),
+        "rustc lib failed: {}",
+        String::from_utf8_lossy(&rc_lib.stderr)
+    );
     let rs_main = dir.join("main.rs");
     let rs_bin = dir.join("driver_rs");
     fs::write(
@@ -304,16 +326,28 @@ fn main() {
         ])
         .output()
         .expect("rustc bin");
-    assert!(rc_bin.status.success(), "rustc bin failed: {}", String::from_utf8_lossy(&rc_bin.stderr));
+    assert!(
+        rc_bin.status.success(),
+        "rustc bin failed: {}",
+        String::from_utf8_lossy(&rc_bin.stderr)
+    );
     let rs_out = String::from_utf8(Command::new(&rs_bin).output().expect("run rs").stdout).unwrap();
     assert_eq!(rs_out, c_out, "Rust != C/LLVM");
 
     // 3. Go (CGO_ENABLED=0 + go vet)
-    if Command::new("go").arg("version").output().is_ok_and(|o| o.status.success()) {
+    if Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         let go_dir = dir.join("go_test");
         let pkg_dir = go_dir.join("cmkernel");
         fs::create_dir_all(&pkg_dir).unwrap();
-        fs::copy(out_dir.join("cairn_verified.go"), pkg_dir.join("cairn_verified.go")).unwrap();
+        fs::copy(
+            out_dir.join("cairn_verified.go"),
+            pkg_dir.join("cairn_verified.go"),
+        )
+        .unwrap();
         fs::write(go_dir.join("go.mod"), "module cmtest\n\ngo 1.22\n").unwrap();
         fs::write(
             go_dir.join("main.go"),
@@ -349,19 +383,35 @@ func main() {
             .env("CGO_ENABLED", "0")
             .output()
             .expect("go vet");
-        assert!(vet.status.success(), "go vet failed: {}", String::from_utf8_lossy(&vet.stderr));
+        assert!(
+            vet.status.success(),
+            "go vet failed: {}",
+            String::from_utf8_lossy(&vet.stderr)
+        );
         let go_run = Command::new("go")
             .args(["run", "."])
             .current_dir(&go_dir)
             .env("CGO_ENABLED", "0")
             .output()
             .expect("go run");
-        assert!(go_run.status.success(), "go run failed: {}", String::from_utf8_lossy(&go_run.stderr));
-        assert_eq!(String::from_utf8(go_run.stdout).unwrap(), c_out, "Go != C/LLVM");
+        assert!(
+            go_run.status.success(),
+            "go run failed: {}",
+            String::from_utf8_lossy(&go_run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(go_run.stdout).unwrap(),
+            c_out,
+            "Go != C/LLVM"
+        );
     }
 
     // 4. TypeScript (native Node)
-    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    if Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         let ts_driver = out_dir.join("driver.mts");
         fs::write(
             &ts_driver,
@@ -390,11 +440,19 @@ for (const t of [0, 1, 2, 3, 4] as const) {
             "node failed: {}",
             String::from_utf8_lossy(&node_run.stderr)
         );
-        assert_eq!(String::from_utf8(node_run.stdout).unwrap(), c_out, "TS != C/LLVM");
+        assert_eq!(
+            String::from_utf8(node_run.stdout).unwrap(),
+            c_out,
+            "TS != C/LLVM"
+        );
     }
 
     // 5. Python 3
-    if Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    if Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         let py_driver = out_dir.join("driver.py");
         fs::write(
             &py_driver,
@@ -416,8 +474,16 @@ for t in range(5):
             .current_dir(&out_dir)
             .output()
             .expect("python3 run");
-        assert!(py_run.status.success(), "python3 failed: {}", String::from_utf8_lossy(&py_run.stderr));
-        assert_eq!(String::from_utf8(py_run.stdout).unwrap(), c_out, "Python != C/LLVM");
+        assert!(
+            py_run.status.success(),
+            "python3 failed: {}",
+            String::from_utf8_lossy(&py_run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(py_run.stdout).unwrap(),
+            c_out,
+            "Python != C/LLVM"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);

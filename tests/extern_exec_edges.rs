@@ -230,9 +230,15 @@ fn emit_exec_runtime_c_is_shell_free_and_compiles_strictly_c99() {
 #[test]
 fn exec_child_stdout_is_diagnostic_not_verifier_output() {
     let dir = TempDir::new("stdout");
-    let helper = compile_c_helper(dir.path(), "message", "#include <stdio.h>\nint main(void) { puts(\"child diagnostic\"); return 0; }\n");
+    let helper = compile_c_helper(
+        dir.path(),
+        "message",
+        "#include <stdio.h>\nint main(void) { puts(\"child diagnostic\"); return 0; }\n",
+    );
     verify_spec_to(dir.path(), &exec_rule_spec("exec_output", &helper, 0)).unwrap();
-    let run = Command::new(dir.path().join("verify_runner")).output().unwrap();
+    let run = Command::new(dir.path().join("verify_runner"))
+        .output()
+        .unwrap();
     assert!(run.status.success());
     assert_eq!(run.stdout, b"CAIRN_VERIFY_OK cases=1\n");
     assert_eq!(run.stderr, b"child diagnostic\n");
@@ -280,8 +286,11 @@ int main(void) {
     );
 
     let non_exec_ok = dir.path().join("non_exec_ok");
-    verify_spec_to(&non_exec_ok, &exec_rule_spec("exec_eacces_ok", &non_exec, -127))
-        .expect("EACCES must yield -127");
+    verify_spec_to(
+        &non_exec_ok,
+        &exec_rule_spec("exec_eacces_ok", &non_exec, -127),
+    )
+    .expect("EACCES must yield -127");
     assert!(non_exec_ok.join("cairn.proof.json").is_file());
 
     let non_exec_fail = dir.path().join("non_exec_fail");
@@ -295,8 +304,11 @@ int main(void) {
     assert!(!non_exec_fail.join("libcairn.a").exists());
 
     let real_127_ok = dir.path().join("real_127_ok");
-    verify_spec_to(&real_127_ok, &exec_rule_spec("exec_real_127_ok", &exit_127_bin, 127))
-        .expect("real binary calling _exit(127) must yield 127");
+    verify_spec_to(
+        &real_127_ok,
+        &exec_rule_spec("exec_real_127_ok", &exit_127_bin, 127),
+    )
+    .expect("real binary calling _exit(127) must yield 127");
     assert!(real_127_ok.join("cairn.proof.json").is_file());
 
     let real_127_fail = dir.path().join("real_127_fail");
@@ -337,13 +349,19 @@ int main(void) {
     );
 
     let ok_out = dir.path().join("out_ok");
-    verify_spec_to(&ok_out, &exec_rule_spec("exec_sigterm_ok", &sigterm_bin, 143))
-        .expect("SIGTERM child must yield 143 (128 + 15)");
+    verify_spec_to(
+        &ok_out,
+        &exec_rule_spec("exec_sigterm_ok", &sigterm_bin, 143),
+    )
+    .expect("SIGTERM child must yield 143 (128 + 15)");
     assert!(ok_out.join("cairn.proof.json").is_file());
 
     let fail_out = dir.path().join("out_fail");
-    let err = verify_spec_to(&fail_out, &exec_rule_spec("exec_sigterm_fail", &sigterm_bin, 0))
-        .expect_err("SIGTERM child must fail rule out == 0");
+    let err = verify_spec_to(
+        &fail_out,
+        &exec_rule_spec("exec_sigterm_fail", &sigterm_bin, 0),
+    )
+    .expect_err("SIGTERM child must fail rule out == 0");
     assert!(err.contains("violated rule #0"), "err: {err}");
     assert!(!fail_out.join("cairn.proof.json").exists());
     assert!(!fail_out.join("libcairn.a").exists());
@@ -447,7 +465,10 @@ int main(void) {
         .output()
         .expect("spawn cairnc sleep fail");
     let fail_elapsed = start.elapsed();
-    assert!(!fail.status.success(), "timed-out helper must fail out == 0");
+    assert!(
+        !fail.status.success(),
+        "timed-out helper must fail out == 0"
+    );
     let max_wait = if cfg!(target_os = "macos") {
         Duration::from_secs(8)
     } else {
@@ -511,7 +532,12 @@ int main(void) {
             String::from_utf8_lossy(&res.stdout),
             String::from_utf8_lossy(&res.stderr)
         );
-        assert!(dir.path().join(&out_name).join("cairn.proof.json").is_file());
+        assert!(
+            dir.path()
+                .join(&out_name)
+                .join("cairn.proof.json")
+                .is_file()
+        );
     }
 }
 
@@ -606,7 +632,11 @@ op extern "exec" sleep_cmd as "{}"() -> i32
     );
     fs::write(dir.path().join("edges.ca"), spec).expect("write edges.ca");
 
-    let timeout_ms = if cfg!(target_os = "macos") { "2500" } else { "150" };
+    let timeout_ms = if cfg!(target_os = "macos") {
+        "2500"
+    } else {
+        "150"
+    };
     let max_wait = if cfg!(target_os = "macos") {
         Duration::from_secs(15)
     } else {

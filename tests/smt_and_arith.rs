@@ -69,7 +69,11 @@ fn find_bin(name: &str) -> PathBuf {
     panic!("required binary `{name}` not found");
 }
 
-fn build_src(label: &str, src: &str, emit_rust: bool) -> Result<(TempDir, cairn::verify::BuildReport), String> {
+fn build_src(
+    label: &str,
+    src: &str,
+    emit_rust: bool,
+) -> Result<(TempDir, cairn::verify::BuildReport), String> {
     let dir = TempDir::new(label);
     let src_path = dir.path().join("prog.ca");
     let out_dir = dir.path().join("out");
@@ -78,7 +82,10 @@ fn build_src(label: &str, src: &str, emit_rust: bool) -> Result<(TempDir, cairn:
     let prog = check_program(vec![unit]).map_err(|e| format!("check: {e}"))?;
     let opts = BuildOptions {
         out_dir,
-        source_digests: vec![("prog.ca".to_string(), cairn::sha256::sha256_hex(src.as_bytes()))],
+        source_digests: vec![(
+            "prog.ca".to_string(),
+            cairn::sha256::sha256_hex(src.as_bytes()),
+        )],
         extern_inputs: Vec::new(),
     };
     let report = verify_and_build_with_options(&prog, &opts, ExternPolicy::RequireReal, emit_rust)?;
@@ -87,19 +94,26 @@ fn build_src(label: &str, src: &str, emit_rust: bool) -> Result<(TempDir, cairn:
 
 #[test]
 fn smt_block_shadowing_preserves_outer_assignments() {
-    let Some(solver) = find_smt_solver() else { return };
+    let Some(solver) = find_smt_solver() else {
+        return;
+    };
     // Assign before shadowing; a second let, nested block, and subsequent
     // assignment must all affect only the inner binding. Test the solver
     // directly so representative-domain checks cannot mask a wrong model.
     let body = "x = x + 1; let x: bool = false; let x: i32 = 4; if true { x = 9; }";
     for (block, increment) in [
         (format!("if true {{ {body} }}"), 1),
-        (format!("match color {{ Red => {{ {body} }} Blue => {{ x = x + 1; }} }}"), 1),
+        (
+            format!("match color {{ Red => {{ {body} }} Blue => {{ x = x + 1; }} }}"),
+            1,
+        ),
         (format!("repeat 2 {{ {body} }}"), 2),
     ] {
-        let src = format!("unit scope v1\ntype Color = Red | Blue\n\
+        let src = format!(
+            "unit scope v1\ntype Color = Red | Blue\n\
             op run(x: i32, color: Color) -> i32 budget mem <= 0B, steps <= 32\n\
-            rule when true => out == x + {increment} {{ {block} return x; }}");
+            rule when true => out == x + {increment} {{ {block} return x; }}"
+        );
         let check = |s: &str| {
             let prog = check_program(vec![parse_unit(s).unwrap()]).unwrap();
             cairn::smt::verify_program_smt(&prog, &solver)
@@ -418,8 +432,14 @@ fn interp_expr(expr: &Expr, env: &BTreeMap<String, i32>) -> i32 {
         Expr::Bool(b) => i32::from(*b),
         Expr::Int(n) => *n,
         Expr::Ident(name) => env[name],
-        Expr::Unary { op: UnOp::Not, expr } => i32::from(interp_expr(expr, env) == 0),
-        Expr::Unary { op: UnOp::Neg, expr } => interp_expr(expr, env).wrapping_neg(),
+        Expr::Unary {
+            op: UnOp::Not,
+            expr,
+        } => i32::from(interp_expr(expr, env) == 0),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => interp_expr(expr, env).wrapping_neg(),
         Expr::Binary { op, lhs, rhs } => {
             let l = interp_expr(lhs, env);
             let r = interp_expr(rhs, env);
@@ -495,7 +515,17 @@ fn interp_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, i32>) -> Option<i32> 
 
 fn gen_arith_expr(rng: &mut Rng, depth: usize) -> String {
     const VARS: [&str; 4] = ["a", "b", "acc", "t"];
-    const LITS: [&str; 9] = ["0", "1", "-1", "2", "3", "7", "4096", "2147483647", "(-2147483647 - 1)"];
+    const LITS: [&str; 9] = [
+        "0",
+        "1",
+        "-1",
+        "2",
+        "3",
+        "7",
+        "4096",
+        "2147483647",
+        "(-2147483647 - 1)",
+    ];
     const OPS: [&str; 5] = ["+", "-", "*", "/", "%"];
     if depth == 0 || rng.pick(4) == 0 {
         if rng.pick(3) == 0 {
@@ -523,7 +553,7 @@ fn gen_fuzz_program(count: usize) -> String {
         let reps = 1 + rng.pick(3);
         let cmp = ["<", "<=", ">", ">=", "==", "!="][rng.pick(6)];
         src.push_str(&format!(
-            "op f{i}(a: i32, b: i32) -> i32\n  budget mem <= 0B, steps <= 128\n  trace  forbid io\n  rule   when true => out == out\n{{\n  let acc: i32 = a;\n  let t: i32 = b;\n  repeat {reps} {{\n    if acc {cmp} t {{\n      acc = {e1};\n    }} else {{\n      t = {e2};\n    }}\n  }}\n  return {e3};\n}}\n\n"
+            "op f{i}(a: i32, b: i32) -> i32\n  budget mem <= 0B, steps <= 128\n  trace  forbid io\n{{\n  let acc: i32 = a;\n  let t: i32 = b;\n  repeat {reps} {{\n    if acc {cmp} t {{\n      acc = {e1};\n    }} else {{\n      t = {e2};\n    }}\n  }}\n  return {e3};\n}}\n\n"
         ));
     }
     src
@@ -554,7 +584,9 @@ fn differential_fuzzer_200_ops_agree_across_interpreter_llvm_c99_and_rust() {
     // 1. Reference interpreter oracle.
     let mut expected = Vec::with_capacity(N_OPS * inputs.len());
     for op in &unit.ops {
-        let OpBody::Native(stmts) = &op.body else { unreachable!() };
+        let OpBody::Native(stmts) = &op.body else {
+            unreachable!()
+        };
         for &(a, b) in &inputs {
             let mut env = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
             expected.push(interp_stmts(stmts, &mut env).expect("op must return"));
@@ -571,7 +603,10 @@ fn differential_fuzzer_200_ops_agree_across_interpreter_llvm_c99_and_rust() {
         &prog,
         &BuildOptions {
             out_dir: llvm_out.clone(),
-            source_digests: vec![("fuzz.ca".to_string(), cairn::sha256::sha256_hex(src.as_bytes()))],
+            source_digests: vec![(
+                "fuzz.ca".to_string(),
+                cairn::sha256::sha256_hex(src.as_bytes()),
+            )],
             extern_inputs: Vec::new(),
         },
         ExternPolicy::RequireReal,
@@ -613,12 +648,20 @@ fn differential_fuzzer_200_ops_agree_across_interpreter_llvm_c99_and_rust() {
         ])
         .output()
         .expect("compile llvm harness");
-    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
-    let llvm_vals: Vec<i32> = String::from_utf8_lossy(&Command::new(&llvm_bin).output().unwrap().stdout)
-        .lines()
-        .map(|l| l.parse::<i32>().unwrap())
-        .collect();
-    assert_eq!(llvm_vals, expected, "LLVM -O2 diverged from reference interpreter");
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let llvm_vals: Vec<i32> =
+        String::from_utf8_lossy(&Command::new(&llvm_bin).output().unwrap().stdout)
+            .lines()
+            .map(|l| l.parse::<i32>().unwrap())
+            .collect();
+    assert_eq!(
+        llvm_vals, expected,
+        "LLVM -O2 diverged from reference interpreter"
+    );
 
     let c99_bin = dir.path().join("run_c99");
     let st = Command::new(&cc)
@@ -634,12 +677,20 @@ fn differential_fuzzer_200_ops_agree_across_interpreter_llvm_c99_and_rust() {
         ])
         .output()
         .expect("compile c99 harness");
-    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
-    let c99_vals: Vec<i32> = String::from_utf8_lossy(&Command::new(&c99_bin).output().unwrap().stdout)
-        .lines()
-        .map(|l| l.parse::<i32>().unwrap())
-        .collect();
-    assert_eq!(c99_vals, expected, "C99 fallback diverged from reference interpreter");
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let c99_vals: Vec<i32> =
+        String::from_utf8_lossy(&Command::new(&c99_bin).output().unwrap().stdout)
+            .lines()
+            .map(|l| l.parse::<i32>().unwrap())
+            .collect();
+    assert_eq!(
+        c99_vals, expected,
+        "C99 fallback diverged from reference interpreter"
+    );
 
     // 4. Compile & execute `--emit-rust` under `-D warnings`.
     let mut harness_rs = String::from(
@@ -672,9 +723,211 @@ fn differential_fuzzer_200_ops_agree_across_interpreter_llvm_c99_and_rust() {
         "rustc -D warnings failed on 200 fuzz ops:\n{}",
         String::from_utf8_lossy(&st.stderr)
     );
-    let rs_vals: Vec<i32> = String::from_utf8_lossy(&Command::new(&rs_bin).output().unwrap().stdout)
-        .lines()
-        .map(|l| l.parse::<i32>().unwrap())
-        .collect();
-    assert_eq!(rs_vals, expected, "--emit-rust diverged from reference interpreter");
+    let rs_vals: Vec<i32> =
+        String::from_utf8_lossy(&Command::new(&rs_bin).output().unwrap().stdout)
+            .lines()
+            .map(|l| l.parse::<i32>().unwrap())
+            .collect();
+    assert_eq!(
+        rs_vals, expected,
+        "--emit-rust diverged from reference interpreter"
+    );
+}
+
+// ===================== P0-1 / P1-3 / P1-12 hardening regressions =====================
+
+#[test]
+fn smt_rejects_if_local_let_shadow_false_proof() {
+    if find_smt_solver().is_none() {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    }
+    let src = r#"
+unit shadow.if v1
+op shadow_if(x: i32) -> i32
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when x * x == 9 => out == 99
+{
+  let y: i32 = x;
+  if x != 0 {
+    let y: i32 = 99;
+  }
+  return y;
+}
+"#;
+    let err = build_src("shadow_if", src, false)
+        .expect_err("SMT must not leak branch-local `let y` shadow into outer y");
+    assert!(
+        err.contains("COUNTEREXAMPLE:") && err.contains("rule #0 violated"),
+        "expected concrete SMT counterexample, got:\n{err}"
+    );
+}
+
+#[test]
+fn smt_rejects_repeat_local_let_shadow_false_proof() {
+    if find_smt_solver().is_none() {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    }
+    let src = r#"
+unit shadow.repeat v1
+op shadow_repeat(x: i32) -> i32
+  budget mem <= 0B, steps <= 64
+  trace  forbid io
+  rule   when x * x == 9 => out == 99
+{
+  let y: i32 = x;
+  repeat 1 {
+    if x != 0 {
+      let y: i32 = 99;
+    }
+  }
+  return y;
+}
+"#;
+    let err = build_src("shadow_repeat", src, false)
+        .expect_err("SMT must not leak repeat-body `let y` shadow into outer y");
+    assert!(
+        err.contains("COUNTEREXAMPLE:") && err.contains("rule #0 violated"),
+        "expected concrete SMT counterexample, got:\n{err}"
+    );
+}
+
+#[test]
+fn smt_rejects_match_local_let_shadow_false_proof() {
+    if find_smt_solver().is_none() {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    }
+    let src = r#"
+unit shadow.match v1
+type Flag = On | Off
+op shadow_match(x: i32, f: Flag) -> i32
+  budget mem <= 0B, steps <= 64
+  trace  forbid io
+  rule   when x * x == 9 => out == 99
+{
+  let y: i32 = x;
+  match f {
+    Flag.On => {
+      let y: i32 = 99;
+    }
+    Flag.Off => {
+      let y: i32 = 99;
+    }
+  }
+  return y;
+}
+"#;
+    let err = build_src("shadow_match", src, false)
+        .expect_err("SMT must not leak match-arm `let y` shadow into outer y");
+    assert!(
+        err.contains("COUNTEREXAMPLE:") && err.contains("rule #0 violated"),
+        "expected concrete SMT counterexample, got:\n{err}"
+    );
+}
+
+#[test]
+fn checker_and_smt_reject_trivial_and_semantic_tautological_rules() {
+    let cases = [
+        (
+            r#"
+unit taut.eq v1
+op id(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+  rule when true => out == out
+{
+  return x;
+}
+"#,
+            "tautological rule",
+        ),
+        (
+            r#"
+unit taut.ident v1
+op id(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+  rule when true => x == x
+{
+  return x;
+}
+"#,
+            "tautological rule",
+        ),
+        (
+            r#"
+unit taut.when_false v1
+op id(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+  rule when false => out == 0
+{
+  return x;
+}
+"#,
+            "VACUOUS RULE:",
+        ),
+    ];
+    for (src, needle) in cases {
+        let unit = parse_unit(src).expect("parse");
+        let err = check_program(vec![unit]).expect_err("trivial rule must be rejected statically");
+        assert!(
+            err.contains(needle),
+            "expected `{needle}` in error, got: {err}"
+        );
+    }
+
+    if find_smt_solver().is_none() {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    }
+    let semantic = r#"
+unit taut.semantic v1
+op id(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+  trace forbid io
+  rule when true => out == out + 0
+{
+  return x;
+}
+"#;
+    let err = build_src("taut_semantic", semantic, false)
+        .expect_err("SMT must reject semantics-level tautological postcondition");
+    assert!(
+        err.contains("TAUTOLOGICAL RULE:"),
+        "expected SMT TAUTOLOGICAL RULE diagnostic, got:\n{err}"
+    );
+}
+
+#[test]
+fn smt_repeat_unroll_cap_fails_fast_with_clean_error() {
+    let Some(solver) = find_smt_solver() else {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    };
+    let src = r#"
+unit repeat.cap v1
+op spin(x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when x == 1 => out == 1
+{
+  repeat 4294967295 { }
+  return 1;
+}
+"#;
+    let unit = parse_unit(src).expect("parse");
+    let prog = check_program(vec![unit]).expect("check");
+    let t0 = Instant::now();
+    let err = cairn::smt::verify_program_smt(&prog, &solver)
+        .expect_err("oversized repeat must fail closed in SMT encoder");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "SMT unroll cap took too long: {elapsed:?}"
+    );
+    assert!(
+        err.contains("exceeds maximum SMT unroll bound"),
+        "expected clean unroll-cap error, got:\n{err}"
+    );
 }

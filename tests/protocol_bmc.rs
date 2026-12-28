@@ -26,7 +26,8 @@ fn tmp_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("cairn-proto-{tag}-{}-{nanos}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("cairn-proto-{tag}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir).expect("mkdir tmp");
     dir
 }
@@ -42,7 +43,8 @@ fn proof_command(dir: &Path, action: &str) -> Output {
         .current_dir(dir)
         .env("CAIRN_DISABLE_SMT", "1")
         .args(["proof", action, "cairn.proof.json", "--out", ".", "--json"])
-        .output().unwrap()
+        .output()
+        .unwrap()
 }
 
 fn assert_proof_commands(dir: &Path, proof: &str) {
@@ -97,20 +99,39 @@ fn fixed_spawn_lease_protocol_passes_bmc_and_unbounded_induction() {
     let chain = parse_proof(&proof).unwrap();
     assert_eq!(chain.protocols, build.protocols);
     assert_eq!(build.protocols, report.protocols);
-    let [record] = &chain.protocols[..] else { panic!("expected one protocol") };
+    let [record] = &chain.protocols[..] else {
+        panic!("expected one protocol")
+    };
     assert_eq!(record.unit, "spawn.lease_protocol");
     assert_eq!(record.name, "SpawnLeaseProtocol");
     assert!(record.inductive);
     assert_eq!(record.bound, 8);
     assert_eq!(record.solver, solver.name);
-    assert_eq!(record.logic, if solver.name == "z3" { "QF_LIA" } else { "QF_BV" });
+    assert_eq!(
+        record.logic,
+        if solver.name == "z3" {
+            "QF_LIA"
+        } else {
+            "QF_BV"
+        }
+    );
     let names = [
-        "no_split_brain", "no_abandon_stall", "no_false_refund", "no_completed_held_blind",
-        "abandoned_never_pending", "queued_never_running", "unconfirmed_has_attempt",
+        "no_split_brain",
+        "no_abandon_stall",
+        "no_false_refund",
+        "no_completed_held_blind",
+        "abandoned_never_pending",
+        "queued_never_running",
+        "unconfirmed_has_attempt",
         "counters_non_negative",
     ];
     assert!(record.invariants.iter().map(|i| i.name.as_str()).eq(names));
-    assert!(record.invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+    assert!(
+        record
+            .invariants
+            .iter()
+            .all(|i| i.bmc == "unsat" && i.inductive == "unsat")
+    );
     assert_proof_commands(&out_dir, &proof);
     let _ = fs::remove_dir_all(&out_dir);
 }
@@ -146,24 +167,42 @@ protocol Partial {
         let out = Command::new(env!("CARGO_BIN_EXE_cairnc"))
             .current_dir(&dir)
             .args([command, "partial.ca", "--out", ".", "--json"])
-            .output().unwrap();
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{command}: {out:?}");
         let json = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
         let proof = fs::read_to_string(dir.join("cairn.proof.json")).unwrap();
-        assert_eq!(json.get("protocols"), parse_json(&proof).unwrap().get("protocols"));
-        assert!(json.get("message").unwrap().as_str().unwrap().contains("protocols=1 (inductive=0/1)"));
+        assert_eq!(
+            json.get("protocols"),
+            parse_json(&proof).unwrap().get("protocols")
+        );
+        assert!(
+            json.get("message")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains("protocols=1 (inductive=0/1)")
+        );
     }
     let path = dir.join("cairn.proof.json");
     let proof = fs::read_to_string(&path).unwrap();
     let chain = parse_proof(&proof).unwrap();
-    let [p] = &chain.protocols[..] else { panic!("expected one protocol") };
+    let [p] = &chain.protocols[..] else {
+        panic!("expected one protocol")
+    };
     assert!(!p.inductive);
     assert!(p.invariants.iter().all(|i| i.bmc == "unsat"));
-    assert!(p.invariants.iter().map(|i| (i.name.as_str(), i.inductive.as_str()))
-        .eq([("stable", "unsat"), ("safe", "sat")]));
+    assert!(
+        p.invariants
+            .iter()
+            .map(|i| (i.name.as_str(), i.inductive.as_str()))
+            .eq([("stable", "unsat"), ("safe", "sat")])
+    );
     assert_proof_commands(&dir, &proof);
 
-    let Json::Object(mut fields) = parse_json(&proof).unwrap() else { unreachable!() };
+    let Json::Object(mut fields) = parse_json(&proof).unwrap() else {
+        unreachable!()
+    };
     fields.retain(|(key, _)| key != "protocols");
     for tampered in [
         Json::Object(fields).to_json(),
@@ -193,8 +232,11 @@ fn bmc_catches_all_three_prefixed_spawn_hot_path_protocol_bugs() {
         1,
     );
     assert_ne!(bug1, base, "bug1 patch must apply");
-    let err1 = verify_program_smt(&check_program(vec![parse_unit(&bug1).unwrap()]).unwrap(), &solver)
-        .expect_err("BMC must catch Bug #1 (Abandon pending leak)");
+    let err1 = verify_program_smt(
+        &check_program(vec![parse_unit(&bug1).unwrap()]).unwrap(),
+        &solver,
+    )
+    .expect_err("BMC must catch Bug #1 (Abandon pending leak)");
     assert!(
         err1.contains("PROTOCOL COUNTEREXAMPLE:") && err1.contains("step_node_finish"),
         "expected step-by-step Bug #1 counterexample trace, got:\n{err1}"
@@ -209,8 +251,11 @@ fn bmc_catches_all_three_prefixed_spawn_hot_path_protocol_bugs() {
         1,
     );
     assert_ne!(bug2, base, "bug2 patch must apply");
-    let err2 = verify_program_smt(&check_program(vec![parse_unit(&bug2).unwrap()]).unwrap(), &solver)
-        .expect_err("BMC must catch Bug #2 (false attempt refund on confirmed lease drop)");
+    let err2 = verify_program_smt(
+        &check_program(vec![parse_unit(&bug2).unwrap()]).unwrap(),
+        &solver,
+    )
+    .expect_err("BMC must catch Bug #2 (false attempt refund on confirmed lease drop)");
     assert!(
         err2.contains("PROTOCOL COUNTEREXAMPLE:") && err2.contains("no_false_refund"),
         "expected no_false_refund counterexample trace, got:\n{err2}"
@@ -226,8 +271,11 @@ fn bmc_catches_all_three_prefixed_spawn_hot_path_protocol_bugs() {
         1,
     );
     assert_ne!(bug3, base, "bug3 patch must apply");
-    let err3 = verify_program_smt(&check_program(vec![parse_unit(&bug3).unwrap()]).unwrap(), &solver)
-        .expect_err("BMC must catch Bug #3 (completed-while-held blind spot)");
+    let err3 = verify_program_smt(
+        &check_program(vec![parse_unit(&bug3).unwrap()]).unwrap(),
+        &solver,
+    )
+    .expect_err("BMC must catch Bug #3 (completed-while-held blind spot)");
     assert!(
         err3.contains("PROTOCOL COUNTEREXAMPLE:") && err3.contains("no_completed_held_blind"),
         "expected no_completed_held_blind counterexample trace, got:\n{err3}"
@@ -286,7 +334,12 @@ protocol P {
     let out = Command::new(env!("CARGO_BIN_EXE_cairnc"))
         .env("CAIRN_SMT_BIN", &fake_z3)
         .env("CAIRN_SMT_TIMEOUT_MS", "42")
-        .args(["build", proto_ca.to_str().unwrap(), "--out", dir.join("out_p").to_str().unwrap()])
+        .args([
+            "build",
+            proto_ca.to_str().unwrap(),
+            "--out",
+            dir.join("out_p").to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -299,11 +352,17 @@ protocol P {
         "expected per-invariant/step timeout diagnostic, got:\n{stderr}"
     );
     let cli_args = fs::read_to_string(&args_path).unwrap();
-    assert!(!cli_args.contains("-T:"), "z3 must not receive global -T flag: {cli_args}");
+    assert!(
+        !cli_args.contains("-T:"),
+        "z3 must not receive global -T flag: {cli_args}"
+    );
     let query = fs::read_to_string(&log_path).unwrap();
     let set_opts = query.matches("(set-option :timeout 42)").count();
     let check_sats = query.matches("(check-sat)").count();
-    assert!(check_sats >= 3 && set_opts == check_sats, "set_opts={set_opts} check_sats={check_sats}");
+    assert!(
+        check_sats >= 3 && set_opts == check_sats,
+        "set_opts={set_opts} check_sats={check_sats}"
+    );
 
     // 2. Op rule timeout on query #2 => rule #0 vacuity check.
     let op_src = r#"unit demo.to_op v1
@@ -317,7 +376,12 @@ op id(x: i32) -> i32
     let out_op = Command::new(env!("CARGO_BIN_EXE_cairnc"))
         .env("CAIRN_SMT_BIN", &fake_z3)
         .env("CAIRN_SMT_TIMEOUT_MS", "77")
-        .args(["build", op_ca.to_str().unwrap(), "--out", dir.join("out_o").to_str().unwrap()])
+        .args([
+            "build",
+            op_ca.to_str().unwrap(),
+            "--out",
+            dir.join("out_o").to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!out_op.status.success());

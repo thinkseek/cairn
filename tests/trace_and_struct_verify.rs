@@ -1111,3 +1111,38 @@ fn read_lock_file_rejects_duplicate_keys_malformed_numbers_and_bad_escapes() {
         );
     }
 }
+
+#[test]
+fn struct_spread_in_trace_when_condition_compiles_and_verifies() {
+    let src = r#"
+unit spread_trace v1
+type P = { a: bool, b: i32 }
+
+op keep(p: P) -> i32
+  budget mem <= 64B, steps <= 16
+  trace when P { a: true, ..p } == p => forbid io
+{
+  return p.b;
+}
+"#;
+    let prog = check_program(vec![parse_unit(src).expect("parse spread trace")])
+        .expect("check spread trace");
+    let dir = TempDir::new("spread_trace");
+    let out = dir.path().join("out");
+    let report = cairn::verify::verify_and_build(
+        &prog,
+        &cairn::verify::BuildOptions {
+            out_dir: out.clone(),
+            extern_inputs: Vec::new(),
+            source_digests: Vec::new(),
+        },
+    )
+    .expect("struct spread inside `trace when` must compile and verify without panic");
+    assert_eq!(report.verified_cases, 10);
+    assert!(out.join("cairn.proof.json").is_file());
+    let ir = fs::read_to_string(out.join("cairn.ir.json")).expect("read ir");
+    assert!(
+        ir.contains("\"field\": \"b\""),
+        "desugared trace spread must retain base field `b`:\n{ir}"
+    );
+}

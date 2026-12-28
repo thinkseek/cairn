@@ -6,10 +6,10 @@
 //! exercise the public crate API exactly as a downstream consumer would.
 
 use cairn::ast::{BinOp, Expr, Stmt};
-use cairn::check::{check_program, ResolvedProgram};
-use cairn::llvm::{emit_llvm_ir, EmitMode};
+use cairn::check::{ResolvedProgram, check_program};
+use cairn::llvm::{EmitMode, emit_llvm_ir};
 use cairn::parser::parse_unit;
-use cairn::verify::{emit_native_c, CCodeMode};
+use cairn::verify::{CCodeMode, emit_native_c};
 
 fn check(src: &str) -> Result<ResolvedProgram, String> {
     let unit = parse_unit(src).expect("parse fixture");
@@ -78,7 +78,13 @@ op f() -> i32
         u32::MAX
     );
     let max_body = native_body(&max_src);
-    assert!(matches!(&max_body[0], Stmt::Repeat { count: u32::MAX, .. }));
+    assert!(matches!(
+        &max_body[0],
+        Stmt::Repeat {
+            count: u32::MAX,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -103,8 +109,9 @@ op f(x: i32) -> i32
     }
 
     // A bare `==` expression statement is rejected, never misparsed as assign.
-    assert!(parse_unit(
-        r#"
+    assert!(
+        parse_unit(
+            r#"
 unit u v1
 op f() -> i32
   budget mem <= 64B, steps <= 64
@@ -114,8 +121,9 @@ op f() -> i32
   return x;
 }
 "#
-    )
-    .is_err());
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -150,8 +158,9 @@ op f() -> i32
     assert!(ident.contains("repeat bound"), "got: {ident}");
 
     // A compound expression is not a literal u32 bound.
-    assert!(parse_unit(
-        r#"
+    assert!(
+        parse_unit(
+            r#"
 unit u v1
 op f() -> i32
   budget mem <= 64B, steps <= 64
@@ -160,8 +169,9 @@ op f() -> i32
   return 0;
 }
 "#
-    )
-    .is_err());
+        )
+        .is_err()
+    );
 }
 
 // ============================== Checker =====================================
@@ -289,7 +299,10 @@ op f() -> i32
 "#,
     )
     .unwrap_err();
-    assert!(undeclared.contains("assignment to undeclared variable `mystery`"), "got: {undeclared}");
+    assert!(
+        undeclared.contains("assignment to undeclared variable `mystery`"),
+        "got: {undeclared}"
+    );
 
     let mismatch = check(
         r#"
@@ -304,7 +317,10 @@ op f() -> i32
 "#,
     )
     .unwrap_err();
-    assert!(mismatch.contains("assignment to `x` expects `I32`"), "got: {mismatch}");
+    assert!(
+        mismatch.contains("assignment to `x` expects `I32`"),
+        "got: {mismatch}"
+    );
 
     // Parameter reassignment is allowed.
     check(
@@ -349,7 +365,10 @@ op f() -> i32
 "#,
     )
     .unwrap_err();
-    assert!(leak.contains("unknown identifier") && leak.contains("`inner`"), "got: {leak}");
+    assert!(
+        leak.contains("unknown identifier") && leak.contains("`inner`"),
+        "got: {leak}"
+    );
 }
 
 // ============================== LLVM IR =====================================

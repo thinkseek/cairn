@@ -1027,3 +1027,105 @@ op extern "c" ext_fn as "c_ext_fn"(x: i32) -> i32
         assert!(!tmp.path().join(out_name).join("cairn.proof.json").exists());
     }
 }
+
+#[test]
+fn python_emitter_escapes_reserved_identifiers_and_matches_native_c() {
+    let src = r#"
+unit py.ident v1
+type Mode = A | B
+
+op tricky(_: i32, m: Mode) -> i32
+  budget mem <= 64B, steps <= 128
+  trace forbid io
+{
+  let _cairn_m_1: i32 = _;
+  repeat 2 {
+    _ = _ + 1;
+  }
+  match m {
+    Mode.A => { _cairn_m_1 = _cairn_m_1 + 10; }
+    _ => { _cairn_m_1 = _cairn_m_1 - 5; }
+  }
+  return _cairn_m_1;
+}
+"#;
+    let unit = parse_unit(src).expect("parse");
+    let prog = check_program(vec![unit]).expect("check");
+
+    let tmp = TempDir::new("py_reserved_idents");
+    let out = tmp.path();
+    fs::write(
+        out.join("cairn_verified.py"),
+        emit_py_module(&prog).unwrap(),
+    )
+    .unwrap();
+    fs::write(out.join("cairn.h"), cairn::llvm::emit_c_header(&prog)).unwrap();
+    fs::write(
+        out.join("native.c"),
+        cairn::verify::emit_native_c(&prog, cairn::verify::CCodeMode::Release),
+    )
+    .unwrap();
+    fs::write(
+        out.join("harness.c"),
+        r#"#include <stdio.h>
+#include "cairn.h"
+int main(void) {
+  int32_t vals[] = {-10, -1, 0, 1, 2147483647};
+  for (int i = 0; i < 5; i++) {
+    for (int m = 0; m < 2; m++) {
+      printf("%d\n", (int)cairn_py_ident__tricky(vals[i], (cairn_py_ident_Mode)m));
+    }
+  }
+  return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let cc = find_tool("cc", &["/usr/bin", "/opt/homebrew/bin"]);
+    let native_bin = out.join("native_runner");
+    let compile = Command::new(&cc)
+        .args(["-O2", "-fwrapv", "-I"])
+        .arg(out)
+        .arg(out.join("native.c"))
+        .arg(out.join("harness.c"))
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .expect("compile native harness");
+    assert!(
+        compile.status.success(),
+        "native harness compile failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let native_run = Command::new(&native_bin)
+        .output()
+        .expect("run native harness");
+    assert!(native_run.status.success());
+
+    fs::write(
+        out.join("runner.py"),
+        r#"import cairn_verified as k
+for v in [-10, -1, 0, 1, 2147483647]:
+    for m in (k.PyIdentMode.A, k.PyIdentMode.B):
+        print(k.py_ident_tricky(v, m))
+"#,
+    )
+    .unwrap();
+    let py = find_tool("python3", &["/usr/bin", "/opt/homebrew/bin"]);
+    let py_run = Command::new(&py)
+        .arg(out.join("runner.py"))
+        .current_dir(out)
+        .output()
+        .expect("run python harness");
+    assert!(
+        py_run.status.success(),
+        "python harness failed:\n{}",
+        String::from_utf8_lossy(&py_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(py_run.stdout).unwrap(),
+        String::from_utf8(native_run.stdout).unwrap(),
+        "Python emitter output must match native C for reserved `_`/`_cairn_m_1` identifiers"
+    );
+}

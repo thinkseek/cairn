@@ -86,10 +86,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!(
-            "cairn-repro-{label}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir = env::temp_dir().join(format!("cairn-repro-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -351,8 +348,8 @@ fn reversed_two_unit_input_order_produces_identical_artifacts_and_sorted_proof_s
         ExternPolicy::AllowStubs,
     )
     .unwrap();
-    let sub_proof = parse_proof(&fs::read_to_string(out_sub.join("cairn.proof.json")).unwrap())
-        .unwrap();
+    let sub_proof =
+        parse_proof(&fs::read_to_string(out_sub.join("cairn.proof.json")).unwrap()).unwrap();
     let sub_names: Vec<&str> = sub_proof.sources.iter().map(|(p, _)| p.as_str()).collect();
     assert_eq!(sub_names, vec!["sub/alpha_app.ca", "sub/zebra_base.ca"]);
     assert!(matches!(
@@ -487,8 +484,14 @@ fn compiler_invocations_pass_repro_flags_and_ar_falls_back_to_zero_ar_date() {
 
     let ar_log = fs::read_to_string(&ar_log_a).unwrap();
     let ar_line = ar_log.lines().next().expect("expected ar invocation");
-    assert!(ar_line.starts_with("rcsD "), "expected rcsD, got: {ar_line}");
-    assert!(ar_line.contains("release.o"), "expected release.o, got: {ar_line}");
+    assert!(
+        ar_line.starts_with("rcsD "),
+        "expected rcsD, got: {ar_line}"
+    );
+    assert!(
+        ar_line.contains("release.o"),
+        "expected release.o, got: {ar_line}"
+    );
 
     // Part B: force `ar rcsD` failure and assert fallback uses `ar rcs` with ZERO_AR_DATE=1.
     let bin_b = dir.path().join("bin_b");
@@ -549,7 +552,7 @@ fn pa_example_build_passes_and_is_reproducible() {
         },
     )
     .unwrap();
-    assert_eq!(rep_1.verified_cases, 280);
+    assert_eq!(rep_1.verified_cases, 295);
 
     let (units_2, digests_2) = load_units_from_paths(&[guard, tools, approval]).unwrap();
     let prog_2 = check_program(units_2).unwrap();
@@ -562,7 +565,7 @@ fn pa_example_build_passes_and_is_reproducible() {
         },
     )
     .unwrap();
-    assert_eq!(rep_2.verified_cases, 280);
+    assert_eq!(rep_2.verified_cases, 295);
 
     let d1 = artifact_digests(&out_1).unwrap();
     let d2 = artifact_digests(&out_2).unwrap();
