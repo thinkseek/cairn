@@ -1594,6 +1594,22 @@ fn run_command_with_watchdog(
     let Some(stderr) = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, &program)? else {
         return timeout_output(&mut child);
     };
+    // Keep the leader unreaped until stdin also reaches a terminal state so a
+    // descendant holding stdin open cannot outlive the watchdog or risk PGID reuse.
+    let stdin_err = if let Some(rx) = stdin_rx {
+        let wait_for = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait_for) {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(RecvTimeoutError::Timeout) => return timeout_output(&mut child),
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = terminate_child(&mut child);
+                return Err(format!("`{program}` stdin writer panicked"));
+            }
+        }
+    } else {
+        None
+    };
 
     let status = loop {
         match child.try_wait() {
@@ -1612,15 +1628,10 @@ fn run_command_with_watchdog(
         }
     };
 
-    if let Some(rx) = stdin_rx {
-        let wait_for = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(50));
-        if let Ok(Err(e)) = rx.recv_timeout(wait_for)
-            && e.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(format!("failed writing query to `{program}`: {e}"));
-        }
+    if let Some(e) = stdin_err
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(format!("failed writing query to `{program}`: {e}"));
     }
 
     Ok(WatchedOutput {
@@ -2281,6 +2292,42 @@ mod watchdog_tests {
         let start = Instant::now();
         let out = run_command_with_watchdog(cmd, None, Duration::from_millis(150))
             .expect("watchdog should time out instead of hanging on grandchild pipe");
+        assert!(out.timed_out, "expected watchdog timeout");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "watchdog took too long: {:?}",
+            start.elapsed()
+        );
+        let gpid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while process_alive(gpid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!process_alive(gpid), "grandchild {gpid} survived kill");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watchdog_times_out_when_descendant_blocks_stdin_with_closed_outputs() {
+        let dir = std::env::temp_dir().join(format!("cairn-smt-stdin-gc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "exec 3<&0 >/dev/null 2>&1; sleep 5 <&3 & echo $! > \"$1\"; exit 0",
+            "sh",
+        ])
+        .arg(&pid_file);
+        let data = vec![b'x'; 200_000];
+        let start = Instant::now();
+        let out = run_command_with_watchdog(cmd, Some(&data), Duration::from_millis(150))
+            .expect("watchdog should time out instead of leaving stdin writer blocked");
         assert!(out.timed_out, "expected watchdog timeout");
         assert!(
             start.elapsed() < Duration::from_secs(1),

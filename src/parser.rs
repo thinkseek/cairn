@@ -519,6 +519,10 @@ impl Parser {
     }
 
     fn parse_trace_clause(&mut self) -> Result<TraceClause, String> {
+        self.with_depth(Self::parse_trace_clause_inner)
+    }
+
+    fn parse_trace_clause_inner(&mut self) -> Result<TraceClause, String> {
         let span = self.peek().span;
         if self.eat_kw("forbid") {
             let (target, _) = self.expect_ident()?;
@@ -1264,6 +1268,31 @@ mod depth_guard_tests {
         assert!(
             err.contains("maximum nesting depth exceeded"),
             "expected depth-limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_trace_clauses_return_clean_error() {
+        let depth = 1_000;
+        let direct = format!(
+            "unit u v1\nop f(x: bool) -> i32\n  budget mem <= 64B, steps <= 64\n  trace {}forbid foo\n{{ return 0; }}\n",
+            "when x => ".repeat(depth)
+        );
+        let err = parse_unit(&direct).expect_err("deep direct trace clauses must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error for direct trace, got: {err}"
+        );
+
+        let paren = format!(
+            "unit u v1\nop f(x: bool) -> i32\n  budget mem <= 64B, steps <= 64\n  trace {}forbid foo{}\n{{ return 0; }}\n",
+            "when x => (".repeat(depth),
+            ")".repeat(depth)
+        );
+        let err = parse_unit(&paren).expect_err("deep parenthesized trace clauses must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error for parenthesized trace, got: {err}"
         );
     }
 
