@@ -5,16 +5,44 @@ use crate::lexer::{Token, TokenKind, lex};
 
 pub fn parse_unit(src: &str) -> Result<Unit, String> {
     let tokens = lex(src)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_unit()
 }
+
+/// Maximum parser recursion depth across expressions, statements, and blocks.
+/// Guards recursive descent so pathological nesting returns a clean error
+/// instead of overflowing the stack.
+const MAX_PARSE_DEPTH: usize = 256;
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    /// Enter one recursive parse frame, returning a clean error when the
+    /// nesting limit is exceeded. Balances the depth counter on every normal
+    /// exit path, including `Err`.
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(self.err(&format!(
+                "maximum nesting depth exceeded (limit {MAX_PARSE_DEPTH})"
+            )));
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
+    }
+
     fn peek(&self) -> &Token {
         &self.tokens[self.pos]
     }
@@ -491,6 +519,10 @@ impl Parser {
     }
 
     fn parse_trace_clause(&mut self) -> Result<TraceClause, String> {
+        self.with_depth(Self::parse_trace_clause_inner)
+    }
+
+    fn parse_trace_clause_inner(&mut self) -> Result<TraceClause, String> {
         let span = self.peek().span;
         if self.eat_kw("forbid") {
             let (target, _) = self.expect_ident()?;
@@ -537,6 +569,10 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.with_depth(Self::parse_block_inner)
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect(&TokenKind::LBrace)?;
         let mut stmts = Vec::new();
         while self.peek_kind() != &TokenKind::RBrace {
@@ -547,6 +583,10 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.with_depth(Self::parse_stmt_inner)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         let span = self.peek().span;
         if self.eat_kw("let") {
             let (name, _) = self.expect_ident()?;
@@ -688,7 +728,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_or()
+        self.with_depth(Self::parse_or)
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
@@ -782,6 +822,10 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        self.with_depth(Self::parse_unary_inner)
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
         if self.peek_kind() == &TokenKind::Bang {
             self.next();
             return Ok(Expr::Unary {
@@ -891,6 +935,10 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
+        self.with_depth(Self::parse_primary_inner)
+    }
+
+    fn parse_primary_inner(&mut self) -> Result<Expr, String> {
         let tok = self.next();
         match tok.kind {
             TokenKind::Int(v) => {
@@ -1160,5 +1208,110 @@ op f(x: i32) -> bool
             } => assert_eq!(rhs.as_ref(), &Expr::Int(i32::MIN)),
             other => panic!("expected return equality with i32::MIN, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod depth_guard_tests {
+    use super::*;
+
+    #[test]
+    fn deeply_nested_parentheses_return_clean_error() {
+        let depth = 10_000;
+        let src = format!(
+            "unit u v1\nop f() -> i32\n  budget mem <= 64B, steps <= 64\n{{\n  return {}1{};\n}}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let err = parse_unit(&src).expect_err("deep parentheses must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_unary_not_returns_clean_error() {
+        let depth = 10_000;
+        let src = format!(
+            "unit u v1\nop f() -> bool\n  budget mem <= 64B, steps <= 64\n{{\n  return {}true;\n}}\n",
+            "!".repeat(depth)
+        );
+        let err = parse_unit(&src).expect_err("deep unary ! must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_braces_return_clean_error() {
+        let depth = 10_000;
+        let src = format!(
+            "unit u v1\nop f() -> i32\n  budget mem <= 64B, steps <= 64\n{}{}\n",
+            "{".repeat(depth),
+            "}".repeat(depth)
+        );
+        let err = parse_unit(&src).expect_err("deep braces must be rejected");
+        assert!(!err.is_empty(), "expected a parse error");
+    }
+
+    #[test]
+    fn deeply_nested_if_blocks_return_clean_error() {
+        let depth = 10_000;
+        let src = format!(
+            "unit u v1\nop f(x: bool) -> i32\n  budget mem <= 64B, steps <= 64\n{{\n{}  return 0;\n{}\n}}\n",
+            "  if x {\n".repeat(depth),
+            "  }\n".repeat(depth)
+        );
+        let err = parse_unit(&src).expect_err("deep nested blocks must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_trace_clauses_return_clean_error() {
+        let depth = 1_000;
+        let direct = format!(
+            "unit u v1\nop f(x: bool) -> i32\n  budget mem <= 64B, steps <= 64\n  trace {}forbid foo\n{{ return 0; }}\n",
+            "when x => ".repeat(depth)
+        );
+        let err = parse_unit(&direct).expect_err("deep direct trace clauses must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error for direct trace, got: {err}"
+        );
+
+        let paren = format!(
+            "unit u v1\nop f(x: bool) -> i32\n  budget mem <= 64B, steps <= 64\n  trace {}forbid foo{}\n{{ return 0; }}\n",
+            "when x => (".repeat(depth),
+            ")".repeat(depth)
+        );
+        let err = parse_unit(&paren).expect_err("deep parenthesized trace clauses must be rejected");
+        assert!(
+            err.contains("maximum nesting depth exceeded"),
+            "expected depth-limit error for parenthesized trace, got: {err}"
+        );
+    }
+
+    #[test]
+    fn normal_nesting_still_parses() {
+        let src = r#"
+unit u v1
+op f(x: bool) -> i32
+  budget mem <= 64B, steps <= 64
+{
+  if x {
+    if !!x {
+      return ((1 + 2) * (3 - (4 / 2)));
+    }
+  }
+  return 0;
+}
+"#;
+        let unit = parse_unit(src).expect("normal nesting must parse");
+        assert_eq!(unit.ops.len(), 1);
     }
 }
