@@ -11,8 +11,8 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::rust_emit::{
-    compute_stmts_liveness, ensure_native_only, max_live_writes, reachable_prefix, rust_unit_prefix,
-    stmts_rust_always_return,
+    compute_stmts_liveness, ensure_native_only, max_live_writes, reachable_prefix,
+    rust_unit_prefix, stmts_rust_always_return,
 };
 
 const PREC_TOP: u8 = 0;
@@ -23,12 +23,67 @@ const PREC_UNARY: u8 = 4;
 
 /// JS/TS reserved words and ambient globals that a local must never shadow.
 const TS_RESERVED: &[&str] = &[
-    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
-    "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import",
-    "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try",
-    "typeof", "var", "void", "while", "with", "yield", "let", "static", "implements", "interface",
-    "package", "private", "protected", "public", "arguments", "eval", "await", "async", "number",
-    "boolean", "string", "symbol", "object", "undefined", "NaN", "Infinity", "Math", "Number", "BigInt", "bigint",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "let",
+    "static",
+    "implements",
+    "interface",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "arguments",
+    "eval",
+    "await",
+    "async",
+    "number",
+    "boolean",
+    "string",
+    "symbol",
+    "object",
+    "undefined",
+    "NaN",
+    "Infinity",
+    "Math",
+    "Number",
+    "BigInt",
+    "bigint",
 ];
 
 /// Deterministic TypeScript enum/struct name for a nominal Cairn type.
@@ -46,7 +101,9 @@ fn ts_type(ty: &ResolvedType) -> String {
         ResolvedType::Bool => "boolean".to_string(),
         ResolvedType::I32 => "number".to_string(),
         ResolvedType::I64 => "bigint".to_string(),
-        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => ts_type_name(unit, name),
+        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
+            ts_type_name(unit, name)
+        }
     }
 }
 
@@ -78,14 +135,32 @@ impl<'a> TsFnGen<'a> {
     /// Local/param identifier: escapes reserved words, helper names
     /// (`cairn*` / `_cairn*`) and emitted globals a local would shadow.
     fn ts_local(&self, name: &str) -> String {
-        let shadows_type = self.prog.enums.keys().chain(self.prog.structs.keys()).any(|(u, t)| ts_type_name(u, t) == name);
-        let shadows_op = self.prog.units.iter().any(|u| u.ops.iter().any(|op| ts_op_name(&u.name, &op.name) == name));
-        let escape = name.trim_start_matches('_').starts_with("cairn") || shadows_type || shadows_op || TS_RESERVED.contains(&name);
-        if escape { format!("cairn_{name}") } else { name.to_string() }
+        let shadows_type = self
+            .prog
+            .enums
+            .keys()
+            .chain(self.prog.structs.keys())
+            .any(|(u, t)| ts_type_name(u, t) == name);
+        let shadows_op = self
+            .prog
+            .units
+            .iter()
+            .any(|u| u.ops.iter().any(|op| ts_op_name(&u.name, &op.name) == name));
+        let escape = name.trim_start_matches('_').starts_with("cairn")
+            || shadows_type
+            || shadows_op
+            || TS_RESERVED.contains(&name);
+        if escape {
+            format!("cairn_{name}")
+        } else {
+            name.to_string()
+        }
     }
 
     fn resolve(&self, ty: &TypeRef) -> ResolvedType {
-        self.prog.resolve_type(self.unit, ty).expect("checked type reference")
+        self.prog
+            .resolve_type(self.unit, ty)
+            .expect("checked type reference")
     }
 
     /// Static type of an expression; `None` for anything that is never a
@@ -94,15 +169,25 @@ impl<'a> TsFnGen<'a> {
         let prog = self.prog;
         match expr {
             Expr::Ident(name) => scope.bindings.get(name).map(|(ty, _)| ty.clone()),
-            Expr::StructLit { name, .. } => prog.resolve_type(self.unit, &TypeRef::Named(name.clone())).ok(),
+            Expr::StructLit { name, .. } => prog
+                .resolve_type(self.unit, &TypeRef::Named(name.clone()))
+                .ok(),
             Expr::Field { base, field } => {
-                let ResolvedType::Struct { unit, name } = self.infer_expr_type(base, scope)? else { return None };
+                let ResolvedType::Struct { unit, name } = self.infer_expr_type(base, scope)? else {
+                    return None;
+                };
                 let owner = prog.units.iter().find(|u| u.name == unit)?;
-                let decl = prog.structs.get(&(unit, name))?.iter().find(|f| &f.name == field)?;
+                let decl = prog
+                    .structs
+                    .get(&(unit, name))?
+                    .iter()
+                    .find(|f| &f.name == field)?;
                 prog.resolve_type(owner, &decl.ty).ok()
             }
             Expr::Call { callee, .. } => {
-                let (owner, idx) = prog.op_index.get(&prog.resolve_callee(self.unit, callee)?)?;
+                let (owner, idx) = prog
+                    .op_index
+                    .get(&prog.resolve_callee(self.unit, callee)?)?;
                 let owner = prog.units.iter().find(|u| u.name == *owner)?;
                 prog.resolve_type(owner, &owner.ops[*idx].ret).ok()
             }
@@ -115,7 +200,14 @@ impl<'a> TsFnGen<'a> {
         }
     }
 
-    fn emit_stmts(&mut self, out: &mut String, stmts: &[Stmt], scope: &mut Scope, indent: usize, live_out: &BTreeSet<String>) {
+    fn emit_stmts(
+        &mut self,
+        out: &mut String,
+        stmts: &[Stmt],
+        scope: &mut Scope,
+        indent: usize,
+        live_out: &BTreeSet<String>,
+    ) {
         let pad = "    ".repeat(indent);
         let prefix = reachable_prefix(stmts);
         let (_, live_after) = compute_stmts_liveness(prefix, live_out);
@@ -134,7 +226,9 @@ impl<'a> TsFnGen<'a> {
                         n += 1;
                         ts_name = format!("{base}_{n}");
                     }
-                    scope.bindings.insert(name.clone(), (rty.clone(), ts_name.clone()));
+                    scope
+                        .bindings
+                        .insert(name.clone(), (rty.clone(), ts_name.clone()));
                     if let Some(val) = val {
                         let _ = writeln!(out, "{pad}let {ts_name}: {} = {val};", ts_type(&rty));
                     } else if writes_in_rest > 0 {
@@ -160,12 +254,21 @@ impl<'a> TsFnGen<'a> {
                     }
                     // Sibling loops in one block each own a fresh per-`for` binding.
                     let counter = format!("_cairnI{indent}");
-                    let _ = writeln!(out, "{pad}for (let {counter} = 0; {counter} < {count}; {counter}++) {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (let {counter} = 0; {counter} < {count}; {counter}++) {{"
+                    );
                     self.emit_stmts(out, body, &mut scope.clone(), indent + 1, &loop_live);
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::If { cond, then_body, else_body, .. } => {
-                    let (mut cond, mut then_body, mut else_body) = (cond, then_body.as_slice(), else_body.as_slice());
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let (mut cond, mut then_body, mut else_body) =
+                        (cond, then_body.as_slice(), else_body.as_slice());
                     let mut joint = String::new();
                     loop {
                         let c = self.emit_expr(cond, scope, PREC_TOP);
@@ -174,19 +277,34 @@ impl<'a> TsFnGen<'a> {
                         self.emit_stmts(out, then_body, &mut scope.clone(), indent + 1, after);
                         match else_body {
                             [] => break,
-                            [Stmt::If { cond: nc, then_body: nt, else_body: ne, .. }] => {
+                            [
+                                Stmt::If {
+                                    cond: nc,
+                                    then_body: nt,
+                                    else_body: ne,
+                                    ..
+                                },
+                            ] => {
                                 (cond, then_body, else_body) = (nc, nt.as_slice(), ne.as_slice());
                             }
                             _ => {
                                 let _ = writeln!(out, "{pad}}} else {{");
-                                self.emit_stmts(out, else_body, &mut scope.clone(), indent + 1, after);
+                                self.emit_stmts(
+                                    out,
+                                    else_body,
+                                    &mut scope.clone(),
+                                    indent + 1,
+                                    after,
+                                );
                                 break;
                             }
                         }
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::Match { scrutinee, arms, .. } => {
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
                     let env: BTreeMap<String, ResolvedType> = scope
                         .bindings
                         .iter()
@@ -209,12 +327,10 @@ impl<'a> TsFnGen<'a> {
                             let _ = writeln!(out, "{pad}    default: {{");
                         } else {
                             for pat in &arm.patterns {
-                                if let Ok(Some((_, vname))) = self.prog.resolve_match_pattern(
-                                    self.unit,
-                                    &enum_unit,
-                                    &enum_name,
-                                    pat,
-                                ) {
+                                if let Ok(Some((_, vname))) = self
+                                    .prog
+                                    .resolve_match_pattern(self.unit, &enum_unit, &enum_name, pat)
+                                {
                                     let _ = writeln!(out, "{pad}    case {ts_enum}.{vname}:");
                                 }
                             }
@@ -253,15 +369,28 @@ impl<'a> TsFnGen<'a> {
             Expr::Int64(n) => format!("{n}n"),
             Expr::Ident(name) => match scope.bindings.get(name) {
                 Some((_, ts_name)) => ts_name.clone(),
-                None => match self.resolve(&TypeRef::Named(self.prog.resolve_variant(self.unit, name).expect("checked variant").0)) {
-                    ResolvedType::Enum { unit, name: tname } => format!("{}.{}", ts_type_name(&unit, &tname), name),
+                None => match self.resolve(&TypeRef::Named(
+                    self.prog
+                        .resolve_variant(self.unit, name)
+                        .expect("checked variant")
+                        .0,
+                )) {
+                    ResolvedType::Enum { unit, name: tname } => {
+                        format!("{}.{}", ts_type_name(&unit, &tname), name)
+                    }
                     _ => panic!("checked enum variant `{name}`"),
                 },
             },
-            Expr::Unary { op: UnOp::Not, expr } => format!("!{}", self.emit_expr(expr, scope, PREC_UNARY)),
+            Expr::Unary {
+                op: UnOp::Not,
+                expr,
+            } => format!("!{}", self.emit_expr(expr, scope, PREC_UNARY)),
             // Every integer result is forced back into two's complement range.
             // Always parenthesize the operand so `-(-5)` never emits `--5` (JS prefix decrement).
-            Expr::Unary { op: UnOp::Neg, expr } => {
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => {
                 let inner = self.emit_expr(expr, scope, PREC_TOP);
                 if self.is_i64(expr, scope) {
                     format!("BigInt.asIntN(64, -({inner}))")
@@ -278,7 +407,11 @@ impl<'a> TsFnGen<'a> {
                     _ => inner,
                 }
             }
-            Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub), lhs, rhs } => {
+            Expr::Binary {
+                op: op @ (BinOp::Add | BinOp::Sub),
+                lhs,
+                rhs,
+            } => {
                 let sym = if *op == BinOp::Add { "+" } else { "-" };
                 let l = self.emit_expr(lhs, scope, PREC_TOP);
                 let r = self.emit_expr(rhs, scope, PREC_TOP);
@@ -288,7 +421,11 @@ impl<'a> TsFnGen<'a> {
                     format!("(({l} {sym} {r}) | 0)")
                 }
             }
-            Expr::Binary { op: BinOp::Mul, lhs, rhs } => {
+            Expr::Binary {
+                op: BinOp::Mul,
+                lhs,
+                rhs,
+            } => {
                 let l = self.emit_expr(lhs, scope, PREC_TOP);
                 let r = self.emit_expr(rhs, scope, PREC_TOP);
                 if self.is_i64(lhs, scope) {
@@ -297,7 +434,11 @@ impl<'a> TsFnGen<'a> {
                     format!("Math.imul({l}, {r})")
                 }
             }
-            Expr::Binary { op: op @ (BinOp::Div | BinOp::Rem), lhs, rhs } => {
+            Expr::Binary {
+                op: op @ (BinOp::Div | BinOp::Rem),
+                lhs,
+                rhs,
+            } => {
                 let is64 = self.is_i64(lhs, scope);
                 let f = match (*op, is64) {
                     (BinOp::Div, true) => "cairnI64Div",
@@ -312,18 +453,30 @@ impl<'a> TsFnGen<'a> {
             }
             // `===` on objects compares identity, so struct operands go through
             // a generated field-wise equality function instead.
-            Expr::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs } => {
+            Expr::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                lhs,
+                rhs,
+            } => {
                 let l = self.emit_expr(lhs, scope, PREC_UNARY);
                 let r = self.emit_expr(rhs, scope, PREC_UNARY);
                 let s = match self.infer_expr_type(lhs, scope) {
                     Some(ty @ ResolvedType::Struct { .. }) => {
                         self.eq_structs.insert(ty.clone());
                         let call = format!("{}({l}, {r})", ts_eq_fn_name(&ty));
-                        if *op == BinOp::Eq { call } else { format!("!{call}") }
+                        if *op == BinOp::Eq {
+                            call
+                        } else {
+                            format!("!{call}")
+                        }
                     }
                     _ => format!("{l} {} {r}", if *op == BinOp::Eq { "===" } else { "!==" }),
                 };
-                if PREC_CMP < parent_prec { format!("({s})") } else { s }
+                if PREC_CMP < parent_prec {
+                    format!("({s})")
+                } else {
+                    s
+                }
             }
             Expr::Binary { op, lhs, rhs } => {
                 let (own, arg, sym) = match op {
@@ -338,26 +491,53 @@ impl<'a> TsFnGen<'a> {
                 let l = self.emit_expr(lhs, scope, arg);
                 let r = self.emit_expr(rhs, scope, arg);
                 let s = format!("{l} {sym} {r}");
-                if own < parent_prec { format!("({s})") } else { s }
+                if own < parent_prec {
+                    format!("({s})")
+                } else {
+                    s
+                }
             }
             Expr::Call { callee, args } => {
-                let q = self.prog.resolve_callee(self.unit, callee).expect("checked callee");
+                let q = self
+                    .prog
+                    .resolve_callee(self.unit, callee)
+                    .expect("checked callee");
                 let target = self.prog.find_op(&q).expect("checked op");
-                let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a, scope, PREC_TOP)).collect();
-                format!("{}({})", ts_op_name(&self.prog.op_index[&q].0, &target.name), rendered.join(", "))
+                let rendered: Vec<String> = args
+                    .iter()
+                    .map(|a| self.emit_expr(a, scope, PREC_TOP))
+                    .collect();
+                format!(
+                    "{}({})",
+                    ts_op_name(&self.prog.op_index[&q].0, &target.name),
+                    rendered.join(", ")
+                )
             }
             Expr::StructLit { name, fields, .. } => {
-                let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
-                let inits: Vec<String> = decls.iter().map(|fd| {
-                    let fe = fields.iter().find(|(n, _)| n == &fd.name).map(|(_, e)| e).expect("checked field");
-                    format!("{}: {}", fd.name, self.emit_expr(fe, scope, PREC_TOP))
-                }).collect();
+                let decls = self
+                    .prog
+                    .struct_fields(self.unit, name)
+                    .expect("checked struct fields");
+                let inits: Vec<String> = decls
+                    .iter()
+                    .map(|fd| {
+                        let fe = fields
+                            .iter()
+                            .find(|(n, _)| n == &fd.name)
+                            .map(|(_, e)| e)
+                            .expect("checked field");
+                        format!("{}: {}", fd.name, self.emit_expr(fe, scope, PREC_TOP))
+                    })
+                    .collect();
                 format!("{{ {} }}", inits.join(", "))
             }
             Expr::Field { base, field } => {
                 // Qualified closed-enum variant `TypeName.VariantName`.
-                if let Expr::Ident(tname) = base.as_ref() && !scope.bindings.contains_key(tname)
-                    && let Ok(ResolvedType::Enum { unit, name }) = self.prog.resolve_type(self.unit, &TypeRef::Named(tname.clone()))
+                if let Expr::Ident(tname) = base.as_ref()
+                    && !scope.bindings.contains_key(tname)
+                    && let Ok(ResolvedType::Enum { unit, name }) = self
+                        .prog
+                        .resolve_type(self.unit, &TypeRef::Named(tname.clone()))
                 {
                     return format!("{}.{}", ts_type_name(&unit, &name), field);
                 }
@@ -379,14 +559,23 @@ fn emit_eq_fns(prog: &ResolvedProgram, needed: &BTreeSet<ResolvedType>) -> Strin
     let mut queue: Vec<ResolvedType> = needed.iter().cloned().collect();
     let mut out = String::new();
     while let Some(ResolvedType::Struct { unit, name }) = queue.pop() {
-        let ty = ResolvedType::Struct { unit: unit.clone(), name: name.clone() };
+        let ty = ResolvedType::Struct {
+            unit: unit.clone(),
+            name: name.clone(),
+        };
         if !done.insert(ty.clone()) {
             continue;
         }
-        let owner = prog.units.iter().find(|u| u.name == unit).expect("checked struct owner");
+        let owner = prog
+            .units
+            .iter()
+            .find(|u| u.name == unit)
+            .expect("checked struct owner");
         let mut conds = Vec::new();
         for fd in &prog.structs[&(unit, name)] {
-            let fty = prog.resolve_type(owner, &fd.ty).expect("checked field type");
+            let fty = prog
+                .resolve_type(owner, &fd.ty)
+                .expect("checked field type");
             let (a, b) = (format!("a.{}", fd.name), format!("b.{}", fd.name));
             conds.push(match fty {
                 nested @ ResolvedType::Struct { .. } => {
@@ -396,9 +585,16 @@ fn emit_eq_fns(prog: &ResolvedProgram, needed: &BTreeSet<ResolvedType>) -> Strin
                 _ => format!("{a} === {b}"),
             });
         }
-        let body = if conds.is_empty() { "true".to_string() } else { conds.join(" && ") };
+        let body = if conds.is_empty() {
+            "true".to_string()
+        } else {
+            conds.join(" && ")
+        };
         let (name, ty) = (ts_eq_fn_name(&ty), ts_type(&ty));
-        let _ = writeln!(out, "function {name}(a: {ty}, b: {ty}): boolean {{\n    return {body};\n}}\n");
+        let _ = writeln!(
+            out,
+            "function {name}(a: {ty}, b: {ty}): boolean {{\n    return {body};\n}}\n"
+        );
     }
     out
 }
@@ -418,14 +614,30 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
     let mut out = format!(
         "{lib_ref}// Generated by cairnc --emit-ts — verified zero-dependency TypeScript module; do not edit.\n"
     );
-    let units: Vec<String> = prog.units.iter().map(|u| format!("{} (v{})", u.name, u.version)).collect();
+    let units: Vec<String> = prog
+        .units
+        .iter()
+        .map(|u| format!("{} (v{})", u.name, u.version))
+        .collect();
     let _ = writeln!(out, "// Canonical units: {}\n", units.join(", "));
     let (div32, rem32, div64, rem64) = crate::check::program_bodies_use_div_rem_by_width(prog);
     for (used, helper) in [
-        (div32, "function cairnI32Div(a: number, b: number): number {\n    return b === 0 ? 0 : (Math.trunc(a / b) | 0);\n}\n\n"),
-        (rem32, "function cairnI32Rem(a: number, b: number): number {\n    return b === 0 ? 0 : ((a % b) | 0);\n}\n\n"),
-        (div64, "function cairnI64Div(a: bigint, b: bigint): bigint {\n    if (b === 0n) return 0n;\n    if (a === -9223372036854775808n && b === -1n) return -9223372036854775808n;\n    return BigInt.asIntN(64, a / b);\n}\n\n"),
-        (rem64, "function cairnI64Rem(a: bigint, b: bigint): bigint {\n    if (b === 0n || (a === -9223372036854775808n && b === -1n)) return 0n;\n    return BigInt.asIntN(64, a % b);\n}\n\n"),
+        (
+            div32,
+            "function cairnI32Div(a: number, b: number): number {\n    return b === 0 ? 0 : (Math.trunc(a / b) | 0);\n}\n\n",
+        ),
+        (
+            rem32,
+            "function cairnI32Rem(a: number, b: number): number {\n    return b === 0 ? 0 : ((a % b) | 0);\n}\n\n",
+        ),
+        (
+            div64,
+            "function cairnI64Div(a: bigint, b: bigint): bigint {\n    if (b === 0n) return 0n;\n    if (a === -9223372036854775808n && b === -1n) return -9223372036854775808n;\n    return BigInt.asIntN(64, a / b);\n}\n\n",
+        ),
+        (
+            rem64,
+            "function cairnI64Rem(a: bigint, b: bigint): bigint {\n    if (b === 0n || (a === -9223372036854775808n && b === -1n)) return 0n;\n    return BigInt.asIntN(64, a % b);\n}\n\n",
+        ),
     ] {
         if used {
             out.push_str(helper);
@@ -437,13 +649,22 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
             let tname = ts_type_name(&u.name, &td.name);
             match &td.kind {
                 TypeKind::Enum { variants } => {
-                    let body: Vec<String> = variants.iter().enumerate().map(|(idx, v)| format!("    {v}: {idx},")).collect();
-                    let _ = writeln!(out, "export const {tname} = {{\n{}\n}} as const;\nexport type {tname} = (typeof {tname})[keyof typeof {tname}];", body.join("\n"));
+                    let body: Vec<String> = variants
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, v)| format!("    {v}: {idx},"))
+                        .collect();
+                    let _ = writeln!(
+                        out,
+                        "export const {tname} = {{\n{}\n}} as const;\nexport type {tname} = (typeof {tname})[keyof typeof {tname}];",
+                        body.join("\n")
+                    );
                 }
                 TypeKind::Struct { fields } => {
                     let _ = writeln!(out, "export interface {tname} {{");
                     for f in fields {
-                        let fty = ts_type(&prog.resolve_type(u, &f.ty).expect("checked field type"));
+                        let fty =
+                            ts_type(&prog.resolve_type(u, &f.ty).expect("checked field type"));
                         let _ = writeln!(out, "    readonly {}: {fty};", f.name);
                     }
                     out.push('}');
@@ -457,17 +678,31 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
     let mut eq_structs = BTreeSet::new();
     for u in &prog.units {
         for op in &u.ops {
-            let OpBody::Native(stmts) = &op.body else { continue };
+            let OpBody::Native(stmts) = &op.body else {
+                continue;
+            };
             let empty_live = BTreeSet::new();
             let (live_in, _) = compute_stmts_liveness(stmts, &empty_live);
-            let mut fn_gen = TsFnGen { prog, unit: u, eq_structs: BTreeSet::new() };
-            let mut scope = Scope { bindings: BTreeMap::new(), taken: BTreeSet::new() };
+            let mut fn_gen = TsFnGen {
+                prog,
+                unit: u,
+                eq_structs: BTreeSet::new(),
+            };
+            let mut scope = Scope {
+                bindings: BTreeMap::new(),
+                taken: BTreeSet::new(),
+            };
             let (mut params, mut norms) = (Vec::new(), String::new());
             for p in &op.params {
                 let rty = fn_gen.resolve(&p.ty);
-                let referenced = live_in.contains(&p.name) || max_live_writes(&p.name, stmts, &empty_live) > 0;
+                let referenced =
+                    live_in.contains(&p.name) || max_live_writes(&p.name, stmts, &empty_live) > 0;
                 let ts_name = fn_gen.ts_local(&p.name);
-                let pname = if referenced { ts_name } else { format!("_{ts_name}") };
+                let pname = if referenced {
+                    ts_name
+                } else {
+                    format!("_{ts_name}")
+                };
                 if referenced && rty == ResolvedType::I32 {
                     // Untyped JS callers and `-0` cannot break the 32-bit invariant.
                     let _ = writeln!(norms, "    {pname} = {pname} | 0;");

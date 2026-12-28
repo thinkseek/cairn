@@ -71,10 +71,8 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cairn_obj20_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("cairn_obj20_{label}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -246,7 +244,10 @@ fn proof_seals_header_sha256_and_detects_header_tamper() {
     assert_eq!(cli_out.status.code(), Some(5));
     let j = parse_single_json_line(&cli_out);
     assert_eq!(j.get("ok"), Some(&Json::Bool(false)));
-    assert_eq!(j.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert_eq!(
+        j.get("command").and_then(Json::as_str),
+        Some("proof verify")
+    );
     assert_eq!(j.get("kind").and_then(Json::as_str), Some("proof"));
     assert!(
         j.get("message")
@@ -281,9 +282,17 @@ fn lock_tracks_extern_inputs_hits_without_compiler_and_catches_edits_and_set_cha
         None,
         None,
     );
-    assert_eq!(first.status.code(), Some(0), "stdout={}", stdout_str(&first));
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "stdout={}",
+        stdout_str(&first)
+    );
     let lock = read_lock_file(&lock_path).expect("lock must parse");
-    assert_eq!(lock.header_sha256.as_deref(), Some(sha256_hex(&fs::read(tmp.path().join("out/cairn.h")).unwrap()).as_str()));
+    assert_eq!(
+        lock.header_sha256.as_deref(),
+        Some(sha256_hex(&fs::read(tmp.path().join("out/cairn.h")).unwrap()).as_str())
+    );
     assert_eq!(lock.extern_policy, Some(ExternPolicy::RequireReal));
     assert_eq!(lock.extern_inputs.len(), 1);
     assert_eq!(lock.extern_inputs[0].path, "extern_impl.c");
@@ -335,7 +344,10 @@ fn lock_tracks_extern_inputs_hits_without_compiler_and_catches_edits_and_set_cha
         Some(&fake_log),
     );
     assert_eq!(hit_verify.status.code(), Some(0));
-    assert!(log_is_empty(&fake_log), "verify --lock must not spawn compiler");
+    assert!(
+        log_is_empty(&fake_log),
+        "verify --lock must not spawn compiler"
+    );
 
     // Editing extern_impl.c causes verify --lock to exit 5 naming extern_impl.c.
     fs::write(&ext_path, EXTERN_IMPL_C_ALT).unwrap();
@@ -365,7 +377,10 @@ fn lock_tracks_extern_inputs_hits_without_compiler_and_catches_edits_and_set_cha
             .unwrap()
             .contains("extern_impl.c")
     );
-    assert!(log_is_empty(&fake_log), "verify --lock must not spawn compiler");
+    assert!(
+        log_is_empty(&fake_log),
+        "verify --lock must not spawn compiler"
+    );
 
     // build --lock notices the edit and invokes the compiler to re-verify.
     let miss_build = run_cairnc(
@@ -462,13 +477,62 @@ fn lock_tracks_extern_inputs_hits_without_compiler_and_catches_edits_and_set_cha
     fs::write(dir_b.join("ext.c"), EXTERN_IMPL_C).unwrap();
 
     for args in [
-        &["build", "ext.ca", "--out", "out", "--extern", "missing.c", "--lock", "cairn.lock.json", "--json"][..],
-        &["verify", "ext.ca", "--out", "out", "--extern", "missing.c", "--lock", "cairn.lock.json", "--json"][..],
-        &["build", "ext.ca", "--out", "out", "--extern", "dir_a/ext.c", "--extern", "dir_b/ext.c", "--lock", "cairn.lock.json", "--json"][..],
-        &["verify", "ext.ca", "--out", "out", "--extern", "dir_a/ext.c", "--extern", "dir_b/ext.c", "--lock", "cairn.lock.json", "--json"][..],
+        &[
+            "build",
+            "ext.ca",
+            "--out",
+            "out",
+            "--extern",
+            "missing.c",
+            "--lock",
+            "cairn.lock.json",
+            "--json",
+        ][..],
+        &[
+            "verify",
+            "ext.ca",
+            "--out",
+            "out",
+            "--extern",
+            "missing.c",
+            "--lock",
+            "cairn.lock.json",
+            "--json",
+        ][..],
+        &[
+            "build",
+            "ext.ca",
+            "--out",
+            "out",
+            "--extern",
+            "dir_a/ext.c",
+            "--extern",
+            "dir_b/ext.c",
+            "--lock",
+            "cairn.lock.json",
+            "--json",
+        ][..],
+        &[
+            "verify",
+            "ext.ca",
+            "--out",
+            "out",
+            "--extern",
+            "dir_a/ext.c",
+            "--extern",
+            "dir_b/ext.c",
+            "--lock",
+            "cairn.lock.json",
+            "--json",
+        ][..],
     ] {
         let out = run_cairnc(tmp.path(), args, None, None);
-        assert_eq!(out.status.code(), Some(3), "args={args:?} out={}", stdout_str(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "args={args:?} out={}",
+            stdout_str(&out)
+        );
         let j = parse_single_json_line(&out);
         assert_eq!(j.get("ok"), Some(&Json::Bool(false)));
         assert_eq!(j.get("kind").and_then(Json::as_str), Some("input"));
@@ -549,8 +613,26 @@ fn lock_switching_extern_and_allow_stubs_invalidates_extern_policy() {
 
     // Switching back to --extern or default RequireReal must fail with extern_policy drift.
     for args in [
-        &["verify", "ext.ca", "--out", "out", "--extern", "extern_impl.c", "--lock", "cairn.lock.json", "--json"][..],
-        &["verify", "ext.ca", "--out", "out", "--lock", "cairn.lock.json", "--json"][..],
+        &[
+            "verify",
+            "ext.ca",
+            "--out",
+            "out",
+            "--extern",
+            "extern_impl.c",
+            "--lock",
+            "cairn.lock.json",
+            "--json",
+        ][..],
+        &[
+            "verify",
+            "ext.ca",
+            "--out",
+            "out",
+            "--lock",
+            "cairn.lock.json",
+            "--json",
+        ][..],
     ] {
         let out = run_cairnc(tmp.path(), args, None, None);
         assert_eq!(out.status.code(), Some(5), "args={args:?}");
@@ -791,8 +873,27 @@ fn legacy_lock_hits_native_and_fails_closed_for_extern_c() {
     }
 
     for args in [
-        &["verify", "ext.ca", "--out", "ext_out", "--extern", "extern_impl.c", "--lock", "ext.lock.json", "--json"][..],
-        &["verify", "ext.ca", "--out", "ext_out", "--allow-extern-stubs", "--lock", "ext.lock.json", "--json"][..],
+        &[
+            "verify",
+            "ext.ca",
+            "--out",
+            "ext_out",
+            "--extern",
+            "extern_impl.c",
+            "--lock",
+            "ext.lock.json",
+            "--json",
+        ][..],
+        &[
+            "verify",
+            "ext.ca",
+            "--out",
+            "ext_out",
+            "--allow-extern-stubs",
+            "--lock",
+            "ext.lock.json",
+            "--json",
+        ][..],
     ] {
         let out = run_cairnc(tmp.path(), args, Some(&fake_bin), Some(&fake_log));
         assert_eq!(out.status.code(), Some(5), "args={args:?}");
@@ -895,14 +996,27 @@ fn cli_proof_verify_require_real_externs_policy_enforcement() {
     // Build stubbed and real proofs.
     let stub_build = run_cairnc(
         tmp.path(),
-        &["build", "ext.ca", "--out", "out_stub", "--allow-extern-stubs"],
+        &[
+            "build",
+            "ext.ca",
+            "--out",
+            "out_stub",
+            "--allow-extern-stubs",
+        ],
         None,
         None,
     );
     assert_eq!(stub_build.status.code(), Some(0));
     let real_build = run_cairnc(
         tmp.path(),
-        &["build", "ext.ca", "--out", "out_real", "--extern", "extern_impl.c"],
+        &[
+            "build",
+            "ext.ca",
+            "--out",
+            "out_real",
+            "--extern",
+            "extern_impl.c",
+        ],
         None,
         None,
     );
@@ -933,7 +1047,10 @@ fn cli_proof_verify_require_real_externs_policy_enforcement() {
     assert_eq!(stub_strict.status.code(), Some(5));
     let js = parse_single_json_line(&stub_strict);
     assert_eq!(js.get("ok"), Some(&Json::Bool(false)));
-    assert_eq!(js.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert_eq!(
+        js.get("command").and_then(Json::as_str),
+        Some("proof verify")
+    );
     assert_eq!(js.get("kind").and_then(Json::as_str), Some("proof"));
     assert!(
         js.get("message")
@@ -983,7 +1100,10 @@ fn cli_proof_verify_require_real_externs_policy_enforcement() {
     let jr = parse_single_json_line(&real_strict);
     assert_eq!(jr.get("ok"), Some(&Json::Bool(true)));
     assert!(jr.get("verified_cases").and_then(Json::as_u64).unwrap() > 0);
-    assert!(log_is_empty(&fake_log), "proof verify must not spawn compiler");
+    assert!(
+        log_is_empty(&fake_log),
+        "proof verify must not spawn compiler"
+    );
 }
 
 #[test]
@@ -1210,7 +1330,10 @@ fn lock_spec_and_hash_extern_inputs_api_contracts() {
     assert_eq!(parsed.canonical_ir_sha256, "ir\"val");
     assert_eq!(parsed.header_sha256.as_deref(), Some(hdr_sha.as_str()));
     assert_eq!(parsed.extern_policy, Some(ExternPolicy::RequireReal));
-    assert_eq!(evaluate_lock_spec(&lock_path, &spec1), LockStatus::CacheHit {});
+    assert_eq!(
+        evaluate_lock_spec(&lock_path, &spec1),
+        LockStatus::CacheHit {}
+    );
 
     // Tampered extern_policy and extern digest vs missing extern entry.
     let policy_spec = LockSpec {
@@ -1223,10 +1346,7 @@ fn lock_spec_and_hash_extern_inputs_api_contracts() {
             path: "extern_policy".to_string()
         }
     );
-    let edited_ext = vec![
-        h1[0].clone(),
-        ("z.bin".to_string(), "0".repeat(64)),
-    ];
+    let edited_ext = vec![h1[0].clone(), ("z.bin".to_string(), "0".repeat(64))];
     let ext_drift = LockSpec {
         extern_inputs: &edited_ext,
         ..spec1

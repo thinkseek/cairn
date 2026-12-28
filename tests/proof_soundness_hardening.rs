@@ -23,7 +23,8 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(tag: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("cairn_soundness_{tag}_{}_{id}", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("cairn_soundness_{tag}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).expect("mkdir");
         Self(p)
@@ -81,7 +82,12 @@ op id(x: i32) -> i32
         fs::write(&ca_path, src).expect("write .ca");
         let out = Command::new(cairnc_bin())
             .env("CAIRN_REQUIRE_SMT", "1")
-            .args(["build", ca_path.to_str().unwrap(), "--out", out_dir.to_str().unwrap()])
+            .args([
+                "build",
+                ca_path.to_str().unwrap(),
+                "--out",
+                out_dir.to_str().unwrap(),
+            ])
             .output()
             .expect("spawn cairnc");
         assert!(
@@ -139,14 +145,17 @@ op eval(req: Req) -> Resp
 #[test]
 fn verify_emitted_large_struct_vector_tables_match_rust_and_go() {
     let dir = Scratch::new("large_oracle");
-    let mut src = String::from("unit demo.stress v1
+    let mut src = String::from(
+        "unit demo.stress v1
 type Mode = Low | Mid | High
 type Frame = { mode: Mode, value: i64, active: bool }
-");
+",
+    );
     // 3 modes × 7 values × 2 flags × 7 deltas exceeds the boundary cap.
     // Each backend compares 12 × (96 boundary + 128 random) = 2,688 vectors.
     for i in 0..12 {
-        src.push_str(&format!(r#"
+        src.push_str(&format!(
+            r#"
 op adjust_{i}(frame: Frame, delta: i64) -> Frame
   budget mem <= 32, steps <= 16
 {{
@@ -155,13 +164,23 @@ op adjust_{i}(frame: Frame, delta: i64) -> Frame
   }}
   return frame;
 }}
-"#));
+"#
+        ));
     }
     fs::write(dir.path().join("stress.ca"), src).unwrap();
     let out = Command::new(cairnc_bin())
         .current_dir(dir.path())
-        .args(["build", "stress.ca", "--out", "out", "--emit-rust", "--emit-go", "--verify-emitted"])
-        .output().unwrap();
+        .args([
+            "build",
+            "stress.ca",
+            "--out",
+            "out",
+            "--emit-rust",
+            "--emit-go",
+            "--verify-emitted",
+        ])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
     for file in ["cairn_verified.rs", "cairn_verified.go", "cairn.proof.json"] {
         assert!(dir.path().join("out").join(file).is_file());
@@ -293,7 +312,12 @@ op clamp_margin(ttl: i64) -> i64
         fs::write(&ca, mutated).expect("write mutant");
         let out = Command::new(cairnc_bin())
             .env("CAIRN_REQUIRE_SMT", "1")
-            .args(["build", ca.to_str().unwrap(), "--out", out_dir.to_str().unwrap()])
+            .args([
+                "build",
+                ca.to_str().unwrap(),
+                "--out",
+                out_dir.to_str().unwrap(),
+            ])
             .output()
             .expect("spawn cairnc");
         assert!(
@@ -332,7 +356,12 @@ op id(x: i32) -> i32
         fs::write(&ca, src).expect("write");
         let out = Command::new(cairnc_bin())
             .env("CAIRN_REQUIRE_SMT", "1")
-            .args(["build", ca.to_str().unwrap(), "--out", out_dir.to_str().unwrap()])
+            .args([
+                "build",
+                ca.to_str().unwrap(),
+                "--out",
+                out_dir.to_str().unwrap(),
+            ])
             .output()
             .expect("spawn cairnc");
         assert!(!out.status.success(), "{tag} must be rejected");

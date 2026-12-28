@@ -49,15 +49,16 @@ fn pa_specs_compile_verify_and_link_with_swift() {
     )
     .expect("Compile == Verify must pass for PA units");
 
-    // 12 (evaluate) + 16 (decide) + 60 (dispatch) + 192 (guard.step) = 280 exhaustive cases
-    assert_eq!(report.verified_cases, 280);
+    // 12 (evaluate) + 16 (decide) + 60 (dispatch) + 192 (guard.step) = 280 native cases,
+    // plus 3 extern "c" ops in tools.ca (5 i32 reps each) = 15 -> 295 exhaustive cases
+    assert_eq!(report.verified_cases, 295);
     assert!(report.archive_path.is_file());
     assert!(report.header_path.is_file());
     assert!(report.proof_path.is_file());
 
     let proof = fs::read_to_string(&report.proof_path).unwrap();
     assert!(proof.contains("\"schema\": \"cairn.proof.v1\""));
-    assert!(proof.contains("\"verified_cases\": 280"));
+    assert!(proof.contains("\"verified_cases\": 295"));
     assert!(proof.contains("pa_ext_run_handler"));
     assert!(proof.contains("pa_ext_redact_output"));
 
@@ -1104,11 +1105,26 @@ fn bounded_repeat_accumulation_passes_compile_verify_at_exact_step_budget() {
 
     // Release LLVM: a structured counted loop with no runtime step instrumentation.
     let release_ll = fs::read_to_string(out.join("release.ll")).unwrap();
-    assert!(release_ll.contains("rep_cond_"), "release cond:\n{release_ll}");
-    assert!(release_ll.contains("rep_body_"), "release body:\n{release_ll}");
-    assert!(release_ll.contains("rep_exit_"), "release exit:\n{release_ll}");
-    assert!(release_ll.contains("icmp sge i64"), "release bound compare:\n{release_ll}");
-    assert!(!release_ll.contains("cairn_rt_step"), "release must be step-free:\n{release_ll}");
+    assert!(
+        release_ll.contains("rep_cond_"),
+        "release cond:\n{release_ll}"
+    );
+    assert!(
+        release_ll.contains("rep_body_"),
+        "release body:\n{release_ll}"
+    );
+    assert!(
+        release_ll.contains("rep_exit_"),
+        "release exit:\n{release_ll}"
+    );
+    assert!(
+        release_ll.contains("icmp sge i64"),
+        "release bound compare:\n{release_ll}"
+    );
+    assert!(
+        !release_ll.contains("cairn_rt_step"),
+        "release must be step-free:\n{release_ll}"
+    );
 
     // Verify LLVM keeps the per-statement step call, including the one inside
     // the loop body that executes once per iteration.
@@ -1301,23 +1317,56 @@ op run() -> i32
         verify_ll.contains("declare i32 @cairn_rt_exec(ptr, ptr)"),
         "verify.ll:\n{verify_ll}"
     );
-    assert!(verify_ll.contains("c\"/usr/bin/true\\00\""), "verify.ll:\n{verify_ll}");
-    assert!(verify_ll.contains("call i32 @cairn_rt_exec"), "verify.ll:\n{verify_ll}");
-    assert!(!verify_ll.contains("/bin/sh"), "verify.ll must not invoke shell");
-    assert!(!verify_ll.contains("system"), "verify.ll must not invoke system");
+    assert!(
+        verify_ll.contains("c\"/usr/bin/true\\00\""),
+        "verify.ll:\n{verify_ll}"
+    );
+    assert!(
+        verify_ll.contains("call i32 @cairn_rt_exec"),
+        "verify.ll:\n{verify_ll}"
+    );
+    assert!(
+        !verify_ll.contains("/bin/sh"),
+        "verify.ll must not invoke shell"
+    );
+    assert!(
+        !verify_ll.contains("system"),
+        "verify.ll must not invoke system"
+    );
 
     let release_ll = fs::read_to_string(out.join("release.ll")).unwrap();
     assert!(
         release_ll.contains("declare i32 @cairn_rt_exec(ptr, ptr)"),
         "release.ll:\n{release_ll}"
     );
-    assert!(release_ll.contains("c\"/usr/bin/true\\00\""), "release.ll:\n{release_ll}");
-    assert!(release_ll.contains("call i32 @cairn_rt_exec"), "release.ll:\n{release_ll}");
-    assert!(release_ll.contains("@llvm.trap"), "release.ll:\n{release_ll}");
-    assert!(!release_ll.contains("cairn_rt_step"), "release.ll:\n{release_ll}");
-    assert!(!release_ll.contains("cairn_rt_trace"), "release.ll:\n{release_ll}");
-    assert!(!release_ll.contains("/bin/sh"), "release.ll must not invoke shell");
-    assert!(!release_ll.contains("system"), "release.ll must not invoke system");
+    assert!(
+        release_ll.contains("c\"/usr/bin/true\\00\""),
+        "release.ll:\n{release_ll}"
+    );
+    assert!(
+        release_ll.contains("call i32 @cairn_rt_exec"),
+        "release.ll:\n{release_ll}"
+    );
+    assert!(
+        release_ll.contains("@llvm.trap"),
+        "release.ll:\n{release_ll}"
+    );
+    assert!(
+        !release_ll.contains("cairn_rt_step"),
+        "release.ll:\n{release_ll}"
+    );
+    assert!(
+        !release_ll.contains("cairn_rt_trace"),
+        "release.ll:\n{release_ll}"
+    );
+    assert!(
+        !release_ll.contains("/bin/sh"),
+        "release.ll must not invoke shell"
+    );
+    assert!(
+        !release_ll.contains("system"),
+        "release.ll must not invoke system"
+    );
 
     let rt_c = fs::read_to_string(out.join("cairn_exec_rt.c")).unwrap();
     assert!(rt_c.contains("fork(") && rt_c.contains("execv(") && rt_c.contains("waitpid("));
@@ -1327,7 +1376,10 @@ op run() -> i32
     assert!(!rt_c.contains("execvp("));
 
     let header = fs::read_to_string(&report.header_path).unwrap();
-    assert!(header.contains("extern exec black-box contract"), "header:\n{header}");
+    assert!(
+        header.contains("extern exec black-box contract"),
+        "header:\n{header}"
+    );
     assert!(
         header.contains("int32_t cairn_exec_ok__check_cmd(void);"),
         "header:\n{header}"
@@ -1425,7 +1477,10 @@ op run() -> i32
             err.contains("extern black-box") && err.contains("violated rule #0"),
             "[{tag}] unexpected err: {err}"
         );
-        assert!(!out.join("cairn.proof.json").exists(), "[{tag}] proof leaked");
+        assert!(
+            !out.join("cairn.proof.json").exists(),
+            "[{tag}] proof leaked"
+        );
         assert!(!out.join("libcairn.a").exists(), "[{tag}] archive leaked");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1499,7 +1554,10 @@ op extern "exec" check_cmd as "{cmd}"() -> i32
         )
         .expect_err("shell metacharacters must not be interpreted by a shell");
         assert!(err.contains("violated rule #0"), "[{tag}] got: {err}");
-        assert!(!out.join("cairn.proof.json").exists(), "[{tag}] proof leaked");
+        assert!(
+            !out.join("cairn.proof.json").exists(),
+            "[{tag}] proof leaked"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1571,7 +1629,10 @@ op extern "exec" check_cmd() -> i32
 "#,
     )
     .unwrap_err();
-    assert!(missing_as.contains("requires `as \"<command>\"`"), "got: {missing_as}");
+    assert!(
+        missing_as.contains("requires `as \"<command>\"`"),
+        "got: {missing_as}"
+    );
 
     let with_param = check_program(vec![
         parse_unit(
@@ -1584,7 +1645,10 @@ op extern "exec" check_cmd as "/usr/bin/true"(x: i32) -> i32
         .unwrap(),
     ])
     .unwrap_err();
-    assert!(with_param.contains("takes no parameters"), "got: {with_param}");
+    assert!(
+        with_param.contains("takes no parameters"),
+        "got: {with_param}"
+    );
 
     let bad_ret = check_program(vec![
         parse_unit(
@@ -1628,7 +1692,10 @@ op caller() -> i32
         .unwrap(),
     ])
     .unwrap_err();
-    assert!(under_budget.contains("budget violation"), "got: {under_budget}");
+    assert!(
+        under_budget.contains("budget violation"),
+        "got: {under_budget}"
+    );
 
     let bad_trace = check_program(vec![
         parse_unit(
@@ -1697,7 +1764,10 @@ op extern "exec" check_cmd as "/usr/bin/false"() -> i32
     )
     .unwrap();
     let fail = run_cairnc(&dir, &["build", "fail.ca", "--out", "out_fail"], None, None);
-    assert!(!fail.status.success(), "cairnc build must fail on /usr/bin/false");
+    assert!(
+        !fail.status.success(),
+        "cairnc build must fail on /usr/bin/false"
+    );
     assert!(
         stderr_lossy(&fail).contains("violated rule #0"),
         "unexpected stderr: {}",

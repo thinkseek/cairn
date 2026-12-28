@@ -119,7 +119,10 @@ fn assert_usage_tokens(text: &str) {
 
 fn parse_single_json_line(out: &Output) -> Json {
     let err = stderr_str(out);
-    assert!(err.is_empty(), "expected empty stderr in --json mode, got:\n{err}");
+    assert!(
+        err.is_empty(),
+        "expected empty stderr in --json mode, got:\n{err}"
+    );
     let raw = stdout_str(out);
     let lines: Vec<&str> = raw.lines().collect();
     assert_eq!(
@@ -136,7 +139,11 @@ fn parse_single_json_line(out: &Output) -> Json {
         Some(CLI_SCHEMA)
     );
     for (k, v) in entries {
-        assert_ne!(*v, Json::Null, "JSON field `{k}` must be omitted, not null: {raw}");
+        assert_ne!(
+            *v,
+            Json::Null,
+            "JSON field `{k}` must be omitted, not null: {raw}"
+        );
     }
     parsed
 }
@@ -318,7 +325,14 @@ fn verify_lock_digest_mismatch_exits_5_and_matching_lock_exits_0() {
 
     let bad_human = run_cairnc(
         dir.path(),
-        &["verify", "demo.ca", "--out", "out", "--lock", "cairn.lock.json"],
+        &[
+            "verify",
+            "demo.ca",
+            "--out",
+            "out",
+            "--lock",
+            "cairn.lock.json",
+        ],
     );
     assert_eq!(bad_human.status.code(), Some(5));
     assert!(stdout_str(&bad_human).is_empty());
@@ -426,12 +440,22 @@ fn proof_verify_corrupted_valid_and_tampered_exit_codes() {
 
     let bad_json = run_cairnc(
         dir.path(),
-        &["proof", "verify", "bad.proof.json", "--out", "out", "--json"],
+        &[
+            "proof",
+            "verify",
+            "bad.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
     );
     assert_eq!(bad_json.status.code(), Some(5));
     let j = parse_single_json_line(&bad_json);
     assert_eq!(j.get("ok"), Some(&Json::Bool(false)));
-    assert_eq!(j.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert_eq!(
+        j.get("command").and_then(Json::as_str),
+        Some("proof verify")
+    );
     assert_eq!(j.get("kind").and_then(Json::as_str), Some("proof"));
 
     // End-to-end build + proof verify + tamper check in JSON mode.
@@ -464,7 +488,10 @@ fn proof_verify_corrupted_valid_and_tampered_exit_codes() {
     assert_eq!(valid_proof.status.code(), Some(0));
     let jp = parse_single_json_line(&valid_proof);
     assert_eq!(jp.get("ok"), Some(&Json::Bool(true)));
-    assert_eq!(jp.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert_eq!(
+        jp.get("command").and_then(Json::as_str),
+        Some("proof verify")
+    );
     assert_eq!(
         jp.get("ir_sha256").and_then(Json::as_str),
         Some(expected_ir.as_str())
@@ -493,6 +520,9 @@ fn proof_verify_corrupted_valid_and_tampered_exit_codes() {
     assert_eq!(tampered.status.code(), Some(5));
     let jt = parse_single_json_line(&tampered);
     assert_eq!(jt.get("ok"), Some(&Json::Bool(false)));
-    assert_eq!(jt.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert_eq!(
+        jt.get("command").and_then(Json::as_str),
+        Some("proof verify")
+    );
     assert_eq!(jt.get("kind").and_then(Json::as_str), Some("proof"));
 }

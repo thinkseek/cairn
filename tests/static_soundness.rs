@@ -652,18 +652,12 @@ fn duplicate_uses_and_self_uses_are_rejected() {
     let dup_same_line = parse("unit app v1\nuses base, base\n");
     let err = check_program(vec![base.clone(), dup_same_line])
         .expect_err("duplicate uses on one line must fail");
-    assert!(
-        err.contains("duplicate `uses` entry `base`"),
-        "got: {err}"
-    );
+    assert!(err.contains("duplicate `uses` entry `base`"), "got: {err}");
 
     let dup_multi_line = parse("unit app v1\nuses base\nuses base\n");
     let err = check_program(vec![base, dup_multi_line])
         .expect_err("duplicate uses across lines must fail");
-    assert!(
-        err.contains("duplicate `uses` entry `base`"),
-        "got: {err}"
-    );
+    assert!(err.contains("duplicate `uses` entry `base`"), "got: {err}");
 
     let self_use = parse("unit self_u v1\nuses self_u\n");
     let err = check_program(vec![self_use]).expect_err("self-uses must fail");
@@ -844,11 +838,16 @@ op cond_non_contra(flag: bool) -> i32
 
     // Isolated valid subset passes `check_program`.
     let mut valid_only = unit;
-    valid_only
-        .ops
-        .retain(|o| o.name == "h" || o.name == "g" || o.name == "ext_pure_ok" || o.name == "cond_non_contra");
+    valid_only.ops.retain(|o| {
+        o.name == "h" || o.name == "g" || o.name == "ext_pure_ok" || o.name == "cond_non_contra"
+    });
     assert!(matches!(
-        valid_only.ops.iter().find(|o| o.name == "ext_pure_ok").unwrap().body,
+        valid_only
+            .ops
+            .iter()
+            .find(|o| o.name == "ext_pure_ok")
+            .unwrap()
+            .body,
         OpBody::ExternC { .. }
     ));
     check_program(vec![valid_only]).expect("valid trace subset must pass");

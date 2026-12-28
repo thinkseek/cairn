@@ -221,12 +221,7 @@ fn install_failing_compiler_shims(bin_dir: &Path) {
     }
 }
 
-fn run_cairnc(
-    cwd: &Path,
-    args: &[&str],
-    fake_bin: &Path,
-    fake_log: &Path,
-) -> std::process::Output {
+fn run_cairnc(cwd: &Path, args: &[&str], fake_bin: &Path, fake_log: &Path) -> std::process::Output {
     let old_path = std::env::var("PATH").unwrap_or_default();
     Command::new(env!("CARGO_BIN_EXE_cairnc"))
         .current_dir(cwd)
@@ -253,7 +248,10 @@ fn header_verification_catches_tampered_missing_and_optional_digest() {
     fs::write(&header_path, &bad_header).unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::Header, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::Header,
+            ..
+        }
     ));
 
     // Missing cairn.h => MissingArtifact naming cairn.h.
@@ -265,7 +263,11 @@ fn header_verification_catches_tampered_missing_and_optional_digest() {
 
     // Optional header_sha256 matching => Valid and populated by parse_proof.
     fs::write(&header_path, &orig_header).unwrap();
-    let sealed = with_proof_field(&fx.proof_text, "header_sha256", Json::String(header_sha.clone()));
+    let sealed = with_proof_field(
+        &fx.proof_text,
+        "header_sha256",
+        Json::String(header_sha.clone()),
+    );
     let parsed = parse_proof(&sealed).unwrap();
     assert_eq!(parsed.header_sha256.as_deref(), Some(header_sha.as_str()));
     fs::write(&fx.proof_path, &sealed).unwrap();
@@ -278,26 +280,39 @@ fn header_verification_catches_tampered_missing_and_optional_digest() {
     let bad_sha = sha256_hex(&bad_header);
     fs::write(
         &fx.proof_path,
-        with_proof_field(&fx.proof_text, "header_sha256", Json::String(bad_sha.clone())),
+        with_proof_field(
+            &fx.proof_text,
+            "header_sha256",
+            Json::String(bad_sha.clone()),
+        ),
     )
     .unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::Header, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::Header,
+            ..
+        }
     ));
 
     // Forged header_sha256 matching tampered on-disk cairn.h still fails regen check.
     fs::write(&header_path, &bad_header).unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::Header, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::Header,
+            ..
+        }
     ));
 
     // Empty or non-string header_sha256 => Malformed.
     fs::write(&header_path, &orig_header).unwrap();
     for bad_val in [Json::String(String::new()), Json::Number(7)] {
-        fs::write(&fx.proof_path, with_proof_field(&fx.proof_text, "header_sha256", bad_val))
-            .unwrap();
+        fs::write(
+            &fx.proof_path,
+            with_proof_field(&fx.proof_text, "header_sha256", bad_val),
+        )
+        .unwrap();
         assert!(matches!(
             verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
             ProofStatus::Malformed { .. }
@@ -308,8 +323,13 @@ fn header_verification_catches_tampered_missing_and_optional_digest() {
 #[test]
 fn proof_requires_well_formed_source_ir_and_archive_bindings() {
     let fx = build_native_fixture("required_bindings");
-    for field in ["sources", "canonical_ir_sha256", "release_llvm_ir_sha256",
-                  "verify_llvm_ir_sha256", "native_archive_sha256"] {
+    for field in [
+        "sources",
+        "canonical_ir_sha256",
+        "release_llvm_ir_sha256",
+        "verify_llvm_ir_sha256",
+        "native_archive_sha256",
+    ] {
         let reason = parse_proof(&without_proof_field(&fx.proof_text, field)).unwrap_err();
         assert!(reason.contains(field), "{reason}");
         if field != "sources" {
@@ -323,10 +343,19 @@ fn proof_requires_well_formed_source_ir_and_archive_bindings() {
 fn pinned_proof_checks_the_manifest_and_all_downstream_bindings() {
     let fx = build_native_fixture("pinned");
     let pin = sha256_hex(fx.proof_text.as_bytes());
-    let check = || Command::new(env!("CARGO_BIN_EXE_cairnc"))
-        .args(["proof", "verify"]).arg(&fx.proof_path)
-        .arg("--out").arg(&fx.out_dir).arg("--source-root").arg(&fx.src_dir)
-        .arg("--proof-sha256").arg(&pin).output().unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_cairnc"))
+            .args(["proof", "verify"])
+            .arg(&fx.proof_path)
+            .arg("--out")
+            .arg(&fx.out_dir)
+            .arg("--source-root")
+            .arg(&fx.src_dir)
+            .arg("--proof-sha256")
+            .arg(&pin)
+            .output()
+            .unwrap()
+    };
     assert!(check().status.success());
     // A different, even semantically equivalent, manifest is not the pin.
     fs::write(&fx.proof_path, format!("{}\n", fx.proof_text)).unwrap();
@@ -345,12 +374,20 @@ fn emitted_target_inventory_requires_each_selected_digest() {
     let tmp = TempDir::new("inventory");
     fs::write(tmp.path().join("base.ca"), BASE_CA).unwrap();
     let out = tmp.path().join("out");
-    let build = Command::new(env!("CARGO_BIN_EXE_cairnc")).current_dir(tmp.path())
-        .args(["build", "base.ca", "--out", "out", "--emit-all"]).output().unwrap();
+    let build = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(tmp.path())
+        .args(["build", "base.ca", "--out", "out", "--emit-all"])
+        .output()
+        .unwrap();
     assert!(build.status.success(), "{build:?}");
     let path = out.join("cairn.proof.json");
     let original = fs::read_to_string(&path).unwrap();
-    for (ext, field) in [("rs", "rust_sha256"), ("go", "go_sha256"), ("ts", "ts_sha256"), ("py", "py_sha256")] {
+    for (ext, field) in [
+        ("rs", "rust_sha256"),
+        ("go", "go_sha256"),
+        ("ts", "ts_sha256"),
+        ("py", "py_sha256"),
+    ] {
         fs::remove_file(out.join(format!("cairn_verified.{ext}"))).unwrap();
         fs::write(&path, without_proof_field(&original, field)).unwrap();
         assert!(matches!(verify_proof(&path, &out, tmp.path()).unwrap(),
@@ -362,8 +399,10 @@ fn emitted_target_inventory_requires_each_selected_digest() {
     // A leftover output from another build is not part of a no-target proof.
     let fx = build_native_fixture("unlisted");
     fs::write(fx.out_dir.join("cairn_verified.rs"), "// stale").unwrap();
-    assert!(matches!(verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::Malformed { reason } if reason.contains("undeclared")));
+    assert!(
+        matches!(verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
+        ProofStatus::Malformed { reason } if reason.contains("undeclared"))
+    );
 }
 
 #[test]
@@ -377,7 +416,10 @@ fn canonical_ir_on_disk_tampered_forged_and_missing_detected() {
     fs::write(&ir_path, &bad_ir).unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::CanonicalIr, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::CanonicalIr,
+            ..
+        }
     ));
 
     // Forging canonical_ir_sha256 to match tampered cairn.ir.json still fails regen check.
@@ -389,7 +431,10 @@ fn canonical_ir_on_disk_tampered_forged_and_missing_detected() {
     .unwrap();
     assert!(matches!(
         verify_proof(&fx.proof_path, &fx.out_dir, &fx.src_dir).unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::CanonicalIr, .. }
+        ProofStatus::DigestMismatch {
+            field: ProofField::CanonicalIr,
+            ..
+        }
     ));
 
     // Missing cairn.ir.json => MissingArtifact naming cairn.ir.json.
@@ -409,7 +454,11 @@ fn forged_verified_cases_detected() {
     for forged in [actual_cases + 1, 999_999] {
         fs::write(
             &fx.proof_path,
-            with_proof_field(&fx.proof_text, "verified_cases", Json::Number(forged as i64)),
+            with_proof_field(
+                &fx.proof_text,
+                "verified_cases",
+                Json::Number(forged as i64),
+            ),
         )
         .unwrap();
         assert_eq!(
@@ -472,9 +521,9 @@ op extern "exec" run_true as "/usr/bin/true"() -> i32
     // rep_i32 (literals 0, 1, 10): {MIN, -1, 0, 1, 2, 9, 10, 11, MAX} = 9
     // with_struct (literal 42): 2 * 3 * {MIN, -1, 0, 1, 41, 42, 43, MAX} = 48
     // run_true (extern "exec"): 1
-    // ext_skip (extern "c"): skipped (0)
-    // total = 65
-    assert_eq!(expected_verified_cases(&prog), 65);
+    // ext_skip (extern "c"): (x: i32 -> 5 reps) * (b: bool -> 2) = 10
+    // total = 75
+    assert_eq!(expected_verified_cases(&prog), 75);
 
     let fx = build_native_fixture("cases_match");
     let (units, _) =
@@ -544,12 +593,17 @@ fn extern_policy_verification_real_vs_stubbed_and_malformed_metadata() {
         for incomplete in [
             without_proof_field(&fx.proof_text, "extern_policy"),
             without_proof_field(&fx.proof_text, "extern_stubbed"),
-            without_proof_field(&without_proof_field(&fx.proof_text, "extern_policy"), "extern_stubbed"),
+            without_proof_field(
+                &without_proof_field(&fx.proof_text, "extern_policy"),
+                "extern_stubbed",
+            ),
         ] {
             fs::write(&fx.proof_path, incomplete).unwrap();
             for policy in [ExternPolicy::RequireReal, ExternPolicy::AllowStubs] {
-                assert!(matches!(verify_proof_with_policy(&fx.proof_path, &fx.out_dir, &fx.src_dir, policy).unwrap(),
-                    ProofStatus::Malformed { reason } if reason.contains("extern_policy") && reason.contains("extern_stubbed")));
+                assert!(
+                    matches!(verify_proof_with_policy(&fx.proof_path, &fx.out_dir, &fx.src_dir, policy).unwrap(),
+                    ProofStatus::Malformed { reason } if reason.contains("extern_policy") && reason.contains("extern_stubbed"))
+                );
             }
         }
     }
@@ -586,20 +640,41 @@ fn extern_policy_verification_real_vs_stubbed_and_malformed_metadata() {
             ProofStatus::Malformed { reason } => {
                 assert!(reason.contains("no_such_extern_sym"), "{reason}");
             }
-            other => panic!("expected Malformed for unknown symbol under {policy:?}, got {other:?}"),
+            other => {
+                panic!("expected Malformed for unknown symbol under {policy:?}, got {other:?}")
+            }
         }
     }
 
     // Invalid extern_policy and extern_stubbed shapes => Malformed.
     let malformed_cases = [
-        with_proof_field(&stub_fx.proof_text, "extern_policy", Json::String("bogus".into())),
+        with_proof_field(
+            &stub_fx.proof_text,
+            "extern_policy",
+            Json::String("bogus".into()),
+        ),
         with_proof_field(&stub_fx.proof_text, "extern_policy", Json::Number(1)),
-        with_proof_field(&stub_fx.proof_text, "extern_stubbed", Json::String("ext_ok_sym".into())),
-        with_proof_field(&stub_fx.proof_text, "extern_stubbed", Json::Array(vec![Json::String(String::new())])),
-        with_proof_field(&stub_fx.proof_text, "extern_stubbed", Json::Array(vec![Json::Number(1)])),
+        with_proof_field(
+            &stub_fx.proof_text,
+            "extern_stubbed",
+            Json::String("ext_ok_sym".into()),
+        ),
+        with_proof_field(
+            &stub_fx.proof_text,
+            "extern_stubbed",
+            Json::Array(vec![Json::String(String::new())]),
+        ),
+        with_proof_field(
+            &stub_fx.proof_text,
+            "extern_stubbed",
+            Json::Array(vec![Json::Number(1)]),
+        ),
     ];
     for body in malformed_cases {
-        assert!(parse_proof(&body).is_err(), "expected parse error for {body}");
+        assert!(
+            parse_proof(&body).is_err(),
+            "expected parse error for {body}"
+        );
         fs::write(&stub_fx.proof_path, &body).unwrap();
         assert!(matches!(
             verify_proof(&stub_fx.proof_path, &stub_fx.out_dir, &stub_fx.src_dir).unwrap(),
@@ -633,7 +708,10 @@ fn source_path_safety_rejects_duplicates_and_traversal() {
     let proof_text = fs::read_to_string(&report.proof_path).unwrap();
 
     // Valid relative subdirectory path is preserved and accepted.
-    assert_eq!(parse_proof(&proof_text).unwrap().sources[0].0, "sub/base.ca");
+    assert_eq!(
+        parse_proof(&proof_text).unwrap().sources[0].0,
+        "sub/base.ca"
+    );
     assert!(matches!(
         verify_proof(&report.proof_path, &out_dir, &src_dir).unwrap(),
         ProofStatus::Valid { .. }
@@ -662,9 +740,18 @@ fn source_path_safety_rejects_duplicates_and_traversal() {
     }
 
     // Traversal, absolute, empty, and dot-only paths => Malformed.
-    for bad in ["../escape.ca", "sub/../../escape.ca", "/abs/path.ca", "", "."] {
+    for bad in [
+        "../escape.ca",
+        "sub/../../escape.ca",
+        "/abs/path.ca",
+        "",
+        ".",
+    ] {
         let body = with_proof_field(&proof_text, "sources", Json::Array(vec![src_entry(bad)]));
-        assert!(parse_proof(&body).is_err(), "expected rejection for `{bad}`");
+        assert!(
+            parse_proof(&body).is_err(),
+            "expected rejection for `{bad}`"
+        );
         fs::write(&report.proof_path, &body).unwrap();
         assert!(matches!(
             verify_proof(&report.proof_path, &out_dir, &src_dir).unwrap(),
@@ -687,11 +774,24 @@ fn hardened_verification_spawns_zero_compiler_or_archiver_processes() {
     // Valid proof.
     let ok = run_cairnc(
         fx._tmp.path(),
-        &["proof", "verify", proof_arg, "--out", out_arg, "--source-root", src_arg],
+        &[
+            "proof",
+            "verify",
+            proof_arg,
+            "--out",
+            out_arg,
+            "--source-root",
+            src_arg,
+        ],
         &fake_bin,
         &fake_log,
     );
-    assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
     assert!(String::from_utf8_lossy(&ok.stdout).contains("VALID"));
 
     // Tampered cairn.h.
@@ -700,7 +800,15 @@ fn hardened_verification_spawns_zero_compiler_or_archiver_processes() {
     fs::write(&header_path, b"/* tampered */").unwrap();
     let bad_h = run_cairnc(
         fx._tmp.path(),
-        &["proof", "verify", proof_arg, "--out", out_arg, "--source-root", src_arg],
+        &[
+            "proof",
+            "verify",
+            proof_arg,
+            "--out",
+            out_arg,
+            "--source-root",
+            src_arg,
+        ],
         &fake_bin,
         &fake_log,
     );
@@ -714,7 +822,15 @@ fn hardened_verification_spawns_zero_compiler_or_archiver_processes() {
     fs::write(&ir_path, b"{}").unwrap();
     let bad_ir = run_cairnc(
         fx._tmp.path(),
-        &["proof", "verify", proof_arg, "--out", out_arg, "--source-root", src_arg],
+        &[
+            "proof",
+            "verify",
+            proof_arg,
+            "--out",
+            out_arg,
+            "--source-root",
+            src_arg,
+        ],
         &fake_bin,
         &fake_log,
     );
@@ -730,7 +846,15 @@ fn hardened_verification_spawns_zero_compiler_or_archiver_processes() {
     .unwrap();
     let bad_cases = run_cairnc(
         fx._tmp.path(),
-        &["proof", "verify", proof_arg, "--out", out_arg, "--source-root", src_arg],
+        &[
+            "proof",
+            "verify",
+            proof_arg,
+            "--out",
+            out_arg,
+            "--source-root",
+            src_arg,
+        ],
         &fake_bin,
         &fake_log,
     );

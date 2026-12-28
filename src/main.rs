@@ -18,8 +18,8 @@ use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
 use cairn::proof::{
-    PROOF_SCHEMA, ProofStatus, ProofSummary, protocols_json, summarize_proof, verify_proof_with_pin,
-    verify_self_bootstrap,
+    PROOF_SCHEMA, ProofStatus, ProofSummary, protocols_json, summarize_proof,
+    verify_proof_with_pin, verify_self_bootstrap,
 };
 use cairn::sha256::sha256_hex;
 use cairn::smt::ProtocolProofRecord;
@@ -49,7 +49,14 @@ impl ExitStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CliErrorKind { Usage, Input, Check, Verify, Lock, Proof }
+pub enum CliErrorKind {
+    Usage,
+    Input,
+    Check,
+    Verify,
+    Lock,
+    Proof,
+}
 
 impl CliErrorKind {
     pub const fn as_str(self) -> &'static str {
@@ -74,19 +81,32 @@ impl CliErrorKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliError { pub kind: CliErrorKind, pub message: String }
+pub struct CliError {
+    pub kind: CliErrorKind,
+    pub message: String,
+}
 
 impl CliError {
     pub fn new(kind: CliErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into() }
+        Self {
+            kind,
+            message: message.into(),
+        }
     }
-    pub fn usage(message: impl Into<String>) -> Self { Self::new(CliErrorKind::Usage, message) }
-    pub const fn exit_status(&self) -> ExitStatus { self.kind.exit_status() }
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self::new(CliErrorKind::Usage, message)
+    }
+    pub const fn exit_status(&self) -> ExitStatus {
+        self.kind.exit_status()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Check { files: Vec<PathBuf>, json: bool },
+    Check {
+        files: Vec<PathBuf>,
+        json: bool,
+    },
     Build {
         files: Vec<PathBuf>,
         out_dir: PathBuf,
@@ -104,10 +124,27 @@ pub enum Command {
         lock_path: Option<PathBuf>,
         json: bool,
     },
-    ProofVerify { proof_path: PathBuf, out_dir: PathBuf, source_root: PathBuf, proof_sha256: Option<String>, require_real_externs: bool, json: bool },
-    ProofSummary { proof_path: PathBuf, out_dir: PathBuf, source_root: PathBuf, require_real_externs: bool, json: bool },
-    SelfVerify { json: bool },
-    Help { json: bool },
+    ProofVerify {
+        proof_path: PathBuf,
+        out_dir: PathBuf,
+        source_root: PathBuf,
+        proof_sha256: Option<String>,
+        require_real_externs: bool,
+        json: bool,
+    },
+    ProofSummary {
+        proof_path: PathBuf,
+        out_dir: PathBuf,
+        source_root: PathBuf,
+        require_real_externs: bool,
+        json: bool,
+    },
+    SelfVerify {
+        json: bool,
+    },
+    Help {
+        json: bool,
+    },
 }
 
 impl Command {
@@ -125,9 +162,13 @@ impl Command {
 
     pub const fn is_json(&self) -> bool {
         match self {
-            Self::Check { json, .. } | Self::Build { json, .. } | Self::Verify { json, .. }
-            | Self::ProofVerify { json, .. } | Self::ProofSummary { json, .. }
-            | Self::SelfVerify { json } | Self::Help { json } => *json,
+            Self::Check { json, .. }
+            | Self::Build { json, .. }
+            | Self::Verify { json, .. }
+            | Self::ProofVerify { json, .. }
+            | Self::ProofSummary { json, .. }
+            | Self::SelfVerify { json }
+            | Self::Help { json } => *json,
         }
     }
 }
@@ -152,24 +193,57 @@ pub struct CliReport {
 }
 
 impl CliReport {
-    pub fn ok(command: &str, message: Option<String>, verified_cases: Option<u64>, ir_sha256: Option<String>) -> Self {
+    pub fn ok(
+        command: &str,
+        message: Option<String>,
+        verified_cases: Option<u64>,
+        ir_sha256: Option<String>,
+    ) -> Self {
         Self {
-            schema: CLI_SCHEMA, ok: true, command: command.to_owned(), kind: None, message,
-            verified_cases, ir_sha256, rust_sha256: None, go_sha256: None, ts_sha256: None,
-            py_sha256: None, backend: None, extern_policy: None, cache_hit: None, protocols: Vec::new(),
+            schema: CLI_SCHEMA,
+            ok: true,
+            command: command.to_owned(),
+            kind: None,
+            message,
+            verified_cases,
+            ir_sha256,
+            rust_sha256: None,
+            go_sha256: None,
+            ts_sha256: None,
+            py_sha256: None,
+            backend: None,
+            extern_policy: None,
+            cache_hit: None,
+            protocols: Vec::new(),
         }
     }
 
     pub fn err(command: &str, err: &CliError) -> Self {
         Self {
-            schema: CLI_SCHEMA, ok: false, command: command.to_owned(), kind: Some(err.kind),
-            message: Some(err.message.clone()), verified_cases: None, ir_sha256: None,
-            rust_sha256: None, go_sha256: None, ts_sha256: None, py_sha256: None,
-            backend: None, extern_policy: None, cache_hit: None, protocols: Vec::new(),
+            schema: CLI_SCHEMA,
+            ok: false,
+            command: command.to_owned(),
+            kind: Some(err.kind),
+            message: Some(err.message.clone()),
+            verified_cases: None,
+            ir_sha256: None,
+            rust_sha256: None,
+            go_sha256: None,
+            ts_sha256: None,
+            py_sha256: None,
+            backend: None,
+            extern_policy: None,
+            cache_hit: None,
+            protocols: Vec::new(),
         }
     }
 
-    pub fn with_telemetry(mut self, backend: Option<String>, extern_policy: Option<String>, cache_hit: Option<bool>) -> Self {
+    pub fn with_telemetry(
+        mut self,
+        backend: Option<String>,
+        extern_policy: Option<String>,
+        cache_hit: Option<bool>,
+    ) -> Self {
         self.backend = backend;
         self.extern_policy = extern_policy;
         self.cache_hit = cache_hit;
@@ -182,32 +256,77 @@ impl CliReport {
             ("ok".to_owned(), Json::Bool(self.ok)),
             ("command".to_owned(), Json::String(self.command.clone())),
         ];
-        if let Some(kind) = self.kind { entries.push(("kind".to_owned(), Json::String(kind.as_str().to_owned()))); }
-        if let Some(msg) = &self.message { entries.push(("message".to_owned(), Json::String(msg.clone()))); }
-        if let Some(n) = self.verified_cases { entries.push(("verified_cases".to_owned(), Json::Number(i64::try_from(n).unwrap_or(i64::MAX)))); }
-        if let Some(ir) = &self.ir_sha256 { entries.push(("ir_sha256".to_owned(), Json::String(ir.clone()))); }
-        if let Some(rs) = &self.rust_sha256 { entries.push(("rust_sha256".to_owned(), Json::String(rs.clone()))); }
-        if let Some(gs) = &self.go_sha256 { entries.push(("go_sha256".to_owned(), Json::String(gs.clone()))); }
-        if let Some(ts) = &self.ts_sha256 { entries.push(("ts_sha256".to_owned(), Json::String(ts.clone()))); }
-        if let Some(ps) = &self.py_sha256 { entries.push(("py_sha256".to_owned(), Json::String(ps.clone()))); }
-        if let Some(b) = &self.backend { entries.push(("backend".to_owned(), Json::String(b.clone()))); }
-        if let Some(ep) = &self.extern_policy { entries.push(("extern_policy".to_owned(), Json::String(ep.clone()))); }
-        if let Some(hit) = self.cache_hit { entries.push(("cache_hit".to_owned(), Json::Bool(hit))); }
-        if !self.protocols.is_empty() { entries.push(("protocols".into(), protocols_json(&self.protocols))); }
+        if let Some(kind) = self.kind {
+            entries.push(("kind".to_owned(), Json::String(kind.as_str().to_owned())));
+        }
+        if let Some(msg) = &self.message {
+            entries.push(("message".to_owned(), Json::String(msg.clone())));
+        }
+        if let Some(n) = self.verified_cases {
+            entries.push((
+                "verified_cases".to_owned(),
+                Json::Number(i64::try_from(n).unwrap_or(i64::MAX)),
+            ));
+        }
+        if let Some(ir) = &self.ir_sha256 {
+            entries.push(("ir_sha256".to_owned(), Json::String(ir.clone())));
+        }
+        if let Some(rs) = &self.rust_sha256 {
+            entries.push(("rust_sha256".to_owned(), Json::String(rs.clone())));
+        }
+        if let Some(gs) = &self.go_sha256 {
+            entries.push(("go_sha256".to_owned(), Json::String(gs.clone())));
+        }
+        if let Some(ts) = &self.ts_sha256 {
+            entries.push(("ts_sha256".to_owned(), Json::String(ts.clone())));
+        }
+        if let Some(ps) = &self.py_sha256 {
+            entries.push(("py_sha256".to_owned(), Json::String(ps.clone())));
+        }
+        if let Some(b) = &self.backend {
+            entries.push(("backend".to_owned(), Json::String(b.clone())));
+        }
+        if let Some(ep) = &self.extern_policy {
+            entries.push(("extern_policy".to_owned(), Json::String(ep.clone())));
+        }
+        if let Some(hit) = self.cache_hit {
+            entries.push(("cache_hit".to_owned(), Json::Bool(hit)));
+        }
+        if !self.protocols.is_empty() {
+            entries.push(("protocols".into(), protocols_json(&self.protocols)));
+        }
         Json::Object(entries).to_json()
     }
 }
 
-struct CliOutcome { human_stdout: String, report: CliReport }
+struct CliOutcome {
+    human_stdout: String,
+    report: CliReport,
+}
 
 impl CliOutcome {
-    fn ok(command: &str, human_stdout: String, cases: Option<u64>, ir_sha256: Option<String>) -> Self {
+    fn ok(
+        command: &str,
+        human_stdout: String,
+        cases: Option<u64>,
+        ir_sha256: Option<String>,
+    ) -> Self {
         let report = CliReport::ok(command, Some(human_stdout.clone()), cases, ir_sha256);
-        Self { human_stdout, report }
+        Self {
+            human_stdout,
+            report,
+        }
     }
 
-    fn with_telemetry(mut self, backend: Option<String>, extern_policy: Option<String>, cache_hit: Option<bool>) -> Self {
-        self.report = self.report.with_telemetry(backend, extern_policy, cache_hit);
+    fn with_telemetry(
+        mut self,
+        backend: Option<String>,
+        extern_policy: Option<String>,
+        cache_hit: Option<bool>,
+    ) -> Self {
+        self.report = self
+            .report
+            .with_telemetry(backend, extern_policy, cache_hit);
         self
     }
 
@@ -221,7 +340,13 @@ impl CliOutcome {
         self
     }
 
-    fn with_emitted_digests(mut self, rust: Option<String>, go: Option<String>, ts: Option<String>, py: Option<String>) -> Self {
+    fn with_emitted_digests(
+        mut self,
+        rust: Option<String>,
+        go: Option<String>,
+        ts: Option<String>,
+        py: Option<String>,
+    ) -> Self {
         self.report.rust_sha256 = rust;
         self.report.go_sha256 = go;
         self.report.ts_sha256 = ts;
@@ -237,13 +362,19 @@ enum ExecOutcome {
 
 fn protocol_status(protocols: &[ProtocolProofRecord]) -> String {
     let total = protocols.len();
-    if total == 0 { return String::new(); }
+    if total == 0 {
+        return String::new();
+    }
     let ind = protocols.iter().filter(|p| p.inductive).count();
     format!(", protocols={total} (inductive={ind}/{total})")
 }
 
 fn format_proof_summary_human(summary: &ProofSummary) -> String {
-    let status = if summary.verified_ok { "VERIFIED" } else { "FAILED" };
+    let status = if summary.verified_ok {
+        "VERIFIED"
+    } else {
+        "FAILED"
+    };
     let policy = summary.extern_policy.as_deref().unwrap_or("unspecified");
     let ir_part = match summary.ir_sha256.as_deref() {
         Some(ir) if ir.len() > 12 => &ir[..12],
@@ -274,7 +405,14 @@ fn main() -> ExitCode {
             let (json, name) = (cmd.is_json(), cmd.command_name());
             match execute(cmd) {
                 Ok(ExecOutcome::Standard(out)) => {
-                    println!("{}", if json { out.report.to_json() } else { out.human_stdout });
+                    println!(
+                        "{}",
+                        if json {
+                            out.report.to_json()
+                        } else {
+                            out.human_stdout
+                        }
+                    );
                     ExitStatus::Ok.to_exit_code()
                 }
                 Ok(ExecOutcome::ProofSummary(summary)) => {
@@ -291,27 +429,41 @@ fn main() -> ExitCode {
                         ExitStatus::Drift.to_exit_code()
                     }
                 }
-                Err(err) => { emit_error(name, &err, json); err.exit_status().to_exit_code() }
+                Err(err) => {
+                    emit_error(name, &err, json);
+                    err.exit_status().to_exit_code()
+                }
             }
         }
-        Err(err) => { emit_error(&cmd_hint, &err, json_hint); err.exit_status().to_exit_code() }
+        Err(err) => {
+            emit_error(&cmd_hint, &err, json_hint);
+            err.exit_status().to_exit_code()
+        }
     }
 }
 
 fn emit_error(command: &str, err: &CliError, json: bool) {
-    if json { println!("{}", CliReport::err(command, err).to_json()); }
-    else { eprintln!("cairnc error: {}", err.message); }
+    if json {
+        println!("{}", CliReport::err(command, err).to_json());
+    } else {
+        eprintln!("cairnc error: {}", err.message);
+    }
 }
 
 fn is_value_flag(arg: &str) -> bool {
-    matches!(arg, "--out" | "--lock" | "--extern" | "--source-root" | "--go-package" | "--proof-sha256")
+    matches!(
+        arg,
+        "--out" | "--lock" | "--extern" | "--source-root" | "--go-package" | "--proof-sha256"
+    )
 }
 
 fn detect_json_flag(args: &[String]) -> bool {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "--json" { return true; }
+        if arg == "--json" {
+            return true;
+        }
         i += if is_value_flag(arg) { 2 } else { 1 };
     }
     false
@@ -326,12 +478,15 @@ fn detect_command_name(args: &[String]) -> String {
             "--help" | "-h" => return "help".to_owned(),
             "proof" => {
                 let mut j = i + 1;
-                while j < args.len() && args[j] == "--json" { j += 1; }
+                while j < args.len() && args[j] == "--json" {
+                    j += 1;
+                }
                 return match args.get(j).map(String::as_str) {
                     Some("verify") => "proof verify",
                     Some("summary") => "proof summary",
                     _ => "proof",
-                }.to_owned();
+                }
+                .to_owned();
             }
             a @ ("check" | "build" | "verify" | "self-verify") => return a.to_owned(),
             _ => break,
@@ -340,15 +495,25 @@ fn detect_command_name(args: &[String]) -> String {
     "cairnc".to_owned()
 }
 
-fn take_or_eq(args: &[String], i: &mut usize, flag: &str, what: &str) -> Result<Option<PathBuf>, CliError> {
+fn take_or_eq(
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+    what: &str,
+) -> Result<Option<PathBuf>, CliError> {
     let arg = args[*i].as_str();
     if arg == flag {
         *i += 1;
-        let v = args.get(*i).filter(|s| !s.is_empty()).ok_or_else(|| CliError::usage(format!("{flag} requires {what}")))?;
+        let v = args
+            .get(*i)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CliError::usage(format!("{flag} requires {what}")))?;
         return Ok(Some(PathBuf::from(v)));
     }
     if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
-        if rest.is_empty() { return Err(CliError::usage(format!("{flag} requires {what}"))); }
+        if rest.is_empty() {
+            return Err(CliError::usage(format!("{flag} requires {what}")));
+        }
         return Ok(Some(PathBuf::from(rest)));
     }
     Ok(None)
@@ -359,24 +524,34 @@ fn unknown_flag_error(flag: &str) -> CliError {
 }
 
 pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
-    if args.is_empty() { return Err(CliError::usage(usage())); }
+    if args.is_empty() {
+        return Err(CliError::usage(usage()));
+    }
     let mut json = detect_json_flag(args);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--json" => { json = true; i += 1; }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
             "--help" | "-h" => return Ok(Command::Help { json }),
             other if other.starts_with('-') => return Err(unknown_flag_error(other)),
             _ => break,
         }
     }
-    let Some(cmd) = args.get(i).map(String::as_str) else { return Err(CliError::usage(usage())); };
+    let Some(cmd) = args.get(i).map(String::as_str) else {
+        return Err(CliError::usage(usage()));
+    };
     let rest = &args[i + 1..];
     match cmd {
         "proof" => parse_proof_args(rest, json),
         "self-verify" => parse_self_verify_args(rest, json),
         "check" | "build" | "verify" => parse_unit_command(cmd, rest, json),
-        _ => Err(CliError::usage(format!("unknown subcommand `{cmd}`\n{}", usage()))),
+        _ => Err(CliError::usage(format!(
+            "unknown subcommand `{cmd}`\n{}",
+            usage()
+        ))),
     }
 }
 
@@ -386,7 +561,12 @@ fn parse_self_verify_args(args: &[String], mut json: bool) -> Result<Command, Cl
             "--json" => json = true,
             "--help" | "-h" => return Ok(Command::Help { json }),
             other if other.starts_with('-') => return Err(unknown_flag_error(other)),
-            other => return Err(CliError::usage(format!("unexpected argument `{other}`\n{}", usage()))),
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument `{other}`\n{}",
+                    usage()
+                )));
+            }
         }
     }
     Ok(Command::SelfVerify { json })
@@ -401,39 +581,78 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "--json" { json = true; }
-        else if matches!(arg, "--help" | "-h") { return Ok(Command::Help { json }); }
-        else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")? { out_dir = Some(v); }
-        else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--lock", "a lock file path")? { lock_path = Some(v); }
-        else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--extern", "a file path")? { extern_inputs.push(v); }
-        else if build_flags && arg == "--allow-extern-stubs" { extern_policy = ExternPolicy::AllowStubs; }
-        else if cmd == "build" && arg == "--emit-rust" { emit_targets.rust = true; }
-        else if cmd == "build" && arg == "--emit-go" { emit_targets.go = true; }
-        else if cmd == "build" && let Some(v) = take_or_eq(args, &mut i, "--go-package", "a Go package name")? {
+        if arg == "--json" {
+            json = true;
+        } else if matches!(arg, "--help" | "-h") {
+            return Ok(Command::Help { json });
+        } else if build_flags
+            && let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")?
+        {
+            out_dir = Some(v);
+        } else if build_flags
+            && let Some(v) = take_or_eq(args, &mut i, "--lock", "a lock file path")?
+        {
+            lock_path = Some(v);
+        } else if build_flags && let Some(v) = take_or_eq(args, &mut i, "--extern", "a file path")?
+        {
+            extern_inputs.push(v);
+        } else if build_flags && arg == "--allow-extern-stubs" {
+            extern_policy = ExternPolicy::AllowStubs;
+        } else if cmd == "build" && arg == "--emit-rust" {
+            emit_targets.rust = true;
+        } else if cmd == "build" && arg == "--emit-go" {
+            emit_targets.go = true;
+        } else if cmd == "build"
+            && let Some(v) = take_or_eq(args, &mut i, "--go-package", "a Go package name")?
+        {
             let pkg = v.to_string_lossy().into_owned();
             validate_go_package_name(&pkg).map_err(CliError::usage)?;
             emit_targets.go = true;
             emit_targets.go_package = Some(pkg);
-        }
-        else if cmd == "build" && arg == "--emit-ts" { emit_targets.ts = true; }
-        else if cmd == "build" && arg == "--emit-py" { emit_targets.py = true; }
-        else if cmd == "build" && arg == "--verify-emitted" { emit_targets.verify_emitted = true; }
-        else if cmd == "build" && arg == "--emit-all" {
+        } else if cmd == "build" && arg == "--emit-ts" {
+            emit_targets.ts = true;
+        } else if cmd == "build" && arg == "--emit-py" {
+            emit_targets.py = true;
+        } else if cmd == "build" && arg == "--verify-emitted" {
+            emit_targets.verify_emitted = true;
+        } else if cmd == "build" && arg == "--emit-all" {
             emit_targets.rust = true;
             emit_targets.go = true;
             emit_targets.ts = true;
             emit_targets.py = true;
+        } else if arg.starts_with('-') {
+            return Err(unknown_flag_error(arg));
+        } else {
+            files.push(PathBuf::from(arg));
         }
-        else if arg.starts_with('-') { return Err(unknown_flag_error(arg)); }
-        else { files.push(PathBuf::from(arg)); }
         i += 1;
     }
-    if files.is_empty() { return Err(CliError::usage(format!("no `.ca` input files provided\n{}", usage()))); }
+    if files.is_empty() {
+        return Err(CliError::usage(format!(
+            "no `.ca` input files provided\n{}",
+            usage()
+        )));
+    }
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
     Ok(match cmd {
         "check" => Command::Check { files, json },
-        "build" => Command::Build { files, out_dir, extern_inputs, extern_policy, lock_path, emit_targets, json },
-        _ => Command::Verify { files, out_dir, extern_inputs, extern_policy, lock_path, json },
+        "build" => Command::Build {
+            files,
+            out_dir,
+            extern_inputs,
+            extern_policy,
+            lock_path,
+            emit_targets,
+            json,
+        },
+        _ => Command::Verify {
+            files,
+            out_dir,
+            extern_inputs,
+            extern_policy,
+            lock_path,
+            json,
+        },
     })
 }
 
@@ -441,13 +660,19 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--json" => { json = true; i += 1; }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
             "--help" | "-h" => return Ok(Command::Help { json }),
             _ => break,
         }
     }
     let Some(subcmd @ ("verify" | "summary")) = args.get(i).map(String::as_str) else {
-        return Err(CliError::usage(format!("expected `proof verify` or `proof summary`\n{}", usage())));
+        return Err(CliError::usage(format!(
+            "expected `proof verify` or `proof summary`\n{}",
+            usage()
+        )));
     };
     i += 1;
     let (mut proof_path, mut out_dir, mut source_root) = (None, None, None);
@@ -455,24 +680,43 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
     let mut proof_sha256 = None;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "--json" { json = true; }
-        else if matches!(arg, "--help" | "-h") { return Ok(Command::Help { json }); }
-        else if subcmd == "verify" && let Some(v) = take_or_eq(args, &mut i, "--proof-sha256", "a SHA-256 digest")? {
+        if arg == "--json" {
+            json = true;
+        } else if matches!(arg, "--help" | "-h") {
+            return Ok(Command::Help { json });
+        } else if subcmd == "verify"
+            && let Some(v) = take_or_eq(args, &mut i, "--proof-sha256", "a SHA-256 digest")?
+        {
             let pin = v.to_string_lossy();
-            if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) || proof_sha256.is_some() {
-                return Err(CliError::usage("--proof-sha256 requires a single 64-digit hexadecimal digest"));
+            if pin.len() != 64
+                || !pin.bytes().all(|b| b.is_ascii_hexdigit())
+                || proof_sha256.is_some()
+            {
+                return Err(CliError::usage(
+                    "--proof-sha256 requires a single 64-digit hexadecimal digest",
+                ));
             }
             proof_sha256 = Some(pin.to_ascii_lowercase());
+        } else if arg == "--require-real-externs" {
+            require_real_externs = true;
+        } else if let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")? {
+            out_dir = Some(v);
+        } else if let Some(v) = take_or_eq(args, &mut i, "--source-root", "a directory path")? {
+            source_root = Some(v);
+        } else if arg.starts_with('-') {
+            return Err(unknown_flag_error(arg));
+        } else if proof_path.is_none() {
+            proof_path = Some(PathBuf::from(arg));
+        } else {
+            return Err(CliError::usage(format!(
+                "unexpected argument `{arg}`\n{}",
+                usage()
+            )));
         }
-        else if arg == "--require-real-externs" { require_real_externs = true; }
-        else if let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")? { out_dir = Some(v); }
-        else if let Some(v) = take_or_eq(args, &mut i, "--source-root", "a directory path")? { source_root = Some(v); }
-        else if arg.starts_with('-') { return Err(unknown_flag_error(arg)); }
-        else if proof_path.is_none() { proof_path = Some(PathBuf::from(arg)); }
-        else { return Err(CliError::usage(format!("unexpected argument `{arg}`\n{}", usage()))); }
         i += 1;
     }
-    let proof_path = proof_path.ok_or_else(|| CliError::usage(format!("missing proof file path\n{}", usage())))?;
+    let proof_path = proof_path
+        .ok_or_else(|| CliError::usage(format!("missing proof file path\n{}", usage())))?;
     let source_root = source_root.unwrap_or_else(|| PathBuf::from("."));
     if subcmd == "summary" {
         let out_dir = out_dir.unwrap_or_else(|| {
@@ -482,40 +726,74 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf()
         });
-        return Ok(Command::ProofSummary { proof_path, out_dir, source_root, require_real_externs, json });
+        return Ok(Command::ProofSummary {
+            proof_path,
+            out_dir,
+            source_root,
+            require_real_externs,
+            json,
+        });
     }
-    let out_dir = out_dir.ok_or_else(|| CliError::usage(format!("--out is required\n{}", usage())))?;
-    Ok(Command::ProofVerify { proof_path, out_dir, source_root, proof_sha256, require_real_externs, json })
+    let out_dir =
+        out_dir.ok_or_else(|| CliError::usage(format!("--out is required\n{}", usage())))?;
+    Ok(Command::ProofVerify {
+        proof_path,
+        out_dir,
+        source_root,
+        proof_sha256,
+        require_real_externs,
+        json,
+    })
 }
 
 pub fn classify_lock_status(status: &LockStatus, lock_path: &Path) -> Result<(), CliError> {
     match status {
         LockStatus::CacheHit {} => Ok(()),
-        LockStatus::CacheMiss { .. } | LockStatus::Tampered { .. } => {
-            Err(CliError::new(CliErrorKind::Lock, lock_status_message(status, lock_path)))
-        }
+        LockStatus::CacheMiss { .. } | LockStatus::Tampered { .. } => Err(CliError::new(
+            CliErrorKind::Lock,
+            lock_status_message(status, lock_path),
+        )),
     }
 }
 
 pub fn classify_proof_status(status: ProofStatus) -> Result<(u64, String), CliError> {
     match status {
-        ProofStatus::Valid { verified_cases, canonical_ir_sha256 } => Ok((verified_cases, canonical_ir_sha256)),
-        ProofStatus::MissingArtifact { path } => Err(CliError::new(CliErrorKind::Proof, format!("proof missing artifact `{path}`"))),
-        ProofStatus::DigestMismatch { field, expected, actual } => Err(CliError::new(CliErrorKind::Proof, format!("proof digest mismatch on {field}: expected {expected}, actual {actual}"))),
-        ProofStatus::Malformed { reason } => Err(CliError::new(CliErrorKind::Proof, format!("malformed proof: {reason}"))),
+        ProofStatus::Valid {
+            verified_cases,
+            canonical_ir_sha256,
+        } => Ok((verified_cases, canonical_ir_sha256)),
+        ProofStatus::MissingArtifact { path } => Err(CliError::new(
+            CliErrorKind::Proof,
+            format!("proof missing artifact `{path}`"),
+        )),
+        ProofStatus::DigestMismatch {
+            field,
+            expected,
+            actual,
+        } => Err(CliError::new(
+            CliErrorKind::Proof,
+            format!("proof digest mismatch on {field}: expected {expected}, actual {actual}"),
+        )),
+        ProofStatus::Malformed { reason } => Err(CliError::new(
+            CliErrorKind::Proof,
+            format!("malformed proof: {reason}"),
+        )),
     }
 }
 
 type CheckedProgram = (ResolvedProgram, Vec<(String, String)>, String);
 
 pub fn prog_has_extern_c(prog: &ResolvedProgram) -> bool {
-    prog.units
-        .iter()
-        .any(|u| u.ops.iter().any(|op| matches!(op.body, OpBody::ExternC { .. })))
+    prog.units.iter().any(|u| {
+        u.ops
+            .iter()
+            .any(|op| matches!(op.body, OpBody::ExternC { .. }))
+    })
 }
 
 fn load_and_check(files: &[PathBuf]) -> Result<CheckedProgram, CliError> {
-    let (units, digests) = load_units_from_paths(files).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+    let (units, digests) =
+        load_units_from_paths(files).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
     let prog = check_program(units).map_err(|e| CliError::new(CliErrorKind::Check, e))?;
     let (_, ir_sha256) = emit_canonical_ir(&prog);
     Ok((prog, digests, ir_sha256))
@@ -536,27 +814,55 @@ fn format_verified_line(subcmd: &str, report: &BuildReport, lock: Option<&Path>)
     extra.push_str(&protocol_status(&report.protocols));
     let base = format!(
         "cairnc {subcmd}: VERIFIED ({} machine-code cases, backend={}, ir={}, archive={}, proof={}{extra})",
-        report.verified_cases, report.backend.as_str(), &report.ir_sha256[..12],
-        report.archive_path.display(), report.proof_path.display()
+        report.verified_cases,
+        report.backend.as_str(),
+        &report.ir_sha256[..12],
+        report.archive_path.display(),
+        report.proof_path.display()
     );
-    match lock { Some(p) => format!("{base} + lock {}", p.display()), None => base }
+    match lock {
+        Some(p) => format!("{base} + lock {}", p.display()),
+        None => base,
+    }
 }
 
 fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
     match cmd {
-        Command::Help { .. } => Ok(ExecOutcome::Standard(CliOutcome::ok("help", usage(), None, None))),
+        Command::Help { .. } => Ok(ExecOutcome::Standard(CliOutcome::ok(
+            "help",
+            usage(),
+            None,
+            None,
+        ))),
         Command::Check { files, .. } => {
             let (prog, _, ir_sha256) = load_and_check(&files)?;
-            let line = format!("cairnc check: OK ({} unit(s), ir_sha256={ir_sha256})", prog.units.len());
-            Ok(ExecOutcome::Standard(CliOutcome::ok("check", line, None, Some(ir_sha256))))
+            let line = format!(
+                "cairnc check: OK ({} unit(s), ir_sha256={ir_sha256})",
+                prog.units.len()
+            );
+            Ok(ExecOutcome::Standard(CliOutcome::ok(
+                "check",
+                line,
+                None,
+                Some(ir_sha256),
+            )))
         }
-        Command::Build { files, out_dir, extern_inputs, extern_policy, lock_path, emit_targets, json } => {
+        Command::Build {
+            files,
+            out_dir,
+            extern_inputs,
+            extern_policy,
+            lock_path,
+            emit_targets,
+            json,
+        } => {
             let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
             let archive_path = out_dir.join("libcairn.a");
             let header_path = out_dir.join("cairn.h");
             let has_extern_c = prog_has_extern_c(&prog);
             let extern_digests = if let Some(lock) = &lock_path {
-                let digests = hash_extern_inputs(&extern_inputs).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+                let digests = hash_extern_inputs(&extern_inputs)
+                    .map_err(|e| CliError::new(CliErrorKind::Input, e))?;
                 let spec = LockSpec {
                     sources: &source_digests,
                     ir_sha256: &ir_sha256,
@@ -570,23 +876,43 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 if matches!(status, LockStatus::CacheHit {}) {
                     let line = format!(
                         "cairnc build: CACHE HIT (lock={}, {} source(s), ir={}, archive={}) — no rebuild",
-                        lock.display(), source_digests.len(), &ir_sha256[..12], archive_path.display()
+                        lock.display(),
+                        source_digests.len(),
+                        &ir_sha256[..12],
+                        archive_path.display()
                     );
                     return Ok(ExecOutcome::Standard(
-                        CliOutcome::ok("build", line, None, Some(ir_sha256))
-                            .with_telemetry(None, Some(extern_policy.as_str().to_owned()), Some(true)),
+                        CliOutcome::ok("build", line, None, Some(ir_sha256)).with_telemetry(
+                            None,
+                            Some(extern_policy.as_str().to_owned()),
+                            Some(true),
+                        ),
                     ));
                 }
-                if !json { eprintln!("cairnc build: lock miss — {}; verifying and rebuilding", lock_status_message(&status, lock)); }
+                if !json {
+                    eprintln!(
+                        "cairnc build: lock miss — {}; verifying and rebuilding",
+                        lock_status_message(&status, lock)
+                    );
+                }
                 Some(digests)
             } else {
                 None
             };
-            let opts = BuildOptions { out_dir, extern_inputs, source_digests: source_digests.clone() };
-            let report = verify_and_build_with_targets(&prog, &opts, extern_policy, &emit_targets).map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
+            let opts = BuildOptions {
+                out_dir,
+                extern_inputs,
+                source_digests: source_digests.clone(),
+            };
+            let report = verify_and_build_with_targets(&prog, &opts, extern_policy, &emit_targets)
+                .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
             if let (Some(lock), Some(digests)) = (&lock_path, &extern_digests) {
-                let header_bytes = fs::read(&report.header_path)
-                    .map_err(|e| CliError::new(CliErrorKind::Lock, format!("read header `{}`: {e}", report.header_path.display())))?;
+                let header_bytes = fs::read(&report.header_path).map_err(|e| {
+                    CliError::new(
+                        CliErrorKind::Lock,
+                        format!("read header `{}`: {e}", report.header_path.display()),
+                    )
+                })?;
                 let header_sha256 = sha256_hex(&header_bytes);
                 let spec = LockSpec {
                     sources: &source_digests,
@@ -604,21 +930,49 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     ts_sha256: report.ts_sha256.as_deref(),
                     py_sha256: report.py_sha256.as_deref(),
                 };
-                write_lock_spec_with_targets(lock, &spec, &report.archive_sha256, &header_sha256, &emitted)
-                    .map_err(|e| CliError::new(CliErrorKind::Lock, e))?;
+                write_lock_spec_with_targets(
+                    lock,
+                    &spec,
+                    &report.archive_sha256,
+                    &header_sha256,
+                    &emitted,
+                )
+                .map_err(|e| CliError::new(CliErrorKind::Lock, e))?;
             }
             let line = format_verified_line("build", &report, lock_path.as_deref());
             Ok(ExecOutcome::Standard(
-                CliOutcome::ok("build", line, Some(report.verified_cases), Some(report.ir_sha256))
-                    .with_protocols(report.protocols)
-                    .with_emitted_digests(report.rust_sha256, report.go_sha256, report.ts_sha256, report.py_sha256)
-                    .with_telemetry(Some(report.backend.as_str().to_owned()), Some(report.extern_coverage.policy.as_str().to_owned()), Some(false)),
+                CliOutcome::ok(
+                    "build",
+                    line,
+                    Some(report.verified_cases),
+                    Some(report.ir_sha256),
+                )
+                .with_protocols(report.protocols)
+                .with_emitted_digests(
+                    report.rust_sha256,
+                    report.go_sha256,
+                    report.ts_sha256,
+                    report.py_sha256,
+                )
+                .with_telemetry(
+                    Some(report.backend.as_str().to_owned()),
+                    Some(report.extern_coverage.policy.as_str().to_owned()),
+                    Some(false),
+                ),
             ))
         }
-        Command::Verify { files, out_dir, extern_inputs, extern_policy, lock_path, .. } => {
+        Command::Verify {
+            files,
+            out_dir,
+            extern_inputs,
+            extern_policy,
+            lock_path,
+            ..
+        } => {
             let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
             if let Some(lock) = &lock_path {
-                let extern_digests = hash_extern_inputs(&extern_inputs).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+                let extern_digests = hash_extern_inputs(&extern_inputs)
+                    .map_err(|e| CliError::new(CliErrorKind::Input, e))?;
                 let spec = LockSpec {
                     sources: &source_digests,
                     ir_sha256: &ir_sha256,
@@ -630,32 +984,93 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 };
                 let status = evaluate_lock_spec(lock, &spec);
                 classify_lock_status(&status, lock)?;
-                let line = format!("cairnc verify: LOCK OK (lock={}, {} source(s), ir={})", lock.display(), source_digests.len(), &ir_sha256[..12]);
+                let line = format!(
+                    "cairnc verify: LOCK OK (lock={}, {} source(s), ir={})",
+                    lock.display(),
+                    source_digests.len(),
+                    &ir_sha256[..12]
+                );
                 return Ok(ExecOutcome::Standard(
-                    CliOutcome::ok("verify", line, None, Some(ir_sha256))
-                        .with_telemetry(None, Some(extern_policy.as_str().to_owned()), Some(true)),
+                    CliOutcome::ok("verify", line, None, Some(ir_sha256)).with_telemetry(
+                        None,
+                        Some(extern_policy.as_str().to_owned()),
+                        Some(true),
+                    ),
                 ));
             }
-            let opts = BuildOptions { out_dir, extern_inputs, source_digests };
-            let report = verify_and_build_with_policy(&prog, &opts, extern_policy).map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
+            let opts = BuildOptions {
+                out_dir,
+                extern_inputs,
+                source_digests,
+            };
+            let report = verify_and_build_with_policy(&prog, &opts, extern_policy)
+                .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
             let line = format_verified_line("verify", &report, None);
             Ok(ExecOutcome::Standard(
-                CliOutcome::ok("verify", line, Some(report.verified_cases), Some(report.ir_sha256))
-                    .with_protocols(report.protocols)
-                    .with_telemetry(Some(report.backend.as_str().to_owned()), Some(report.extern_coverage.policy.as_str().to_owned()), Some(false)),
+                CliOutcome::ok(
+                    "verify",
+                    line,
+                    Some(report.verified_cases),
+                    Some(report.ir_sha256),
+                )
+                .with_protocols(report.protocols)
+                .with_telemetry(
+                    Some(report.backend.as_str().to_owned()),
+                    Some(report.extern_coverage.policy.as_str().to_owned()),
+                    Some(false),
+                ),
             ))
         }
-        Command::ProofVerify { proof_path, out_dir, source_root, proof_sha256, require_real_externs, .. } => {
-            let policy = if require_real_externs { ExternPolicy::RequireReal } else { ExternPolicy::AllowStubs };
-            let (status, chain) = verify_proof_with_pin(&proof_path, &out_dir, &source_root, policy, proof_sha256.as_deref()).map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
+        Command::ProofVerify {
+            proof_path,
+            out_dir,
+            source_root,
+            proof_sha256,
+            require_real_externs,
+            ..
+        } => {
+            let policy = if require_real_externs {
+                ExternPolicy::RequireReal
+            } else {
+                ExternPolicy::AllowStubs
+            };
+            let (status, chain) = verify_proof_with_pin(
+                &proof_path,
+                &out_dir,
+                &source_root,
+                policy,
+                proof_sha256.as_deref(),
+            )
+            .map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
             let (cases, ir) = classify_proof_status(status)?;
             let protocols = chain.expect("valid proof has a chain").protocols;
-            let line = format!("cairnc proof: VALID (schema={PROOF_SCHEMA}, cases={cases}, ir={ir}{})", protocol_status(&protocols));
-            Ok(ExecOutcome::Standard(CliOutcome::ok("proof verify", line, Some(cases), Some(ir)).with_protocols(protocols)))
+            let line = format!(
+                "cairnc proof: VALID (schema={PROOF_SCHEMA}, cases={cases}, ir={ir}{})",
+                protocol_status(&protocols)
+            );
+            Ok(ExecOutcome::Standard(
+                CliOutcome::ok("proof verify", line, Some(cases), Some(ir))
+                    .with_protocols(protocols),
+            ))
         }
-        Command::ProofSummary { proof_path, out_dir, source_root, require_real_externs, .. } => {
-            let policy = if require_real_externs { ExternPolicy::RequireReal } else { ExternPolicy::AllowStubs };
-            Ok(ExecOutcome::ProofSummary(summarize_proof(&proof_path, &out_dir, &source_root, policy)))
+        Command::ProofSummary {
+            proof_path,
+            out_dir,
+            source_root,
+            require_real_externs,
+            ..
+        } => {
+            let policy = if require_real_externs {
+                ExternPolicy::RequireReal
+            } else {
+                ExternPolicy::AllowStubs
+            };
+            Ok(ExecOutcome::ProofSummary(summarize_proof(
+                &proof_path,
+                &out_dir,
+                &source_root,
+                policy,
+            )))
         }
         Command::SelfVerify { .. } => {
             let report = verify_self_bootstrap(Path::new("spec/intent"))
@@ -669,9 +1084,18 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 &report.release_llvm_ir_sha256[..12],
             );
             Ok(ExecOutcome::Standard(
-                CliOutcome::ok("self-verify", line, Some(report.verified_cases), Some(report.canonical_ir_sha256))
-                    .with_rust_sha256(Some(report.rust_sha256))
-                    .with_telemetry(Some(report.backend), Some(ExternPolicy::RequireReal.as_str().to_owned()), None),
+                CliOutcome::ok(
+                    "self-verify",
+                    line,
+                    Some(report.verified_cases),
+                    Some(report.canonical_ir_sha256),
+                )
+                .with_rust_sha256(Some(report.rust_sha256))
+                .with_telemetry(
+                    Some(report.backend),
+                    Some(ExternPolicy::RequireReal.as_str().to_owned()),
+                    None,
+                ),
             ))
         }
     }
@@ -687,15 +1111,29 @@ mod tests {
     use cairn::json::parse as parse_json;
     use cairn::proof::ProofField;
 
-    fn args(items: &[&str]) -> Vec<String> { items.iter().map(|s| (*s).to_owned()).collect() }
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
 
     #[test]
     fn exit_status_and_error_kind_mapping() {
-        assert_eq!((ExitStatus::Ok as u8, ExitStatus::Usage as u8, ExitStatus::Check as u8, ExitStatus::Verify as u8, ExitStatus::Drift as u8), (0, 2, 3, 4, 5));
+        assert_eq!(
+            (
+                ExitStatus::Ok as u8,
+                ExitStatus::Usage as u8,
+                ExitStatus::Check as u8,
+                ExitStatus::Verify as u8,
+                ExitStatus::Drift as u8
+            ),
+            (0, 2, 3, 4, 5)
+        );
         for (kind, name, code) in [
-            (CliErrorKind::Usage, "usage", ExitStatus::Usage), (CliErrorKind::Input, "input", ExitStatus::Check),
-            (CliErrorKind::Check, "check", ExitStatus::Check), (CliErrorKind::Verify, "verify", ExitStatus::Verify),
-            (CliErrorKind::Lock, "lock", ExitStatus::Drift), (CliErrorKind::Proof, "proof", ExitStatus::Drift),
+            (CliErrorKind::Usage, "usage", ExitStatus::Usage),
+            (CliErrorKind::Input, "input", ExitStatus::Check),
+            (CliErrorKind::Check, "check", ExitStatus::Check),
+            (CliErrorKind::Verify, "verify", ExitStatus::Verify),
+            (CliErrorKind::Lock, "lock", ExitStatus::Drift),
+            (CliErrorKind::Proof, "proof", ExitStatus::Drift),
         ] {
             assert_eq!(kind.as_str(), name);
             assert_eq!(kind.exit_status(), code);
@@ -704,29 +1142,67 @@ mod tests {
 
     #[test]
     fn parse_args_valid_commands_and_global_json() {
-        assert_eq!(parse_args(&args(&["check", "a.ca", "b.ca"])).unwrap(), Command::Check { files: vec!["a.ca".into(), "b.ca".into()], json: false });
-        assert_eq!(parse_args(&args(&["--json", "check", "a.ca"])).unwrap(), Command::Check { files: vec!["a.ca".into()], json: true });
         assert_eq!(
-            parse_args(&args(&["build", "a.ca", "--out=out_dir", "--extern=ext.c", "--lock=cairn.lock.json", "--allow-extern-stubs", "--emit-rust", "--json"])).unwrap(),
+            parse_args(&args(&["check", "a.ca", "b.ca"])).unwrap(),
+            Command::Check {
+                files: vec!["a.ca".into(), "b.ca".into()],
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--json", "check", "a.ca"])).unwrap(),
+            Command::Check {
+                files: vec!["a.ca".into()],
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "build",
+                "a.ca",
+                "--out=out_dir",
+                "--extern=ext.c",
+                "--lock=cairn.lock.json",
+                "--allow-extern-stubs",
+                "--emit-rust",
+                "--json"
+            ]))
+            .unwrap(),
             Command::Build {
                 files: vec!["a.ca".into()],
                 out_dir: "out_dir".into(),
                 extern_inputs: vec!["ext.c".into()],
                 extern_policy: ExternPolicy::AllowStubs,
                 lock_path: Some("cairn.lock.json".into()),
-                emit_targets: EmitTargets { rust: true, ..EmitTargets::default() },
+                emit_targets: EmitTargets {
+                    rust: true,
+                    ..EmitTargets::default()
+                },
                 json: true,
             }
         );
         assert_eq!(
-            parse_args(&args(&["build", "a.ca", "--emit-all", "--go-package=policy"])).unwrap(),
+            parse_args(&args(&[
+                "build",
+                "a.ca",
+                "--emit-all",
+                "--go-package=policy"
+            ]))
+            .unwrap(),
             Command::Build {
                 files: vec!["a.ca".into()],
                 out_dir: "cairn-out".into(),
                 extern_inputs: vec![],
                 extern_policy: ExternPolicy::RequireReal,
                 lock_path: None,
-                emit_targets: EmitTargets { rust: true, go: true, go_package: Some("policy".into()), ts: true, py: true, verify_emitted: false },
+                emit_targets: EmitTargets {
+                    rust: true,
+                    go: true,
+                    go_package: Some("policy".into()),
+                    ts: true,
+                    py: true,
+                    verify_emitted: false
+                },
                 json: false,
             }
         );
@@ -735,34 +1211,127 @@ mod tests {
         assert!(usage().contains("--emit-ts"));
         assert!(usage().contains("--emit-py"));
         assert!(usage().contains("--emit-all"));
-        assert_eq!(parse_args(&args(&["verify", "a.ca"])).unwrap(), Command::Verify { files: vec!["a.ca".into()], out_dir: "cairn-out".into(), extern_inputs: vec![], extern_policy: ExternPolicy::RequireReal, lock_path: None, json: false });
         assert_eq!(
-            parse_args(&args(&["proof", "--json", "verify", "p.json", "--out", "out", "--source-root=src_root"])).unwrap(),
-            Command::ProofVerify { proof_path: "p.json".into(), proof_sha256: None, out_dir: "out".into(), source_root: "src_root".into(), require_real_externs: false, json: true }
+            parse_args(&args(&["verify", "a.ca"])).unwrap(),
+            Command::Verify {
+                files: vec!["a.ca".into()],
+                out_dir: "cairn-out".into(),
+                extern_inputs: vec![],
+                extern_policy: ExternPolicy::RequireReal,
+                lock_path: None,
+                json: false
+            }
         );
         assert_eq!(
-            parse_args(&args(&["proof", "verify", "p.json", "--out", "out", "--require-real-externs"])).unwrap(),
-            Command::ProofVerify { proof_path: "p.json".into(), proof_sha256: None, out_dir: "out".into(), source_root: ".".into(), require_real_externs: true, json: false }
+            parse_args(&args(&[
+                "proof",
+                "--json",
+                "verify",
+                "p.json",
+                "--out",
+                "out",
+                "--source-root=src_root"
+            ]))
+            .unwrap(),
+            Command::ProofVerify {
+                proof_path: "p.json".into(),
+                proof_sha256: None,
+                out_dir: "out".into(),
+                source_root: "src_root".into(),
+                require_real_externs: false,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "proof",
+                "verify",
+                "p.json",
+                "--out",
+                "out",
+                "--require-real-externs"
+            ]))
+            .unwrap(),
+            Command::ProofVerify {
+                proof_path: "p.json".into(),
+                proof_sha256: None,
+                out_dir: "out".into(),
+                source_root: ".".into(),
+                require_real_externs: true,
+                json: false
+            }
         );
         assert!(usage().contains("--require-real-externs"));
         assert!(usage().contains("proof summary"));
         assert_eq!(
-            parse_args(&args(&["proof", "summary", "out/cairn.proof.json", "--out", "alt", "--source-root=src_root", "--require-real-externs", "--json"])).unwrap(),
-            Command::ProofSummary { proof_path: "out/cairn.proof.json".into(), out_dir: "alt".into(), source_root: "src_root".into(), require_real_externs: true, json: true }
+            parse_args(&args(&[
+                "proof",
+                "summary",
+                "out/cairn.proof.json",
+                "--out",
+                "alt",
+                "--source-root=src_root",
+                "--require-real-externs",
+                "--json"
+            ]))
+            .unwrap(),
+            Command::ProofSummary {
+                proof_path: "out/cairn.proof.json".into(),
+                out_dir: "alt".into(),
+                source_root: "src_root".into(),
+                require_real_externs: true,
+                json: true
+            }
         );
         assert_eq!(
-            parse_args(&args(&["proof", "--json", "summary", "out/cairn.proof-manifest.json"])).unwrap(),
-            Command::ProofSummary { proof_path: "out/cairn.proof-manifest.json".into(), out_dir: "out".into(), source_root: ".".into(), require_real_externs: false, json: true }
+            parse_args(&args(&[
+                "proof",
+                "--json",
+                "summary",
+                "out/cairn.proof-manifest.json"
+            ]))
+            .unwrap(),
+            Command::ProofSummary {
+                proof_path: "out/cairn.proof-manifest.json".into(),
+                out_dir: "out".into(),
+                source_root: ".".into(),
+                require_real_externs: false,
+                json: true
+            }
         );
         assert_eq!(
             parse_args(&args(&["proof", "summary", "p.json"])).unwrap(),
-            Command::ProofSummary { proof_path: "p.json".into(), out_dir: ".".into(), source_root: ".".into(), require_real_externs: false, json: false }
+            Command::ProofSummary {
+                proof_path: "p.json".into(),
+                out_dir: ".".into(),
+                source_root: ".".into(),
+                require_real_externs: false,
+                json: false
+            }
         );
         assert!(usage().contains("self-verify"));
-        assert_eq!(parse_args(&args(&["self-verify"])).unwrap(), Command::SelfVerify { json: false });
-        assert_eq!(parse_args(&args(&["self-verify", "--json"])).unwrap(), Command::SelfVerify { json: true });
-        assert_eq!(parse_args(&args(&["--json", "self-verify"])).unwrap(), Command::SelfVerify { json: true });
-        for (a, json) in [(&["--help"][..], false), (&["-h"][..], false), (&["--json", "--help"][..], true), (&["check", "--help"][..], false), (&["proof", "-h"][..], false), (&["proof", "verify", "--help"][..], false), (&["proof", "summary", "--help"][..], false), (&["self-verify", "--help"][..], false)] {
+        assert_eq!(
+            parse_args(&args(&["self-verify"])).unwrap(),
+            Command::SelfVerify { json: false }
+        );
+        assert_eq!(
+            parse_args(&args(&["self-verify", "--json"])).unwrap(),
+            Command::SelfVerify { json: true }
+        );
+        assert_eq!(
+            parse_args(&args(&["--json", "self-verify"])).unwrap(),
+            Command::SelfVerify { json: true }
+        );
+        for (a, json) in [
+            (&["--help"][..], false),
+            (&["-h"][..], false),
+            (&["--json", "--help"][..], true),
+            (&["check", "--help"][..], false),
+            (&["proof", "-h"][..], false),
+            (&["proof", "verify", "--help"][..], false),
+            (&["proof", "summary", "--help"][..], false),
+            (&["self-verify", "--help"][..], false),
+        ] {
             assert_eq!(parse_args(&args(a)).unwrap(), Command::Help { json });
         }
     }
@@ -770,16 +1339,37 @@ mod tests {
     #[test]
     fn parse_args_rejects_usage_errors() {
         let cases: [&[&str]; 23] = [
-            &[], &["--json"], &["bogus"], &["--unknown"], &["-x"], &["check"], &["check", "--out", "out", "a.ca"],
-            &["check", "--emit-rust", "a.ca"], &["verify", "--emit-rust", "a.ca"],
-            &["build", "a.ca", "--out"], &["build", "a.ca", "--out="], &["build", "a.ca", "--lock"], &["build", "a.ca", "--extern"],
-            &["verify", "--unknown", "a.ca"], &["proof", "nope"], &["proof", "verify", "p.json"], &["proof", "verify", "p.json", "extra.json", "--out", "out"],
-            &["proof", "summary"], &["proof", "summary", "p.json", "extra.json"], &["proof", "summary", "p.json", "--out"], &["proof", "summary", "p.json", "--bogus"],
-            &["self-verify", "--bogus"], &["self-verify", "extra"],
+            &[],
+            &["--json"],
+            &["bogus"],
+            &["--unknown"],
+            &["-x"],
+            &["check"],
+            &["check", "--out", "out", "a.ca"],
+            &["check", "--emit-rust", "a.ca"],
+            &["verify", "--emit-rust", "a.ca"],
+            &["build", "a.ca", "--out"],
+            &["build", "a.ca", "--out="],
+            &["build", "a.ca", "--lock"],
+            &["build", "a.ca", "--extern"],
+            &["verify", "--unknown", "a.ca"],
+            &["proof", "nope"],
+            &["proof", "verify", "p.json"],
+            &["proof", "verify", "p.json", "extra.json", "--out", "out"],
+            &["proof", "summary"],
+            &["proof", "summary", "p.json", "extra.json"],
+            &["proof", "summary", "p.json", "--out"],
+            &["proof", "summary", "p.json", "--bogus"],
+            &["self-verify", "--bogus"],
+            &["self-verify", "extra"],
         ];
         for case in cases {
             let err = parse_args(&args(case)).expect_err(&format!("expected error for {case:?}"));
-            assert_eq!((err.kind, err.exit_status()), (CliErrorKind::Usage, ExitStatus::Usage), "case={case:?}");
+            assert_eq!(
+                (err.kind, err.exit_status()),
+                (CliErrorKind::Usage, ExitStatus::Usage),
+                "case={case:?}"
+            );
         }
     }
 
@@ -787,17 +1377,54 @@ mod tests {
     fn classifiers_map_lock_and_proof_statuses() {
         let lock = Path::new("cairn.lock.json");
         assert!(classify_lock_status(&LockStatus::CacheHit {}, lock).is_ok());
-        assert_eq!(classify_lock_status(&LockStatus::CacheMiss { reason: "missing".into() }, lock).unwrap_err().kind, CliErrorKind::Lock);
-        let tampered = classify_lock_status(&LockStatus::Tampered { path: "libcairn.a".into() }, lock).unwrap_err();
-        assert_eq!((tampered.kind, tampered.exit_status()), (CliErrorKind::Lock, ExitStatus::Drift));
+        assert_eq!(
+            classify_lock_status(
+                &LockStatus::CacheMiss {
+                    reason: "missing".into()
+                },
+                lock
+            )
+            .unwrap_err()
+            .kind,
+            CliErrorKind::Lock
+        );
+        let tampered = classify_lock_status(
+            &LockStatus::Tampered {
+                path: "libcairn.a".into(),
+            },
+            lock,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (tampered.kind, tampered.exit_status()),
+            (CliErrorKind::Lock, ExitStatus::Drift)
+        );
         assert!(tampered.message.contains("libcairn.a"));
 
-        assert_eq!(classify_proof_status(ProofStatus::Valid { verified_cases: 12, canonical_ir_sha256: "abc".into() }).unwrap(), (12, "abc".into()));
-        let missing = classify_proof_status(ProofStatus::MissingArtifact { path: "out/libcairn.a".into() }).unwrap_err();
+        assert_eq!(
+            classify_proof_status(ProofStatus::Valid {
+                verified_cases: 12,
+                canonical_ir_sha256: "abc".into()
+            })
+            .unwrap(),
+            (12, "abc".into())
+        );
+        let missing = classify_proof_status(ProofStatus::MissingArtifact {
+            path: "out/libcairn.a".into(),
+        })
+        .unwrap_err();
         assert!(missing.kind == CliErrorKind::Proof && missing.message.contains("out/libcairn.a"));
-        let mismatch = classify_proof_status(ProofStatus::DigestMismatch { field: ProofField::ReleaseLlvmIr, expected: "aa".into(), actual: "bb".into() }).unwrap_err();
+        let mismatch = classify_proof_status(ProofStatus::DigestMismatch {
+            field: ProofField::ReleaseLlvmIr,
+            expected: "aa".into(),
+            actual: "bb".into(),
+        })
+        .unwrap_err();
         assert!(mismatch.kind == CliErrorKind::Proof && mismatch.message.contains("ReleaseLlvmIr"));
-        let malformed = classify_proof_status(ProofStatus::Malformed { reason: "bad schema".into() }).unwrap_err();
+        let malformed = classify_proof_status(ProofStatus::Malformed {
+            reason: "bad schema".into(),
+        })
+        .unwrap_err();
         assert!(malformed.kind == CliErrorKind::Proof && malformed.message.contains("bad schema"));
     }
 
@@ -806,29 +1433,64 @@ mod tests {
         let ok_line = CliReport::ok("check", None, None, Some("deadbeef".into())).to_json();
         assert!(!ok_line.contains('\n'));
         let parsed = parse_json(&ok_line).unwrap();
-        assert_eq!(parsed.get("schema").and_then(Json::as_str), Some(CLI_SCHEMA));
+        assert_eq!(
+            parsed.get("schema").and_then(Json::as_str),
+            Some(CLI_SCHEMA)
+        );
         assert_eq!(parsed.get("ok"), Some(&Json::Bool(true)));
         assert_eq!(parsed.get("command").and_then(Json::as_str), Some("check"));
-        assert_eq!(parsed.get("ir_sha256").and_then(Json::as_str), Some("deadbeef"));
-        assert!(parsed.get("kind").is_none() && parsed.get("message").is_none() && parsed.get("verified_cases").is_none());
-        assert!(parsed.get("backend").is_none() && parsed.get("extern_policy").is_none() && parsed.get("cache_hit").is_none());
+        assert_eq!(
+            parsed.get("ir_sha256").and_then(Json::as_str),
+            Some("deadbeef")
+        );
+        assert!(
+            parsed.get("kind").is_none()
+                && parsed.get("message").is_none()
+                && parsed.get("verified_cases").is_none()
+        );
+        assert!(
+            parsed.get("backend").is_none()
+                && parsed.get("extern_policy").is_none()
+                && parsed.get("cache_hit").is_none()
+        );
 
         let tel_line = CliReport::ok("build", Some("ok".into()), Some(4), Some("cafe".into()))
-            .with_telemetry(Some("clang-llvm".into()), Some("require_real".into()), Some(false))
+            .with_telemetry(
+                Some("clang-llvm".into()),
+                Some("require_real".into()),
+                Some(false),
+            )
             .to_json();
         assert!(!tel_line.contains('\n'));
         let pt = parse_json(&tel_line).unwrap();
         assert_eq!(pt.get("backend").and_then(Json::as_str), Some("clang-llvm"));
-        assert_eq!(pt.get("extern_policy").and_then(Json::as_str), Some("require_real"));
+        assert_eq!(
+            pt.get("extern_policy").and_then(Json::as_str),
+            Some("require_real")
+        );
         assert_eq!(pt.get("cache_hit"), Some(&Json::Bool(false)));
-        assert!(pt.as_object().unwrap().iter().all(|(_, v)| *v != Json::Null));
+        assert!(
+            pt.as_object()
+                .unwrap()
+                .iter()
+                .all(|(_, v)| *v != Json::Null)
+        );
 
-        let err_line = CliReport::err("build", &CliError::usage("line1\nline2\t\"quoted\"")).to_json();
+        let err_line =
+            CliReport::err("build", &CliError::usage("line1\nline2\t\"quoted\"")).to_json();
         assert!(!err_line.contains('\n'));
         let pe = parse_json(&err_line).unwrap();
         assert_eq!(pe.get("ok"), Some(&Json::Bool(false)));
         assert_eq!(pe.get("kind").and_then(Json::as_str), Some("usage"));
-        assert_eq!(pe.get("message").and_then(Json::as_str), Some("line1\nline2\t\"quoted\""));
-        assert!(pe.as_object().unwrap().iter().all(|(_, v)| *v != Json::Null));
+        assert_eq!(
+            pe.get("message").and_then(Json::as_str),
+            Some("line1\nline2\t\"quoted\"")
+        );
+        assert!(
+            pe.as_object()
+                .unwrap()
+                .iter()
+                .all(|(_, v)| *v != Json::Null)
+        );
     }
 }

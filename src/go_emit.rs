@@ -9,8 +9,8 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::rust_emit::{
-    compute_stmts_liveness, ensure_native_only, max_live_writes, reachable_prefix, rust_unit_prefix,
-    stmts_rust_always_return, to_pascal_case,
+    compute_stmts_liveness, ensure_native_only, max_live_writes, reachable_prefix,
+    rust_unit_prefix, stmts_rust_always_return, to_pascal_case,
 };
 
 /// Default package clause used by `--emit-go` when no package name is given.
@@ -27,16 +27,77 @@ const PREC_UNARY: u8 = 7;
 const PREC_ATOM: u8 = 8;
 
 const GO_KEYWORDS: &[&str] = &[
-    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",
-    "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range",
-    "return", "select", "struct", "switch", "type", "var",
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
 ];
 const GO_PREDECLARED: &[&str] = &[
-    "any", "append", "bool", "byte", "cap", "clear", "close", "comparable", "complex",
-    "complex64", "complex128", "copy", "delete", "error", "false", "float32", "float64", "imag",
-    "int", "int8", "int16", "int32", "int64", "iota", "len", "make", "max", "min", "new", "nil",
-    "panic", "print", "println", "real", "recover", "rune", "string", "true", "uint", "uint8",
-    "uint16", "uint32", "uint64", "uintptr",
+    "any",
+    "append",
+    "bool",
+    "byte",
+    "cap",
+    "clear",
+    "close",
+    "comparable",
+    "complex",
+    "complex64",
+    "complex128",
+    "copy",
+    "delete",
+    "error",
+    "false",
+    "float32",
+    "float64",
+    "imag",
+    "int",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "iota",
+    "len",
+    "make",
+    "max",
+    "min",
+    "new",
+    "nil",
+    "panic",
+    "print",
+    "println",
+    "real",
+    "recover",
+    "rune",
+    "string",
+    "true",
+    "uint",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uintptr",
 ];
 
 /// Validate an emitted Go package identifier.
@@ -103,7 +164,11 @@ pub fn go_field_name(field_name: &str) -> String {
 
 /// Exported Go enum constant name for a Cairn variant.
 pub fn go_variant_name(unit_name: &str, type_name: &str, variant: &str) -> String {
-    format!("{}{}", go_type_name(unit_name, type_name), to_pascal_case(variant))
+    format!(
+        "{}{}",
+        go_type_name(unit_name, type_name),
+        to_pascal_case(variant)
+    )
 }
 
 fn go_local_ident(name: &str) -> String {
@@ -139,8 +204,14 @@ fn rename_go_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
         Expr::Int(n) => Expr::Int(*n),
         Expr::Int64(n) => Expr::Int64(*n),
         Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
-        Expr::Unary { op, expr } => Expr::Unary { op: *op, expr: Box::new(rename_go_expr(expr, env)) },
-        Expr::Cast { target, expr } => Expr::Cast { target: *target, expr: Box::new(rename_go_expr(expr, env)) },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rename_go_expr(expr, env)),
+        },
+        Expr::Cast { target, expr } => Expr::Cast {
+            target: *target,
+            expr: Box::new(rename_go_expr(expr, env)),
+        },
         Expr::Binary { op, lhs, rhs } => Expr::Binary {
             op: *op,
             lhs: Box::new(rename_go_expr(lhs, env)),
@@ -152,14 +223,25 @@ fn rename_go_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
         },
         Expr::StructLit { name, fields, .. } => Expr::StructLit {
             name: name.clone(),
-            fields: fields.iter().map(|(k, v)| (k.clone(), rename_go_expr(v, env))).collect(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), rename_go_expr(v, env)))
+                .collect(),
             spread: None,
         },
         Expr::Field { base, field } => {
-            if let Expr::Ident(tname) = base.as_ref() && !env.contains_key(tname) {
-                return Expr::Field { base: base.clone(), field: field.clone() };
+            if let Expr::Ident(tname) = base.as_ref()
+                && !env.contains_key(tname)
+            {
+                return Expr::Field {
+                    base: base.clone(),
+                    field: field.clone(),
+                };
             }
-            Expr::Field { base: Box::new(rename_go_expr(base, env)), field: field.clone() }
+            Expr::Field {
+                base: Box::new(rename_go_expr(base, env)),
+                field: field.clone(),
+            }
         }
     }
 }
@@ -167,24 +249,54 @@ fn rename_go_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
 /// Alpha-rename every `let` binding to a function-unique Go identifier so
 /// same-block / parameter shadowing never triggers Go `redeclared in this block`
 /// and liveness stays exact across shadows.
-fn rename_go_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mut BTreeSet<String>) -> Vec<Stmt> {
+fn rename_go_stmts(
+    stmts: &[Stmt],
+    env: &mut BTreeMap<String, String>,
+    used: &mut BTreeSet<String>,
+) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
         match stmt {
-            Stmt::Let { name, ty, expr, span } => {
+            Stmt::Let {
+                name,
+                ty,
+                expr,
+                span,
+            } => {
                 let expr = rename_go_expr(expr, env);
                 let fresh = alloc_go_name(name, used);
                 env.insert(name.clone(), fresh.clone());
-                out.push(Stmt::Let { name: fresh, ty: ty.clone(), expr, span: *span });
+                out.push(Stmt::Let {
+                    name: fresh,
+                    ty: ty.clone(),
+                    expr,
+                    span: *span,
+                });
             }
             Stmt::Assign { name, expr, span } => {
-                let target = env.get(name).cloned().unwrap_or_else(|| go_local_ident(name));
-                out.push(Stmt::Assign { name: target, expr: rename_go_expr(expr, env), span: *span });
+                let target = env
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| go_local_ident(name));
+                out.push(Stmt::Assign {
+                    name: target,
+                    expr: rename_go_expr(expr, env),
+                    span: *span,
+                });
             }
             Stmt::Repeat { count, body, span } => {
-                out.push(Stmt::Repeat { count: *count, body: rename_go_stmts(body, &mut env.clone(), used), span: *span });
+                out.push(Stmt::Repeat {
+                    count: *count,
+                    body: rename_go_stmts(body, &mut env.clone(), used),
+                    span: *span,
+                });
             }
-            Stmt::If { cond, then_body, else_body, span } => {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => {
                 let cond = rename_go_expr(cond, env);
                 out.push(Stmt::If {
                     cond,
@@ -193,7 +305,11 @@ fn rename_go_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mu
                     span: *span,
                 });
             }
-            Stmt::Match { scrutinee, arms, span } => {
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
                 let scrutinee = rename_go_expr(scrutinee, env);
                 let arms = arms
                     .iter()
@@ -209,7 +325,10 @@ fn rename_go_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mu
                     span: *span,
                 });
             }
-            Stmt::Return { expr, span } => out.push(Stmt::Return { expr: rename_go_expr(expr, env), span: *span }),
+            Stmt::Return { expr, span } => out.push(Stmt::Return {
+                expr: rename_go_expr(expr, env),
+                span: *span,
+            }),
         }
     }
     out
@@ -231,10 +350,14 @@ pub(crate) fn go_type_for_resolved(ty: &ResolvedType) -> String {
 fn const_i32(expr: &Expr) -> Option<i32> {
     match expr {
         Expr::Int(n) => Some(*n),
-        Expr::Unary { op: UnOp::Neg, expr } => Some(const_i32(expr)?.wrapping_neg()),
-        Expr::Cast { target: CastTarget::I32, expr } => {
-            const_i32(expr).or_else(|| const_i64(expr).map(|n| n as i32))
-        }
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => Some(const_i32(expr)?.wrapping_neg()),
+        Expr::Cast {
+            target: CastTarget::I32,
+            expr,
+        } => const_i32(expr).or_else(|| const_i64(expr).map(|n| n as i32)),
         Expr::Binary { op, lhs, rhs } => {
             let (a, b) = (const_i32(lhs)?, const_i32(rhs)?);
             Some(match op {
@@ -256,10 +379,14 @@ fn const_i32(expr: &Expr) -> Option<i32> {
 fn const_i64(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Int64(n) => Some(*n),
-        Expr::Unary { op: UnOp::Neg, expr } => Some(const_i64(expr)?.wrapping_neg()),
-        Expr::Cast { target: CastTarget::I64, expr } => {
-            const_i64(expr).or_else(|| const_i32(expr).map(i64::from))
-        }
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => Some(const_i64(expr)?.wrapping_neg()),
+        Expr::Cast {
+            target: CastTarget::I64,
+            expr,
+        } => const_i64(expr).or_else(|| const_i32(expr).map(i64::from)),
         Expr::Binary { op, lhs, rhs } => {
             let (a, b) = (const_i64(lhs)?, const_i64(rhs)?);
             Some(match op {
@@ -293,7 +420,11 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
         .iter()
         .map(|u| format!("{} (v{})", u.name, u.version))
         .collect();
-    let _ = writeln!(out, "// Canonical units: {}\n\npackage {package_name}\n", units.join(", "));
+    let _ = writeln!(
+        out,
+        "// Canonical units: {}\n\npackage {package_name}\n",
+        units.join(", ")
+    );
 
     let mut global_names = BTreeSet::new();
     let (div32, rem32, div64, rem64) = crate::check::program_bodies_use_div_rem_by_width(prog);
@@ -329,10 +460,14 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                     for (idx, v) in variants.iter().enumerate() {
                         let vname = go_variant_name(&u.name, &td.name, v);
                         global_names.insert(vname.clone());
-                        let _ = writeln!(out, "\t{vname:<width$} {tname} = {idx}", width = max_vlen);
+                        let _ =
+                            writeln!(out, "\t{vname:<width$} {tname} = {idx}", width = max_vlen);
                     }
                     global_names.insert(format!("{tname}FromI32"));
-                    let _ = writeln!(out, ")\n\nfunc {tname}FromI32(v int32) ({tname}, bool) {{\n\tswitch v {{");
+                    let _ = writeln!(
+                        out,
+                        ")\n\nfunc {tname}FromI32(v int32) ({tname}, bool) {{\n\tswitch v {{"
+                    );
                     for (idx, v) in variants.iter().enumerate() {
                         let _ = writeln!(
                             out,
@@ -376,7 +511,9 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
 
     for u in &prog.units {
         for op in &u.ops {
-            let OpBody::Native(raw_stmts) = &op.body else { continue };
+            let OpBody::Native(raw_stmts) = &op.body else {
+                continue;
+            };
             let mut used = global_names.clone();
             let mut env = BTreeMap::new();
             let mut locals = BTreeMap::new();
@@ -433,7 +570,10 @@ impl GoFnGen<'_> {
             let after = &live_after[idx];
             match stmt {
                 Stmt::Let { name, ty, expr, .. } => {
-                    let rty = self.prog.resolve_type(self.unit, ty).expect("checked let type");
+                    let rty = self
+                        .prog
+                        .resolve_type(self.unit, ty)
+                        .expect("checked let type");
                     let rest = &prefix[idx + 1..];
                     let init_live = after.contains(name);
                     let writes_in_rest = max_live_writes(name, rest, live_out);
@@ -469,10 +609,22 @@ impl GoFnGen<'_> {
                     }
                     let iv = format!("_cairnI{repeat_depth}");
                     let _ = writeln!(out, "{pad}for {iv} := 0; {iv} < {count}; {iv}++ {{");
-                    self.emit_stmts(out, body, &mut locals.clone(), indent + 1, &loop_live, repeat_depth + 1);
+                    self.emit_stmts(
+                        out,
+                        body,
+                        &mut locals.clone(),
+                        indent + 1,
+                        &loop_live,
+                        repeat_depth + 1,
+                    );
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::If { cond, then_body, else_body, .. } => {
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
                     let mut cur_cond = cond;
                     let mut cur_then = then_body;
                     let mut cur_else = else_body;
@@ -485,24 +637,48 @@ impl GoFnGen<'_> {
                         } else {
                             let _ = writeln!(out, "{pad}}} else if {c} {{");
                         }
-                        self.emit_stmts(out, cur_then, &mut locals.clone(), indent + 1, after, repeat_depth);
+                        self.emit_stmts(
+                            out,
+                            cur_then,
+                            &mut locals.clone(),
+                            indent + 1,
+                            after,
+                            repeat_depth,
+                        );
                         if cur_else.is_empty() {
                             let _ = writeln!(out, "{pad}}}");
                             break;
                         }
-                        if let [Stmt::If { cond: nc, then_body: nt, else_body: ne, .. }] = cur_else.as_slice() {
+                        if let [
+                            Stmt::If {
+                                cond: nc,
+                                then_body: nt,
+                                else_body: ne,
+                                ..
+                            },
+                        ] = cur_else.as_slice()
+                        {
                             cur_cond = nc;
                             cur_then = nt;
                             cur_else = ne;
                             continue;
                         }
                         let _ = writeln!(out, "{pad}}} else {{");
-                        self.emit_stmts(out, cur_else, &mut locals.clone(), indent + 1, after, repeat_depth);
+                        self.emit_stmts(
+                            out,
+                            cur_else,
+                            &mut locals.clone(),
+                            indent + 1,
+                            after,
+                            repeat_depth,
+                        );
                         let _ = writeln!(out, "{pad}}}");
                         break;
                     }
                 }
-                Stmt::Match { scrutinee, arms, .. } => {
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
                             .expect("checked match scrutinee is enum");
@@ -521,21 +697,27 @@ impl GoFnGen<'_> {
                             let cases: Vec<String> = arm
                                 .patterns
                                 .iter()
-                                .map(|pat| match self.prog.resolve_match_pattern(
-                                    self.unit,
-                                    &enum_unit,
-                                    &enum_name,
-                                    pat,
-                                ) {
-                                    Ok(Some((_, vname))) => {
-                                        go_variant_name(&enum_unit, &enum_name, &vname)
+                                .map(|pat| {
+                                    match self.prog.resolve_match_pattern(
+                                        self.unit, &enum_unit, &enum_name, pat,
+                                    ) {
+                                        Ok(Some((_, vname))) => {
+                                            go_variant_name(&enum_unit, &enum_name, &vname)
+                                        }
+                                        _ => panic!("checked match pattern"),
                                     }
-                                    _ => panic!("checked match pattern"),
                                 })
                                 .collect();
                             let _ = writeln!(out, "{pad}case {}:", cases.join(", "));
                         }
-                        self.emit_stmts(out, &arm.body, &mut locals.clone(), indent + 1, after, repeat_depth);
+                        self.emit_stmts(
+                            out,
+                            &arm.body,
+                            &mut locals.clone(),
+                            indent + 1,
+                            after,
+                            repeat_depth,
+                        );
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
@@ -549,7 +731,10 @@ impl GoFnGen<'_> {
     }
 
     fn emit_enum_variant(&self, tname: &str, variant: &str) -> String {
-        match self.prog.resolve_type(self.unit, &TypeRef::Named(tname.to_string())) {
+        match self
+            .prog
+            .resolve_type(self.unit, &TypeRef::Named(tname.to_string()))
+        {
             Ok(ResolvedType::Enum { unit, name }) => go_variant_name(&unit, &name, variant),
             _ => panic!("checked enum variant `{tname}.{variant}`"),
         }
@@ -570,19 +755,32 @@ impl GoFnGen<'_> {
         }
         match expr {
             Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-            Expr::Int(n) => format!("int32({n})"),
-            Expr::Int64(n) => format!("int64({n})"),
+            Expr::Int(_) | Expr::Int64(_) => {
+                unreachable!("integer literals are emitted as constants before match")
+            }
             Expr::Ident(name) if locals.contains_key(name) => name.clone(),
             Expr::Ident(name) => {
-                let (tname, _) = self.prog.resolve_variant(self.unit, name).expect("checked variant");
+                let (tname, _) = self
+                    .prog
+                    .resolve_variant(self.unit, name)
+                    .expect("checked variant");
                 self.emit_enum_variant(&tname, name)
             }
-            Expr::Unary { op: UnOp::Not, expr } => {
+            Expr::Unary {
+                op: UnOp::Not,
+                expr,
+            } => {
                 let wrap = PREC_UNARY < parent_prec;
-                let s = format!("!{}", self.emit_expr(expr, locals, PREC_ATOM, !wrap && in_if_cond));
+                let s = format!(
+                    "!{}",
+                    self.emit_expr(expr, locals, PREC_ATOM, !wrap && in_if_cond)
+                );
                 if wrap { format!("({s})") } else { s }
             }
-            Expr::Unary { op: UnOp::Neg, expr } => {
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => {
                 let wrap = PREC_UNARY < parent_prec;
                 let s = format!("-{}", self.emit_expr(expr, locals, PREC_ATOM, false));
                 if wrap { format!("({s})") } else { s }
@@ -594,7 +792,11 @@ impl GoFnGen<'_> {
                     CastTarget::I32 => format!("int32({inner})"),
                 }
             }
-            Expr::Binary { op: op @ (BinOp::Div | BinOp::Rem), lhs, rhs } => {
+            Expr::Binary {
+                op: op @ (BinOp::Div | BinOp::Rem),
+                lhs,
+                rhs,
+            } => {
                 let is64 = crate::check::expr_is_i64(self.prog, self.unit, lhs, locals);
                 let f = match (*op, is64) {
                     (BinOp::Div, true) => "cairnI64Div",
@@ -640,7 +842,10 @@ impl GoFnGen<'_> {
                 if wrap { format!("({s})") } else { s }
             }
             Expr::Call { callee, args } => {
-                let q = self.prog.resolve_callee(self.unit, callee).expect("checked callee");
+                let q = self
+                    .prog
+                    .resolve_callee(self.unit, callee)
+                    .expect("checked callee");
                 let (owner, idx) = &self.prog.op_index[&q];
                 let target = self
                     .prog
@@ -649,8 +854,10 @@ impl GoFnGen<'_> {
                     .find(|u| &u.name == owner)
                     .and_then(|u| u.ops.get(*idx))
                     .expect("checked op");
-                let rendered: Vec<String> =
-                    args.iter().map(|a| self.emit_expr(a, locals, PREC_TOP, false)).collect();
+                let rendered: Vec<String> = args
+                    .iter()
+                    .map(|a| self.emit_expr(a, locals, PREC_TOP, false))
+                    .collect();
                 format!(
                     "{}({})",
                     go_op_name_in_program(self.prog, owner, &target.name),
@@ -658,8 +865,14 @@ impl GoFnGen<'_> {
                 )
             }
             Expr::StructLit { name, fields, .. } => {
-                let owner = self.prog.struct_owner(self.unit, name).expect("checked struct");
-                let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
+                let owner = self
+                    .prog
+                    .struct_owner(self.unit, name)
+                    .expect("checked struct");
+                let decls = self
+                    .prog
+                    .struct_fields(self.unit, name)
+                    .expect("checked struct fields");
                 let inits: Vec<String> = decls
                     .iter()
                     .map(|fd| {
@@ -668,16 +881,26 @@ impl GoFnGen<'_> {
                             .find(|(n, _)| n == &fd.name)
                             .map(|(_, e)| e)
                             .expect("checked field");
-                        format!("{}: {}", go_field_name(&fd.name), self.emit_expr(fe, locals, PREC_TOP, false))
+                        format!(
+                            "{}: {}",
+                            go_field_name(&fd.name),
+                            self.emit_expr(fe, locals, PREC_TOP, false)
+                        )
                     })
                     .collect();
                 let lit = format!("{}{{{}}}", go_type_name(owner, name), inits.join(", "));
-                if in_if_cond || parent_prec >= PREC_ATOM { format!("({lit})") } else { lit }
+                if in_if_cond || parent_prec >= PREC_ATOM {
+                    format!("({lit})")
+                } else {
+                    lit
+                }
             }
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
                     && !locals.contains_key(tname)
-                    && let Some((resolved_t, _)) = self.prog.resolve_variant(self.unit, &format!("{tname}.{field}"))
+                    && let Some((resolved_t, _)) = self
+                        .prog
+                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
                 {
                     return self.emit_enum_variant(&resolved_t, field);
                 }

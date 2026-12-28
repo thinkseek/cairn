@@ -18,9 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::check::check_program;
 use cairn::json::{self, Json};
-use cairn::verify::{
-    load_units_from_paths, verify_and_build, BuildOptions, CompileBackend,
-};
+use cairn::verify::{BuildOptions, CompileBackend, load_units_from_paths, verify_and_build};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -41,7 +39,8 @@ struct StructVector {
 }
 
 fn json_object<'a>(v: &'a Json, what: &str) -> &'a [(String, Json)] {
-    v.as_object().unwrap_or_else(|| panic!("{what} must be a JSON object"))
+    v.as_object()
+        .unwrap_or_else(|| panic!("{what} must be a JSON object"))
 }
 
 fn load_struct_corpus(path: &Path) -> Vec<StructVector> {
@@ -80,16 +79,25 @@ fn load_struct_corpus(path: &Path) -> Vec<StructVector> {
                 .unwrap_or_else(|| panic!("{id} missing output_type"))
                 .to_string();
             let input = json_object(
-                item.get("input").unwrap_or_else(|| panic!("{id} missing input")),
+                item.get("input")
+                    .unwrap_or_else(|| panic!("{id} missing input")),
                 &format!("{id} input"),
             )
             .to_vec();
             let expected = json_object(
-                item.get("expected").unwrap_or_else(|| panic!("{id} missing expected")),
+                item.get("expected")
+                    .unwrap_or_else(|| panic!("{id} missing expected")),
                 &format!("{id} expected"),
             )
             .to_vec();
-            StructVector { id, symbol, input_type, output_type, input, expected }
+            StructVector {
+                id,
+                symbol,
+                input_type,
+                output_type,
+                input,
+                expected,
+            }
         })
         .collect()
 }
@@ -226,11 +234,7 @@ fn assert_command_ok(output: &std::process::Output, label: &str) {
     );
 }
 
-fn compile_c(
-    cc: &(PathBuf, Vec<String>),
-    args: &[&Path],
-    label: &str,
-) -> std::process::Output {
+fn compile_c(cc: &(PathBuf, Vec<String>), args: &[&Path], label: &str) -> std::process::Output {
     let mut cmd = Command::new(&cc.0);
     cmd.args(&cc.1);
     for arg in args {
@@ -263,12 +267,7 @@ fn build_struct_pa(repo: &Path, build_dir: &Path) -> cairn::verify::BuildReport 
     .expect("PA struct Compile==Verify build with RequireReal extern must succeed")
 }
 
-fn compile_extern_object(
-    cc: &(PathBuf, Vec<String>),
-    repo: &Path,
-    build_dir: &Path,
-    out: &Path,
-) {
+fn compile_extern_object(cc: &(PathBuf, Vec<String>), repo: &Path, build_dir: &Path, out: &Path) {
     let ext_c = repo.join("examples/pa/struct_extern_impl.c");
     compile_c(
         cc,
@@ -399,7 +398,10 @@ fn struct_golden_marker_coverage_in_all_consumer_sources() {
     let repo = repo_root();
     let json_path = repo.join("examples/pa/struct_golden_vectors.json");
     let vectors = load_struct_corpus(&json_path);
-    assert!(!vectors.is_empty(), "struct golden corpus must not be empty");
+    assert!(
+        !vectors.is_empty(),
+        "struct golden corpus must not be empty"
+    );
 
     let sources = [
         "tests/ffi_struct_golden.rs",
@@ -420,8 +422,10 @@ fn struct_golden_marker_coverage_in_all_consumer_sources() {
         }
     }
 
-    let json_markers: Vec<String> =
-        vectors.iter().map(|v| format!("golden_struct:{}", v.id)).collect();
+    let json_markers: Vec<String> = vectors
+        .iter()
+        .map(|v| format!("golden_struct:{}", v.id))
+        .collect();
     let mut anchors: Vec<&str> = C_LAYER_MARKERS.to_vec();
     anchors.sort_unstable();
     let mut expected = json_markers.iter().map(String::as_str).collect::<Vec<_>>();
@@ -475,7 +479,9 @@ fn all_struct_ffi_layers_share_corpus_and_drift_is_caught() {
         ],
         "link generated struct C driver",
     );
-    let c_run = Command::new(&driver_bin).output().expect("run struct C driver");
+    let c_run = Command::new(&driver_bin)
+        .output()
+        .expect("run struct C driver");
     assert_command_ok(&c_run, "struct C driver");
     let c_stdout = String::from_utf8_lossy(&c_run.stdout);
     assert!(
@@ -553,7 +559,9 @@ fn all_struct_ffi_layers_share_corpus_and_drift_is_caught() {
     run_swift_layer(&pa_dir, &root, &build_dir, &archive, &extern_o, &json_path);
 
     // (g) Kotlin/JNI layer — live when kotlinc + javac exist, clear skip otherwise.
-    run_kotlin_layer(&pa_dir, &build_dir, &root, &cc, &release_o, &extern_o, &json_path);
+    run_kotlin_layer(
+        &pa_dir, &build_dir, &root, &cc, &release_o, &extern_o, &json_path,
+    );
 
     // (h) Drift negative test: a mutated expected code must fail the C driver.
     let drift_dir = root.path().join("drift");
@@ -564,7 +572,14 @@ fn all_struct_ffi_layers_share_corpus_and_drift_is_caught() {
     let drift_json = drift_dir.join("struct_golden_drift.json");
     std::fs::write(&drift_json, drifted).unwrap();
     let drift_vectors = load_struct_corpus(&drift_json);
-    assert_eq!(drift_vectors[0].expected.iter().find(|(k, _)| k == "code").map(|(_, v)| v), Some(&Json::Number(777)));
+    assert_eq!(
+        drift_vectors[0]
+            .expected
+            .iter()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v),
+        Some(&Json::Number(777))
+    );
 
     let drift_c = drift_dir.join("drift_driver.c");
     let drift_bin = drift_dir.join("drift_driver");
@@ -583,7 +598,9 @@ fn all_struct_ffi_layers_share_corpus_and_drift_is_caught() {
         ],
         "compile drift struct C driver",
     );
-    let drift_run = Command::new(&drift_bin).output().expect("run drift struct driver");
+    let drift_run = Command::new(&drift_bin)
+        .output()
+        .expect("run drift struct driver");
     assert!(
         !drift_run.status.success(),
         "mutated expected field must make the C layer fail closed"
@@ -719,7 +736,13 @@ fn find_kotlin_toolchain() -> Option<KotlinToolchain> {
         }
     };
 
-    Some(KotlinToolchain { kotlinc, java, jni_include, jni_platform_include, stdlib_jar })
+    Some(KotlinToolchain {
+        kotlinc,
+        java,
+        jni_include,
+        jni_platform_include,
+        stdlib_jar,
+    })
 }
 
 fn run_kotlin_layer(
@@ -764,7 +787,11 @@ fn run_kotlin_layer(
         jni_args.push(PathBuf::from("-I"));
         jni_args.push(platform.clone());
     }
-    jni_args.extend([jni_c.clone(), release_o.to_path_buf(), extern_o.to_path_buf()]);
+    jni_args.extend([
+        jni_c.clone(),
+        release_o.to_path_buf(),
+        extern_o.to_path_buf(),
+    ]);
     jni_args.push(PathBuf::from("-o"));
     jni_args.push(jni_so.clone());
     let jni_args_str: Vec<&Path> = jni_args.iter().map(PathBuf::as_path).collect();
@@ -854,7 +881,9 @@ fn c99_fallback_struct_worker() {
         ],
         "link C99 struct driver",
     );
-    let run = Command::new(&driver_bin).output().expect("run C99 struct driver");
+    let run = Command::new(&driver_bin)
+        .output()
+        .expect("run C99 struct driver");
     assert_command_ok(&run, "C99 struct driver");
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(

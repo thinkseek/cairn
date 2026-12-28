@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::check::check_program;
 use cairn::json::{self, Json};
-use cairn::verify::{load_units_from_paths, verify_and_build, BuildOptions};
+use cairn::verify::{BuildOptions, load_units_from_paths, verify_and_build};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -84,7 +84,12 @@ fn load_golden(path: &Path) -> Vec<GoldenVector> {
                     value: json_number(a.get("value"), &format!("{id} arg value")),
                 })
                 .collect();
-            GoldenVector { id, symbol, args, expected }
+            GoldenVector {
+                id,
+                symbol,
+                args,
+                expected,
+            }
         })
         .collect()
 }
@@ -140,10 +145,8 @@ impl TempRoot {
     fn new(tag: &str) -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cairn_ffi_golden_{tag}_{}_{n}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("cairn_ffi_golden_{tag}_{}_{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp root");
         TempRoot { path }
@@ -223,11 +226,7 @@ fn assert_command_ok(output: &std::process::Output, label: &str) {
     );
 }
 
-fn compile_c(
-    cc: &(PathBuf, Vec<String>),
-    args: &[&Path],
-    label: &str,
-) -> std::process::Output {
+fn compile_c(cc: &(PathBuf, Vec<String>), args: &[&Path], label: &str) -> std::process::Output {
     let mut cmd = Command::new(&cc.0);
     cmd.args(&cc.1);
     for arg in args {
@@ -356,8 +355,7 @@ fn golden_marker_coverage_in_all_five_consumer_sources() {
     }
 
     // The C-layer anchor registry must match the corpus exactly.
-    let json_markers: Vec<String> =
-        vectors.iter().map(|v| format!("golden:{}", v.id)).collect();
+    let json_markers: Vec<String> = vectors.iter().map(|v| format!("golden:{}", v.id)).collect();
     let mut anchors: Vec<&str> = C_LAYER_MARKERS.to_vec();
     anchors.sort_unstable();
     let mut expected = json_markers.iter().map(String::as_str).collect::<Vec<_>>();
@@ -398,7 +396,7 @@ fn all_ffi_layers_share_golden_vectors_and_drift_is_caught() {
         },
     )
     .expect("PA Compile==Verify build must succeed");
-    assert_eq!(report.verified_cases, 280);
+    assert_eq!(report.verified_cases, 295);
 
     let archive = report.archive_path.clone();
     let release_o = build_dir.join("release.o");
@@ -410,7 +408,13 @@ fn all_ffi_layers_share_golden_vectors_and_drift_is_caught() {
     let extern_o = build_dir.join("extern_impl.o");
     compile_c(
         &cc,
-        &[Path::new("-O2"), Path::new("-c"), &extern_c, Path::new("-o"), &extern_o],
+        &[
+            Path::new("-O2"),
+            Path::new("-c"),
+            &extern_c,
+            Path::new("-o"),
+            &extern_o,
+        ],
         "compile extern_impl.o",
     );
     assert!(extern_o.is_file());
@@ -538,7 +542,9 @@ fn all_ffi_layers_share_golden_vectors_and_drift_is_caught() {
     }
 
     // (g) Kotlin/JNI layer — run only when kotlinc + javac + JNI headers exist.
-    run_kotlin_layer(&pa_dir, &build_dir, &root, &cc, &release_o, &extern_o, &json_path);
+    run_kotlin_layer(
+        &pa_dir, &build_dir, &root, &cc, &release_o, &extern_o, &json_path,
+    );
 
     // (h) Drift negative test: a wrong expectation in a temp JSON copy must fail C.
     let drift_dir = root.path().join("drift");
@@ -648,7 +654,13 @@ fn find_kotlin_toolchain() -> Option<KotlinToolchain> {
         }
     };
 
-    Some(KotlinToolchain { kotlinc, java, jni_include, jni_platform_include, stdlib_jar })
+    Some(KotlinToolchain {
+        kotlinc,
+        java,
+        jni_include,
+        jni_platform_include,
+        stdlib_jar,
+    })
 }
 
 fn run_kotlin_layer(
@@ -693,7 +705,11 @@ fn run_kotlin_layer(
         jni_args.push(PathBuf::from("-I"));
         jni_args.push(platform.clone());
     }
-    jni_args.extend([jni_c.clone(), release_o.to_path_buf(), extern_o.to_path_buf()]);
+    jni_args.extend([
+        jni_c.clone(),
+        release_o.to_path_buf(),
+        extern_o.to_path_buf(),
+    ]);
     jni_args.push(PathBuf::from("-o"));
     jni_args.push(jni_so.clone());
     let jni_args_str: Vec<&Path> = jni_args.iter().map(PathBuf::as_path).collect();

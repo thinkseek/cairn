@@ -345,7 +345,10 @@ impl SmtLogic {
 fn const_i32(expr: &Expr) -> Option<i32> {
     match expr {
         Expr::Int(n) => Some(*n),
-        Expr::Unary { op: UnOp::Neg, expr } => const_i32(expr).map(i32::wrapping_neg),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => const_i32(expr).map(i32::wrapping_neg),
         Expr::Cast {
             target: CastTarget::I32,
             expr,
@@ -357,7 +360,10 @@ fn const_i32(expr: &Expr) -> Option<i32> {
 fn const_i64(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Int64(n) => Some(*n),
-        Expr::Unary { op: UnOp::Neg, expr } => const_i64(expr).map(i64::wrapping_neg),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => const_i64(expr).map(i64::wrapping_neg),
         Expr::Cast {
             target: CastTarget::I64,
             expr,
@@ -455,11 +461,171 @@ fn op_is_lia_eligible(
     true
 }
 
+/// Maximum `repeat N` count that the SMT encoder will unroll. Bounds
+/// compile-time SMT script size and fails closed with a clean diagnostic for
+/// pathological loop bounds instead of hanging.
+pub const MAX_SMT_REPEAT_UNROLL: u32 = 1024;
+
+/// Prefix for alpha-renamed `let` bindings in the SMT encoder. `$` is legal in
+/// SMT-LIB2 simple symbols but cannot appear in a Cairn identifier, so these
+/// names never collide with user params/locals.
+const SMT_ALPHA_PREFIX: &str = "$cairn$let$";
+
+fn smt_rename_expr(expr: &Expr, scope: &BTreeMap<String, String>) -> Expr {
+    match expr {
+        Expr::Bool(b) => Expr::Bool(*b),
+        Expr::Int(n) => Expr::Int(*n),
+        Expr::Int64(n) => Expr::Int64(*n),
+        Expr::Ident(name) => {
+            if let Some(mapped) = scope.get(name) {
+                Expr::Ident(mapped.clone())
+            } else if let Some((root, rest)) = name.split_once('.') {
+                if let Some(mapped) = scope.get(root) {
+                    Expr::Ident(format!("{mapped}.{rest}"))
+                } else {
+                    Expr::Ident(name.clone())
+                }
+            } else {
+                Expr::Ident(name.clone())
+            }
+        }
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(smt_rename_expr(expr, scope)),
+        },
+        Expr::Cast { target, expr } => Expr::Cast {
+            target: *target,
+            expr: Box::new(smt_rename_expr(expr, scope)),
+        },
+        Expr::Binary { op, lhs, rhs } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(smt_rename_expr(lhs, scope)),
+            rhs: Box::new(smt_rename_expr(rhs, scope)),
+        },
+        Expr::Call { callee, args } => Expr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| smt_rename_expr(a, scope)).collect(),
+        },
+        Expr::StructLit {
+            name,
+            fields,
+            spread,
+        } => Expr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), smt_rename_expr(v, scope)))
+                .collect(),
+            spread: spread.as_ref().map(|b| Box::new(smt_rename_expr(b, scope))),
+        },
+        Expr::Field { base, field } => Expr::Field {
+            base: Box::new(smt_rename_expr(base, scope)),
+            field: field.clone(),
+        },
+    }
+}
+
+/// Alpha-rename every `let` binding in a statement block to a unique name while
+/// resolving `Assign` targets to the nearest enclosing binding. Inner blocks
+/// receive a cloned scope so block-local bindings never leak outward.
+fn smt_rename_stmts(
+    stmts: &[Stmt],
+    scope: &mut BTreeMap<String, String>,
+    next: &mut usize,
+) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                expr,
+                span,
+            } => {
+                let expr = smt_rename_expr(expr, scope);
+                let fresh = format!("{SMT_ALPHA_PREFIX}{}", *next);
+                *next += 1;
+                scope.insert(name.clone(), fresh.clone());
+                out.push(Stmt::Let {
+                    name: fresh,
+                    ty: ty.clone(),
+                    expr,
+                    span: *span,
+                });
+            }
+            Stmt::Assign { name, expr, span } => {
+                let target = scope.get(name).cloned().unwrap_or_else(|| name.clone());
+                out.push(Stmt::Assign {
+                    name: target,
+                    expr: smt_rename_expr(expr, scope),
+                    span: *span,
+                });
+            }
+            Stmt::Repeat { count, body, span } => {
+                let mut inner = scope.clone();
+                let body = smt_rename_stmts(body, &mut inner, next);
+                out.push(Stmt::Repeat {
+                    count: *count,
+                    body,
+                    span: *span,
+                });
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => {
+                let cond = smt_rename_expr(cond, scope);
+                let mut then_scope = scope.clone();
+                let then_body = smt_rename_stmts(then_body, &mut then_scope, next);
+                let mut else_scope = scope.clone();
+                let else_body = smt_rename_stmts(else_body, &mut else_scope, next);
+                out.push(Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    span: *span,
+                });
+            }
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let scrutinee = smt_rename_expr(scrutinee, scope);
+                let arms = arms
+                    .iter()
+                    .map(|arm| {
+                        let mut arm_scope = scope.clone();
+                        MatchArm {
+                            patterns: arm.patterns.clone(),
+                            body: smt_rename_stmts(&arm.body, &mut arm_scope, next),
+                            span: arm.span,
+                        }
+                    })
+                    .collect();
+                out.push(Stmt::Match {
+                    scrutinee,
+                    arms,
+                    span: *span,
+                });
+            }
+            Stmt::Return { expr, span } => out.push(Stmt::Return {
+                expr: smt_rename_expr(expr, scope),
+                span: *span,
+            }),
+        }
+    }
+    out
+}
+
 struct SmtBuilder<'a> {
     prog: &'a ResolvedProgram,
     logic: SmtLogic,
     decls: String,
     next_id: usize,
+    error: Option<String>,
 }
 
 impl<'a> SmtBuilder<'a> {
@@ -469,7 +635,18 @@ impl<'a> SmtBuilder<'a> {
             logic,
             decls: String::new(),
             next_id: 0,
+            error: None,
         }
+    }
+
+    fn set_error(&mut self, msg: String) {
+        if self.error.is_none() {
+            self.error = Some(msg);
+        }
+    }
+
+    fn take_error(&mut self) -> Option<String> {
+        self.error.take()
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -652,10 +829,7 @@ impl<'a> SmtBuilder<'a> {
                     return v.clone();
                 }
                 if let Some((tname, disc)) = self.prog.resolve_variant(unit, name) {
-                    let owner = match self
-                        .prog
-                        .resolve_type(unit, &TypeRef::Named(tname.clone()))
-                    {
+                    let owner = match self.prog.resolve_type(unit, &TypeRef::Named(tname.clone())) {
                         Ok(ResolvedType::Enum { unit: u, .. }) => u,
                         _ => unit.name.clone(),
                     };
@@ -667,11 +841,17 @@ impl<'a> SmtBuilder<'a> {
                 }
                 panic!("unresolved ident `{name}` in SMT encoder")
             }
-            Expr::Unary { op: UnOp::Not, expr } => {
+            Expr::Unary {
+                op: UnOp::Not,
+                expr,
+            } => {
                 let v = self.eval_expr(unit, env, expr);
                 SmtVal::Bool(self.def_bool(&format!("(not {})", v.as_scalar())))
             }
-            Expr::Unary { op: UnOp::Neg, expr } => {
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => {
                 let v = self.eval_expr(unit, env, expr);
                 match v {
                     SmtVal::I64(s) => {
@@ -731,143 +911,185 @@ impl<'a> SmtBuilder<'a> {
                 let (l, r) = (lv.as_scalar(), rv.as_scalar());
                 match (self.logic, op) {
                     (_, BinOp::Eq | BinOp::Ne) => unreachable!(),
-                    (SmtLogic::Bv, BinOp::Lt) => SmtVal::Bool(self.def_bool(&format!("(bvslt {l} {r})"))),
-                    (SmtLogic::Bv, BinOp::Le) => SmtVal::Bool(self.def_bool(&format!("(bvsle {l} {r})"))),
-                    (SmtLogic::Bv, BinOp::Gt) => SmtVal::Bool(self.def_bool(&format!("(bvsgt {l} {r})"))),
-                    (SmtLogic::Bv, BinOp::Ge) => SmtVal::Bool(self.def_bool(&format!("(bvsge {l} {r})"))),
-                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Lt) => SmtVal::Bool(self.def_bool(&format!("(< {l} {r})"))),
-                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Le) => SmtVal::Bool(self.def_bool(&format!("(<= {l} {r})"))),
-                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Gt) => SmtVal::Bool(self.def_bool(&format!("(> {l} {r})"))),
-                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Ge) => SmtVal::Bool(self.def_bool(&format!("(>= {l} {r})"))),
+                    (SmtLogic::Bv, BinOp::Lt) => {
+                        SmtVal::Bool(self.def_bool(&format!("(bvslt {l} {r})")))
+                    }
+                    (SmtLogic::Bv, BinOp::Le) => {
+                        SmtVal::Bool(self.def_bool(&format!("(bvsle {l} {r})")))
+                    }
+                    (SmtLogic::Bv, BinOp::Gt) => {
+                        SmtVal::Bool(self.def_bool(&format!("(bvsgt {l} {r})")))
+                    }
+                    (SmtLogic::Bv, BinOp::Ge) => {
+                        SmtVal::Bool(self.def_bool(&format!("(bvsge {l} {r})")))
+                    }
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Lt) => {
+                        SmtVal::Bool(self.def_bool(&format!("(< {l} {r})")))
+                    }
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Le) => {
+                        SmtVal::Bool(self.def_bool(&format!("(<= {l} {r})")))
+                    }
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Gt) => {
+                        SmtVal::Bool(self.def_bool(&format!("(> {l} {r})")))
+                    }
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Ge) => {
+                        SmtVal::Bool(self.def_bool(&format!("(>= {l} {r})")))
+                    }
                     (_, BinOp::And) => SmtVal::Bool(self.def_bool(&format!("(and {l} {r})"))),
                     (_, BinOp::Or) => SmtVal::Bool(self.def_bool(&format!("(or {l} {r})"))),
-                    (SmtLogic::Bv, BinOp::Add) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!("(bvadd {l} {r})")))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!("(bvadd {l} {r})")))
-                    },
-                    (SmtLogic::Bv, BinOp::Sub) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!("(bvsub {l} {r})")))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!("(bvsub {l} {r})")))
-                    },
-                    (SmtLogic::Bv, BinOp::Mul) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!("(bvmul {l} {r})")))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!("(bvmul {l} {r})")))
-                    },
-                    (SmtLogic::Bv, BinOp::Div) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!(
+                    (SmtLogic::Bv, BinOp::Add) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!("(bvadd {l} {r})")))
+                        } else {
+                            SmtVal::I32(self.def_i32(&format!("(bvadd {l} {r})")))
+                        }
+                    }
+                    (SmtLogic::Bv, BinOp::Sub) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!("(bvsub {l} {r})")))
+                        } else {
+                            SmtVal::I32(self.def_i32(&format!("(bvsub {l} {r})")))
+                        }
+                    }
+                    (SmtLogic::Bv, BinOp::Mul) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!("(bvmul {l} {r})")))
+                        } else {
+                            SmtVal::I32(self.def_i32(&format!("(bvmul {l} {r})")))
+                        }
+                    }
+                    (SmtLogic::Bv, BinOp::Div) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!(
                             "(ite (= {r} #x0000000000000000) #x0000000000000000 (ite (and (= {l} #x8000000000000000) (= {r} #xffffffffffffffff)) #x8000000000000000 (bvsdiv {l} {r})))"
                         )))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!(
+                        } else {
+                            SmtVal::I32(self.def_i32(&format!(
                             "(ite (= {r} #x00000000) #x00000000 (ite (and (= {l} #x80000000) (= {r} #xffffffff)) #x80000000 (bvsdiv {l} {r})))"
                         )))
-                    },
-                    (SmtLogic::Bv, BinOp::Rem) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!(
+                        }
+                    }
+                    (SmtLogic::Bv, BinOp::Rem) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!(
                             "(ite (or (= {r} #x0000000000000000) (and (= {l} #x8000000000000000) (= {r} #xffffffffffffffff))) #x0000000000000000 (bvsrem {l} {r}))"
                         )))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!(
+                        } else {
+                            SmtVal::I32(self.def_i32(&format!(
                             "(ite (or (= {r} #x00000000) (and (= {l} #x80000000) (= {r} #xffffffff))) #x00000000 (bvsrem {l} {r}))"
                         )))
-                    },
-                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Add) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!("(_add64 {l} {r})")))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!("(_add32 {l} {r})")))
-                    },
-                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Sub) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!("(_sub64 {l} {r})")))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!("(_sub32 {l} {r})")))
-                    },
-                    (SmtLogic::Lia, BinOp::Mul) => if is_i64 {
-                        let prod = if let Some(k) = const_i64(rhs) {
-                            format!("(* {l} {})", self.i64_const(k))
-                        } else if let Some(k) = const_i64(lhs) {
-                            format!("(* {} {r})", self.i64_const(k))
+                        }
+                    }
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Add) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!("(_add64 {l} {r})")))
                         } else {
-                            unreachable!("non-constant mul uses Nia/Bv")
-                        };
-                        SmtVal::I64(self.def_i64(&format!(
+                            SmtVal::I32(self.def_i32(&format!("(_add32 {l} {r})")))
+                        }
+                    }
+                    (SmtLogic::Lia | SmtLogic::Nia, BinOp::Sub) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!("(_sub64 {l} {r})")))
+                        } else {
+                            SmtVal::I32(self.def_i32(&format!("(_sub32 {l} {r})")))
+                        }
+                    }
+                    (SmtLogic::Lia, BinOp::Mul) => {
+                        if is_i64 {
+                            let prod = if let Some(k) = const_i64(rhs) {
+                                format!("(* {l} {})", self.i64_const(k))
+                            } else if let Some(k) = const_i64(lhs) {
+                                format!("(* {} {r})", self.i64_const(k))
+                            } else {
+                                unreachable!("non-constant mul uses Nia/Bv")
+                            };
+                            SmtVal::I64(self.def_i64(&format!(
                             "(- (mod (+ {prod} 9223372036854775808) 18446744073709551616) 9223372036854775808)"
                         )))
-                    } else {
-                        let prod = if let Some(k) = const_i32(rhs) {
-                            format!("(* {l} {})", self.i32_const(k))
-                        } else if let Some(k) = const_i32(lhs) {
-                            format!("(* {} {r})", self.i32_const(k))
                         } else {
-                            unreachable!("non-constant mul uses Nia/Bv")
-                        };
-                        SmtVal::I32(self.def_i32(&format!(
-                            "(- (mod (+ {prod} 2147483648) 4294967296) 2147483648)"
-                        )))
-                    },
-                    (SmtLogic::Lia, BinOp::Div) => if is_i64 {
-                        let c = const_i64(rhs).expect("non-constant div uses Nia/Bv");
-                        let expr = if c == 0 {
-                            "0".to_string()
-                        } else if c == -1 {
-                            format!("(_neg64 {l})")
-                        } else if c > 0 {
-                            format!("(ite (>= {l} 0) (div {l} {c}) (- (div (- {l}) {c})))")
+                            let prod = if let Some(k) = const_i32(rhs) {
+                                format!("(* {l} {})", self.i32_const(k))
+                            } else if let Some(k) = const_i32(lhs) {
+                                format!("(* {} {r})", self.i32_const(k))
+                            } else {
+                                unreachable!("non-constant mul uses Nia/Bv")
+                            };
+                            SmtVal::I32(self.def_i32(&format!(
+                                "(- (mod (+ {prod} 2147483648) 4294967296) 2147483648)"
+                            )))
+                        }
+                    }
+                    (SmtLogic::Lia, BinOp::Div) => {
+                        if is_i64 {
+                            let c = const_i64(rhs).expect("non-constant div uses Nia/Bv");
+                            let expr = if c == 0 {
+                                "0".to_string()
+                            } else if c == -1 {
+                                format!("(_neg64 {l})")
+                            } else if c > 0 {
+                                format!("(ite (>= {l} 0) (div {l} {c}) (- (div (- {l}) {c})))")
+                            } else {
+                                let ac = -(c as i128);
+                                format!("(ite (>= {l} 0) (- (div {l} {ac})) (div (- {l}) {ac}))")
+                            };
+                            SmtVal::I64(self.def_i64(&expr))
                         } else {
-                            let ac = -(c as i128);
-                            format!("(ite (>= {l} 0) (- (div {l} {ac})) (div (- {l}) {ac}))")
-                        };
-                        SmtVal::I64(self.def_i64(&expr))
-                    } else {
-                        let c = const_i32(rhs).expect("non-constant div uses Nia/Bv");
-                        let expr = if c == 0 {
-                            "0".to_string()
-                        } else if c == -1 {
-                            format!("(_neg32 {l})")
-                        } else if c > 0 {
-                            format!("(ite (>= {l} 0) (div {l} {c}) (- (div (- {l}) {c})))")
+                            let c = const_i32(rhs).expect("non-constant div uses Nia/Bv");
+                            let expr = if c == 0 {
+                                "0".to_string()
+                            } else if c == -1 {
+                                format!("(_neg32 {l})")
+                            } else if c > 0 {
+                                format!("(ite (>= {l} 0) (div {l} {c}) (- (div (- {l}) {c})))")
+                            } else {
+                                let ac = -(c as i64);
+                                format!("(ite (>= {l} 0) (- (div {l} {ac})) (div (- {l}) {ac}))")
+                            };
+                            SmtVal::I32(self.def_i32(&expr))
+                        }
+                    }
+                    (SmtLogic::Lia, BinOp::Rem) => {
+                        if is_i64 {
+                            let c = const_i64(rhs).expect("non-constant rem uses Nia/Bv");
+                            let expr = if c == 0 || c == -1 {
+                                "0".to_string()
+                            } else {
+                                let ac = (c as i128).abs();
+                                format!("(ite (>= {l} 0) (mod {l} {ac}) (- (mod (- {l}) {ac})))")
+                            };
+                            SmtVal::I64(self.def_i64(&expr))
                         } else {
-                            let ac = -(c as i64);
-                            format!("(ite (>= {l} 0) (- (div {l} {ac})) (div (- {l}) {ac}))")
-                        };
-                        SmtVal::I32(self.def_i32(&expr))
-                    },
-                    (SmtLogic::Lia, BinOp::Rem) => if is_i64 {
-                        let c = const_i64(rhs).expect("non-constant rem uses Nia/Bv");
-                        let expr = if c == 0 || c == -1 {
-                            "0".to_string()
+                            let c = const_i32(rhs).expect("non-constant rem uses Nia/Bv");
+                            let expr = if c == 0 || c == -1 {
+                                "0".to_string()
+                            } else {
+                                let ac = (c as i64).abs();
+                                format!("(ite (>= {l} 0) (mod {l} {ac}) (- (mod (- {l}) {ac})))")
+                            };
+                            SmtVal::I32(self.def_i32(&expr))
+                        }
+                    }
+                    (SmtLogic::Nia, BinOp::Mul) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!("(_mul64 {l} {r})")))
                         } else {
-                            let ac = (c as i128).abs();
-                            format!("(ite (>= {l} 0) (mod {l} {ac}) (- (mod (- {l}) {ac})))")
-                        };
-                        SmtVal::I64(self.def_i64(&expr))
-                    } else {
-                        let c = const_i32(rhs).expect("non-constant rem uses Nia/Bv");
-                        let expr = if c == 0 || c == -1 {
-                            "0".to_string()
+                            SmtVal::I32(self.def_i32(&format!("(_mul32 {l} {r})")))
+                        }
+                    }
+                    (SmtLogic::Nia, BinOp::Div) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!("(_sdiv64 {l} {r})")))
                         } else {
-                            let ac = (c as i64).abs();
-                            format!("(ite (>= {l} 0) (mod {l} {ac}) (- (mod (- {l}) {ac})))")
-                        };
-                        SmtVal::I32(self.def_i32(&expr))
-                    },
-                    (SmtLogic::Nia, BinOp::Mul) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!("(_mul64 {l} {r})")))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!("(_mul32 {l} {r})")))
-                    },
-                    (SmtLogic::Nia, BinOp::Div) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!("(_sdiv64 {l} {r})")))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!("(_sdiv32 {l} {r})")))
-                    },
-                    (SmtLogic::Nia, BinOp::Rem) => if is_i64 {
-                        SmtVal::I64(self.def_i64(&format!("(_srem64 {l} {r})")))
-                    } else {
-                        SmtVal::I32(self.def_i32(&format!("(_srem32 {l} {r})")))
-                    },
+                            SmtVal::I32(self.def_i32(&format!("(_sdiv32 {l} {r})")))
+                        }
+                    }
+                    (SmtLogic::Nia, BinOp::Rem) => {
+                        if is_i64 {
+                            SmtVal::I64(self.def_i64(&format!("(_srem64 {l} {r})")))
+                        } else {
+                            SmtVal::I32(self.def_i32(&format!("(_srem32 {l} {r})")))
+                        }
+                    }
                 }
             }
             Expr::Call { callee, args } => {
@@ -943,7 +1165,22 @@ impl<'a> SmtBuilder<'a> {
         let OpBody::Native(stmts) = &op.body else {
             panic!("non-native op in SMT encoder");
         };
-        self.exec_stmts(unit, stmts, &mut env, &mut returned, &mut ret_val);
+        let mut scope: BTreeMap<String, String> = op
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.name.clone()))
+            .collect();
+        let mut next_let = 0usize;
+        let renamed = smt_rename_stmts(stmts, &mut scope, &mut next_let);
+        let mut assigned = BTreeSet::new();
+        self.exec_stmts(
+            unit,
+            &renamed,
+            &mut env,
+            &mut returned,
+            &mut ret_val,
+            &mut assigned,
+        );
         ret_val
     }
 
@@ -954,19 +1191,16 @@ impl<'a> SmtBuilder<'a> {
         env: &mut BTreeMap<String, SmtVal>,
         returned: &mut String,
         ret_val: &mut SmtVal,
+        assigned: &mut BTreeSet<String>,
     ) {
-        // A let introduces a binding; an assignment updates the currently visible
-        // one. Save the value at declaration time (not at block entry) so writes
-        // to the outer binding before shadowing survive the block.
-        let mut bindings = Vec::new();
         for stmt in stmts {
-            if returned == "true" {
+            if self.error.is_some() || returned == "true" {
                 break;
             }
             match stmt {
                 Stmt::Let { name, expr, .. } => {
                     let v = self.eval_expr(unit, env, expr);
-                    bindings.push((name, env.insert(name.clone(), v)));
+                    env.insert(name.clone(), v);
                 }
                 Stmt::Assign { name, expr, .. } => {
                     let new_v = self.eval_expr(unit, env, expr);
@@ -978,6 +1212,7 @@ impl<'a> SmtBuilder<'a> {
                     let old_v = env[name].clone();
                     let merged = self.ite_val(&active, &new_v, &old_v);
                     env.insert(name.clone(), merged);
+                    assigned.insert(name.clone());
                 }
                 Stmt::Return { expr, .. } => {
                     let v = self.eval_expr(unit, env, expr);
@@ -990,9 +1225,42 @@ impl<'a> SmtBuilder<'a> {
                     *returned = "true".to_string();
                 }
                 Stmt::Repeat { count, body, .. } => {
-                    for _ in 0..*count {
-                        self.exec_stmts(unit, body, env, returned, ret_val);
+                    if *count > MAX_SMT_REPEAT_UNROLL {
+                        self.set_error(format!(
+                            "repeat count {count} exceeds maximum SMT unroll bound ({MAX_SMT_REPEAT_UNROLL})"
+                        ));
+                        break;
                     }
+                    let outer_keys: Vec<String> = env.keys().cloned().collect();
+                    let mut loop_assigned = BTreeSet::new();
+                    for _ in 0..*count {
+                        let mut loop_env = env.clone();
+                        let mut iter_assigned = BTreeSet::new();
+                        self.exec_stmts(
+                            unit,
+                            body,
+                            &mut loop_env,
+                            returned,
+                            ret_val,
+                            &mut iter_assigned,
+                        );
+                        for k in &outer_keys {
+                            if iter_assigned.contains(k)
+                                && let Some(v) = loop_env.get(k)
+                            {
+                                env.insert(k.clone(), v.clone());
+                            }
+                        }
+                        for k in iter_assigned {
+                            if outer_keys.contains(&k) {
+                                loop_assigned.insert(k);
+                            }
+                        }
+                        if self.error.is_some() {
+                            break;
+                        }
+                    }
+                    assigned.extend(loop_assigned);
                 }
                 Stmt::If {
                     cond,
@@ -1006,18 +1274,39 @@ impl<'a> SmtBuilder<'a> {
                     let mut t_env = env.clone();
                     let mut t_ret = returned.clone();
                     let mut t_val = ret_val.clone();
-                    self.exec_stmts(unit, then_body, &mut t_env, &mut t_ret, &mut t_val);
+                    let mut t_assigned = BTreeSet::new();
+                    self.exec_stmts(
+                        unit,
+                        then_body,
+                        &mut t_env,
+                        &mut t_ret,
+                        &mut t_val,
+                        &mut t_assigned,
+                    );
 
                     let mut e_env = env.clone();
                     let mut e_ret = returned.clone();
                     let mut e_val = ret_val.clone();
-                    self.exec_stmts(unit, else_body, &mut e_env, &mut e_ret, &mut e_val);
+                    let mut e_assigned = BTreeSet::new();
+                    self.exec_stmts(
+                        unit,
+                        else_body,
+                        &mut e_env,
+                        &mut e_ret,
+                        &mut e_val,
+                        &mut e_assigned,
+                    );
 
                     for k in &outer_keys {
-                        let tv = &t_env[k];
-                        let ev = &e_env[k];
-                        let merged = self.ite_val(&c, tv, ev);
-                        env.insert(k.clone(), merged);
+                        if t_assigned.contains(k) || e_assigned.contains(k) {
+                            let tv = &t_env[k];
+                            let ev = &e_env[k];
+                            let merged = self.ite_val(&c, tv, ev);
+                            env.insert(k.clone(), merged);
+                        }
+                        if t_assigned.contains(k) || e_assigned.contains(k) {
+                            assigned.insert(k.clone());
+                        }
                     }
                     *ret_val = self.ite_val(&c, &t_val, &e_val);
                     *returned = if t_ret == "true" && e_ret == "true" {
@@ -1033,7 +1322,11 @@ impl<'a> SmtBuilder<'a> {
                 } => {
                     let sv = self.eval_expr(unit, env, scrutinee);
                     let (enum_unit, enum_name, scrut_sym) = match sv {
-                        SmtVal::Enum { unit: eu, name: en, sym } => (eu, en, sym),
+                        SmtVal::Enum {
+                            unit: eu,
+                            name: en,
+                            sym,
+                        } => (eu, en, sym),
                         _ => panic!("checked match scrutinee is enum in SMT encoder"),
                     };
                     let outer_keys: Vec<String> = env.keys().cloned().collect();
@@ -1048,8 +1341,9 @@ impl<'a> SmtBuilder<'a> {
                         } else {
                             let mut eqs = Vec::new();
                             for pat in &arm.patterns {
-                                if let Ok(Some((disc, _))) =
-                                    self.prog.resolve_match_pattern(unit, &enum_unit, &enum_name, pat)
+                                if let Ok(Some((disc, _))) = self
+                                    .prog
+                                    .resolve_match_pattern(unit, &enum_unit, &enum_name, pat)
                                 {
                                     let d = self.i32_const(disc as i32);
                                     eqs.push(self.def_bool(&format!("(= {scrut_sym} {d})")));
@@ -1064,17 +1358,33 @@ impl<'a> SmtBuilder<'a> {
                         let mut a_env = env.clone();
                         let mut a_ret = returned.clone();
                         let mut a_val = ret_val.clone();
-                        self.exec_stmts(unit, &arm.body, &mut a_env, &mut a_ret, &mut a_val);
-                        arm_results.push((cond, a_env, a_ret, a_val));
+                        let mut a_assigned = BTreeSet::new();
+                        self.exec_stmts(
+                            unit,
+                            &arm.body,
+                            &mut a_env,
+                            &mut a_ret,
+                            &mut a_val,
+                            &mut a_assigned,
+                        );
+                        arm_results.push((cond, a_env, a_ret, a_val, a_assigned));
                     }
                     // Fold right-to-left: the last arm (wildcard or final exhaustive variant) is the fallback.
-                    let (_, mut acc_env, mut acc_ret, mut acc_val) =
+                    let (_, mut acc_env, mut acc_ret, mut acc_val, mut acc_assigned) =
                         arm_results.pop().expect("match has at least one arm");
-                    for (cond_opt, a_env, a_ret, a_val) in arm_results.into_iter().rev() {
+                    for (cond_opt, a_env, a_ret, a_val, a_assigned) in arm_results.into_iter().rev()
+                    {
                         let c = cond_opt.expect("non-final match arm has condition");
                         for k in &outer_keys {
-                            let merged = self.ite_val(&c, &a_env[k], &acc_env[k]);
-                            acc_env.insert(k.clone(), merged);
+                            if a_assigned.contains(k) || acc_assigned.contains(k) {
+                                let merged = self.ite_val(&c, &a_env[k], &acc_env[k]);
+                                acc_env.insert(k.clone(), merged);
+                            }
+                        }
+                        for k in &outer_keys {
+                            if a_assigned.contains(k) {
+                                acc_assigned.insert(k.clone());
+                            }
                         }
                         acc_val = self.ite_val(&c, &a_val, &acc_val);
                         acc_ret = if a_ret == "true" && acc_ret == "true" {
@@ -1086,18 +1396,14 @@ impl<'a> SmtBuilder<'a> {
                         };
                     }
                     for k in &outer_keys {
-                        env.insert(k.clone(), acc_env[k].clone());
+                        if acc_assigned.contains(k) {
+                            env.insert(k.clone(), acc_env[k].clone());
+                            assigned.insert(k.clone());
+                        }
                     }
                     *ret_val = acc_val;
                     *returned = acc_ret;
                 }
-            }
-        }
-        for (name, previous) in bindings.into_iter().rev() {
-            if let Some(value) = previous {
-                env.insert(name.clone(), value);
-            } else {
-                env.remove(name);
             }
         }
     }
@@ -1285,17 +1591,63 @@ fn verify_op_smt_with_logic(
     }
     let mut builder = SmtBuilder::new(prog, logic);
     let out_val = builder.eval_op_body(unit, op, env.clone());
+    if let Some(err) = builder.take_error() {
+        return Err(format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+             SMT ENCODING ERROR: {err} (while verifying `{}.{}`)",
+            unit.name, op.name
+        ));
+    }
     env.insert("out".to_string(), out_val.clone());
 
+    let out_ty = prog.resolve_type(unit, &op.ret).expect("ret ty");
     let mut rule_checks = Vec::with_capacity(op.rules.len());
-    for r in &op.rules {
-        let when_sym = builder.eval_expr(unit, &env, &r.when).as_scalar().to_string();
+    for (idx, r) in op.rules.iter().enumerate() {
+        let when_sym = builder
+            .eval_expr(unit, &env, &r.when)
+            .as_scalar()
+            .to_string();
         let assert_sym = builder
             .eval_expr(unit, &env, &r.assert)
             .as_scalar()
             .to_string();
-        let assert_has_out = crate::check::expr_references_ident(&r.assert, "out");
-        rule_checks.push((r.span.line, when_sym, assert_sym, assert_has_out));
+        // Tautology probe: evaluate the assertion with a fresh, unconstrained
+        // `out` value so postconditions like `out == out + 0` are detected even
+        // though the real output satisfies them.
+        let mut fresh_leaves = Vec::new();
+        let fresh_out = declare_param(
+            prog,
+            unit,
+            &format!("taut{idx}_out"),
+            &out_ty,
+            logic,
+            &mut builder.decls,
+            &mut fresh_leaves,
+        );
+        let mut fresh_env = env.clone();
+        fresh_env.insert("out".to_string(), fresh_out);
+        let fresh_when_sym = builder
+            .eval_expr(unit, &fresh_env, &r.when)
+            .as_scalar()
+            .to_string();
+        let fresh_assert_sym = builder
+            .eval_expr(unit, &fresh_env, &r.assert)
+            .as_scalar()
+            .to_string();
+        rule_checks.push((
+            r.span.line,
+            when_sym,
+            assert_sym,
+            fresh_when_sym,
+            fresh_assert_sym,
+        ));
+    }
+    if let Some(err) = builder.take_error() {
+        return Err(format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+             SMT ENCODING ERROR: {err} (while verifying `{}.{}`)",
+            unit.name, op.name
+        ));
     }
 
     let mut out_leaves = Vec::new();
@@ -1305,13 +1657,15 @@ fn verify_op_smt_with_logic(
     // in ONE incremental solver invocation:
     //   1. `when && !assert` must be `unsat` (soundness: zero counterexamples)
     //   2. `when` must be `sat` (non-vacuity: precondition is reachable)
-    //   3. When `assert` omits `out`, `!assert` must be `sat` (non-tautology: rejects
-    //      `when out == X => true` / `x == x` / `a || !a` that prove nothing)
+    //   3. `when[fresh_out] && !assert[fresh_out]` must be `sat` (non-tautology:
+    //      rejects `when true => out == out` / `x == x` / `out == out + 0`
+    //      while still allowing real postconditions and reverse rules).
     let timeout_ms = smt_timeout_ms();
-    let mut batch = String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 200);
+    let mut batch =
+        String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 220);
     batch.push_str(&header);
     batch.push_str(&builder.decls);
-    for (_, when_sym, assert_sym, assert_has_out) in &rule_checks {
+    for (_, when_sym, assert_sym, fresh_when_sym, fresh_assert_sym) in &rule_checks {
         let _ = writeln!(batch, "(push 1)");
         let _ = writeln!(batch, "(assert (and {when_sym} (not {assert_sym})))");
         emit_check_sat(&mut batch, solver, timeout_ms);
@@ -1320,12 +1674,13 @@ fn verify_op_smt_with_logic(
         let _ = writeln!(batch, "(assert {when_sym})");
         emit_check_sat(&mut batch, solver, timeout_ms);
         let _ = writeln!(batch, "(pop 1)");
-        if !assert_has_out {
-            let _ = writeln!(batch, "(push 1)");
-            let _ = writeln!(batch, "(assert (not {assert_sym}))");
-            emit_check_sat(&mut batch, solver, timeout_ms);
-            let _ = writeln!(batch, "(pop 1)");
-        }
+        let _ = writeln!(batch, "(push 1)");
+        let _ = writeln!(
+            batch,
+            "(assert (and {fresh_when_sym} (not {fresh_assert_sym})))"
+        );
+        emit_check_sat(&mut batch, solver, timeout_ms);
+        let _ = writeln!(batch, "(pop 1)");
     }
 
     let raw_out = run_smt_solver_raw(solver, &batch, timeout_ms)
@@ -1337,7 +1692,9 @@ fn verify_op_smt_with_logic(
         .collect();
 
     let mut cursor = 0usize;
-    for (idx, (line, when_sym, assert_sym, assert_has_out)) in rule_checks.iter().enumerate() {
+    for (idx, (line, when_sym, assert_sym, _fresh_when_sym, _fresh_assert_sym)) in
+        rule_checks.iter().enumerate()
+    {
         let sound_st = statuses.get(cursor).copied().unwrap_or("timeout");
         cursor += 1;
         match sound_st {
@@ -1407,32 +1764,30 @@ fn verify_op_smt_with_logic(
                 ));
             }
         }
-        if !assert_has_out {
-            let taut_st = statuses.get(cursor).copied().unwrap_or("timeout");
-            cursor += 1;
-            match taut_st {
-                "sat" => {}
-                "unsat" => {
-                    return Err(format!(
-                        "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
-                         TAUTOLOGICAL RULE: rule #{idx} assertion is unconditionally true (line {line}, SMT {} / {})\n  \
-                         op: {}.{}\n  \
-                         reason: `assert` holds for all inputs independent of `out`, so this rule proved nothing",
-                        logic.label(),
-                        solver.name,
-                        unit.name,
-                        op.name
-                    ));
-                }
-                other => {
-                    return Err(format!(
-                        "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} tautology check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
-                        solver.name,
-                        logic.label(),
-                        unit.name,
-                        op.name
-                    ));
-                }
+        let taut_st = statuses.get(cursor).copied().unwrap_or("timeout");
+        cursor += 1;
+        match taut_st {
+            "sat" => {}
+            "unsat" => {
+                return Err(format!(
+                    "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+                     TAUTOLOGICAL RULE: rule #{idx} assertion is unconditionally true (line {line}, SMT {} / {})\n  \
+                     op: {}.{}\n  \
+                     reason: `assert` holds for all inputs independent of `out`, so this rule proved nothing",
+                    logic.label(),
+                    solver.name,
+                    unit.name,
+                    op.name
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} tautology check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
+                    solver.name,
+                    logic.label(),
+                    unit.name,
+                    op.name
+                ));
             }
         }
     }
@@ -1585,8 +1940,8 @@ fn run_command_with_watchdog(
     let stderr_rx = spawn_pipe_reader(stderr);
 
     let timeout_output = |child: &mut Child| -> Result<WatchedOutput, String> {
-        let status =
-            terminate_child(child).map_err(|e| format!("`{program}` wait failed after kill: {e}"))?;
+        let status = terminate_child(child)
+            .map_err(|e| format!("`{program}` wait failed after kill: {e}"))?;
         Ok(WatchedOutput {
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -1867,7 +2222,15 @@ fn verify_protocol_smt(
     }
 
     if solver.name != "z3" {
-        return verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Bv);
+        return verify_protocol_smt_with_logic(
+            prog,
+            unit,
+            proto,
+            (init_unit, init_op),
+            &steps,
+            solver,
+            SmtLogic::Bv,
+        );
     }
     let mut visited = BTreeSet::new();
     let lia_ok = op_is_lia_eligible(prog, init_unit, init_op, &mut visited)
@@ -1876,12 +2239,36 @@ fn verify_protocol_smt(
             .all(|(su, so)| op_is_lia_eligible(prog, su, so, &mut visited))
         && proto.invariants.iter().all(|inv| expr_is_lia(&inv.expr));
     if lia_ok {
-        return verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Lia);
+        return verify_protocol_smt_with_logic(
+            prog,
+            unit,
+            proto,
+            (init_unit, init_op),
+            &steps,
+            solver,
+            SmtLogic::Lia,
+        );
     }
-    match verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Nia) {
+    match verify_protocol_smt_with_logic(
+        prog,
+        unit,
+        proto,
+        (init_unit, init_op),
+        &steps,
+        solver,
+        SmtLogic::Nia,
+    ) {
         Ok(record) => Ok(record),
         Err(e) if e.contains("PROTOCOL COUNTEREXAMPLE:") => Err(e),
-        Err(_) => verify_protocol_smt_with_logic(prog, unit, proto, (init_unit, init_op), &steps, solver, SmtLogic::Bv),
+        Err(_) => verify_protocol_smt_with_logic(
+            prog,
+            unit,
+            proto,
+            (init_unit, init_op),
+            &steps,
+            solver,
+            SmtLogic::Bv,
+        ),
     }
 }
 
@@ -1915,6 +2302,13 @@ fn verify_protocol_smt_with_logic(
     }
     let mut states: Vec<SmtVal> = Vec::with_capacity(proto.bound as usize + 1);
     states.push(builder.eval_op_body(init.0, init.1, init_env));
+    if let Some(err) = builder.take_error() {
+        return Err(format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+             SMT ENCODING ERROR: {err} (while verifying protocol `{}.{}`)",
+            unit.name, proto.name
+        ));
+    }
 
     // Unroll transitions t = 0..bound
     let mut act_syms: Vec<String> = Vec::with_capacity(proto.bound as usize);
@@ -1955,6 +2349,13 @@ fn verify_protocol_smt_with_logic(
         states.push(next_s);
         act_syms.push(act_sym);
         step_arg_leaves.push(per_step_leaves);
+        if let Some(err) = builder.take_error() {
+            return Err(format!(
+                "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+                 SMT ENCODING ERROR: {err} (while verifying protocol `{}.{}`)",
+                unit.name, proto.name
+            ));
+        }
     }
 
     // Evaluate all invariants at every depth t = 0..=bound.
@@ -1964,7 +2365,10 @@ fn verify_protocol_smt_with_logic(
         let mut env = BTreeMap::new();
         env.insert("state".to_string(), st.clone());
         for (ii, inv) in proto.invariants.iter().enumerate() {
-            let ok_sym = builder.eval_expr(unit, &env, &inv.expr).as_scalar().to_string();
+            let ok_sym = builder
+                .eval_expr(unit, &env, &inv.expr)
+                .as_scalar()
+                .to_string();
             checks.push((t, ii, ok_sym));
         }
     }
@@ -2008,6 +2412,13 @@ fn verify_protocol_smt_with_logic(
         let cond = builder.def_bool(&format!("(= {act_ind} {})", builder.i32_const(si as i32)));
         s_ind_next = builder.ite_val(&cond, &ind_cands[si], &s_ind_next);
     }
+    if let Some(err) = builder.take_error() {
+        return Err(format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+             SMT ENCODING ERROR: {err} (while verifying protocol `{}.{}`)",
+            unit.name, proto.name
+        ));
+    }
     let mut ind_pre_env = BTreeMap::new();
     ind_pre_env.insert("state".to_string(), s_ind);
     let mut ind_post_env = BTreeMap::new();
@@ -2015,12 +2426,23 @@ fn verify_protocol_smt_with_logic(
     let mut pre_syms = Vec::with_capacity(proto.invariants.len());
     let mut post_syms = Vec::with_capacity(proto.invariants.len());
     for inv in &proto.invariants {
-        pre_syms.push(builder.eval_expr(unit, &ind_pre_env, &inv.expr).as_scalar().to_string());
-        post_syms.push(builder.eval_expr(unit, &ind_post_env, &inv.expr).as_scalar().to_string());
+        pre_syms.push(
+            builder
+                .eval_expr(unit, &ind_pre_env, &inv.expr)
+                .as_scalar()
+                .to_string(),
+        );
+        post_syms.push(
+            builder
+                .eval_expr(unit, &ind_post_env, &inv.expr)
+                .as_scalar()
+                .to_string(),
+        );
     }
 
     let timeout_ms = smt_timeout_ms();
-    let mut batch = String::with_capacity(header.len() + builder.decls.len() + checks.len() * 96 + 160);
+    let mut batch =
+        String::with_capacity(header.len() + builder.decls.len() + checks.len() * 96 + 160);
     batch.push_str(&header);
     batch.push_str(&builder.decls);
     for (_, _, ok_sym) in &checks {
@@ -2105,10 +2527,7 @@ fn verify_protocol_smt_with_logic(
                             .get(&act_syms[step_k - 1])
                             .and_then(|v| v.parse::<usize>().ok())
                             .unwrap_or(0);
-                        let sname = proto
-                            .step_ops
-                            .get(act_idx)
-                            .map_or("?", String::as_str);
+                        let sname = proto.step_ops.get(act_idx).map_or("?", String::as_str);
                         let mut arg_parts = Vec::new();
                         if let Some(sleaves) = step_arg_leaves[step_k - 1].get(act_idx) {
                             let prefix = format!("t{}_s{act_idx}_", step_k - 1);
@@ -2172,11 +2591,15 @@ fn verify_protocol_smt_with_logic(
     let inductive = statuses.get(checks.len()).copied() == Some("unsat");
     // Joint induction proves every conjunct. Only split the postcondition
     // when the joint query did not close, retaining the full precondition.
-    let mut invariants: Vec<_> = proto.invariants.iter().map(|inv| ProtocolInvariantProof {
-        name: inv.name.clone(),
-        bmc: "unsat".into(),
-        inductive: if inductive { "unsat" } else { "unknown" }.into(),
-    }).collect();
+    let mut invariants: Vec<_> = proto
+        .invariants
+        .iter()
+        .map(|inv| ProtocolInvariantProof {
+            name: inv.name.clone(),
+            bmc: "unsat".into(),
+            inductive: if inductive { "unsat" } else { "unknown" }.into(),
+        })
+        .collect();
     if !inductive {
         batch.truncate(header.len() + builder.decls.len());
         for post in &post_syms {
@@ -2186,7 +2609,10 @@ fn verify_protocol_smt_with_logic(
             let _ = writeln!(batch, "(pop 1)");
         }
         let answers = run_smt_solver_raw(solver, &batch, timeout_ms)?;
-        for (inv, status) in invariants.iter_mut().zip(answers.lines().map(str::trim).filter(|s| !s.is_empty())) {
+        for (inv, status) in invariants
+            .iter_mut()
+            .zip(answers.lines().map(str::trim).filter(|s| !s.is_empty()))
+        {
             if matches!(status, "sat" | "unsat") {
                 inv.inductive = status.into();
             }

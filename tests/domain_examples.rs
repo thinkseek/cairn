@@ -159,7 +159,13 @@ fn run_rust_driver(tmp: &Path, out_dir: &Path, main_rs: &str) -> Vec<u8> {
     let lib_rlib = dir.join("libcairn_verified.rlib");
     fs::copy(out_dir.join("cairn_verified.rs"), &lib_src).unwrap();
     let compile_lib = Command::new(&rustc)
-        .args(["--edition=2024", "--crate-type=lib", "--crate-name=cairn_verified", "-D", "warnings"])
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--crate-name=cairn_verified",
+            "-D",
+            "warnings",
+        ])
         .arg(&lib_src)
         .arg("-o")
         .arg(&lib_rlib)
@@ -190,7 +196,11 @@ fn run_go_driver(tmp: &Path, out_dir: &Path, pkg: &str, main_go: &str) -> Vec<u8
     let mod_dir = tmp.join("go_drv");
     let pkg_dir = mod_dir.join(pkg);
     fs::create_dir_all(&pkg_dir).unwrap();
-    fs::write(mod_dir.join("go.mod"), "module cairn.example/check\n\ngo 1.20\n").unwrap();
+    fs::write(
+        mod_dir.join("go.mod"),
+        "module cairn.example/check\n\ngo 1.20\n",
+    )
+    .unwrap();
     fs::copy(
         out_dir.join("cairn_verified.go"),
         pkg_dir.join("cairn_verified.go"),

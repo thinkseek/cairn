@@ -9,8 +9,12 @@ use cairn::check::check_program;
 use cairn::json::{Json, parse as parse_json};
 use cairn::proof::{ProofField, ProofStatus, verify_proof_with_policy};
 use cairn::sha256::sha256_hex;
-use cairn::verified_kernel::{EXPECTED_KERNEL_CASES, embedded_kernel_sha256, verify_kernel_invariants};
-use cairn::verify::{BuildOptions, ExternPolicy, load_units_from_paths, verify_and_build_with_policy};
+use cairn::verified_kernel::{
+    EXPECTED_KERNEL_CASES, embedded_kernel_sha256, verify_kernel_invariants,
+};
+use cairn::verify::{
+    BuildOptions, ExternPolicy, load_units_from_paths, verify_and_build_with_policy,
+};
 
 const CLI_SCHEMA: &str = "cairn.cli.v1";
 
@@ -95,12 +99,18 @@ fn run_cairnc(cwd: &Path, args: &[&str], extra_path: Option<&Path>, log: Option<
 
 fn parse_single_json_line(out: &Output) -> Json {
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.is_empty(), "expected empty stderr in --json mode, got:\n{stderr}");
+    assert!(
+        stderr.is_empty(),
+        "expected empty stderr in --json mode, got:\n{stderr}"
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "expected 1 JSON line, got:\n{stdout:?}");
     let parsed = parse_json(lines[0]).expect("valid JSON");
-    assert_eq!(parsed.get("schema").and_then(Json::as_str), Some(CLI_SCHEMA));
+    assert_eq!(
+        parsed.get("schema").and_then(Json::as_str),
+        Some(CLI_SCHEMA)
+    );
     for (k, v) in parsed.as_object().expect("JSON object") {
         assert_ne!(*v, Json::Null, "JSON field `{k}` must not be null");
     }
@@ -160,21 +170,38 @@ fn self_verify_cli_passes_json_and_human_with_zero_tool_spawns() {
         .get("canonical_ir_sha256")
         .and_then(Json::as_str)
         .unwrap();
-    let expected_rust = proof_json.get("rust_sha256").and_then(Json::as_str).unwrap();
+    let expected_rust = proof_json
+        .get("rust_sha256")
+        .and_then(Json::as_str)
+        .unwrap();
 
     for args in [
         &["self-verify", "--json"][..],
         &["--json", "self-verify"][..],
     ] {
         let out = run_cairnc(&root, args, Some(&fake_bin), Some(&fake_log));
-        assert_eq!(out.status.code(), Some(0), "args={args:?}, stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let j = parse_single_json_line(&out);
         assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
         assert_eq!(j.get("command").and_then(Json::as_str), Some("self-verify"));
-        assert_eq!(j.get("verified_cases").and_then(Json::as_u64), Some(EXPECTED_KERNEL_CASES));
+        assert_eq!(
+            j.get("verified_cases").and_then(Json::as_u64),
+            Some(EXPECTED_KERNEL_CASES)
+        );
         assert_eq!(j.get("ir_sha256").and_then(Json::as_str), Some(expected_ir));
-        assert_eq!(j.get("rust_sha256").and_then(Json::as_str), Some(expected_rust));
-        assert_eq!(j.get("extern_policy").and_then(Json::as_str), Some("require_real"));
+        assert_eq!(
+            j.get("rust_sha256").and_then(Json::as_str),
+            Some(expected_rust)
+        );
+        assert_eq!(
+            j.get("extern_policy").and_then(Json::as_str),
+            Some("require_real")
+        );
         assert!(j.get("kind").is_none());
     }
 
@@ -216,8 +243,16 @@ fn self_verify_cli_detects_tampered_and_missing_artifacts() {
     let spec_dir = copy_spec_intent(tmp.path());
 
     let clean = run_cairnc(tmp.path(), &["self-verify", "--json"], None, None);
-    assert_eq!(clean.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&clean.stderr));
-    assert_eq!(parse_single_json_line(&clean).get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert_eq!(
+        parse_single_json_line(&clean).get("ok"),
+        Some(&Json::Bool(true))
+    );
 
     let orig_rust = fs::read(spec_dir.join("cairn_verified.rs")).unwrap();
     let orig_header = fs::read(spec_dir.join("cairn.h")).unwrap();
@@ -230,11 +265,21 @@ fn self_verify_cli_detects_tampered_and_missing_artifacts() {
         assert_eq!(out.status.code(), Some(5), "{label}: expected exit 5");
         let j = parse_single_json_line(&out);
         assert_eq!(j.get("ok"), Some(&Json::Bool(false)), "{label}");
-        assert_eq!(j.get("command").and_then(Json::as_str), Some("self-verify"), "{label}");
-        assert_eq!(j.get("kind").and_then(Json::as_str), Some("proof"), "{label}");
+        assert_eq!(
+            j.get("command").and_then(Json::as_str),
+            Some("self-verify"),
+            "{label}"
+        );
+        assert_eq!(
+            j.get("kind").and_then(Json::as_str),
+            Some("proof"),
+            "{label}"
+        );
         let msg = j.get("message").and_then(Json::as_str).unwrap();
         assert!(
-            expected_substrings.iter().any(|needle| msg.contains(needle)),
+            expected_substrings
+                .iter()
+                .any(|needle| msg.contains(needle)),
             "{label}: expected message containing one of {expected_substrings:?}, got `{msg}`"
         );
     };
@@ -248,12 +293,19 @@ fn self_verify_cli_detects_tampered_and_missing_artifacts() {
     assert_eq!(human_bad.status.code(), Some(5));
     assert!(human_bad.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&human_bad.stderr);
-    assert!(stderr.contains("RustModule") || stderr.contains("rust_sha256"), "got: {stderr}");
+    assert!(
+        stderr.contains("RustModule") || stderr.contains("rust_sha256"),
+        "got: {stderr}"
+    );
 
     // Tampered cairn_verified.rs + forged rust_sha256 in cairn.proof.json.
     fs::write(
         spec_dir.join("cairn.proof.json"),
-        with_json_field(&orig_proof, "rust_sha256", Json::String(sha256_hex(&bad_rust))),
+        with_json_field(
+            &orig_proof,
+            "rust_sha256",
+            Json::String(sha256_hex(&bad_rust)),
+        ),
     )
     .unwrap();
     assert_fails(&["RustModule", "rust_sha256"], "forged rust_sha256");
@@ -271,7 +323,10 @@ fn self_verify_cli_detects_tampered_and_missing_artifacts() {
     let mut bad_ll = orig_ll.clone();
     bad_ll.extend_from_slice(b"\n; tampered\n");
     fs::write(spec_dir.join("cairn.release.ll"), &bad_ll).unwrap();
-    assert_fails(&["ReleaseLlvmIr", "release_llvm_ir_sha256"], "tampered cairn.release.ll");
+    assert_fails(
+        &["ReleaseLlvmIr", "release_llvm_ir_sha256"],
+        "tampered cairn.release.ll",
+    );
     fs::write(spec_dir.join("cairn.release.ll"), &orig_ll).unwrap();
 
     // Tampered kernel.ca.
@@ -287,12 +342,19 @@ fn self_verify_cli_detects_tampered_and_missing_artifacts() {
         with_json_field(&orig_proof, "verified_cases", Json::Number(999)),
     )
     .unwrap();
-    assert_fails(&["VerifiedCases", "verified_cases"], "forged verified_cases");
+    assert_fails(
+        &["VerifiedCases", "verified_cases"],
+        "forged verified_cases",
+    );
 
     // Forged extern_policy: allow_stubs.
     fs::write(
         spec_dir.join("cairn.proof.json"),
-        with_json_field(&orig_proof, "extern_policy", Json::String("allow_stubs".into())),
+        with_json_field(
+            &orig_proof,
+            "extern_policy",
+            Json::String("allow_stubs".into()),
+        ),
     )
     .unwrap();
     assert_fails(&["ExternPolicy", "extern_policy"], "forged extern_policy");
@@ -345,9 +407,17 @@ fn verified_kernel_live_invariants_and_proof_verdict_precedence() {
     .unwrap();
     fs::write(out_dir.join("libcairn.a"), b"corrupted").unwrap();
     assert!(matches!(
-        verify_proof_with_policy(&report.proof_path, &out_dir, &src_dir, ExternPolicy::RequireReal)
-            .unwrap(),
-        ProofStatus::DigestMismatch { field: ProofField::NativeArchive, .. }
+        verify_proof_with_policy(
+            &report.proof_path,
+            &out_dir,
+            &src_dir,
+            ExternPolicy::RequireReal
+        )
+        .unwrap(),
+        ProofStatus::DigestMismatch {
+            field: ProofField::NativeArchive,
+            ..
+        }
     ));
 
     // Stubbed extern fixture: ExternPolicyViolation takes precedence over CaseCountMismatch.
@@ -413,7 +483,11 @@ mod.check_self_bootstrap(pathlib.Path(sys.argv[2]))
     };
 
     let clean = run_gate();
-    assert!(clean.status.success(), "stderr={}", String::from_utf8_lossy(&clean.stderr));
+    assert!(
+        clean.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
 
     for name in ["cairn_verified.rs", "cairn.release.ll", "cairn.h"] {
         let target = spec_dir.join(name);
@@ -422,7 +496,10 @@ mod.check_self_bootstrap(pathlib.Path(sys.argv[2]))
         tampered.extend_from_slice(b"\n/* tamper */\n");
         fs::write(&target, &tampered).unwrap();
         let out = run_gate();
-        assert!(!out.status.success(), "expected gate failure for tampered {name}");
+        assert!(
+            !out.status.success(),
+            "expected gate failure for tampered {name}"
+        );
         assert!(
             String::from_utf8_lossy(&out.stderr).contains(name),
             "expected stderr naming {name}, got: {}",

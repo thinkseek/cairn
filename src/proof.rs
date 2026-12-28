@@ -100,10 +100,21 @@ impl fmt::Display for ProofField {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProofStatus {
-    Valid { verified_cases: u64, canonical_ir_sha256: String },
-    MissingArtifact { path: String },
-    DigestMismatch { field: ProofField, expected: String, actual: String },
-    Malformed { reason: String },
+    Valid {
+        verified_cases: u64,
+        canonical_ir_sha256: String,
+    },
+    MissingArtifact {
+        path: String,
+    },
+    DigestMismatch {
+        field: ProofField,
+        expected: String,
+        actual: String,
+    },
+    Malformed {
+        reason: String,
+    },
 }
 
 fn req_str(obj: &Json, key: &str, ctx: &str) -> Result<String, String> {
@@ -115,15 +126,24 @@ fn req_str(obj: &Json, key: &str, ctx: &str) -> Result<String, String> {
 
 fn req_digest(obj: &Json, key: &str, ctx: &str) -> Result<String, String> {
     let digest = req_str(obj, key, ctx)?;
-    if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(format!("invalid SHA-256 digest in {ctx}: expected 64 lowercase hex digits"));
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "invalid SHA-256 digest in {ctx}: expected 64 lowercase hex digits"
+        ));
     }
     Ok(digest)
 }
 
 fn validate_source_path(raw: &str, idx: usize) -> Result<PathBuf, String> {
     if raw.is_empty() {
-        return Err(format!("{} entry #{idx} `path` must not be empty", ProofField::Sources));
+        return Err(format!(
+            "{} entry #{idx} `path` must not be empty",
+            ProofField::Sources
+        ));
     }
     let mut normalized = PathBuf::new();
     for comp in Path::new(raw).components() {
@@ -148,27 +168,42 @@ fn validate_source_path(raw: &str, idx: usize) -> Result<PathBuf, String> {
 }
 
 pub fn protocols_json(protocols: &[ProtocolProofRecord]) -> Json {
-    Json::Array(protocols.iter().map(|p| {
-        let invariants = p.invariants.iter().map(|inv| Json::Object(vec![
-            ("name".into(), Json::String(inv.name.clone())),
-            ("bmc".into(), Json::String(inv.bmc.clone())),
-            ("inductive".into(), Json::String(inv.inductive.clone())),
-        ])).collect();
-        Json::Object(vec![
-            ("unit".into(), Json::String(p.unit.clone())),
-            ("name".into(), Json::String(p.name.clone())),
-            ("bound".into(), Json::Number(p.bound.into())),
-            ("solver".into(), Json::String(p.solver.clone())),
-            ("logic".into(), Json::String(p.logic.clone())),
-            ("inductive".into(), Json::Bool(p.inductive)),
-            ("invariants".into(), Json::Array(invariants)),
-        ])
-    }).collect())
+    Json::Array(
+        protocols
+            .iter()
+            .map(|p| {
+                let invariants = p
+                    .invariants
+                    .iter()
+                    .map(|inv| {
+                        Json::Object(vec![
+                            ("name".into(), Json::String(inv.name.clone())),
+                            ("bmc".into(), Json::String(inv.bmc.clone())),
+                            ("inductive".into(), Json::String(inv.inductive.clone())),
+                        ])
+                    })
+                    .collect();
+                Json::Object(vec![
+                    ("unit".into(), Json::String(p.unit.clone())),
+                    ("name".into(), Json::String(p.name.clone())),
+                    ("bound".into(), Json::Number(p.bound.into())),
+                    ("solver".into(), Json::String(p.solver.clone())),
+                    ("logic".into(), Json::String(p.logic.clone())),
+                    ("inductive".into(), Json::Bool(p.inductive)),
+                    ("invariants".into(), Json::Array(invariants)),
+                ])
+            })
+            .collect(),
+    )
 }
 
 fn parse_protocols(root: &Json) -> Result<Vec<ProtocolProofRecord>, String> {
-    let Some(value) = root.get(ProofField::Protocols.as_str()) else { return Ok(Vec::new()) };
-    let items = value.as_array().filter(|a| !a.is_empty())
+    let Some(value) = root.get(ProofField::Protocols.as_str()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .filter(|a| !a.is_empty())
         .ok_or("protocols must be a non-empty array")?;
     let mut records = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
@@ -177,8 +212,11 @@ fn parse_protocols(root: &Json) -> Result<Vec<ProtocolProofRecord>, String> {
         let unit = field("unit")?;
         let name = field("name")?;
         let solver = field("solver")?;
-        let bound = item.get("bound").and_then(Json::as_u64)
-            .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0)
+        let bound = item
+            .get("bound")
+            .and_then(Json::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
             .ok_or_else(|| format!("{ctx}.bound must be a positive u32"))?;
         let logic = field("logic")?;
         if !matches!(logic.as_str(), "QF_LIA" | "QF_NIA" | "QF_BV") {
@@ -187,7 +225,10 @@ fn parse_protocols(root: &Json) -> Result<Vec<ProtocolProofRecord>, String> {
         let Some(&Json::Bool(inductive)) = item.get("inductive") else {
             return Err(format!("{ctx}.inductive must be boolean"));
         };
-        let entries = item.get("invariants").and_then(Json::as_array).filter(|a| !a.is_empty())
+        let entries = item
+            .get("invariants")
+            .and_then(Json::as_array)
+            .filter(|a| !a.is_empty())
             .ok_or_else(|| format!("{ctx}.invariants must be a non-empty array"))?;
         let mut invariants = Vec::with_capacity(entries.len());
         for (i, inv) in entries.iter().enumerate() {
@@ -195,14 +236,27 @@ fn parse_protocols(root: &Json) -> Result<Vec<ProtocolProofRecord>, String> {
             let name = req_str(inv, "name", &format!("{ctx}.name"))?;
             let bmc = req_str(inv, "bmc", &format!("{ctx}.bmc"))?;
             let status = req_str(inv, "inductive", &format!("{ctx}.inductive"))?;
-            if bmc != "unsat" || !matches!(status.as_str(), "unsat" | "sat" | "unknown")
+            if bmc != "unsat"
+                || !matches!(status.as_str(), "unsat" | "sat" | "unknown")
                 || (inductive && status != "unsat")
             {
                 return Err(format!("invalid or inconsistent proof status for {ctx}"));
             }
-            invariants.push(ProtocolInvariantProof { name, bmc, inductive: status });
+            invariants.push(ProtocolInvariantProof {
+                name,
+                bmc,
+                inductive: status,
+            });
         }
-        records.push(ProtocolProofRecord { unit, name, bound, solver, logic, inductive, invariants });
+        records.push(ProtocolProofRecord {
+            unit,
+            name,
+            bound,
+            solver,
+            logic,
+            inductive,
+            invariants,
+        });
     }
     Ok(records)
 }
@@ -214,33 +268,75 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     }
     match root.get("schema").and_then(Json::as_str) {
         Some(PROOF_SCHEMA) => {}
-        Some(other) => return Err(format!("unsupported schema `{other}` (expected `{PROOF_SCHEMA}`)")),
+        Some(other) => {
+            return Err(format!(
+                "unsupported schema `{other}` (expected `{PROOF_SCHEMA}`)"
+            ));
+        }
         None => return Err("missing or non-string field `schema`".to_string()),
     }
-    let backend = match root.get(ProofField::Backend.as_str()).and_then(Json::as_str) {
+    let backend = match root
+        .get(ProofField::Backend.as_str())
+        .and_then(Json::as_str)
+    {
         Some(b) if VALID_BACKENDS.contains(&b) => b.to_owned(),
-        Some(other) => return Err(format!("invalid {} value `{other}` (expected one of {})", ProofField::Backend, VALID_BACKENDS.join(", "))),
-        None => return Err(format!("missing or non-string field {}", ProofField::Backend)),
+        Some(other) => {
+            return Err(format!(
+                "invalid {} value `{other}` (expected one of {})",
+                ProofField::Backend,
+                VALID_BACKENDS.join(", ")
+            ));
+        }
+        None => {
+            return Err(format!(
+                "missing or non-string field {}",
+                ProofField::Backend
+            ));
+        }
     };
-    let compiler = match root.get(ProofField::Compiler.as_str()).and_then(Json::as_str) {
+    let compiler = match root
+        .get(ProofField::Compiler.as_str())
+        .and_then(Json::as_str)
+    {
         Some(c) if !c.trim().is_empty() => c.to_owned(),
-        _ => return Err(format!("missing or empty string field {}", ProofField::Compiler)),
+        _ => {
+            return Err(format!(
+                "missing or empty string field {}",
+                ProofField::Compiler
+            ));
+        }
     };
-    let items = root.get(ProofField::Sources.as_str()).and_then(Json::as_array)
+    let items = root
+        .get(ProofField::Sources.as_str())
+        .and_then(Json::as_array)
         .filter(|a| !a.is_empty())
         .ok_or_else(|| format!("missing or empty array field {}", ProofField::Sources))?;
     let mut sources = Vec::with_capacity(items.len());
     let mut seen_paths = BTreeSet::new();
     for (idx, item) in items.iter().enumerate() {
         if item.as_object().is_none() {
-            return Err(format!("{} entry #{idx} must be a JSON object", ProofField::Sources));
+            return Err(format!(
+                "{} entry #{idx} must be a JSON object",
+                ProofField::Sources
+            ));
         }
-        let path = req_str(item, "path", &format!("{} entry #{idx} `path`", ProofField::Sources))?;
+        let path = req_str(
+            item,
+            "path",
+            &format!("{} entry #{idx} `path`", ProofField::Sources),
+        )?;
         let normalized = validate_source_path(&path, idx)?;
         if !seen_paths.insert(normalized) {
-            return Err(format!("duplicate {} entry `path` `{path}`", ProofField::Sources));
+            return Err(format!(
+                "duplicate {} entry `path` `{path}`",
+                ProofField::Sources
+            ));
         }
-        let sha = req_digest(item, "sha256", &format!("{} entry #{idx} `sha256`", ProofField::Sources))?;
+        let sha = req_digest(
+            item,
+            "sha256",
+            &format!("{} entry #{idx} `sha256`", ProofField::Sources),
+        )?;
         sources.push((path, sha));
     }
     let req_field = |f: ProofField| req_digest(&root, f.as_str(), &f.to_string());
@@ -248,9 +344,10 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     let verify_llvm_ir_sha256 = req_field(ProofField::VerifyLlvmIr)?;
     let release_llvm_ir_sha256 = req_field(ProofField::ReleaseLlvmIr)?;
     let native_archive_sha256 = req_field(ProofField::NativeArchive)?;
-    let verified_cases = root.get(ProofField::VerifiedCases.as_str()).and_then(Json::as_u64)
-        .filter(|&n| n > 0)
-        .ok_or_else(|| format!("missing, zero, or non-integer field {}", ProofField::VerifiedCases))?;
+    let verified_cases = root
+        .get(ProofField::VerifiedCases.as_str())
+        .and_then(Json::as_u64)
+        .ok_or_else(|| format!("missing or non-integer field {}", ProofField::VerifiedCases))?;
     let opt_field = |f: ProofField| root.get(f.as_str()).map(|_| req_field(f)).transpose();
     let header_sha256 = opt_field(ProofField::Header)?;
     let rust_sha256 = opt_field(ProofField::RustModule)?;
@@ -267,7 +364,9 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     let py_sha256 = opt_field(ProofField::PyModule)?;
     // Target selection is a build option, not derivable from the Cairn source.
     // Never infer an empty selection from missing digests or missing files.
-    let targets = root.get("emitted_targets").and_then(Json::as_array)
+    let targets = root
+        .get("emitted_targets")
+        .and_then(Json::as_array)
         .ok_or("missing or invalid `emitted_targets` (rebuild pre-manifest proofs)")?;
     let mut declared = BTreeSet::new();
     for target in targets {
@@ -277,8 +376,10 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
         }
     }
     for (target, digest, field) in [
-        ("rust", &rust_sha256, ProofField::RustModule), ("go", &go_sha256, ProofField::GoModule),
-        ("ts", &ts_sha256, ProofField::TsModule), ("py", &py_sha256, ProofField::PyModule),
+        ("rust", &rust_sha256, ProofField::RustModule),
+        ("go", &go_sha256, ProofField::GoModule),
+        ("ts", &ts_sha256, ProofField::TsModule),
+        ("py", &py_sha256, ProofField::PyModule),
     ] {
         if declared.contains(target) != digest.is_some() {
             return Err(format!("`emitted_targets` inconsistent with {field}"));
@@ -357,9 +458,9 @@ fn domain_case_count(domain: &Domain) -> Option<u64> {
         Domain::Exhaustive { variants } => u64::try_from(*variants).ok(),
         Domain::Representatives { values } => u64::try_from(values.len()).ok(),
         Domain::Representatives64 { values } => u64::try_from(values.len()).ok(),
-        Domain::Product { fields } => fields
-            .iter()
-            .try_fold(1u64, |acc, (_, fdom)| acc.checked_mul(domain_case_count(fdom)?)),
+        Domain::Product { fields } => fields.iter().try_fold(1u64, |acc, (_, fdom)| {
+            acc.checked_mul(domain_case_count(fdom)?)
+        }),
     }
 }
 
@@ -367,13 +468,10 @@ pub(crate) fn try_expected_verified_cases(prog: &ResolvedProgram) -> Option<u64>
     let mut total = 0u64;
     for unit in &prog.units {
         for op in &unit.ops {
-            if !matches!(op.body, OpBody::Native(_) | OpBody::ExternExec { .. }) {
-                continue;
-            }
             let domains = op_param_domains(prog, unit, op);
-            let op_cases = domains
-                .iter()
-                .try_fold(1u64, |acc, pd| acc.checked_mul(domain_case_count(&pd.domain)?))?;
+            let op_cases = domains.iter().try_fold(1u64, |acc, pd| {
+                acc.checked_mul(domain_case_count(&pd.domain)?)
+            })?;
             total = total.checked_add(op_cases)?;
         }
     }
@@ -395,10 +493,18 @@ fn read_bytes(path: &Path) -> Result<Result<Vec<u8>, ProofStatus>, String> {
 }
 
 fn check_digest(field: ProofField, expected: &str, actual: String) -> Option<ProofStatus> {
-    (actual != expected).then(|| ProofStatus::DigestMismatch { field, expected: expected.to_owned(), actual })
+    (actual != expected).then(|| ProofStatus::DigestMismatch {
+        field,
+        expected: expected.to_owned(),
+        actual,
+    })
 }
 
-fn check_file_digest(path: &Path, field: ProofField, expected: &str) -> Result<Option<ProofStatus>, String> {
+fn check_file_digest(
+    path: &Path,
+    field: ProofField,
+    expected: &str,
+) -> Result<Option<ProofStatus>, String> {
     match read_bytes(path)? {
         Err(missing) => Ok(Some(missing)),
         Ok(bytes) => Ok(check_digest(field, expected, sha256_hex(&bytes))),
@@ -424,7 +530,11 @@ fn record_file_digest(
 fn format_proof_status_error(status: ProofStatus, prefix: &str) -> String {
     match status {
         ProofStatus::MissingArtifact { path } => format!("{prefix} missing artifact `{path}`"),
-        ProofStatus::DigestMismatch { field, expected, actual } => {
+        ProofStatus::DigestMismatch {
+            field,
+            expected,
+            actual,
+        } => {
             format!("{prefix} digest mismatch on {field}: expected {expected}, actual {actual}")
         }
         ProofStatus::Malformed { reason } => format!("{prefix} malformed: {reason}"),
@@ -432,7 +542,11 @@ fn format_proof_status_error(status: ProofStatus, prefix: &str) -> String {
     }
 }
 
-pub fn verify_proof(proof_path: &Path, out_dir: &Path, source_root: &Path) -> Result<ProofStatus, String> {
+pub fn verify_proof(
+    proof_path: &Path,
+    out_dir: &Path,
+    source_root: &Path,
+) -> Result<ProofStatus, String> {
     verify_proof_with_policy(proof_path, out_dir, source_root, ExternPolicy::AllowStubs)
 }
 
@@ -458,7 +572,10 @@ pub fn verify_proof_with_chain(
 /// Pin the exact manifest bytes to a digest obtained independently of the
 /// bundle. Hash and parse the same read; a second open could verify other bytes.
 pub fn verify_proof_with_pin(
-    proof_path: &Path, out_dir: &Path, source_root: &Path, policy: ExternPolicy,
+    proof_path: &Path,
+    out_dir: &Path,
+    source_root: &Path,
+    policy: ExternPolicy,
     trusted_sha256: Option<&str>,
 ) -> Result<(ProofStatus, Option<ProofChain>), String> {
     let proof_bytes = match read_bytes(proof_path)? {
@@ -472,7 +589,14 @@ pub fn verify_proof_with_pin(
     }
     let proof_text = match String::from_utf8(proof_bytes) {
         Ok(s) => s,
-        Err(e) => return Ok((ProofStatus::Malformed { reason: format!("proof file is not valid UTF-8: {e}") }, None)),
+        Err(e) => {
+            return Ok((
+                ProofStatus::Malformed {
+                    reason: format!("proof file is not valid UTF-8: {e}"),
+                },
+                None,
+            ));
+        }
     };
     let chain = match parse_proof(&proof_text) {
         Ok(chain) => chain,
@@ -484,13 +608,18 @@ pub fn verify_proof_with_pin(
 }
 
 /// Parse the same source bytes that passed the digest check (no second open).
-fn read_verified_sources(chain: &ProofChain, root: &Path) -> Result<Result<Vec<Unit>, ProofStatus>, String> {
+fn read_verified_sources(
+    chain: &ProofChain,
+    root: &Path,
+) -> Result<Result<Vec<Unit>, ProofStatus>, String> {
     let mut units = Vec::with_capacity(chain.sources.len());
     let mut names = BTreeSet::new();
     for (path, expected) in &chain.sources {
         let full = root.join(path);
         if !names.insert(Path::new(path).file_name()) {
-            return Ok(Err(ProofStatus::Malformed { reason: format!("duplicate source filename `{path}`") }));
+            return Ok(Err(ProofStatus::Malformed {
+                reason: format!("duplicate source filename `{path}`"),
+            }));
         }
         let bytes = match read_bytes(&full)? {
             Ok(bytes) => bytes,
@@ -521,24 +650,38 @@ fn verify_chain(
     for unit in &prog.units {
         for proto in &unit.protocols {
             if !records.next().is_some_and(|p| {
-                p.unit == unit.name && p.name == proto.name && p.bound == proto.bound
-                    && p.invariants.iter().map(|i| &i.name).eq(proto.invariants.iter().map(|i| &i.name))
+                p.unit == unit.name
+                    && p.name == proto.name
+                    && p.bound == proto.bound
+                    && p.invariants
+                        .iter()
+                        .map(|i| &i.name)
+                        .eq(proto.invariants.iter().map(|i| &i.name))
             }) {
                 return Ok(ProofStatus::Malformed {
-                    reason: format!("protocols missing or mismatched declaration for {}.{}", unit.name, proto.name),
+                    reason: format!(
+                        "protocols missing or mismatched declaration for {}.{}",
+                        unit.name, proto.name
+                    ),
                 });
             }
         }
     }
     if records.next().is_some() {
-        return Ok(ProofStatus::Malformed { reason: "unexpected extra protocols in proof".into() });
+        return Ok(ProofStatus::Malformed {
+            reason: "unexpected extra protocols in proof".into(),
+        });
     }
     let (mut ir_mismatch, mut header_mismatch, mut rust_mismatch, mut archive_mismatch) =
         (None, None, None, None);
     let (mut go_mismatch, mut ts_mismatch, mut py_mismatch) = (None, None, None);
 
     let (_, actual_ir) = emit_canonical_ir(&prog);
-    if let Some(mismatch) = check_digest(ProofField::CanonicalIr, &chain.canonical_ir_sha256, actual_ir) {
+    if let Some(mismatch) = check_digest(
+        ProofField::CanonicalIr,
+        &chain.canonical_ir_sha256,
+        actual_ir,
+    ) {
         ir_mismatch.get_or_insert(mismatch);
     }
     if let Some(missing) = record_file_digest(
@@ -553,7 +696,11 @@ fn verify_chain(
     let regen_header = emit_c_header(&prog);
     let regen_header_sha = sha256_hex(regen_header.as_bytes());
     if let Some(expected_header) = &chain.header_sha256
-        && let Some(mismatch) = check_digest(ProofField::Header, expected_header, regen_header_sha.clone())
+        && let Some(mismatch) = check_digest(
+            ProofField::Header,
+            expected_header,
+            regen_header_sha.clone(),
+        )
     {
         header_mismatch.get_or_insert(mismatch);
     }
@@ -567,14 +714,20 @@ fn verify_chain(
         return Ok(missing);
     }
     for (file, digest) in [
-        ("cairn_verified.rs", &chain.rust_sha256), ("cairn_verified.go", &chain.go_sha256),
-        ("cairn_verified.ts", &chain.ts_sha256), ("cairn_verified.py", &chain.py_sha256),
+        ("cairn_verified.rs", &chain.rust_sha256),
+        ("cairn_verified.go", &chain.go_sha256),
+        ("cairn_verified.ts", &chain.ts_sha256),
+        ("cairn_verified.py", &chain.py_sha256),
     ] {
         if digest.is_none() {
             match fs::symlink_metadata(out_dir.join(file)) {
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
                 Err(e) => return Err(format!("cannot inspect {file}: {e}")),
-                Ok(_) => return Ok(ProofStatus::Malformed { reason: format!("undeclared emitted file `{file}`") }),
+                Ok(_) => {
+                    return Ok(ProofStatus::Malformed {
+                        reason: format!("undeclared emitted file `{file}`"),
+                    });
+                }
             }
         }
     }
@@ -583,7 +736,11 @@ fn verify_chain(
             Ok(src) => src,
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
-        if let Some(mismatch) = check_digest(ProofField::RustModule, expected_rust, sha256_hex(regen_rust.as_bytes())) {
+        if let Some(mismatch) = check_digest(
+            ProofField::RustModule,
+            expected_rust,
+            sha256_hex(regen_rust.as_bytes()),
+        ) {
             rust_mismatch.get_or_insert(mismatch);
         }
         if let Some(missing) = record_file_digest(
@@ -601,7 +758,11 @@ fn verify_chain(
             Ok(src) => src,
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
-        if let Some(mismatch) = check_digest(ProofField::GoModule, expected_go, sha256_hex(regen_go.as_bytes())) {
+        if let Some(mismatch) = check_digest(
+            ProofField::GoModule,
+            expected_go,
+            sha256_hex(regen_go.as_bytes()),
+        ) {
             go_mismatch.get_or_insert(mismatch);
         }
         if let Some(missing) = record_file_digest(
@@ -618,7 +779,11 @@ fn verify_chain(
             Ok(src) => src,
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
-        if let Some(mismatch) = check_digest(ProofField::TsModule, expected_ts, sha256_hex(regen_ts.as_bytes())) {
+        if let Some(mismatch) = check_digest(
+            ProofField::TsModule,
+            expected_ts,
+            sha256_hex(regen_ts.as_bytes()),
+        ) {
             ts_mismatch.get_or_insert(mismatch);
         }
         if let Some(missing) = record_file_digest(
@@ -635,7 +800,11 @@ fn verify_chain(
             Ok(src) => src,
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
-        if let Some(mismatch) = check_digest(ProofField::PyModule, expected_py, sha256_hex(regen_py.as_bytes())) {
+        if let Some(mismatch) = check_digest(
+            ProofField::PyModule,
+            expected_py,
+            sha256_hex(regen_py.as_bytes()),
+        ) {
             py_mismatch.get_or_insert(mismatch);
         }
         if let Some(missing) = record_file_digest(
@@ -665,8 +834,16 @@ fn verify_chain(
         return Ok(missing);
     }
     for (mode, field, expected) in [
-        (EmitMode::Verify, ProofField::VerifyLlvmIr, &chain.verify_llvm_ir_sha256),
-        (EmitMode::Release, ProofField::ReleaseLlvmIr, &chain.release_llvm_ir_sha256),
+        (
+            EmitMode::Verify,
+            ProofField::VerifyLlvmIr,
+            &chain.verify_llvm_ir_sha256,
+        ),
+        (
+            EmitMode::Release,
+            ProofField::ReleaseLlvmIr,
+            &chain.release_llvm_ir_sha256,
+        ),
     ] {
         let regen = emit_llvm_ir(&prog, mode);
         if let Some(mismatch) = check_digest(field, expected, sha256_hex(regen.as_bytes())) {
@@ -687,9 +864,21 @@ fn verify_chain(
             reason: "expected verified case count overflowed u64".to_owned(),
         });
     };
+    if chain.verified_cases == 0 && expected_cases > 0 {
+        return Ok(ProofStatus::Malformed {
+            reason: format!(
+                "invalid {} value 0 for program expecting {expected_cases} verified cases",
+                ProofField::VerifiedCases.as_str()
+            ),
+        });
+    }
     let cases_ok = chain.verified_cases == expected_cases;
 
-    if prog.units.iter().flat_map(|u| &u.ops).any(|op| !matches!(op.body, OpBody::Native(_)))
+    if prog
+        .units
+        .iter()
+        .flat_map(|u| &u.ops)
+        .any(|op| !matches!(op.body, OpBody::Native(_)))
         && (chain.extern_policy.is_none() || !chain.has_stub_list)
     {
         return Ok(ProofStatus::Malformed {
@@ -784,17 +973,21 @@ pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String
     };
     let proof_text = String::from_utf8(proof_bytes)
         .map_err(|e| format!("self-verify malformed: proof file is not valid UTF-8: {e}"))?;
-    let chain = parse_proof(&proof_text)
-        .map_err(|reason| format!("self-verify malformed: {reason}"))?;
+    let chain =
+        parse_proof(&proof_text).map_err(|reason| format!("self-verify malformed: {reason}"))?;
 
-    let expected_header = chain
-        .header_sha256
-        .clone()
-        .ok_or_else(|| format!("self-verify malformed: missing `{}`", ProofField::Header.as_str()))?;
-    let expected_rust = chain
-        .rust_sha256
-        .clone()
-        .ok_or_else(|| format!("self-verify malformed: missing `{}`", ProofField::RustModule.as_str()))?;
+    let expected_header = chain.header_sha256.clone().ok_or_else(|| {
+        format!(
+            "self-verify malformed: missing `{}`",
+            ProofField::Header.as_str()
+        )
+    })?;
+    let expected_rust = chain.rust_sha256.clone().ok_or_else(|| {
+        format!(
+            "self-verify malformed: missing `{}`",
+            ProofField::RustModule.as_str()
+        )
+    })?;
     if !chain.sources.iter().any(|(p, _)| p == "kernel.ca") {
         return Err("self-verify malformed: `sources` must include `kernel.ca`".to_owned());
     }
@@ -805,12 +998,24 @@ pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String
     let (mut ir_mismatch, mut header_mismatch, mut rust_mismatch) = (None, None, None);
 
     let (_, actual_ir) = emit_canonical_ir(&prog);
-    if let Some(mismatch) = check_digest(ProofField::CanonicalIr, &chain.canonical_ir_sha256, actual_ir) {
+    if let Some(mismatch) = check_digest(
+        ProofField::CanonicalIr,
+        &chain.canonical_ir_sha256,
+        actual_ir,
+    ) {
         ir_mismatch.get_or_insert(mismatch);
     }
     for (mode, field, expected) in [
-        (EmitMode::Verify, ProofField::VerifyLlvmIr, &chain.verify_llvm_ir_sha256),
-        (EmitMode::Release, ProofField::ReleaseLlvmIr, &chain.release_llvm_ir_sha256),
+        (
+            EmitMode::Verify,
+            ProofField::VerifyLlvmIr,
+            &chain.verify_llvm_ir_sha256,
+        ),
+        (
+            EmitMode::Release,
+            ProofField::ReleaseLlvmIr,
+            &chain.release_llvm_ir_sha256,
+        ),
     ] {
         let regen = emit_llvm_ir(&prog, mode);
         if let Some(mismatch) = check_digest(field, expected, sha256_hex(regen.as_bytes())) {
@@ -827,7 +1032,11 @@ pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String
     }
 
     let regen_header = emit_c_header(&prog);
-    if let Some(mismatch) = check_digest(ProofField::Header, &expected_header, sha256_hex(regen_header.as_bytes())) {
+    if let Some(mismatch) = check_digest(
+        ProofField::Header,
+        &expected_header,
+        sha256_hex(regen_header.as_bytes()),
+    ) {
         header_mismatch.get_or_insert(mismatch);
     }
     if let Some(missing) = record_file_digest(
@@ -840,7 +1049,11 @@ pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String
     }
 
     let regen_rust = emit_rust_module(&prog)?;
-    if let Some(mismatch) = check_digest(ProofField::RustModule, &expected_rust, sha256_hex(regen_rust.as_bytes())) {
+    if let Some(mismatch) = check_digest(
+        ProofField::RustModule,
+        &expected_rust,
+        sha256_hex(regen_rust.as_bytes()),
+    ) {
         rust_mismatch.get_or_insert(mismatch);
     }
     if let Some(missing) = record_file_digest(
@@ -851,14 +1064,20 @@ pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String
     )? {
         return Err(format_proof_status_error(missing, "self-verify"));
     }
-    if let Some(mismatch) = check_digest(ProofField::RustModule, &expected_rust, embedded_kernel_sha256()) {
+    if let Some(mismatch) = check_digest(
+        ProofField::RustModule,
+        &expected_rust,
+        embedded_kernel_sha256(),
+    ) {
         rust_mismatch.get_or_insert(mismatch);
     }
 
     let invariant_cases = verify_kernel_invariants()?;
-    let expected_cases = try_expected_verified_cases(&prog)
-        .ok_or_else(|| "self-verify malformed: expected verified case count overflowed u64".to_owned())?;
-    let cases_ok = chain.verified_cases == expected_cases && chain.verified_cases == invariant_cases;
+    let expected_cases = try_expected_verified_cases(&prog).ok_or_else(|| {
+        "self-verify malformed: expected verified case count overflowed u64".to_owned()
+    })?;
+    let cases_ok =
+        chain.verified_cases == expected_cases && chain.verified_cases == invariant_cases;
 
     let mut declared_externs: BTreeSet<&str> = BTreeSet::new();
     for unit in &prog.units {
@@ -904,13 +1123,15 @@ pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String
                 .or(header_mismatch)
                 .or(rust_mismatch)
                 .unwrap_or_else(|| ProofStatus::Malformed {
-                    reason: "verified kernel reported tampered hash without mismatch detail".to_owned(),
+                    reason: "verified kernel reported tampered hash without mismatch detail"
+                        .to_owned(),
                 }),
             "self-verify",
         )),
-        CairnKernelProofStatus::MissingArtifact => {
-            Err(format!("self-verify missing artifact under `{}`", spec_dir.display()))
-        }
+        CairnKernelProofStatus::MissingArtifact => Err(format!(
+            "self-verify missing artifact under `{}`",
+            spec_dir.display()
+        )),
         CairnKernelProofStatus::ExternPolicyViolation => Err(format!(
             "self-verify digest mismatch on {}: expected {}, actual {}",
             ProofField::ExternPolicy,
@@ -987,7 +1208,13 @@ impl ProofSummary {
         if !self.extern_stubbed.is_empty() {
             entries.push((
                 "extern_stubbed".to_owned(),
-                Json::Array(self.extern_stubbed.iter().cloned().map(Json::String).collect()),
+                Json::Array(
+                    self.extern_stubbed
+                        .iter()
+                        .cloned()
+                        .map(Json::String)
+                        .collect(),
+                ),
             ));
         }
         if !self.protocols.is_empty() {
@@ -1028,7 +1255,9 @@ fn domain_is_representative(domain: &Domain) -> bool {
     match domain {
         Domain::Exhaustive { .. } => false,
         Domain::Representatives { .. } | Domain::Representatives64 { .. } => true,
-        Domain::Product { fields } => fields.iter().any(|(_, fdom)| domain_is_representative(fdom)),
+        Domain::Product { fields } => fields
+            .iter()
+            .any(|(_, fdom)| domain_is_representative(fdom)),
     }
 }
 
@@ -1043,7 +1272,10 @@ fn summarize_program(prog: &ResolvedProgram) -> (Vec<String>, u64, u64, u64) {
                 continue;
             }
             let domains = op_param_domains(prog, unit, op);
-            if domains.iter().any(|pd| domain_is_representative(&pd.domain)) {
+            if domains
+                .iter()
+                .any(|pd| domain_is_representative(&pd.domain))
+            {
                 representative_ops = representative_ops.saturating_add(1);
             } else {
                 exhaustive_ops = exhaustive_ops.saturating_add(1);
@@ -1069,10 +1301,11 @@ pub fn summarize_proof(
     source_root: &Path,
     policy: ExternPolicy,
 ) -> ProofSummary {
-    let (verification, chain) = match verify_proof_with_chain(proof_path, out_dir, source_root, policy) {
-        Ok((status, chain)) => (Ok(status), chain),
-        Err(e) => (Err(e), None),
-    };
+    let (verification, chain) =
+        match verify_proof_with_chain(proof_path, out_dir, source_root, policy) {
+            Ok((status, chain)) => (Ok(status), chain),
+            Err(e) => (Err(e), None),
+        };
     let (units, ops_count, exhaustive_ops, representative_ops) = chain
         .as_ref()
         .and_then(|c| load_verified_sources_stats(c, source_root))
@@ -1086,7 +1319,11 @@ pub fn summarize_proof(
             None,
             Some(format!("proof missing artifact `{path}`")),
         ),
-        Ok(ProofStatus::DigestMismatch { field, expected, actual }) => {
+        Ok(ProofStatus::DigestMismatch {
+            field,
+            expected,
+            actual,
+        }) => {
             let kind = if field == ProofField::ExternPolicy {
                 "extern_policy"
             } else {
@@ -1107,18 +1344,20 @@ pub fn summarize_proof(
             None,
             Some(format!("malformed proof: {reason}")),
         ),
-        Err(reason) => (false, Some("verification_error".to_owned()), None, Some(reason)),
+        Err(reason) => (
+            false,
+            Some("verification_error".to_owned()),
+            None,
+            Some(reason),
+        ),
     };
 
     let verified_cases = chain.as_ref().map(|c| c.verified_cases);
     let backend = chain.as_ref().map(|c| c.backend.clone());
     let extern_policy = chain.as_ref().and_then(|c| {
-        c.extern_policy
-            .map(|p| p.as_str().to_owned())
-            .or_else(|| {
-                (!c.extern_stubbed.is_empty())
-                    .then(|| ExternPolicy::AllowStubs.as_str().to_owned())
-            })
+        c.extern_policy.map(|p| p.as_str().to_owned()).or_else(|| {
+            (!c.extern_stubbed.is_empty()).then(|| ExternPolicy::AllowStubs.as_str().to_owned())
+        })
     });
     let extern_stubbed = chain
         .as_ref()

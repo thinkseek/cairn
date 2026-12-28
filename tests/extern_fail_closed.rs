@@ -155,7 +155,11 @@ fn proof_stubbed_symbols(json: &Json) -> Vec<String> {
         .and_then(Json::as_array)
         .expect("proof must contain array field `extern_stubbed`")
         .iter()
-        .map(|v| v.as_str().expect("extern_stubbed item must be string").to_string())
+        .map(|v| {
+            v.as_str()
+                .expect("extern_stubbed item must be string")
+                .to_string()
+        })
         .collect()
 }
 
@@ -206,21 +210,59 @@ fn driver_parameters_are_disjoint_from_accounting_and_result_names() {
           rule when g_trace_overflow && g_mem.ok => out == total_cases
         { return total_cases; }"#;
     fs::write(dir.path().join("names.ca"), src).unwrap();
-    let build = run_cairnc(dir.path(), &["build", "names.ca", "--out", "output"], None, None);
+    let build = run_cairnc(
+        dir.path(),
+        &["build", "names.ca", "--out", "output"],
+        None,
+        None,
+    );
     assert!(build.status.success(), "{}", stderr_lossy(&build));
     let driver = fs::read_to_string(dir.path().join("output/verify_driver.c")).unwrap();
-    for name in ["g_extern_failed", "g_trace_overflow", "g_mem", "g_steps", "total_cases", "out"] {
-        assert!(driver.contains(&format!("drv_arg_{name}")), "{name} must be namespaced");
+    for name in [
+        "g_extern_failed",
+        "g_trace_overflow",
+        "g_mem",
+        "g_steps",
+        "total_cases",
+        "out",
+    ] {
+        assert!(
+            driver.contains(&format!("drv_arg_{name}")),
+            "{name} must be namespaced"
+        );
     }
-    let proof = run_cairnc(dir.path(), &["proof", "verify", "output/cairn.proof.json", "--out", "output"], None, None);
+    let proof = run_cairnc(
+        dir.path(),
+        &[
+            "proof",
+            "verify",
+            "output/cairn.proof.json",
+            "--out",
+            "output",
+        ],
+        None,
+        None,
+    );
     assert!(proof.status.success(), "{}", stderr_lossy(&proof));
 
-    fs::write(dir.path().join("names.ca"), src.replace("out == total_cases", "out != total_cases")).unwrap();
-    let rejected = run_cairnc(dir.path(), &["build", "names.ca", "--out", "output"], None, None);
+    fs::write(
+        dir.path().join("names.ca"),
+        src.replace("out == total_cases", "out != total_cases"),
+    )
+    .unwrap();
+    let rejected = run_cairnc(
+        dir.path(),
+        &["build", "names.ca", "--out", "output"],
+        None,
+        None,
+    );
     assert_eq!(rejected.status.code(), Some(4));
     let diagnostic = stderr_lossy(&rejected);
     assert!(diagnostic.contains("rule #0 violated"), "{diagnostic}");
-    assert!(diagnostic.contains("param g_trace_overflow = 1"), "{diagnostic}");
+    assert!(
+        diagnostic.contains("param g_trace_overflow = 1"),
+        "{diagnostic}"
+    );
     assert!(!dir.path().join("output/cairn.proof.json").exists());
 }
 
@@ -259,7 +301,10 @@ fn extern_c_without_inputs_fails_closed_names_symbols_and_removes_stale_artifact
         &BuildOptions {
             out_dir: out.clone(),
             extern_inputs: Vec::new(),
-            source_digests: vec![("extguard.ca".to_string(), sha256_hex(EXTERN_SPEC_CA.as_bytes()))],
+            source_digests: vec![(
+                "extguard.ca".to_string(),
+                sha256_hex(EXTERN_SPEC_CA.as_bytes()),
+            )],
         },
     )
     .expect_err("RequireReal must refuse uncovered extern \"c\" ops");
@@ -417,7 +462,10 @@ fn real_extern_impl_succeeds_with_require_real_and_empty_stub_list() {
         ExternPolicy::AllowStubs,
     )
     .expect("AllowStubs with real extern_impl.c must succeed");
-    assert_eq!(allow_report.extern_coverage.policy, ExternPolicy::AllowStubs);
+    assert_eq!(
+        allow_report.extern_coverage.policy,
+        ExternPolicy::AllowStubs
+    );
     assert_eq!(
         allow_report.extern_coverage.linked_inputs,
         vec![ext_c.to_string_lossy().into_owned()]
@@ -439,7 +487,10 @@ fn native_only_and_extern_exec_succeed_under_require_real_and_mixed_refuses_only
     let native_prog = check_program(vec![parse_unit(NATIVE_ONLY_CA).unwrap()]).unwrap();
     let out_req = dir.path().join("native_req");
     let out_allow = dir.path().join("native_allow");
-    let digests = vec![("nativeonly.ca".to_string(), sha256_hex(NATIVE_ONLY_CA.as_bytes()))];
+    let digests = vec![(
+        "nativeonly.ca".to_string(),
+        sha256_hex(NATIVE_ONLY_CA.as_bytes()),
+    )];
 
     let rep_req = verify_and_build_with_policy(
         &native_prog,
@@ -463,7 +514,10 @@ fn native_only_and_extern_exec_succeed_under_require_real_and_mixed_refuses_only
     .expect("native-only must succeed under AllowStubs");
 
     assert_eq!(rep_req.verified_cases, rep_allow.verified_cases);
-    assert_eq!(artifact_digests(&out_req).unwrap(), artifact_digests(&out_allow).unwrap());
+    assert_eq!(
+        artifact_digests(&out_req).unwrap(),
+        artifact_digests(&out_allow).unwrap()
+    );
     assert!(rep_req.extern_coverage.stubbed_symbols.is_empty());
     assert!(rep_allow.extern_coverage.stubbed_symbols.is_empty());
     let req_proof = proof_json(&rep_req.proof_path);
@@ -481,7 +535,10 @@ fn native_only_and_extern_exec_succeed_under_require_real_and_mixed_refuses_only
         &BuildOptions {
             out_dir: out_exec,
             extern_inputs: Vec::new(),
-            source_digests: vec![("execonly.ca".to_string(), sha256_hex(EXEC_ONLY_CA.as_bytes()))],
+            source_digests: vec![(
+                "execonly.ca".to_string(),
+                sha256_hex(EXEC_ONLY_CA.as_bytes()),
+            )],
         },
     )
     .expect("extern \"exec\"-only spec must succeed under RequireReal");
@@ -511,7 +568,10 @@ fn native_only_and_extern_exec_succeed_under_require_real_and_mixed_refuses_only
     )
     .expect_err("mixed spec must fail closed under RequireReal");
     assert!(err.contains("mixed_ext_seal"), "got: {err}");
-    assert!(!err.contains("probe"), "extern \"exec\" op must not be refused: {err}");
+    assert!(
+        !err.contains("probe"),
+        "extern \"exec\" op must not be refused: {err}"
+    );
     assert!(!out_mixed_fail.join("cairn.proof.json").exists());
     assert!(!out_mixed_fail.join("libcairn.a").exists());
 
@@ -689,7 +749,7 @@ fn pa_example_refuses_without_extern_impl_and_verifies_with_real_extern_impl() {
         },
     )
     .expect("PA build with examples/pa/extern_impl.c must verify");
-    assert_eq!(report.verified_cases, 280);
+    assert_eq!(report.verified_cases, 295);
     assert_eq!(report.extern_coverage.policy, ExternPolicy::RequireReal);
     assert!(report.extern_coverage.stubbed_symbols.is_empty());
 
@@ -703,4 +763,151 @@ fn pa_example_refuses_without_extern_impl_and_verifies_with_real_extern_impl() {
         verify_proof(&report.proof_path, &out_real, &pa_dir).unwrap(),
         ProofStatus::Valid { .. }
     ));
+}
+
+const GENERATED_ARTIFACTS: &[&str] = &[
+    "cairn.proof.json",
+    "libcairn.a",
+    "cairn.h",
+    "cairn_verified.rs",
+    "cairn_verified.go",
+    "cairn_verified.ts",
+    "cairn_verified.py",
+    "cairn.ir.json",
+    "verify.ll",
+    "release.ll",
+    "cairn_exec_rt.c",
+    "cairn_native_verify.c",
+    "cairn_native_verify.o",
+    "verify_driver.c",
+    "verify_runner",
+    "verify.o",
+    "cairn_exec_rt_verify.o",
+    "cairn_native_release.c",
+    "release.o",
+    "cairn_exec_rt_release.o",
+];
+
+#[test]
+fn unreferenced_extern_c_op_is_verified_and_violating_impl_fails_closed() {
+    let dir = TempDir::new("unreferenced_ext");
+    let src = r#"unit unreferenced_ext v1
+
+op extern "c" must_pos as "unreferenced_must_pos"(x: i32) -> i32
+  budget mem <= 64B, steps <= 8
+  rule when true => out > 0
+"#;
+    let prog = check_program(vec![parse_unit(src).unwrap()]).unwrap();
+
+    // 1. --allow-extern-stubs synthesizes `return 0`, violating `out > 0`.
+    let stub_out = dir.path().join("stub_out");
+    let err = verify_and_build_with_policy(
+        &prog,
+        &BuildOptions {
+            out_dir: stub_out.clone(),
+            extern_inputs: Vec::new(),
+            source_digests: Vec::new(),
+        },
+        ExternPolicy::AllowStubs,
+    )
+    .expect_err("unreferenced extern stub violating `out > 0` must fail verification");
+    assert!(
+        err.contains("violated rule #0"),
+        "expected extern boundary rule violation, got:\n{err}"
+    );
+    for artifact in GENERATED_ARTIFACTS {
+        assert!(
+            !stub_out.join(artifact).exists(),
+            "failed stub build must not leave `{artifact}` behind"
+        );
+    }
+
+    // 2. Real C implementation returning 0 also violates the boundary rule.
+    let bad_c = dir.path().join("bad_unreferenced.c");
+    fs::write(
+        &bad_c,
+        "#include <stdint.h>\nint32_t unreferenced_must_pos(int32_t x) { (void)x; return 0; }\n",
+    )
+    .unwrap();
+    let bad_out = dir.path().join("bad_out");
+    let err = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: bad_out.clone(),
+            extern_inputs: vec![bad_c],
+            source_digests: Vec::new(),
+        },
+    )
+    .expect_err("unreferenced extern C impl violating `out > 0` must fail verification");
+    assert!(
+        err.contains("violated rule #0"),
+        "expected extern boundary rule violation, got:\n{err}"
+    );
+    for artifact in GENERATED_ARTIFACTS {
+        assert!(
+            !bad_out.join(artifact).exists(),
+            "failed real build must not leave `{artifact}` behind"
+        );
+    }
+
+    // 3. A conforming implementation verifies the unreferenced op's domain.
+    let good_c = dir.path().join("good_unreferenced.c");
+    fs::write(
+        &good_c,
+        "#include <stdint.h>\nint32_t unreferenced_must_pos(int32_t x) { (void)x; return 1; }\n",
+    )
+    .unwrap();
+    let good_out = dir.path().join("good_out");
+    let report = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: good_out.clone(),
+            extern_inputs: vec![good_c],
+            source_digests: Vec::new(),
+        },
+    )
+    .expect("unreferenced extern op with conforming impl must verify");
+    assert!(
+        report.verified_cases >= 5,
+        "unreferenced extern op domain must be counted, got {}",
+        report.verified_cases
+    );
+    assert!(good_out.join("cairn.proof.json").is_file());
+}
+
+#[test]
+fn failed_build_removes_full_stale_artifact_set() {
+    let dir = TempDir::new("stale_full");
+    let out = dir.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    for artifact in GENERATED_ARTIFACTS {
+        fs::write(out.join(artifact), "stale").unwrap();
+    }
+
+    let bad_src = r#"
+unit bad_stale v1
+op always_bad(x: bool) -> bool
+  budget mem <= 0B, steps <= 4
+  rule when x == true => out == false
+{
+  return x;
+}
+"#;
+    let prog = check_program(vec![parse_unit(bad_src).unwrap()]).unwrap();
+    let err = verify_and_build(
+        &prog,
+        &BuildOptions {
+            out_dir: out.clone(),
+            extern_inputs: Vec::new(),
+            source_digests: Vec::new(),
+        },
+    )
+    .expect_err("violating native op must fail verification");
+    assert!(err.contains("VERIFICATION FAILED"), "got: {err}");
+    for artifact in GENERATED_ARTIFACTS {
+        assert!(
+            !out.join(artifact).exists(),
+            "failed build must remove stale `{artifact}`"
+        );
+    }
 }

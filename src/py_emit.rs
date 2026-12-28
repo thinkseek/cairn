@@ -35,13 +35,19 @@ pub fn py_op_name(unit_name: &str, op_name: &str) -> String {
 }
 
 fn py_ident(name: &str) -> String {
+    // `_` is reserved for throwaway loop counters and `_cairn*` names are
+    // reserved for emitter helpers/temporaries; escape user identifiers so
+    // they can never collide with generated code.
+    if name == "_" || name.starts_with("_cairn") {
+        return format!("cairn_u_{name}");
+    }
     match name {
         "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
-        | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
-        | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
-        | "not" | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield"
-        | "int" | "bool" | "str" | "abs" | "min" | "max" | "type" | "id" | "list" | "dict"
-        | "set" | "len" | "range" | "match" | "case" | "dataclass" | "IntEnum" => {
+        | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally" | "for"
+        | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal" | "not"
+        | "or" | "pass" | "raise" | "return" | "try" | "while" | "with" | "yield" | "int"
+        | "bool" | "str" | "abs" | "min" | "max" | "type" | "id" | "list" | "dict" | "set"
+        | "len" | "range" | "match" | "case" | "dataclass" | "IntEnum" => {
             format!("cairn_{name}")
         }
         _ => name.to_string(),
@@ -79,8 +85,14 @@ fn rename_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
         Expr::Int(n) => Expr::Int(*n),
         Expr::Int64(n) => Expr::Int64(*n),
         Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
-        Expr::Unary { op, expr } => Expr::Unary { op: *op, expr: Box::new(rename_expr(expr, env)) },
-        Expr::Cast { target, expr } => Expr::Cast { target: *target, expr: Box::new(rename_expr(expr, env)) },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(rename_expr(expr, env)),
+        },
+        Expr::Cast { target, expr } => Expr::Cast {
+            target: *target,
+            expr: Box::new(rename_expr(expr, env)),
+        },
         Expr::Binary { op, lhs, rhs } => Expr::Binary {
             op: *op,
             lhs: Box::new(rename_expr(lhs, env)),
@@ -92,15 +104,26 @@ fn rename_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
         },
         Expr::StructLit { name, fields, .. } => Expr::StructLit {
             name: name.clone(),
-            fields: fields.iter().map(|(k, v)| (k.clone(), rename_expr(v, env))).collect(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), rename_expr(v, env)))
+                .collect(),
             spread: None,
         },
         Expr::Field { base, field } => {
             // Preserve unqualified enum type qualifiers when not shadowed by a local.
-            if let Expr::Ident(tname) = base.as_ref() && !env.contains_key(tname) {
-                return Expr::Field { base: base.clone(), field: field.clone() };
+            if let Expr::Ident(tname) = base.as_ref()
+                && !env.contains_key(tname)
+            {
+                return Expr::Field {
+                    base: base.clone(),
+                    field: field.clone(),
+                };
             }
-            Expr::Field { base: Box::new(rename_expr(base, env)), field: field.clone() }
+            Expr::Field {
+                base: Box::new(rename_expr(base, env)),
+                field: field.clone(),
+            }
         }
     }
 }
@@ -110,25 +133,52 @@ fn rename_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
 /// Python `if`/`for` blocks share function scope, so shadowing an outer binding
 /// or sibling branch with the same name would clobber it; unique names also keep
 /// `compute_stmts_liveness` and `max_live_writes` exact across shadows.
-fn rename_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mut BTreeSet<String>) -> Vec<Stmt> {
+fn rename_stmts(
+    stmts: &[Stmt],
+    env: &mut BTreeMap<String, String>,
+    used: &mut BTreeSet<String>,
+) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
         match stmt {
-            Stmt::Let { name, ty, expr, span } => {
+            Stmt::Let {
+                name,
+                ty,
+                expr,
+                span,
+            } => {
                 // Evaluate RHS in the enclosing env before introducing the new binding.
                 let expr = rename_expr(expr, env);
                 let fresh = alloc_py_name(name, used);
                 env.insert(name.clone(), fresh.clone());
-                out.push(Stmt::Let { name: fresh, ty: ty.clone(), expr, span: *span });
+                out.push(Stmt::Let {
+                    name: fresh,
+                    ty: ty.clone(),
+                    expr,
+                    span: *span,
+                });
             }
             Stmt::Assign { name, expr, span } => {
                 let target = env.get(name).cloned().unwrap_or_else(|| py_ident(name));
-                out.push(Stmt::Assign { name: target, expr: rename_expr(expr, env), span: *span });
+                out.push(Stmt::Assign {
+                    name: target,
+                    expr: rename_expr(expr, env),
+                    span: *span,
+                });
             }
             Stmt::Repeat { count, body, span } => {
-                out.push(Stmt::Repeat { count: *count, body: rename_stmts(body, &mut env.clone(), used), span: *span });
+                out.push(Stmt::Repeat {
+                    count: *count,
+                    body: rename_stmts(body, &mut env.clone(), used),
+                    span: *span,
+                });
             }
-            Stmt::If { cond, then_body, else_body, span } => {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => {
                 let cond = rename_expr(cond, env);
                 out.push(Stmt::If {
                     cond,
@@ -137,7 +187,11 @@ fn rename_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mut B
                     span: *span,
                 });
             }
-            Stmt::Match { scrutinee, arms, span } => {
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
                 let scrutinee = rename_expr(scrutinee, env);
                 let arms = arms
                     .iter()
@@ -153,7 +207,10 @@ fn rename_stmts(stmts: &[Stmt], env: &mut BTreeMap<String, String>, used: &mut B
                     span: *span,
                 });
             }
-            Stmt::Return { expr, span } => out.push(Stmt::Return { expr: rename_expr(expr, env), span: *span }),
+            Stmt::Return { expr, span } => out.push(Stmt::Return {
+                expr: rename_expr(expr, env),
+                span: *span,
+            }),
         }
     }
     out
@@ -175,8 +232,14 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
         }
     }
 
-    let mut out = String::from("# Generated by cairnc --emit-py — verified zero-dependency Python 3 module; do not edit.\n");
-    let units: Vec<String> = prog.units.iter().map(|u| format!("{} (v{})", u.name, u.version)).collect();
+    let mut out = String::from(
+        "# Generated by cairnc --emit-py — verified zero-dependency Python 3 module; do not edit.\n",
+    );
+    let units: Vec<String> = prog
+        .units
+        .iter()
+        .map(|u| format!("{} (v{})", u.name, u.version))
+        .collect();
     let _ = writeln!(out, "# Canonical units: {}\n", units.join(", "));
     out.push_str("from __future__ import annotations\n");
     if has_struct {
@@ -234,7 +297,12 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                     } else {
                         for f in fields {
                             let rty = prog.resolve_type(u, &f.ty).expect("checked field type");
-                            let _ = writeln!(out, "    {}: {}", py_ident(&f.name), py_type_for_resolved(&rty));
+                            let _ = writeln!(
+                                out,
+                                "    {}: {}",
+                                py_ident(&f.name),
+                                py_type_for_resolved(&rty)
+                            );
                         }
                     }
                     out.push('\n');
@@ -250,7 +318,9 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
 
     for u in &prog.units {
         for op in &u.ops {
-            let OpBody::Native(raw_stmts) = &op.body else { continue };
+            let OpBody::Native(raw_stmts) = &op.body else {
+                continue;
+            };
             let mut used = global_names.clone();
             let mut env = BTreeMap::new();
             let mut in_scope = BTreeSet::new();
@@ -268,7 +338,13 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             let empty_live = BTreeSet::new();
             let (live_in, _) = compute_stmts_liveness(&stmts, &empty_live);
             let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
-            let _ = writeln!(out, "def {}({}) -> {}:", py_op_name(&u.name, &op.name), params.join(", "), py_type_for_resolved(&ret_rty));
+            let _ = writeln!(
+                out,
+                "def {}({}) -> {}:",
+                py_op_name(&u.name, &op.name),
+                params.join(", "),
+                py_type_for_resolved(&ret_rty)
+            );
             let mut var_types = BTreeMap::new();
             for (pname, rty) in &param_meta {
                 var_types.insert(pname.clone(), rty.clone());
@@ -278,7 +354,19 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                     let _ = writeln!(out, "    {pname} = _cairn_i64({pname})");
                 }
             }
-            PyFnGen { prog, unit: u }.emit_stmts(&mut out, &stmts, &mut in_scope, &mut var_types, 1, &empty_live);
+            let mut py_gen = PyFnGen {
+                prog,
+                unit: u,
+                used: &mut used,
+            };
+            py_gen.emit_stmts(
+                &mut out,
+                &stmts,
+                &mut in_scope,
+                &mut var_types,
+                1,
+                &empty_live,
+            );
             if !stmts_rust_always_return(&stmts) {
                 out.push_str("    raise RuntimeError(\"unreachable\")\n");
             }
@@ -291,18 +379,42 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
 struct PyFnGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
+    used: &'a mut BTreeSet<String>,
 }
 
 impl<'a> PyFnGen<'a> {
-    fn emit_block(&self, out: &mut String, stmts: &[Stmt], in_scope: &BTreeSet<String>, var_types: &BTreeMap<String, ResolvedType>, indent: usize, live_out: &BTreeSet<String>) {
+    fn emit_block(
+        &mut self,
+        out: &mut String,
+        stmts: &[Stmt],
+        in_scope: &BTreeSet<String>,
+        var_types: &BTreeMap<String, ResolvedType>,
+        indent: usize,
+        live_out: &BTreeSet<String>,
+    ) {
         let before = out.len();
-        self.emit_stmts(out, stmts, &mut in_scope.clone(), &mut var_types.clone(), indent, live_out);
+        self.emit_stmts(
+            out,
+            stmts,
+            &mut in_scope.clone(),
+            &mut var_types.clone(),
+            indent,
+            live_out,
+        );
         if out.len() == before {
             let _ = writeln!(out, "{}pass", "    ".repeat(indent));
         }
     }
 
-    fn emit_stmts(&self, out: &mut String, stmts: &[Stmt], in_scope: &mut BTreeSet<String>, var_types: &mut BTreeMap<String, ResolvedType>, indent: usize, live_out: &BTreeSet<String>) {
+    fn emit_stmts(
+        &mut self,
+        out: &mut String,
+        stmts: &[Stmt],
+        in_scope: &mut BTreeSet<String>,
+        var_types: &mut BTreeMap<String, ResolvedType>,
+        indent: usize,
+        live_out: &BTreeSet<String>,
+    ) {
         let pad = "    ".repeat(indent);
         let prefix = reachable_prefix(stmts);
         let (_, live_after) = compute_stmts_liveness(prefix, live_out);
@@ -313,7 +425,11 @@ impl<'a> PyFnGen<'a> {
                     let init_live = after.contains(name);
                     let writes_in_rest = max_live_writes(name, &prefix[idx + 1..], live_out);
                     if init_live {
-                        let _ = writeln!(out, "{pad}{name} = {}", self.emit_expr(expr, in_scope, var_types, PREC_TOP));
+                        let _ = writeln!(
+                            out,
+                            "{pad}{name} = {}",
+                            self.emit_expr(expr, in_scope, var_types, PREC_TOP)
+                        );
                     }
                     if let Ok(rty) = self.prog.resolve_type(self.unit, ty) {
                         var_types.insert(name.clone(), rty);
@@ -324,7 +440,11 @@ impl<'a> PyFnGen<'a> {
                 }
                 Stmt::Assign { name, expr, .. } => {
                     if after.contains(name) && !matches!(expr, Expr::Ident(rhs) if rhs == name) {
-                        let _ = writeln!(out, "{pad}{name} = {}", self.emit_expr(expr, in_scope, var_types, PREC_TOP));
+                        let _ = writeln!(
+                            out,
+                            "{pad}{name} = {}",
+                            self.emit_expr(expr, in_scope, var_types, PREC_TOP)
+                        );
                     }
                 }
                 Stmt::Repeat { count, body, .. } => {
@@ -337,22 +457,40 @@ impl<'a> PyFnGen<'a> {
                             break;
                         }
                     }
-                    let _ = writeln!(out, "{pad}for _ in range({count}):");
+                    let counter = alloc_py_name("cairn_tmp_loop", self.used);
+                    let _ = writeln!(out, "{pad}for {counter} in range({count}):");
                     self.emit_block(out, body, in_scope, var_types, indent + 1, &loop_live);
                 }
-                Stmt::If { cond, then_body, else_body, .. } => {
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
                     let (mut cur_cond, mut cur_then, mut cur_else) = (cond, then_body, else_body);
                     let (mut first, mut all_return, mut branch_returns) = (true, true, false);
                     loop {
                         let kw = if first { "if" } else { "elif" };
                         first = false;
-                        let _ = writeln!(out, "{pad}{kw} {}:", self.emit_expr(cur_cond, in_scope, var_types, PREC_TOP));
+                        let _ = writeln!(
+                            out,
+                            "{pad}{kw} {}:",
+                            self.emit_expr(cur_cond, in_scope, var_types, PREC_TOP)
+                        );
                         all_return &= stmts_rust_always_return(cur_then);
                         self.emit_block(out, cur_then, in_scope, var_types, indent + 1, after);
                         if cur_else.is_empty() {
                             break;
                         }
-                        if let [Stmt::If { cond: nc, then_body: nt, else_body: ne, .. }] = cur_else.as_slice() {
+                        if let [
+                            Stmt::If {
+                                cond: nc,
+                                then_body: nt,
+                                else_body: ne,
+                                ..
+                            },
+                        ] = cur_else.as_slice()
+                        {
                             (cur_cond, cur_then, cur_else) = (nc, nt, ne);
                             continue;
                         }
@@ -365,17 +503,19 @@ impl<'a> PyFnGen<'a> {
                         break;
                     }
                 }
-                Stmt::Match { scrutinee, arms, .. } => {
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, var_types)
                             .expect("checked match scrutinee is enum");
                     let py_enum = py_type_name(&enum_unit, &enum_name);
                     let sc = self.emit_expr(scrutinee, in_scope, var_types, PREC_TOP);
-                    let mvar = format!("_cairn_m_{indent}");
+                    let mvar = alloc_py_name("cairn_tmp_match", self.used);
                     let _ = writeln!(out, "{pad}{mvar} = {sc}");
                     let last_idx = arms.len().saturating_sub(1);
-                    let all_return = !arms.is_empty()
-                        && arms.iter().all(|a| stmts_rust_always_return(&a.body));
+                    let all_return =
+                        !arms.is_empty() && arms.iter().all(|a| stmts_rust_always_return(&a.body));
                     for (idx, arm) in arms.iter().enumerate() {
                         let is_last = idx == last_idx;
                         let is_wild = arm
@@ -391,16 +531,15 @@ impl<'a> PyFnGen<'a> {
                             let conds: Vec<String> = arm
                                 .patterns
                                 .iter()
-                                .map(|pat| match self.prog.resolve_match_pattern(
-                                    self.unit,
-                                    &enum_unit,
-                                    &enum_name,
-                                    pat,
-                                ) {
-                                    Ok(Some((_, vname))) => {
-                                        format!("{mvar} == {py_enum}.{}", py_ident(&vname))
+                                .map(|pat| {
+                                    match self.prog.resolve_match_pattern(
+                                        self.unit, &enum_unit, &enum_name, pat,
+                                    ) {
+                                        Ok(Some((_, vname))) => {
+                                            format!("{mvar} == {py_enum}.{}", py_ident(&vname))
+                                        }
+                                        _ => panic!("checked match pattern"),
                                     }
-                                    _ => panic!("checked match pattern"),
                                 })
                                 .collect();
                             let _ = writeln!(out, "{pad}{kw} {}:", conds.join(" or "));
@@ -412,7 +551,11 @@ impl<'a> PyFnGen<'a> {
                     }
                 }
                 Stmt::Return { expr, .. } => {
-                    let _ = writeln!(out, "{pad}return {}", self.emit_expr(expr, in_scope, var_types, PREC_TOP));
+                    let _ = writeln!(
+                        out,
+                        "{pad}return {}",
+                        self.emit_expr(expr, in_scope, var_types, PREC_TOP)
+                    );
                     break;
                 }
             }
@@ -420,13 +563,24 @@ impl<'a> PyFnGen<'a> {
     }
 
     fn emit_enum_variant(&self, tname: &str, variant: &str) -> String {
-        match self.prog.resolve_type(self.unit, &TypeRef::Named(tname.to_string())) {
-            Ok(ResolvedType::Enum { unit, name }) => format!("{}.{}", py_type_name(&unit, &name), py_ident(variant)),
+        match self
+            .prog
+            .resolve_type(self.unit, &TypeRef::Named(tname.to_string()))
+        {
+            Ok(ResolvedType::Enum { unit, name }) => {
+                format!("{}.{}", py_type_name(&unit, &name), py_ident(variant))
+            }
             _ => panic!("checked enum variant `{tname}.{variant}`"),
         }
     }
 
-    fn emit_expr(&self, expr: &Expr, in_scope: &BTreeSet<String>, var_types: &BTreeMap<String, ResolvedType>, parent_prec: u8) -> String {
+    fn emit_expr(
+        &self,
+        expr: &Expr,
+        in_scope: &BTreeSet<String>,
+        var_types: &BTreeMap<String, ResolvedType>,
+        parent_prec: u8,
+    ) -> String {
         match expr {
             Expr::Bool(b) => if *b { "True" } else { "False" }.to_string(),
             Expr::Int(n) if *n < 0 && parent_prec >= PREC_UNARY => format!("({n})"),
@@ -435,20 +589,39 @@ impl<'a> PyFnGen<'a> {
             Expr::Int64(n) => format!("{n}"),
             Expr::Ident(name) if in_scope.contains(name) => name.clone(),
             Expr::Ident(name) => {
-                let (tname, _) = self.prog.resolve_variant(self.unit, name).expect("checked variant");
+                let (tname, _) = self
+                    .prog
+                    .resolve_variant(self.unit, name)
+                    .expect("checked variant");
                 self.emit_enum_variant(&tname, name)
             }
-            Expr::Unary { op: UnOp::Not, expr } => {
-                let s = format!("not {}", self.emit_expr(expr, in_scope, var_types, PREC_NOT));
-                if PREC_NOT < parent_prec { format!("({s})") } else { s }
+            Expr::Unary {
+                op: UnOp::Not,
+                expr,
+            } => {
+                let s = format!(
+                    "not {}",
+                    self.emit_expr(expr, in_scope, var_types, PREC_NOT)
+                );
+                if PREC_NOT < parent_prec {
+                    format!("({s})")
+                } else {
+                    s
+                }
             }
-            Expr::Unary { op: UnOp::Neg, expr } => {
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => {
                 let wrap = if crate::check::expr_is_i64(self.prog, self.unit, expr, var_types) {
                     "_cairn_i64"
                 } else {
                     "_cairn_i32"
                 };
-                format!("{wrap}(-{})", self.emit_expr(expr, in_scope, var_types, PREC_UNARY))
+                format!(
+                    "{wrap}(-{})",
+                    self.emit_expr(expr, in_scope, var_types, PREC_UNARY)
+                )
             }
             Expr::Cast { target, expr } => {
                 let inner = self.emit_expr(expr, in_scope, var_types, PREC_TOP);
@@ -457,7 +630,11 @@ impl<'a> PyFnGen<'a> {
                     CastTarget::I64 => format!("_cairn_i64({inner})"),
                 }
             }
-            Expr::Binary { op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), lhs, rhs } => {
+            Expr::Binary {
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul),
+                lhs,
+                rhs,
+            } => {
                 let (sym, lp, rp) = match op {
                     BinOp::Add => ("+", PREC_ADD, PREC_ADD),
                     BinOp::Sub => ("-", PREC_ADD, PREC_UNARY),
@@ -469,9 +646,17 @@ impl<'a> PyFnGen<'a> {
                 } else {
                     "_cairn_i32"
                 };
-                format!("{wrap}({} {sym} {})", self.emit_expr(lhs, in_scope, var_types, lp), self.emit_expr(rhs, in_scope, var_types, rp))
+                format!(
+                    "{wrap}({} {sym} {})",
+                    self.emit_expr(lhs, in_scope, var_types, lp),
+                    self.emit_expr(rhs, in_scope, var_types, rp)
+                )
             }
-            Expr::Binary { op: op @ (BinOp::Div | BinOp::Rem), lhs, rhs } => {
+            Expr::Binary {
+                op: op @ (BinOp::Div | BinOp::Rem),
+                lhs,
+                rhs,
+            } => {
                 let is64 = crate::check::expr_is_i64(self.prog, self.unit, lhs, var_types);
                 let f = match (*op, is64) {
                     (BinOp::Div, true) => "_cairn_i64_div",
@@ -480,18 +665,38 @@ impl<'a> PyFnGen<'a> {
                     (BinOp::Rem, false) => "_cairn_i32_rem",
                     _ => unreachable!(),
                 };
-                format!("{f}({}, {})", self.emit_expr(lhs, in_scope, var_types, PREC_TOP), self.emit_expr(rhs, in_scope, var_types, PREC_TOP))
+                format!(
+                    "{f}({}, {})",
+                    self.emit_expr(lhs, in_scope, var_types, PREC_TOP),
+                    self.emit_expr(rhs, in_scope, var_types, PREC_TOP)
+                )
             }
-            Expr::Binary { op: op @ (BinOp::Eq | BinOp::Ne), lhs, rhs }
-                if matches!(lhs.as_ref(), Expr::Bool(_)) || matches!(rhs.as_ref(), Expr::Bool(_)) =>
-            {
+            Expr::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                lhs,
+                rhs,
+            } if matches!(lhs.as_ref(), Expr::Bool(_)) || matches!(rhs.as_ref(), Expr::Bool(_)) => {
                 match (lhs.as_ref(), rhs.as_ref()) {
-                    (Expr::Bool(l), Expr::Bool(r)) => if (*op == BinOp::Eq) == (l == r) { "True" } else { "False" }.to_string(),
-                    (Expr::Bool(b), other) | (other, Expr::Bool(b)) if (*op == BinOp::Eq) != *b => {
-                        let s = format!("not {}", self.emit_expr(other, in_scope, var_types, PREC_NOT));
-                        if PREC_NOT < parent_prec { format!("({s})") } else { s }
+                    (Expr::Bool(l), Expr::Bool(r)) => if (*op == BinOp::Eq) == (l == r) {
+                        "True"
+                    } else {
+                        "False"
                     }
-                    (Expr::Bool(_), other) | (other, Expr::Bool(_)) => self.emit_expr(other, in_scope, var_types, parent_prec),
+                    .to_string(),
+                    (Expr::Bool(b), other) | (other, Expr::Bool(b)) if (*op == BinOp::Eq) != *b => {
+                        let s = format!(
+                            "not {}",
+                            self.emit_expr(other, in_scope, var_types, PREC_NOT)
+                        );
+                        if PREC_NOT < parent_prec {
+                            format!("({s})")
+                        } else {
+                            s
+                        }
+                    }
+                    (Expr::Bool(_), other) | (other, Expr::Bool(_)) => {
+                        self.emit_expr(other, in_scope, var_types, parent_prec)
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -505,35 +710,84 @@ impl<'a> PyFnGen<'a> {
                     BinOp::Le => (PREC_CMP, PREC_ADD, PREC_ADD, "<="),
                     BinOp::Gt => (PREC_CMP, PREC_ADD, PREC_ADD, ">"),
                     BinOp::Ge => (PREC_CMP, PREC_ADD, PREC_ADD, ">="),
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => unreachable!(),
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                        unreachable!()
+                    }
                 };
-                let s = format!("{} {sym} {}", self.emit_expr(lhs, in_scope, var_types, lp), self.emit_expr(rhs, in_scope, var_types, rp));
-                if own < parent_prec { format!("({s})") } else { s }
+                let s = format!(
+                    "{} {sym} {}",
+                    self.emit_expr(lhs, in_scope, var_types, lp),
+                    self.emit_expr(rhs, in_scope, var_types, rp)
+                );
+                if own < parent_prec {
+                    format!("({s})")
+                } else {
+                    s
+                }
             }
             Expr::Call { callee, args } => {
-                let q = self.prog.resolve_callee(self.unit, callee).expect("checked callee");
+                let q = self
+                    .prog
+                    .resolve_callee(self.unit, callee)
+                    .expect("checked callee");
                 let (owner, idx) = &self.prog.op_index[&q];
-                let target = self.prog.units.iter().find(|u| &u.name == owner).and_then(|u| u.ops.get(*idx)).expect("checked op");
-                let rendered: Vec<String> = args.iter().map(|a| self.emit_expr(a, in_scope, var_types, PREC_TOP)).collect();
-                format!("{}({})", py_op_name(owner, &target.name), rendered.join(", "))
+                let target = self
+                    .prog
+                    .units
+                    .iter()
+                    .find(|u| &u.name == owner)
+                    .and_then(|u| u.ops.get(*idx))
+                    .expect("checked op");
+                let rendered: Vec<String> = args
+                    .iter()
+                    .map(|a| self.emit_expr(a, in_scope, var_types, PREC_TOP))
+                    .collect();
+                format!(
+                    "{}({})",
+                    py_op_name(owner, &target.name),
+                    rendered.join(", ")
+                )
             }
             Expr::StructLit { name, fields, .. } => {
-                let owner = self.prog.struct_owner(self.unit, name).expect("checked struct");
-                let decls = self.prog.struct_fields(self.unit, name).expect("checked struct fields");
-                let inits: Vec<String> = decls.iter().map(|fd| {
-                    let fe = fields.iter().find(|(n, _)| n == &fd.name).map(|(_, e)| e).expect("checked field");
-                    format!("{}={}", py_ident(&fd.name), self.emit_expr(fe, in_scope, var_types, PREC_TOP))
-                }).collect();
+                let owner = self
+                    .prog
+                    .struct_owner(self.unit, name)
+                    .expect("checked struct");
+                let decls = self
+                    .prog
+                    .struct_fields(self.unit, name)
+                    .expect("checked struct fields");
+                let inits: Vec<String> = decls
+                    .iter()
+                    .map(|fd| {
+                        let fe = fields
+                            .iter()
+                            .find(|(n, _)| n == &fd.name)
+                            .map(|(_, e)| e)
+                            .expect("checked field");
+                        format!(
+                            "{}={}",
+                            py_ident(&fd.name),
+                            self.emit_expr(fe, in_scope, var_types, PREC_TOP)
+                        )
+                    })
+                    .collect();
                 format!("{}({})", py_type_name(owner, name), inits.join(", "))
             }
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
                     && !in_scope.contains(tname)
-                    && let Some((resolved_t, _)) = self.prog.resolve_variant(self.unit, &format!("{tname}.{field}"))
+                    && let Some((resolved_t, _)) = self
+                        .prog
+                        .resolve_variant(self.unit, &format!("{tname}.{field}"))
                 {
                     return self.emit_enum_variant(&resolved_t, field);
                 }
-                format!("{}.{}", self.emit_expr(base, in_scope, var_types, PREC_ATOM), py_ident(field))
+                format!(
+                    "{}.{}",
+                    self.emit_expr(base, in_scope, var_types, PREC_ATOM),
+                    py_ident(field)
+                )
             }
         }
     }

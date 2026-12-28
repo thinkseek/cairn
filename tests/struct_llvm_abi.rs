@@ -26,7 +26,11 @@ fn fresh_tmp(prefix: &str) -> PathBuf {
     dir
 }
 
-fn find_op<'a>(prog: &'a ResolvedProgram, unit_name: &str, op_name: &str) -> (&'a cairn::ast::Unit, &'a cairn::ast::OpDecl) {
+fn find_op<'a>(
+    prog: &'a ResolvedProgram,
+    unit_name: &str,
+    op_name: &str,
+) -> (&'a cairn::ast::Unit, &'a cairn::ast::OpDecl) {
     let unit = prog
         .units
         .iter()
@@ -323,7 +327,11 @@ fn assert_pack_zero_initialized(body: &str, struct_ty: &str, chunks: &[(usize, &
     let post_store = &lines[agg_store_idx + 1..];
 
     if cfg!(target_arch = "aarch64") && (alloca_ty == "i64" || alloca_ty == "[2 x i64]") {
-        let zero_val = if alloca_ty == "i64" { "0" } else { "zeroinitializer" };
+        let zero_val = if alloca_ty == "i64" {
+            "0"
+        } else {
+            "zeroinitializer"
+        };
         let zero_needle = format!("store {alloca_ty} {zero_val}, ptr {pack}");
         assert!(
             pre_store.iter().any(|l| l.contains(&zero_needle)),
@@ -1285,17 +1293,21 @@ op ne_ambig_b(f1: bool, c1: i32, f2: bool, c2: i32) -> bool
     )
     .unwrap();
 
-    let prog = check_program(vec![
-        base_a, base_b, mid, shadow_app, trans_app, ambig_app,
-    ])
-    .expect("cross-unit nominal fixtures must type-check");
+    let prog = check_program(vec![base_a, base_b, mid, shadow_app, trans_app, ambig_app])
+        .expect("cross-unit nominal fixtures must type-check");
 
     for mode in [EmitMode::Release, EmitMode::Verify] {
         let ir = emit_llvm_ir(&prog, mode);
         let ir2 = emit_llvm_ir(&prog, mode);
         assert_eq!(ir, ir2, "emitted LLVM IR must be deterministic");
-        assert!(!ir.contains("icmp eq %struct."), "found struct icmp eq:\n{ir}");
-        assert!(!ir.contains("icmp ne %struct."), "found struct icmp ne:\n{ir}");
+        assert!(
+            !ir.contains("icmp eq %struct."),
+            "found struct icmp eq:\n{ir}"
+        );
+        assert!(
+            !ir.contains("icmp ne %struct."),
+            "found struct icmp ne:\n{ir}"
+        );
 
         for sym in [
             "cairn_shadow_app__eq_shadowed_box",
@@ -1327,16 +1339,19 @@ op ne_ambig_b(f1: bool, c1: i32, f2: bool, c2: i32) -> bool
                 "shadowed enum @{sym} must not lower via extractvalue:\n{body}"
             );
             if sym.contains("__eq_") {
-                assert!(body.contains("icmp eq i32"), "missing icmp eq i32 in @{sym}");
+                assert!(
+                    body.contains("icmp eq i32"),
+                    "missing icmp eq i32 in @{sym}"
+                );
             } else {
-                assert!(body.contains("icmp ne i32"), "missing icmp ne i32 in @{sym}");
+                assert!(
+                    body.contains("icmp ne i32"),
+                    "missing icmp ne i32 in @{sym}"
+                );
             }
         }
 
-        for sym in [
-            "cairn_ambig_app__eq_ambig_b",
-            "cairn_ambig_app__ne_ambig_b",
-        ] {
+        for sym in ["cairn_ambig_app__eq_ambig_b", "cairn_ambig_app__ne_ambig_b"] {
             let body = fn_body(&ir, sym);
             assert!(
                 body.contains("extractvalue %struct.cairn_base_b_Box "),
@@ -1697,4 +1712,68 @@ int main(void) {
     assert!(String::from_utf8_lossy(&run.stdout).contains("PUSH_ARG_PAD_OK"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_ir_readnone_fixed_point_drops_readnone_for_caller_of_indirect_struct_callee() {
+    let src = r#"
+unit fp.abi v1
+type Twenty = { a: i32, b: i32, c: i32, d: i32, e: i32 }
+
+op leaf(x: i32) -> i32
+  budget mem <= 0B, steps <= 4
+  trace forbid io
+{
+  return x + 1;
+}
+
+op direct_caller(x: i32) -> i32
+  budget mem <= 64B, steps <= 16
+  trace forbid io
+{
+  return leaf(x);
+}
+
+op make_twenty(x: i32) -> Twenty
+  budget mem <= 64B, steps <= 16
+  trace forbid io
+{
+  return Twenty { a: x, b: 0, c: 0, d: 0, e: 0 };
+}
+
+op scalar_caller(x: i32) -> i32
+  budget mem <= 128B, steps <= 32
+  trace forbid io
+{
+  let big: Twenty = make_twenty(x);
+  return big.a;
+}
+"#;
+    let prog = check_program(vec![parse_unit(src).unwrap()]).unwrap();
+    let release_ll = emit_llvm_ir(&prog, EmitMode::Release);
+
+    let leaf = fn_define_line(&release_ll, "cairn_fp_abi__leaf");
+    assert!(
+        leaf.ends_with(" nounwind readnone {"),
+        "direct leaf should be readnone: {leaf}"
+    );
+    let direct = fn_define_line(&release_ll, "cairn_fp_abi__direct_caller");
+    assert!(
+        direct.ends_with(" nounwind readnone {"),
+        "direct caller of direct readnone leaf should stay readnone: {direct}"
+    );
+    let indirect = fn_define_line(&release_ll, "cairn_fp_abi__make_twenty");
+    assert!(
+        !indirect.contains("readnone"),
+        "indirect-ABI op must not be readnone: {indirect}"
+    );
+    let caller = fn_define_line(&release_ll, "cairn_fp_abi__scalar_caller");
+    assert!(
+        !caller.contains("readnone"),
+        "direct caller of indirect-ABI helper must not inherit readnone: {caller}"
+    );
+    assert!(
+        caller.ends_with(" nounwind {"),
+        "caller should remain nounwind-only: {caller}"
+    );
 }

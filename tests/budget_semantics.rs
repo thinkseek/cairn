@@ -117,7 +117,10 @@ op caller(x: i32) -> i32
         })
     );
 
-    let under_mem = src.replace("budget mem <= 10B, steps <= 7", "budget mem <= 9B, steps <= 7");
+    let under_mem = src.replace(
+        "budget mem <= 10B, steps <= 7",
+        "budget mem <= 9B, steps <= 7",
+    );
     let err_mem = check(&under_mem).expect_err("mem one unit below must fail");
     assert!(
         err_mem.contains("budget violation in exact.caller: declared mem <= 9 < required 10"),
@@ -136,7 +139,10 @@ op caller(x: i32) -> i32
         })
     );
 
-    let under_steps = src.replace("budget mem <= 10B, steps <= 7", "budget mem <= 10B, steps <= 6");
+    let under_steps = src.replace(
+        "budget mem <= 10B, steps <= 7",
+        "budget mem <= 10B, steps <= 6",
+    );
     let err_steps = check(&under_steps).expect_err("steps one unit below must fail");
     assert!(
         err_steps.contains("budget violation in exact.caller: declared steps <= 6 < required 7"),
@@ -435,24 +441,35 @@ op pick(x: i32, flag: bool) -> i32
 "#;
     let prog = check(src).expect("max-branch budget must pass");
     assert_eq!(
-        check_op_budget(&prog, unit_in(&prog, "branching"), op_in(&prog, "branching", "pick")),
+        check_op_budget(
+            &prog,
+            unit_in(&prog, "branching"),
+            op_in(&prog, "branching", "pick")
+        ),
         Ok(BudgetCost {
             mem_bytes: 53,
             steps: 35
         })
     );
 
-    let under_mem = src.replace("budget mem <= 53B, steps <= 35", "budget mem <= 52B, steps <= 35");
+    let under_mem = src.replace(
+        "budget mem <= 53B, steps <= 35",
+        "budget mem <= 52B, steps <= 35",
+    );
     let err_mem = check(&under_mem).expect_err("mem 52 < 53 must fail");
     assert!(
         err_mem.contains("budget violation in branching.pick: declared mem <= 52 < required 53"),
         "got: {err_mem}"
     );
 
-    let under_steps = src.replace("budget mem <= 53B, steps <= 35", "budget mem <= 53B, steps <= 34");
+    let under_steps = src.replace(
+        "budget mem <= 53B, steps <= 35",
+        "budget mem <= 53B, steps <= 34",
+    );
     let err_steps = check(&under_steps).expect_err("steps 34 < 35 must fail");
     assert!(
-        err_steps.contains("budget violation in branching.pick: declared steps <= 34 < required 35"),
+        err_steps
+            .contains("budget violation in branching.pick: declared steps <= 34 < required 35"),
         "got: {err_steps}"
     );
 }
@@ -519,14 +536,20 @@ op nested(x: i32) -> i32
         })
     );
 
-    let err_mem = check(&src.replace("budget mem <= 42B, steps <= 21", "budget mem <= 41B, steps <= 21"))
-        .expect_err("seq mem 41 < 42 must fail");
+    let err_mem = check(&src.replace(
+        "budget mem <= 42B, steps <= 21",
+        "budget mem <= 41B, steps <= 21",
+    ))
+    .expect_err("seq mem 41 < 42 must fail");
     assert!(
         err_mem.contains("budget violation in calls.seq: declared mem <= 41 < required 42"),
         "got: {err_mem}"
     );
-    let err_steps = check(&src.replace("budget mem <= 42B, steps <= 21", "budget mem <= 42B, steps <= 20"))
-        .expect_err("seq steps 20 < 21 must fail");
+    let err_steps = check(&src.replace(
+        "budget mem <= 42B, steps <= 21",
+        "budget mem <= 42B, steps <= 20",
+    ))
+    .expect_err("seq steps 20 < 21 must fail");
     assert!(
         err_steps.contains("budget violation in calls.seq: declared steps <= 20 < required 21"),
         "got: {err_steps}"
@@ -561,24 +584,38 @@ op two_assigns_with_call(x: i32) -> i32
 "#;
     check(src).expect("assign exact budgets must pass");
 
-    let err_one = check(&src.replace("budget mem <= 0B, steps <= 2", "budget mem <= 0B, steps <= 1"))
-        .expect_err("single assign must cost 1 step");
+    let err_one = check(&src.replace(
+        "budget mem <= 0B, steps <= 2",
+        "budget mem <= 0B, steps <= 1",
+    ))
+    .expect_err("single assign must cost 1 step");
     assert!(
-        err_one.contains("budget violation in assigns.one_assign: declared steps <= 1 < required 2"),
+        err_one
+            .contains("budget violation in assigns.one_assign: declared steps <= 1 < required 2"),
         "got: {err_one}"
     );
 
-    let err_two = check(&src.replace("budget mem <= 8B, steps <= 7", "budget mem <= 8B, steps <= 6"))
-        .expect_err("two assigns with call must cost 7 steps");
+    let err_two = check(&src.replace(
+        "budget mem <= 8B, steps <= 7",
+        "budget mem <= 8B, steps <= 6",
+    ))
+    .expect_err("two assigns with call must cost 7 steps");
     assert!(
-        err_two.contains("budget violation in assigns.two_assigns_with_call: declared steps <= 6 < required 7"),
+        err_two.contains(
+            "budget violation in assigns.two_assigns_with_call: declared steps <= 6 < required 7"
+        ),
         "got: {err_two}"
     );
 
-    let three_assigns = src.replace("x = x + 1;\n  x = bump(x);", "x = x + 1;\n  x = x + 2;\n  x = bump(x);");
+    let three_assigns = src.replace(
+        "x = x + 1;\n  x = bump(x);",
+        "x = x + 1;\n  x = x + 2;\n  x = bump(x);",
+    );
     let err_three = check(&three_assigns).expect_err("extra assign must add exactly 1 step");
     assert!(
-        err_three.contains("budget violation in assigns.two_assigns_with_call: declared steps <= 7 < required 8"),
+        err_three.contains(
+            "budget violation in assigns.two_assigns_with_call: declared steps <= 7 < required 8"
+        ),
         "got: {err_three}"
     );
 }
@@ -612,15 +649,22 @@ op run(x: i32) -> i32
 "#;
     check_units(&[ext_unit, app_unit]).expect("extern c + exec exact sum must pass");
 
-    let app_under_mem = app_unit.replace("budget mem <= 320B, steps <= 44", "budget mem <= 319B, steps <= 44");
+    let app_under_mem = app_unit.replace(
+        "budget mem <= 320B, steps <= 44",
+        "budget mem <= 319B, steps <= 44",
+    );
     let err_mem = check_units(&[ext_unit, &app_under_mem]).expect_err("mem 319 < 320 must fail");
     assert!(
         err_mem.contains("budget violation in app.run: declared mem <= 319 < required 320"),
         "got: {err_mem}"
     );
 
-    let app_under_steps = app_unit.replace("budget mem <= 320B, steps <= 44", "budget mem <= 320B, steps <= 43");
-    let err_steps = check_units(&[ext_unit, &app_under_steps]).expect_err("steps 43 < 44 must fail");
+    let app_under_steps = app_unit.replace(
+        "budget mem <= 320B, steps <= 44",
+        "budget mem <= 320B, steps <= 43",
+    );
+    let err_steps =
+        check_units(&[ext_unit, &app_under_steps]).expect_err("steps 43 < 44 must fail");
     assert!(
         err_steps.contains("budget violation in app.run: declared steps <= 43 < required 44"),
         "got: {err_steps}"
@@ -649,7 +693,10 @@ op stop(x: i32) -> i32
 "#;
     check(src).expect("trailing statements after return must be ignored");
 
-    let under = src.replace("budget mem <= 0B, steps <= 2", "budget mem <= 0B, steps <= 1");
+    let under = src.replace(
+        "budget mem <= 0B, steps <= 2",
+        "budget mem <= 0B, steps <= 1",
+    );
     let err = check(&under).expect_err("steps 1 < 2 must fail");
     assert!(
         err.contains("budget violation in early.stop: declared steps <= 1 < required 2"),
@@ -753,7 +800,12 @@ op project(n: i32) -> i32
         spread: None,
     };
     assert_eq!(
-        expr_budget(&ovf_prog, unit_in(&ovf_prog, "agg"), "build", &ovf_struct_expr),
+        expr_budget(
+            &ovf_prog,
+            unit_in(&ovf_prog, "agg"),
+            "build",
+            &ovf_struct_expr
+        ),
         Err(BudgetError::Overflow {
             dimension: BudgetDimension::Memory,
             unit: "agg".into(),
@@ -761,8 +813,11 @@ op project(n: i32) -> i32
         })
     );
 
-    let err = check(&src.replace("budget mem <= 24B, steps <= 11", "budget mem <= 23B, steps <= 11"))
-        .expect_err("projection mem 23 < 24 must fail");
+    let err = check(&src.replace(
+        "budget mem <= 24B, steps <= 11",
+        "budget mem <= 23B, steps <= 11",
+    ))
+    .expect_err("projection mem 23 < 24 must fail");
     assert!(
         err.contains("budget violation in agg.project: declared mem <= 23 < required 24"),
         "got: {err}"

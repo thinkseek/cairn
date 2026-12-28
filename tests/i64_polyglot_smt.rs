@@ -14,9 +14,7 @@ use cairn::check::check_program;
 use cairn::parser::parse_unit;
 use cairn::proof::{ProofStatus, verify_proof_with_policy};
 use cairn::sha256::sha256_hex;
-use cairn::verify::{
-    BuildOptions, EmitTargets, ExternPolicy, verify_and_build_with_targets,
-};
+use cairn::verify::{BuildOptions, EmitTargets, ExternPolicy, verify_and_build_with_targets};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -25,10 +23,8 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cairn_i64_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("cairn_i64_{label}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -95,7 +91,10 @@ op bad(a: i64, b: i32) -> i64
 "#;
     let unit = parse_unit(bad).expect("parse");
     let err = check_program(vec![unit]).expect_err("must reject i64 + i32");
-    assert!(err.contains("I64") && err.contains("I32"), "unexpected err: {err}");
+    assert!(
+        err.contains("I64") && err.contains("I32"),
+        "unexpected err: {err}"
+    );
 }
 
 #[test]
@@ -128,7 +127,10 @@ op naive_fee(gross: i64, bps: i64) -> i64
         &EmitTargets::default(),
     )
     .expect_err("SMT/verifier must catch 64-bit multiplication overflow");
-    assert!(err.contains("COUNTEREXAMPLE"), "expected counterexample, got: {err}");
+    assert!(
+        err.contains("COUNTEREXAMPLE"),
+        "expected counterexample, got: {err}"
+    );
 }
 
 #[test]
@@ -433,7 +435,10 @@ for (const [a, b] of [
 "#,
     )
     .unwrap();
-    let ts_run = Command::new(&node).arg(tdir.join("main.ts")).output().unwrap();
+    let ts_run = Command::new(&node)
+        .arg(tdir.join("main.ts"))
+        .output()
+        .unwrap();
     assert_ok(&ts_run, "TS i64 run");
     let ts_stdout = ts_run.stdout;
 

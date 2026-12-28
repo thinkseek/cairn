@@ -5,6 +5,7 @@
 //! (sealed by `spec/intent/cairn.proof.json`), so it is attached via `#[path]` rather than
 //! `include!` while preserving zero-unsafe enforcement and zero edits to the sealed artifact.
 
+#[rustfmt::skip]
 #[path = "../spec/intent/cairn_verified.rs"]
 mod generated;
 
@@ -25,8 +26,7 @@ pub fn verify_kernel_invariants() -> Result<u64, String> {
             return Err(format!("CairnKernelPolicyMode roundtrip failed for {d}"));
         }
     }
-    if CairnKernelPolicyMode::from_i32(-1).is_some()
-        || CairnKernelPolicyMode::from_i32(2).is_some()
+    if CairnKernelPolicyMode::from_i32(-1).is_some() || CairnKernelPolicyMode::from_i32(2).is_some()
     {
         return Err("CairnKernelPolicyMode accepted out-of-range discriminant".to_owned());
     }

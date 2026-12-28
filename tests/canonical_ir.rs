@@ -27,7 +27,8 @@ fn fresh_tmp(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("cairn_ir_v2_{tag}_{}_{nanos}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("cairn_ir_v2_{tag}_{}_{nanos}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -102,7 +103,10 @@ impl<'a> JsonParser<'a> {
             b'f' => self.expect_lit("false", Json::Bool(false)),
             b'n' => self.expect_lit("null", Json::Null),
             b'-' | b'0'..=b'9' => self.parse_int(),
-            other => Err(format!("unexpected byte `{}` at {}", other as char, self.pos)),
+            other => Err(format!(
+                "unexpected byte `{}` at {}",
+                other as char, self.pos
+            )),
         }
     }
 
@@ -306,9 +310,15 @@ op run(flag: bool, x: i32) -> i32
     let (_, d_forbid_exec) = emit_src(&mk("trace forbid run_check"));
     let (_, d_require_a) = emit_src(&mk("trace require step_a"));
     let (_, d_order) = emit_src(&mk("trace step_a -> step_b"));
-    let (_, d_when_true) = emit_src(&mk("trace when flag == true => (forbid run_check, require step_a)"));
-    let (_, d_when_false) = emit_src(&mk("trace when flag == false => (forbid run_check, require step_a)"));
-    let (_, d_when_inner) = emit_src(&mk("trace when flag == true => (forbid run_check, require step_b)"));
+    let (_, d_when_true) = emit_src(&mk(
+        "trace when flag == true => (forbid run_check, require step_a)",
+    ));
+    let (_, d_when_false) = emit_src(&mk(
+        "trace when flag == false => (forbid run_check, require step_a)",
+    ));
+    let (_, d_when_inner) = emit_src(&mk(
+        "trace when flag == true => (forbid run_check, require step_b)",
+    ));
 
     let digests = [
         d_forbid_exec,
@@ -506,7 +516,10 @@ op evaluate(inp: Input, limit: i32) -> i32
 
     // extern_exec op
     let ext_exec = &ops[1];
-    assert_eq!(ext_exec.field("kind").unwrap().as_str(), Some("extern_exec"));
+    assert_eq!(
+        ext_exec.field("kind").unwrap().as_str(),
+        Some("extern_exec")
+    );
     assert_eq!(
         ext_exec.field("command").unwrap().as_str(),
         Some("/usr/bin/true")
@@ -532,7 +545,12 @@ op evaluate(inp: Input, limit: i32) -> i32
     let rules = native.field("rules").unwrap().as_arr().unwrap();
     assert_eq!(rules.len(), 1);
     assert_eq!(
-        rules[0].field("when").unwrap().field("kind").unwrap().as_str(),
+        rules[0]
+            .field("when")
+            .unwrap()
+            .field("kind")
+            .unwrap()
+            .as_str(),
         Some("binary")
     );
     assert_eq!(
@@ -559,12 +577,20 @@ op evaluate(inp: Input, limit: i32) -> i32
     assert_eq!(body.len(), 2);
     assert_eq!(body[0].field("kind").unwrap().as_str(), Some("let"));
     assert_eq!(
-        body[0].field("expr").unwrap().field("kind").unwrap().as_str(),
+        body[0]
+            .field("expr")
+            .unwrap()
+            .field("kind")
+            .unwrap()
+            .as_str(),
         Some("unary")
     );
     assert_eq!(body[1].field("kind").unwrap().as_str(), Some("if"));
     let then_stmts = body[1].field("then").unwrap().as_arr().unwrap();
-    assert_eq!(then_stmts[0].field("kind").unwrap().as_str(), Some("assign"));
+    assert_eq!(
+        then_stmts[0].field("kind").unwrap().as_str(),
+        Some("assign")
+    );
     assert_eq!(
         then_stmts[0]
             .field("expr")
@@ -574,11 +600,20 @@ op evaluate(inp: Input, limit: i32) -> i32
             .as_str(),
         Some("call")
     );
-    assert_eq!(then_stmts[1].field("kind").unwrap().as_str(), Some("repeat"));
+    assert_eq!(
+        then_stmts[1].field("kind").unwrap().as_str(),
+        Some("repeat")
+    );
     assert_eq!(then_stmts[1].field("count"), Some(&Json::Int(2)));
-    assert_eq!(then_stmts[2].field("kind").unwrap().as_str(), Some("return"));
+    assert_eq!(
+        then_stmts[2].field("kind").unwrap().as_str(),
+        Some("return")
+    );
     let else_stmts = body[1].field("else").unwrap().as_arr().unwrap();
-    assert_eq!(else_stmts[0].field("kind").unwrap().as_str(), Some("return"));
+    assert_eq!(
+        else_stmts[0].field("kind").unwrap().as_str(),
+        Some("return")
+    );
     assert_eq!(
         else_stmts[0]
             .field("expr")

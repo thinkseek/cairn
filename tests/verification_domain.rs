@@ -20,7 +20,8 @@ fn fresh_tmp(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("cairn_domain_{tag}_{}_{nanos}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("cairn_domain_{tag}_{}_{nanos}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -63,7 +64,24 @@ fn i32_domain_representatives_includes_neighbours_min_max_and_dedupes_determinis
     assert_eq!(a, b);
     assert_eq!(
         a,
-        vec![i32::MIN, -11, -10, -9, -2, -1, 0, 1, 2, 7, 8, 9, 41, 42, 43, i32::MAX]
+        vec![
+            i32::MIN,
+            -11,
+            -10,
+            -9,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            7,
+            8,
+            9,
+            41,
+            42,
+            43,
+            i32::MAX
+        ]
     );
 
     let extremes = i32_domain_representatives(&[i32::MIN, i32::MAX]);
@@ -75,7 +93,10 @@ fn i32_domain_representatives_includes_neighbours_min_max_and_dedupes_determinis
     // No arbitrary cap: 60 spaced literals all contribute L-1, L, L+1.
     let many: Vec<i32> = (1..=60).map(|i| i * 10).collect();
     let reps = i32_domain_representatives(&many);
-    assert!(reps.windows(2).all(|w| w[0] < w[1]), "must stay strictly sorted");
+    assert!(
+        reps.windows(2).all(|w| w[0] < w[1]),
+        "must stay strictly sorted"
+    );
     assert_eq!(reps.len(), 5 + 60 * 3);
     for l in many {
         assert!(reps.contains(&(l - 1)));
@@ -116,7 +137,10 @@ op inspect(b: bool, m: Mode, n: i32, req: Req) -> i32
 
     // Literals 3 and 5 appear in `3 + 5`; expression result 8 is NOT synthesized.
     let expected_i32 = i32_domain_representatives(&[-12, 0, 3, 5, 17, 25, 100]);
-    assert!(!expected_i32.contains(&8), "must not synthesize expression result 8");
+    assert!(
+        !expected_i32.contains(&8),
+        "must not synthesize expression result 8"
+    );
     assert_eq!(
         domains,
         vec![
@@ -254,9 +278,15 @@ op id(x: i32) -> i32
         .args(["build", "hole_pos.ca", "--out", "cli_out"])
         .output()
         .expect("spawn cairnc");
-    assert!(!cli.status.success(), "cairnc build must fail on x == 8 hole");
+    assert!(
+        !cli.status.success(),
+        "cairnc build must fail on x == 8 hole"
+    );
     let stderr = String::from_utf8_lossy(&cli.stderr);
-    assert!(stderr.contains("domain: representatives[8]"), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("domain: representatives[8]"),
+        "stderr:\n{stderr}"
+    );
     assert!(stderr.contains("param x = 8"), "stderr:\n{stderr}");
     assert!(stderr.contains("out = 8"), "stderr:\n{stderr}");
     assert!(!dir.join("cli_out/cairn.proof.json").exists());
@@ -284,7 +314,10 @@ op id_neg(x: i32) -> i32
         },
     )
     .expect_err("rule when x == -8 => out == 0 over return x must fail");
-    assert!(neg_err.contains("domain: representatives[8]"), "got:\n{neg_err}");
+    assert!(
+        neg_err.contains("domain: representatives[8]"),
+        "got:\n{neg_err}"
+    );
     assert!(neg_err.contains("param x = -8"), "got:\n{neg_err}");
     assert!(neg_err.contains("out = -8"), "got:\n{neg_err}");
 
@@ -327,12 +360,12 @@ op choose(m: Mode, flag: bool, x: i32) -> i32
     let expected_cases: u64 = unit
         .ops
         .iter()
-        .filter(|op| matches!(op.body, cairn::ast::OpBody::Native(_)))
         .map(|op| domain_leaf_product(&op_param_domains(&prog, unit, op)))
         .sum();
     // id_zero_at_8: literals {0, 8} -> 8 reps.
     // choose: literals {1, 12, 20} -> {MIN, -1, 0, 1, 2, 11, 12, 13, 19, 20, 21, MAX} (12 reps) * 2 * 2 = 48.
-    assert_eq!(expected_cases, 56);
+    // side (extern "c"): 5 i32 reps.
+    assert_eq!(expected_cases, 61);
 
     let dir = fresh_tmp("fixed_dom");
     let out = dir.join("out");

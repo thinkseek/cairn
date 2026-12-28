@@ -30,8 +30,16 @@ enum ConcreteVal {
     I32(i32),
     I64(i64),
     Bool(bool),
-    Enum { unit: String, name: String, idx: usize },
-    Struct { unit: String, name: String, fields: Vec<(String, ConcreteVal)> },
+    Enum {
+        unit: String,
+        name: String,
+        idx: usize,
+    },
+    Struct {
+        unit: String,
+        name: String,
+        fields: Vec<(String, ConcreteVal)>,
+    },
 }
 
 struct Rng(u64);
@@ -193,7 +201,12 @@ fn collect_literals_stmts(stmts: &[Stmt], i32s: &mut BTreeSet<i32>, i64s: &mut B
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
                 collect_literals_expr(expr, i32s, i64s);
             }
-            Stmt::If { cond, then_body, else_body, .. } => {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
                 collect_literals_expr(cond, i32s, i64s);
                 collect_literals_stmts(then_body, i32s, i64s);
                 collect_literals_stmts(else_body, i32s, i64s);
@@ -201,7 +214,9 @@ fn collect_literals_stmts(stmts: &[Stmt], i32s: &mut BTreeSet<i32>, i64s: &mut B
             Stmt::Repeat { body, .. } => {
                 collect_literals_stmts(body, i32s, i64s);
             }
-            Stmt::Match { scrutinee, arms, .. } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 collect_literals_expr(scrutinee, i32s, i64s);
                 for arm in arms {
                     collect_literals_stmts(&arm.body, i32s, i64s);
@@ -211,7 +226,11 @@ fn collect_literals_stmts(stmts: &[Stmt], i32s: &mut BTreeSet<i32>, i64s: &mut B
     }
 }
 
-fn generate_vectors_for_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<Vec<ConcreteVal>> {
+fn generate_vectors_for_op(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+) -> Vec<Vec<ConcreteVal>> {
     let mut i32_pool: BTreeSet<i32> = [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX]
         .into_iter()
         .collect();
@@ -297,7 +316,11 @@ fn boundary_values_for_type(
         ResolvedType::Enum { unit, name } => {
             let n = enum_variant_count(prog, unit, name);
             (0..n)
-                .map(|idx| ConcreteVal::Enum { unit: unit.clone(), name: name.clone(), idx })
+                .map(|idx| ConcreteVal::Enum {
+                    unit: unit.clone(),
+                    name: name.clone(),
+                    idx,
+                })
                 .collect()
         }
         ResolvedType::Struct { unit, name } => {
@@ -310,7 +333,11 @@ fn boundary_values_for_type(
                 .iter()
                 .fold(1usize, |acc, v| acc.saturating_mul(v.len().max(1)));
             let take = total.min(MAX_BOUNDARY_VECTORS_PER_OP);
-            let stride = if total > take { (total / take).max(1) } else { 1 };
+            let stride = if total > take {
+                (total / take).max(1)
+            } else {
+                1
+            };
             let mut out = Vec::with_capacity(take);
             for k in 0..take {
                 let mut idx = (k * stride) % total;
@@ -320,7 +347,11 @@ fn boundary_values_for_type(
                     fields.push((fnm.clone(), choices[idx % n].clone()));
                     idx /= n;
                 }
-                out.push(ConcreteVal::Struct { unit: unit.clone(), name: name.clone(), fields });
+                out.push(ConcreteVal::Struct {
+                    unit: unit.clone(),
+                    name: name.clone(),
+                    fields,
+                });
             }
             out
         }
@@ -361,37 +392,84 @@ fn random_value_for_type(
             let fdecls = struct_fields_by_unit(prog, unit, name);
             let fields = fdecls
                 .iter()
-                .map(|(fnm, fty)| (fnm.clone(), random_value_for_type(prog, fty, i32s, i64s, rng)))
+                .map(|(fnm, fty)| {
+                    (
+                        fnm.clone(),
+                        random_value_for_type(prog, fty, i32s, i64s, rng),
+                    )
+                })
                 .collect();
-            ConcreteVal::Struct { unit: unit.clone(), name: name.clone(), fields }
+            ConcreteVal::Struct {
+                unit: unit.clone(),
+                name: name.clone(),
+                fields,
+            }
         }
     }
 }
 
-fn struct_fields_by_unit(prog: &ResolvedProgram, unit_name: &str, type_name: &str) -> Vec<(String, ResolvedType)> {
-    let u = prog.units.iter().find(|u| u.name == unit_name).expect("struct unit");
-    let td = u.types.iter().find(|t| t.name == type_name).expect("struct type");
+fn struct_fields_by_unit(
+    prog: &ResolvedProgram,
+    unit_name: &str,
+    type_name: &str,
+) -> Vec<(String, ResolvedType)> {
+    let u = prog
+        .units
+        .iter()
+        .find(|u| u.name == unit_name)
+        .expect("struct unit");
+    let td = u
+        .types
+        .iter()
+        .find(|t| t.name == type_name)
+        .expect("struct type");
     let TypeKind::Struct { fields } = &td.kind else {
         panic!("expected struct {unit_name}.{type_name}");
     };
     fields
         .iter()
-        .map(|f| (f.name.clone(), prog.resolve_type(u, &f.ty).expect("field ty")))
+        .map(|f| {
+            (
+                f.name.clone(),
+                prog.resolve_type(u, &f.ty).expect("field ty"),
+            )
+        })
         .collect()
 }
 
 fn enum_variant_count(prog: &ResolvedProgram, unit_name: &str, type_name: &str) -> usize {
-    let u = prog.units.iter().find(|u| u.name == unit_name).expect("enum unit");
-    let td = u.types.iter().find(|t| t.name == type_name).expect("enum type");
+    let u = prog
+        .units
+        .iter()
+        .find(|u| u.name == unit_name)
+        .expect("enum unit");
+    let td = u
+        .types
+        .iter()
+        .find(|t| t.name == type_name)
+        .expect("enum type");
     let TypeKind::Enum { variants } = &td.kind else {
         panic!("expected enum {unit_name}.{type_name}");
     };
     variants.len()
 }
 
-fn enum_variant_name(prog: &ResolvedProgram, unit_name: &str, type_name: &str, idx: usize) -> String {
-    let u = prog.units.iter().find(|u| u.name == unit_name).expect("enum unit");
-    let td = u.types.iter().find(|t| t.name == type_name).expect("enum type");
+fn enum_variant_name(
+    prog: &ResolvedProgram,
+    unit_name: &str,
+    type_name: &str,
+    idx: usize,
+) -> String {
+    let u = prog
+        .units
+        .iter()
+        .find(|u| u.name == unit_name)
+        .expect("enum unit");
+    let td = u
+        .types
+        .iter()
+        .find(|t| t.name == type_name)
+        .expect("enum type");
     let TypeKind::Enum { variants } = &td.kind else {
         panic!("expected enum {unit_name}.{type_name}");
     };
@@ -404,24 +482,43 @@ fn format_exit_status(status: std::process::ExitStatus) -> String {
 
 fn struct_types(prog: &ResolvedProgram) -> impl Iterator<Item = (&str, &str)> {
     prog.units.iter().flat_map(|u| {
-        u.types.iter().filter(|t| matches!(t.kind, TypeKind::Struct { .. }))
+        u.types
+            .iter()
+            .filter(|t| matches!(t.kind, TypeKind::Struct { .. }))
             .map(|t| (u.name.as_str(), t.name.as_str()))
     })
 }
 
 fn call_args(op: &OpDecl, row: &str) -> String {
-    (0..op.params.len()).map(|i| format!("{row}.p{i}")).collect::<Vec<_>>().join(", ")
+    (0..op.params.len())
+        .map(|i| format!("{row}.p{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn c_const_literal(val: &ConcreteVal) -> String {
     match val {
         ConcreteVal::I32(v) => {
-            if *v == i32::MIN { "(-2147483647 - 1)".to_string() } else { format!("((int32_t){v})") }
+            if *v == i32::MIN {
+                "(-2147483647 - 1)".to_string()
+            } else {
+                format!("((int32_t){v})")
+            }
         }
         ConcreteVal::I64(v) => {
-            if *v == i64::MIN { "(-9223372036854775807LL - 1LL)".to_string() } else { format!("((int64_t){v}LL)") }
+            if *v == i64::MIN {
+                "(-9223372036854775807LL - 1LL)".to_string()
+            } else {
+                format!("((int64_t){v}LL)")
+            }
         }
-        ConcreteVal::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        ConcreteVal::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
         ConcreteVal::Enum { idx, .. } => format!("((int32_t){idx})"),
         ConcreteVal::Struct { fields, .. } => {
             let inner: Vec<String> = fields
@@ -445,7 +542,11 @@ fn emit_c_print(out: &mut String, expr: &str, ty: &ResolvedType) {
             let _ = writeln!(out, "    printf(\"%d\", ({expr}) ? 1 : 0);");
         }
         ResolvedType::Struct { unit, name } => {
-            let _ = writeln!(out, "    print_struct_{}({expr});", cairn_type_base(unit, name));
+            let _ = writeln!(
+                out,
+                "    print_struct_{}({expr});",
+                cairn_type_base(unit, name)
+            );
         }
     }
 }
@@ -457,7 +558,9 @@ fn run_c_oracle(
     archive_path: &Path,
     header_path: &Path,
 ) -> Result<Vec<String>, String> {
-    let abs_header = header_path.canonicalize().unwrap_or_else(|_| header_path.to_path_buf());
+    let abs_header = header_path
+        .canonicalize()
+        .unwrap_or_else(|_| header_path.to_path_buf());
     let mut src = String::from("#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n");
     let _ = writeln!(src, "#include \"{}\"\n", abs_header.display());
     for (unit, name) in struct_types(prog) {
@@ -465,7 +568,9 @@ fn run_c_oracle(
         let _ = writeln!(src, "static void print_struct_{ty}({ty} v) {{");
         src.push_str("    putchar('{');\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
-            if i > 0 { src.push_str("    putchar(',');\n"); }
+            if i > 0 {
+                src.push_str("    putchar(',');\n");
+            }
             emit_c_print(&mut src, &format!("v.{}", c_ident(field)), ty);
         }
         src.push_str("    putchar('}');\n}\n");
@@ -480,20 +585,35 @@ fn run_c_oracle(
         } else {
             src.push_str("    typedef struct {\n");
             for (i, p) in op.params.iter().enumerate() {
-                let _ = writeln!(src, "        {} p{i};", crate::llvm::c_type_name(prog, u, &p.ty));
+                let _ = writeln!(
+                    src,
+                    "        {} p{i};",
+                    crate::llvm::c_type_name(prog, u, &p.ty)
+                );
             }
-            let _ = writeln!(src, "    }} Args_{oi};\n    static const Args_{oi} vecs[] = {{");
+            let _ = writeln!(
+                src,
+                "    }} Args_{oi};\n    static const Args_{oi} vecs[] = {{"
+            );
             for args in vecs {
-                let row = args.iter().map(c_const_literal).collect::<Vec<_>>().join(", ");
+                let row = args
+                    .iter()
+                    .map(c_const_literal)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let _ = writeln!(src, "        {{ {row} }},");
             }
-            src.push_str("    };\n    for (size_t vi = 0; vi < sizeof(vecs)/sizeof(vecs[0]); ++vi) {\n");
+            src.push_str(
+                "    };\n    for (size_t vi = 0; vi < sizeof(vecs)/sizeof(vecs[0]); ++vi) {\n",
+            );
             let _ = writeln!(src, "    {ret_c} r = {sym}({});", call_args(op, "vecs[vi]"));
             let _ = writeln!(src, "    printf(\"{oi}:%zu:\", vi);");
         }
         emit_c_print(&mut src, "r", &ret_ty);
         src.push_str("    putchar('\\n');\n");
-        if !op.params.is_empty() { src.push_str("    }\n"); }
+        if !op.params.is_empty() {
+            src.push_str("    }\n");
+        }
         src.push_str("}\n");
     }
     src.push_str("int main(void) {\n");
@@ -506,7 +626,8 @@ fn run_c_oracle(
     let bin_path = scratch.join("oracle_c");
     fs::write(&c_path, src).map_err(|e| format!("diff-oracle write oracle.c: {e}"))?;
 
-    let cc = find_tool("clang", &["/usr/bin/clang"]).or_else(|| find_tool("cc", &["/usr/bin/cc"]))
+    let cc = find_tool("clang", &["/usr/bin/clang"])
+        .or_else(|| find_tool("cc", &["/usr/bin/cc"]))
         .ok_or_else(|| "diff-oracle: no C compiler (`clang` or `cc`) found".to_string())?;
     let comp = Command::new(&cc)
         .args(["-std=c99", "-O1"])
@@ -517,15 +638,26 @@ fn run_c_oracle(
         .output()
         .map_err(|e| format!("diff-oracle spawn C compiler: {e}"))?;
     if !comp.status.success() {
-        return Err(format!("diff-oracle C compile failed ({}):\n{}", format_exit_status(comp.status), String::from_utf8_lossy(&comp.stderr)));
+        return Err(format!(
+            "diff-oracle C compile failed ({}):\n{}",
+            format_exit_status(comp.status),
+            String::from_utf8_lossy(&comp.stderr)
+        ));
     }
     let run = Command::new(&bin_path)
         .output()
         .map_err(|e| format!("diff-oracle run oracle_c: {e}"))?;
     if !run.status.success() {
-        return Err(format!("diff-oracle oracle_c exited {}:\n{}", format_exit_status(run.status), String::from_utf8_lossy(&run.stderr)));
+        return Err(format!(
+            "diff-oracle oracle_c exited {}:\n{}",
+            format_exit_status(run.status),
+            String::from_utf8_lossy(&run.stderr)
+        ));
     }
-    Ok(String::from_utf8_lossy(&run.stdout).lines().map(ToOwned::to_owned).collect())
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect())
 }
 
 fn rust_oracle_type(ty: &ResolvedType) -> String {
@@ -541,19 +673,45 @@ fn rust_oracle_type(ty: &ResolvedType) -> String {
 
 fn rust_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
     match val {
-        ConcreteVal::I32(v) => if *v == i32::MIN { "i32::MIN".to_string() } else { format!("{v}i32") },
-        ConcreteVal::I64(v) => if *v == i64::MIN { "i64::MIN".to_string() } else { format!("{v}i64") },
-        ConcreteVal::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        ConcreteVal::I32(v) => {
+            if *v == i32::MIN {
+                "i32::MIN".to_string()
+            } else {
+                format!("{v}i32")
+            }
+        }
+        ConcreteVal::I64(v) => {
+            if *v == i64::MIN {
+                "i64::MIN".to_string()
+            } else {
+                format!("{v}i64")
+            }
+        }
+        ConcreteVal::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
         ConcreteVal::Enum { unit, name, idx } => {
             let v = enum_variant_name(prog, unit, name, *idx);
-            format!("cairn_verified::{}::{}", rust_type_name(unit, name), rust_ident(&v))
+            format!(
+                "cairn_verified::{}::{}",
+                rust_type_name(unit, name),
+                rust_ident(&v)
+            )
         }
         ConcreteVal::Struct { unit, name, fields } => {
             let inner: Vec<String> = fields
                 .iter()
                 .map(|(k, v)| format!("{}: {}", rust_ident(k), rust_literal(prog, v)))
                 .collect();
-            format!("cairn_verified::{} {{ {} }}", rust_type_name(unit, name), inner.join(", "))
+            format!(
+                "cairn_verified::{} {{ {} }}",
+                rust_type_name(unit, name),
+                inner.join(", ")
+            )
         }
     }
 }
@@ -564,13 +722,23 @@ fn emit_rust_print(out: &mut String, expr: &str, ty: &ResolvedType) {
             let _ = writeln!(out, "        let _ = write!(buf, \"{{}}\", {expr});");
         }
         ResolvedType::Bool => {
-            let _ = writeln!(out, "        let _ = write!(buf, \"{{}}\", if {expr} {{ 1 }} else {{ 0 }});");
+            let _ = writeln!(
+                out,
+                "        let _ = write!(buf, \"{{}}\", if {expr} {{ 1 }} else {{ 0 }});"
+            );
         }
         ResolvedType::Enum { .. } => {
-            let _ = writeln!(out, "        let _ = write!(buf, \"{{}}\", ({expr}).as_i32());");
+            let _ = writeln!(
+                out,
+                "        let _ = write!(buf, \"{{}}\", ({expr}).as_i32());"
+            );
         }
         ResolvedType::Struct { unit, name } => {
-            let _ = writeln!(out, "    fmt_struct_{}(buf, &{expr});", cairn_type_base(unit, name));
+            let _ = writeln!(
+                out,
+                "    fmt_struct_{}(buf, &{expr});",
+                cairn_type_base(unit, name)
+            );
         }
     }
 }
@@ -582,16 +750,24 @@ fn run_rust_target(
     rust_src: &str,
 ) -> Result<Vec<String>, String> {
     let mod_path = scratch.join("cairn_verified.rs");
-    fs::write(&mod_path, rust_src).map_err(|e| format!("diff-oracle write cairn_verified.rs: {e}"))?;
+    fs::write(&mod_path, rust_src)
+        .map_err(|e| format!("diff-oracle write cairn_verified.rs: {e}"))?;
 
-    let mut src = String::from("#![allow(dead_code, unused_variables, non_snake_case)]\nuse std::fmt::Write;\nmod cairn_verified;\n");
+    let mut src = String::from(
+        "#![allow(dead_code, unused_variables, non_snake_case)]\nuse std::fmt::Write;\nmod cairn_verified;\n",
+    );
     for (unit, name) in struct_types(prog) {
         let id = cairn_type_base(unit, name);
         let ty = rust_type_name(unit, name);
-        let _ = writeln!(src, "fn fmt_struct_{id}(buf: &mut String, v: &cairn_verified::{ty}) {{");
+        let _ = writeln!(
+            src,
+            "fn fmt_struct_{id}(buf: &mut String, v: &cairn_verified::{ty}) {{"
+        );
         src.push_str("    buf.push('{');\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
-            if i > 0 { src.push_str("    buf.push(',');\n"); }
+            if i > 0 {
+                src.push_str("    buf.push(',');\n");
+            }
             emit_rust_print(&mut src, &format!("v.{}", rust_ident(field)), ty);
         }
         src.push_str("    buf.push('}');\n}\n");
@@ -601,7 +777,10 @@ fn run_rust_target(
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
         let _ = writeln!(src, "#[inline(never)]\nfn run_op_{oi}(buf: &mut String) {{");
         if op.params.is_empty() {
-            let _ = writeln!(src, "    let r = cairn_verified::{fn_name}();\n    buf.push_str(\"{oi}:0:\");");
+            let _ = writeln!(
+                src,
+                "    let r = cairn_verified::{fn_name}();\n    buf.push_str(\"{oi}:0:\");"
+            );
         } else {
             let _ = writeln!(src, "    struct Args{oi} {{");
             for (i, p) in op.params.iter().enumerate() {
@@ -610,17 +789,27 @@ fn run_rust_target(
             }
             let _ = writeln!(src, "    }}\n    static VECS: &[Args{oi}] = &[");
             for args in vecs {
-                let row = args.iter().enumerate().map(|(i, v)| format!("p{i}: {}", rust_literal(prog, v)))
-                    .collect::<Vec<_>>().join(", ");
+                let row = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| format!("p{i}: {}", rust_literal(prog, v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let _ = writeln!(src, "        Args{oi} {{ {row} }},");
             }
             src.push_str("    ];\n    for (vi, a) in VECS.iter().enumerate() {\n        let a = std::hint::black_box(a);\n");
-            let _ = writeln!(src, "        let r = cairn_verified::{fn_name}({});", call_args(op, "a"));
+            let _ = writeln!(
+                src,
+                "        let r = cairn_verified::{fn_name}({});",
+                call_args(op, "a")
+            );
             let _ = writeln!(src, "        let _ = write!(buf, \"{oi}:{{vi}}:\");");
         }
         emit_rust_print(&mut src, "r", &ret_ty);
         src.push_str("        buf.push('\\n');\n");
-        if !op.params.is_empty() { src.push_str("    }\n"); }
+        if !op.params.is_empty() {
+            src.push_str("    }\n");
+        }
         src.push_str("}\n");
     }
     src.push_str("fn main() {\n    let mut buf = String::new();\n");
@@ -649,22 +838,39 @@ fn run_rust_target(
         .output()
         .map_err(|e| format!("diff-oracle spawn rustc: {e}"))?;
     if !comp.status.success() {
-        return Err(format!("diff-oracle rustc compile failed ({}):\n{}", format_exit_status(comp.status), String::from_utf8_lossy(&comp.stderr)));
+        return Err(format!(
+            "diff-oracle rustc compile failed ({}):\n{}",
+            format_exit_status(comp.status),
+            String::from_utf8_lossy(&comp.stderr)
+        ));
     }
     let run = Command::new(&bin_path)
         .output()
         .map_err(|e| format!("diff-oracle run oracle_rs: {e}"))?;
     if !run.status.success() {
-        return Err(format!("diff-oracle oracle_rs exited {}:\n{}", format_exit_status(run.status), String::from_utf8_lossy(&run.stderr)));
+        return Err(format!(
+            "diff-oracle oracle_rs exited {}:\n{}",
+            format_exit_status(run.status),
+            String::from_utf8_lossy(&run.stderr)
+        ));
     }
-    Ok(String::from_utf8_lossy(&run.stdout).lines().map(ToOwned::to_owned).collect())
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect())
 }
 
 fn go_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
     match val {
         ConcreteVal::I32(v) => format!("int32({v})"),
         ConcreteVal::I64(v) => format!("int64({v})"),
-        ConcreteVal::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+        ConcreteVal::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
         ConcreteVal::Enum { unit, name, idx } => {
             let v = enum_variant_name(prog, unit, name, *idx);
             go_variant_name(unit, name, &v)
@@ -691,7 +897,11 @@ fn emit_go_print(out: &mut String, expr: &str, ty: &ResolvedType) {
             let _ = writeln!(out, "\t\tfmt.Fprintf(buf, \"%d\", int32({expr}))");
         }
         ResolvedType::Struct { unit, name } => {
-            let _ = writeln!(out, "    printStruct_{}(buf, {expr})", cairn_type_base(unit, name));
+            let _ = writeln!(
+                out,
+                "    printStruct_{}(buf, {expr})",
+                cairn_type_base(unit, name)
+            );
         }
     }
 }
@@ -722,7 +932,9 @@ fn run_go_target(
         let _ = writeln!(src, "func printStruct_{id}(buf *bytes.Buffer, v {ty}) {{");
         src.push_str("\tbuf.WriteByte('{')\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
-            if i > 0 { src.push_str("\tbuf.WriteByte(',')\n"); }
+            if i > 0 {
+                src.push_str("\tbuf.WriteByte(',')\n");
+            }
             emit_go_print(&mut src, &format!("v.{}", go_field_name(field)), ty);
         }
         src.push_str("\tbuf.WriteByte('}')\n}\n");
@@ -741,7 +953,11 @@ fn run_go_target(
             }
             src.push_str("\t}{\n");
             for args in vecs {
-                let row = args.iter().map(|v| go_literal(prog, v)).collect::<Vec<_>>().join(", ");
+                let row = args
+                    .iter()
+                    .map(|v| go_literal(prog, v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let _ = writeln!(src, "\t\t{{{row}}},");
             }
             src.push_str("\t}\n\tfor vi, a := range vecs {\n");
@@ -750,7 +966,9 @@ fn run_go_target(
         }
         emit_go_print(&mut src, "r", &ret_ty);
         src.push_str("\t\tbuf.WriteByte('\\n')\n");
-        if !op.params.is_empty() { src.push_str("\t}\n"); }
+        if !op.params.is_empty() {
+            src.push_str("\t}\n");
+        }
         src.push_str("}\n");
     }
     src.push_str("func main() {\n\tvar buf bytes.Buffer\n");
@@ -770,9 +988,16 @@ fn run_go_target(
         .output()
         .map_err(|e| format!("diff-oracle spawn go run: {e}"))?;
     if !run.status.success() {
-        return Err(format!("diff-oracle go run failed ({}):\n{}", format_exit_status(run.status), String::from_utf8_lossy(&run.stderr)));
+        return Err(format!(
+            "diff-oracle go run failed ({}):\n{}",
+            format_exit_status(run.status),
+            String::from_utf8_lossy(&run.stderr)
+        ));
     }
-    Ok(String::from_utf8_lossy(&run.stdout).lines().map(ToOwned::to_owned).collect())
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect())
 }
 
 fn find_tool(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
