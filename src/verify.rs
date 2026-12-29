@@ -2520,12 +2520,18 @@ impl<'a> CGen<'a> {
                         _ => panic!("checked match scrutinee is enum"),
                     };
                     let _ = writeln!(out, "{pad}switch ({scrut_c}) {{");
-                    for arm in arms {
-                        if arm
-                            .patterns
-                            .iter()
-                            .any(|p| matches!(p, MatchPat::Wildcard { .. }))
+                    for (idx, arm) in arms.iter().enumerate() {
+                        let is_last = idx + 1 == arms.len();
+                        if is_last
+                            || arm
+                                .patterns
+                                .iter()
+                                .any(|p| matches!(p, MatchPat::Wildcard { .. }))
                         {
+                            // Exhaustive matches without `_` lower their final arm
+                            // as `default:` (matching LLVM `default_idx` and the
+                            // Go/TS/Python emitters), so out-of-range discriminants
+                            // cannot fall off a non-void switch into UB.
                             let _ = writeln!(out, "{pad}default: {{");
                         } else {
                             for pat in &arm.patterns {

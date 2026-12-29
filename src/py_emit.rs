@@ -130,6 +130,50 @@ fn py_type_for_resolved(
     }
 }
 
+fn py_norm_expr(
+    prog: &ResolvedProgram,
+    type_names: &BTreeMap<(String, String), String>,
+    rty: &ResolvedType,
+    expr: &str,
+    visiting: &mut BTreeSet<(String, String)>,
+) -> String {
+    match rty {
+        ResolvedType::Bool => format!("bool({expr})"),
+        ResolvedType::I32 => format!("_cairn_i32({expr})"),
+        ResolvedType::I64 => format!("_cairn_i64({expr})"),
+        ResolvedType::Enum { .. } => expr.to_string(),
+        ResolvedType::Struct { unit, name } => {
+            let key = (unit.clone(), name.clone());
+            if !visiting.insert(key.clone()) {
+                return expr.to_string();
+            }
+            let owner = prog
+                .units
+                .iter()
+                .find(|u| &u.name == unit)
+                .expect("checked struct owner");
+            let fields = prog.structs.get(&key).expect("checked struct fields");
+            let inits: Vec<String> = fields
+                .iter()
+                .map(|fd| {
+                    let fty = prog
+                        .resolve_type(owner, &fd.ty)
+                        .expect("checked field type");
+                    let access = format!("{expr}.{}", py_ident(&fd.name));
+                    let val = py_norm_expr(prog, type_names, &fty, &access, visiting);
+                    format!("{}={}", py_ident(&fd.name), val)
+                })
+                .collect();
+            visiting.remove(&key);
+            let tname = type_names
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| py_type_name(unit, name));
+            format!("{tname}({})", inits.join(", "))
+        }
+    }
+}
+
 /// Emit a standalone zero-FFI zero-dependency Python 3 (3.9+) module for `prog`.
 ///
 /// Fails closed if any unit contains an `extern "c"` or `extern "exec"` op.
@@ -277,10 +321,23 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             let mut var_types = BTreeMap::new();
             for (pname, rty) in &param_meta {
                 var_types.insert(pname.clone(), rty.clone());
-                if *rty == ResolvedType::I32 && liveness.live_in.contains(pname) {
-                    let _ = writeln!(out, "    {pname} = _cairn_i32({pname})");
-                } else if *rty == ResolvedType::I64 && liveness.live_in.contains(pname) {
-                    let _ = writeln!(out, "    {pname} = _cairn_i64({pname})");
+                if liveness.live_in.contains(pname) {
+                    let norm = match rty {
+                        ResolvedType::Bool => Some(format!("bool({pname})")),
+                        ResolvedType::I32 => Some(format!("_cairn_i32({pname})")),
+                        ResolvedType::I64 => Some(format!("_cairn_i64({pname})")),
+                        ResolvedType::Struct { .. } => Some(py_norm_expr(
+                            prog,
+                            &type_names,
+                            rty,
+                            pname,
+                            &mut BTreeSet::new(),
+                        )),
+                        ResolvedType::Enum { .. } => None,
+                    };
+                    if let Some(norm) = norm {
+                        let _ = writeln!(out, "    {pname} = {norm}");
+                    }
                 }
             }
             let mut py_gen = PyFnGen {
