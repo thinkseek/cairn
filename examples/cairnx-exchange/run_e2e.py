@@ -379,19 +379,39 @@ def main() -> int:
     t0 = time.time()
     cairnc = REPO_ROOT / "target" / "release" / "cairnc"
     if not cairnc.is_file():
-        print("[1/6] Building cairnc release binary...")
-        run_cmd(["cargo", "build", "--release", "--offline", "--bin", "cairnc"], cwd=REPO_ROOT)
+        found = shutil.which("cairnc")
+        if found:
+            cairnc = Path(found)
+        else:
+            print("[1/6] Building cairnc release binary...")
+            run_cmd(["cargo", "build", "--release", "--offline", "--bin", "cairnc"], cwd=REPO_ROOT)
 
-    print("[1/6] Compiling & Z3-proving 5-unit CairnX kernel (CAIRN_REQUIRE_SMT=1)...")
+    print("[1/6] Linting, compiling & Z3-proving 5-unit CairnX kernel (CAIRN_REQUIRE_SMT=1)...")
+    kernel_files = [
+        KERNEL_DIR / "types.ca",
+        KERNEL_DIR / "fees.ca",
+        KERNEL_DIR / "risk.ca",
+        KERNEL_DIR / "matching.ca",
+        KERNEL_DIR / "liquidation.ca",
+    ]
+    lint_files = sorted(KERNEL_DIR.glob("*.ca"))
+    assert lint_files, f"No .ca files found in {KERNEL_DIR}"
+    lint_res = run_cmd(
+        [str(cairnc), "lint", *[str(p) for p in lint_files], "--json"],
+        cwd=REPO_ROOT,
+    )
+    lint_json = json.loads(lint_res.stdout)
+    assert (
+        lint_json.get("schema") == "cairn.cli.v1"
+        and lint_json.get("ok") is True
+        and lint_json.get("warnings") == []
+    ), lint_json
+
     build_res = run_cmd(
         [
             str(cairnc),
             "build",
-            str(KERNEL_DIR / "types.ca"),
-            str(KERNEL_DIR / "fees.ca"),
-            str(KERNEL_DIR / "risk.ca"),
-            str(KERNEL_DIR / "matching.ca"),
-            str(KERNEL_DIR / "liquidation.ca"),
+            *[str(p) for p in kernel_files],
             "--out",
             str(KERNEL_OUT),
             "--emit-all",
@@ -421,6 +441,43 @@ def main() -> int:
     )
     proof_json = json.loads(proof_res.stdout)
     assert proof_json.get("ok") is True, proof_json
+
+    proof_summary_res = run_cmd(
+        [
+            str(cairnc),
+            "proof",
+            "summary",
+            str(KERNEL_OUT / "cairn.proof.json"),
+            "--out",
+            str(KERNEL_OUT),
+            "--source-root",
+            str(KERNEL_DIR),
+            "--json",
+        ],
+        cwd=REPO_ROOT,
+    )
+    proof_summary_json = json.loads(proof_summary_res.stdout)
+    assert proof_summary_json.get("schema") == "cairn.proof-summary.v1", proof_summary_json
+    assert proof_summary_json.get("verified_ok") is True, proof_summary_json
+    for key in (
+        "ir_sha256",
+        "verified_cases",
+        "extern_policy",
+        "go_sha256",
+        "rust_sha256",
+        "ts_sha256",
+        "py_sha256",
+    ):
+        assert proof_summary_json.get(key) == build_json.get(key), (
+            f"proof summary mismatch on {key}: summary={proof_summary_json.get(key)} build={build_json.get(key)}"
+        )
+    assert sorted(proof_summary_json.get("units", [])) == [
+        "cairnx.fees",
+        "cairnx.liquidation",
+        "cairnx.matching",
+        "cairnx.risk",
+        "cairnx.types",
+    ], proof_summary_json
 
     (KERNEL_OUT / "go.mod").write_text("module cairnxkernel\n\ngo 1.22\n", encoding="utf-8")
     run_cmd(
@@ -653,6 +710,16 @@ def main() -> int:
                 "units": 5,
                 "ir_sha256": build_json["ir_sha256"],
                 "verified_cases": build_json["verified_cases"],
+                "lint_warnings": len(lint_json["warnings"]),
+                "proof_summary": {
+                    "schema": proof_summary_json["schema"],
+                    "verified_ok": proof_summary_json["verified_ok"],
+                    "ops_count": proof_summary_json["ops_count"],
+                    "exhaustive_ops": proof_summary_json["exhaustive_ops"],
+                    "representative_ops": proof_summary_json["representative_ops"],
+                    "extern_policy": proof_summary_json["extern_policy"],
+                    "units": proof_summary_json["units"],
+                },
                 "smt_proved": True,
                 "targets_emitted": ["llvm-c", "rust", "go", "typescript", "python"],
             },
