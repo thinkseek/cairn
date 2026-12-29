@@ -5,6 +5,7 @@
 //!   cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
 //!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
 //!   cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
+//!   cairnc proof diff <old.proof.json> <new.proof.json> [--json]
 //!   cairnc self-verify [--json]
 //!   cairnc --help | -h
 
@@ -19,7 +20,7 @@ use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
 use cairn::proof::{
-    PROOF_SCHEMA, ProofStatus, ProofSummary, protocols_json, summarize_proof,
+    PROOF_SCHEMA, ProofStatus, ProofSummary, parse_proof, protocols_json, summarize_proof,
     verify_proof_with_pin, verify_self_bootstrap,
 };
 use cairn::sha256::sha256_hex;
@@ -130,6 +131,11 @@ pub enum Command {
         lock_path: Option<PathBuf>,
         json: bool,
     },
+    ProofDiff {
+        old: PathBuf,
+        new: PathBuf,
+        json: bool,
+    },
     ProofVerify {
         proof_path: PathBuf,
         out_dir: PathBuf,
@@ -160,6 +166,7 @@ impl Command {
             Self::Check { .. } => "check",
             Self::Build { .. } => "build",
             Self::Verify { .. } => "verify",
+            Self::ProofDiff { .. } => "proof diff",
             Self::ProofVerify { .. } => "proof verify",
             Self::ProofSummary { .. } => "proof summary",
             Self::SelfVerify { .. } => "self-verify",
@@ -173,6 +180,7 @@ impl Command {
             | Self::Check { json, .. }
             | Self::Build { json, .. }
             | Self::Verify { json, .. }
+            | Self::ProofDiff { json, .. }
             | Self::ProofVerify { json, .. }
             | Self::ProofSummary { json, .. }
             | Self::SelfVerify { json }
@@ -366,6 +374,12 @@ impl CliOutcome {
 enum ExecOutcome {
     Standard(CliOutcome),
     Lint(Vec<LintWarning>),
+    ProofDiff {
+        ir_changed: bool,
+        backend_changed: bool,
+        cases_delta: i64,
+        sources_changed: bool,
+    },
     ProofSummary(ProofSummary),
 }
 
@@ -414,6 +428,19 @@ fn main() -> ExitCode {
             let (json, name) = (cmd.is_json(), cmd.command_name());
             match execute(cmd) {
                 Ok(ExecOutcome::Lint(warnings)) => report_lint(warnings, json).to_exit_code(),
+                Ok(ExecOutcome::ProofDiff {
+                    ir_changed,
+                    backend_changed,
+                    cases_delta,
+                    sources_changed,
+                }) => report_proof_diff(
+                    ir_changed,
+                    backend_changed,
+                    cases_delta,
+                    sources_changed,
+                    json,
+                )
+                .to_exit_code(),
                 Ok(ExecOutcome::Standard(out)) => {
                     println!(
                         "{}",
@@ -492,6 +519,7 @@ fn detect_command_name(args: &[String]) -> String {
                     j += 1;
                 }
                 return match args.get(j).map(String::as_str) {
+                    Some("diff") => "proof diff",
                     Some("verify") => "proof verify",
                     Some("summary") => "proof summary",
                     _ => "proof",
@@ -684,9 +712,31 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
             _ => break,
         }
     }
+    if args.get(i).is_some_and(|s| s == "diff") {
+        let mut paths = Vec::new();
+        for arg in &args[i + 1..] {
+            match arg.as_str() {
+                "--json" => json = true,
+                "--help" | "-h" => return Ok(Command::Help { json }),
+                flag if flag.starts_with('-') => return Err(unknown_flag_error(flag)),
+                path => {
+                    let p = PathBuf::from(path);
+                    validate_safe_path(&p, "proof").map_err(CliError::usage)?;
+                    paths.push(p);
+                }
+            }
+        }
+        let Ok([old, new]): Result<[PathBuf; 2], _> = paths.try_into() else {
+            return Err(CliError::usage(format!(
+                "proof diff requires two proof paths\n{}",
+                usage()
+            )));
+        };
+        return Ok(Command::ProofDiff { old, new, json });
+    }
     let Some(subcmd @ ("verify" | "summary")) = args.get(i).map(String::as_str) else {
         return Err(CliError::usage(format!(
-            "expected `proof verify` or `proof summary`\n{}",
+            "expected `proof verify`, `proof summary`, or `proof diff`\n{}",
             usage()
         )));
     };
@@ -821,6 +871,51 @@ fn load_and_check(files: &[PathBuf]) -> Result<CheckedProgram, CliError> {
 
 type LintWarning = (String, &'static str, &'static str);
 type LintSink<'a> = dyn FnMut(&'static str, &'static str) + 'a;
+
+fn report_proof_diff(
+    ir_changed: bool,
+    backend_changed: bool,
+    cases_delta: i64,
+    sources_changed: bool,
+    json: bool,
+) -> ExitStatus {
+    let identical = !ir_changed && !backend_changed && cases_delta == 0 && !sources_changed;
+    if json {
+        let report = Json::Object(vec![
+            ("schema".into(), Json::String(CLI_SCHEMA.into())),
+            ("command".into(), Json::String("proof diff".into())),
+            ("ok".into(), Json::Bool(identical)),
+            ("identical".into(), Json::Bool(identical)),
+            ("ir_changed".into(), Json::Bool(ir_changed)),
+            ("backend_changed".into(), Json::Bool(backend_changed)),
+            ("cases_delta".into(), Json::Number(cases_delta)),
+            ("sources_changed".into(), Json::Bool(sources_changed)),
+        ]);
+        println!("{}", report.to_json());
+    } else if identical {
+        println!("cairnc proof diff: identical");
+    } else {
+        eprintln!(
+            "cairnc proof diff: drift (ir_changed={ir_changed}, backend_changed={backend_changed}, cases_delta={cases_delta}, sources_changed={sources_changed})"
+        );
+    }
+    if identical {
+        ExitStatus::Ok
+    } else {
+        ExitStatus::Drift
+    }
+}
+
+fn load_proof_for_diff(path: &Path) -> Result<cairn::proof::ProofChain, CliError> {
+    let bytes = read_regular_file_bounded(path, 16 * 1024 * 1024, "proof")
+        .map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| CliError::new(CliErrorKind::Input, format!("{}: {e}", path.display())))?;
+    let mut proof = parse_proof(&text)
+        .map_err(|e| CliError::new(CliErrorKind::Input, format!("{}: {e}", path.display())))?;
+    proof.sources.sort_unstable();
+    Ok(proof)
+}
 
 fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
     let ok = warnings.is_empty();
@@ -1216,6 +1311,19 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 ),
             ))
         }
+        Command::ProofDiff { old, new, .. } => {
+            let old = load_proof_for_diff(&old)?;
+            let new = load_proof_for_diff(&new)?;
+            let delta = i128::from(new.verified_cases) - i128::from(old.verified_cases);
+            let cases_delta =
+                i64::try_from(delta).unwrap_or(if delta > 0 { i64::MAX } else { i64::MIN });
+            Ok(ExecOutcome::ProofDiff {
+                ir_changed: old.canonical_ir_sha256 != new.canonical_ir_sha256,
+                backend_changed: old.backend != new.backend,
+                cases_delta,
+                sources_changed: old.sources != new.sources,
+            })
+        }
         Command::ProofVerify {
             proof_path,
             out_dir,
@@ -1297,7 +1405,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint <file.ca...> [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc lint <file.ca...> [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -1473,6 +1581,23 @@ mod tests {
         );
         assert!(usage().contains("--require-real-externs"));
         assert!(usage().contains("proof summary"));
+        assert!(usage().contains("proof diff"));
+        assert_eq!(
+            parse_args(&args(&["proof", "diff", "old.json", "new.json"])).unwrap(),
+            Command::ProofDiff {
+                old: "old.json".into(),
+                new: "new.json".into(),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["proof", "--json", "diff", "old.json", "new.json"])).unwrap(),
+            Command::ProofDiff {
+                old: "old.json".into(),
+                new: "new.json".into(),
+                json: true
+            }
+        );
         assert_eq!(
             parse_args(&args(&[
                 "proof",
@@ -1541,6 +1666,7 @@ mod tests {
             (&["proof", "-h"][..], false),
             (&["proof", "verify", "--help"][..], false),
             (&["proof", "summary", "--help"][..], false),
+            (&["proof", "diff", "--help"][..], false),
             (&["self-verify", "--help"][..], false),
         ] {
             assert_eq!(parse_args(&args(a)).unwrap(), Command::Help { json });
@@ -1549,7 +1675,7 @@ mod tests {
 
     #[test]
     fn parse_args_rejects_usage_errors() {
-        let cases: [&[&str]; 26] = [
+        let cases: [&[&str]; 31] = [
             &[],
             &["--json"],
             &["bogus"],
@@ -1568,6 +1694,11 @@ mod tests {
             &["build", "a.ca", "--extern"],
             &["verify", "--unknown", "a.ca"],
             &["proof", "nope"],
+            &["proof", "diff"],
+            &["proof", "diff", "a.json"],
+            &["proof", "diff", "a.json", "b.json", "c.json"],
+            &["proof", "diff", "--bogus", "a.json", "b.json"],
+            &["proof", "diff", "@bad.json", "b.json"],
             &["proof", "verify", "p.json"],
             &["proof", "verify", "p.json", "extra.json", "--out", "out"],
             &["proof", "summary"],

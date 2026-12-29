@@ -756,3 +756,127 @@ fn proof_summary_help_and_usage_errors() {
     );
     assert_eq!(j.get("kind").and_then(Json::as_str), Some("usage"));
 }
+
+#[test]
+fn proof_diff_ignores_source_order_and_reports_signed_drift() {
+    let (tmp, out_dir) = build_multi_unit_fixture("diff", false);
+    let text = fs::read_to_string(out_dir.join("cairn.proof.json")).unwrap();
+    let proof = parse_json(&text).unwrap();
+    let mut sources = proof.get("sources").unwrap().as_array().unwrap().to_vec();
+    sources.reverse();
+    let reordered = with_json_field(&text, "sources", Json::Array(sources));
+
+    let diff = |new_text: String| {
+        fs::write(tmp.path().join("new.json"), new_text).unwrap();
+        let out = run_cairnc(
+            tmp.path(),
+            &[
+                "proof",
+                "diff",
+                "out/cairn.proof.json",
+                "new.json",
+                "--json",
+            ],
+            None,
+            None,
+        );
+        assert!(out.stderr.is_empty(), "stderr={}", stderr_str(&out));
+        let j = parse_json(stdout_str(&out).trim()).unwrap();
+        assert_no_nulls(&j, &stdout_str(&out));
+        assert_eq!(j.get("schema").and_then(Json::as_str), Some("cairn.cli.v1"));
+        assert_eq!(j.get("command").and_then(Json::as_str), Some("proof diff"));
+        (out.status.code(), j)
+    };
+
+    // Identical ignoring source order => exit 0 (JSON + human mode).
+    let (code, same) = diff(reordered.clone());
+    assert_eq!(code, Some(0));
+    assert_eq!(same.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(same.get("identical"), Some(&Json::Bool(true)));
+    assert_eq!(same.get("cases_delta"), Some(&Json::Number(0)));
+    let same_human = run_cairnc(
+        tmp.path(),
+        &["proof", "diff", "out/cairn.proof.json", "new.json"],
+        None,
+        None,
+    );
+    assert_eq!(same_human.status.code(), Some(0));
+    assert!(stderr_str(&same_human).is_empty());
+    assert!(stdout_str(&same_human).contains("identical"));
+
+    // Signed verified_cases delta => exit 5.
+    let cases = proof.get("verified_cases").unwrap().as_u64().unwrap() as i64;
+    let (code, changed) = diff(with_json_field(
+        &reordered,
+        "verified_cases",
+        Json::Number(cases - 1),
+    ));
+    assert_eq!(code, Some(5));
+    assert_eq!(changed.get("ok"), Some(&Json::Bool(false)));
+    assert_eq!(changed.get("identical"), Some(&Json::Bool(false)));
+    assert_eq!(changed.get("cases_delta"), Some(&Json::Number(-1)));
+    for field in ["ir_changed", "backend_changed", "sources_changed"] {
+        assert_eq!(changed.get(field), Some(&Json::Bool(false)));
+    }
+    let drift_human = run_cairnc(
+        tmp.path(),
+        &["proof", "diff", "out/cairn.proof.json", "new.json"],
+        None,
+        None,
+    );
+    assert_eq!(drift_human.status.code(), Some(5));
+    assert!(stdout_str(&drift_human).is_empty());
+    assert!(stderr_str(&drift_human).contains("cases_delta=-1"));
+
+    // IR + backend drift => exit 5 with accurate flags.
+    let mut drifted = with_json_field(
+        &reordered,
+        "canonical_ir_sha256",
+        Json::String("f".repeat(64)),
+    );
+    let alt_backend = if proof.get("backend").and_then(Json::as_str) == Some("c99-fallback") {
+        "clang-llvm"
+    } else {
+        "c99-fallback"
+    };
+    drifted = with_json_field(&drifted, "backend", Json::String(alt_backend.into()));
+    let (code, both) = diff(drifted);
+    assert_eq!(code, Some(5));
+    assert_eq!(both.get("ir_changed"), Some(&Json::Bool(true)));
+    assert_eq!(both.get("backend_changed"), Some(&Json::Bool(true)));
+    assert_eq!(both.get("sources_changed"), Some(&Json::Bool(false)));
+
+    // Missing or malformed proof => exit 3 (kind=input), distinct from drift (5).
+    let missing = run_cairnc(
+        tmp.path(),
+        &[
+            "proof",
+            "diff",
+            "out/cairn.proof.json",
+            "missing.json",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(missing.status.code(), Some(3));
+    let jm = parse_json(stdout_str(&missing).trim()).unwrap();
+    assert_eq!(jm.get("kind").and_then(Json::as_str), Some("input"));
+
+    fs::write(tmp.path().join("bad.json"), "{not-json").unwrap();
+    let bad = run_cairnc(
+        tmp.path(),
+        &[
+            "proof",
+            "diff",
+            "out/cairn.proof.json",
+            "bad.json",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(bad.status.code(), Some(3));
+    let jb = parse_json(stdout_str(&bad).trim()).unwrap();
+    assert_eq!(jb.get("kind").and_then(Json::as_str), Some("input"));
+}
