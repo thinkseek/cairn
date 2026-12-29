@@ -264,32 +264,248 @@ pub struct SmtReport {
     pub protocols: Vec<ProtocolProofRecord>,
 }
 
+enum JobKind<'a> {
+    Error(String),
+    Op {
+        unit: &'a Unit,
+        op: &'a OpDecl,
+        logic: SmtLogic,
+    },
+    Proto {
+        unit: &'a Unit,
+        proto: &'a ProtocolDecl,
+        logic: SmtLogic,
+    },
+}
+
+type JobResult = Result<Option<ProtocolProofRecord>, String>;
+
+enum JobPlan {
+    Op(OpSmtPlan),
+    Proto(ProtoSmtPlan),
+}
+
+impl JobPlan {
+    fn script(&self) -> &SmtScript {
+        match self {
+            JobPlan::Op(p) => &p.script,
+            JobPlan::Proto(p) => &p.script,
+        }
+    }
+}
+
+fn op_preferred_logic(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    lia_memo: &mut BTreeMap<String, bool>,
+) -> SmtLogic {
+    if solver.name != "z3" {
+        SmtLogic::Bv
+    } else if op_is_lia_eligible(prog, unit, op, lia_memo) {
+        SmtLogic::Lia
+    } else {
+        SmtLogic::Nia
+    }
+}
+
+fn is_fatal_op_err(e: &str) -> bool {
+    e.contains("COUNTEREXAMPLE:")
+        || e.contains("VACUOUS RULE:")
+        || e.contains("TAUTOLOGICAL RULE:")
+        || e.contains("SMT ENCODING ERROR:")
+        || e.contains("DEAD BRANCH:")
+}
+
+fn is_fatal_proto_err(e: &str) -> bool {
+    e.contains("PROTOCOL COUNTEREXAMPLE:")
+        || e.contains("SMT ENCODING ERROR:")
+        || e.contains("TAUTOLOGICAL INVARIANT:")
+        || e.contains("VACUOUS PROTOCOL:")
+}
+
+fn preferred_proto_logic(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    solver: &SmtSolver,
+    lia_memo: &mut BTreeMap<String, bool>,
+) -> Result<SmtLogic, String> {
+    let ((init_unit, init_op), steps) = resolve_protocol_parts(prog, unit, proto)?;
+    if solver.name != "z3" {
+        return Ok(SmtLogic::Bv);
+    }
+    let lia_ok = op_is_lia_eligible(prog, init_unit, init_op, lia_memo)
+        && steps
+            .iter()
+            .all(|(su, so)| op_is_lia_eligible(prog, su, so, lia_memo))
+        && proto.invariants.iter().all(|inv| expr_is_lia(&inv.expr));
+    Ok(if lia_ok { SmtLogic::Lia } else { SmtLogic::Nia })
+}
+
+fn run_smt_shard(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+    jobs: &[JobKind<'_>],
+    shard: &[usize],
+) -> Vec<(usize, JobResult)> {
+    let mut out = Vec::new();
+    let mut plans: Vec<(usize, JobPlan)> = Vec::new();
+    for &ji in shard {
+        let encoded = match &jobs[ji] {
+            JobKind::Error(msg) => Err(msg.clone()),
+            JobKind::Op { unit, op, logic } => {
+                encode_op_smt(prog, unit, op, *logic, true).map(JobPlan::Op)
+            }
+            JobKind::Proto { unit, proto, logic } => {
+                encode_proto_smt(prog, unit, proto, *logic).map(JobPlan::Proto)
+            }
+        };
+        match encoded {
+            Ok(plan) => plans.push((ji, plan)),
+            Err(e) => out.push((ji, Err(e))),
+        }
+    }
+    if plans.is_empty() {
+        return out;
+    }
+    let timeout_ms = smt_timeout_ms();
+    let scripts: Vec<&SmtScript> = plans.iter().map(|(_, p)| p.script()).collect();
+    let (text, total_queries) = build_plan_script(solver, timeout_ms, &scripts);
+    let statuses = run_smt_solver_raw(solver, &text, timeout_ms)
+        .ok()
+        .map(|raw| smt_statuses(&raw));
+    if let Some(statuses) = statuses.as_ref().filter(|s| s.len() == total_queries) {
+        let mut cursor = 0usize;
+        for (ji, plan) in &plans {
+            let count = plan.script().query_count();
+            let slice = &statuses[cursor..cursor + count];
+            cursor += count;
+            let res = match (&jobs[*ji], plan) {
+                (JobKind::Op { unit, op, logic }, JobPlan::Op(p)) => {
+                    finish_op_smt(prog, unit, op, solver, *logic, p, slice).map(|()| None)
+                }
+                (JobKind::Proto { unit, proto, logic }, JobPlan::Proto(p)) => {
+                    finish_proto_smt(prog, unit, proto, solver, *logic, p, slice).map(Some)
+                }
+                _ => continue,
+            };
+            out.push((*ji, res));
+        }
+        return out;
+    }
+    for (ji, _) in plans {
+        let res = match &jobs[ji] {
+            JobKind::Op { unit, op, logic } => {
+                verify_op_smt_with_logic(prog, unit, op, solver, *logic).map(|()| None)
+            }
+            JobKind::Proto { unit, proto, logic } => {
+                verify_protocol_smt_with_logic(prog, unit, proto, solver, *logic).map(Some)
+            }
+            JobKind::Error(_) => continue,
+        };
+        out.push((ji, res));
+    }
+    out
+}
+
 /// Verify every SMT-eligible op's rules and every `protocol` block in `prog`.
 pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<SmtReport, String> {
-    let mut protocols = Vec::new();
-    let mut smt_memo: BTreeMap<String, bool> = BTreeMap::new();
-    let mut lia_memo: BTreeMap<String, bool> = BTreeMap::new();
     let require_smt = std::env::var("CAIRN_REQUIRE_SMT")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let mut smt_memo: BTreeMap<String, bool> = BTreeMap::new();
+    let mut lia_memo: BTreeMap<String, bool> = BTreeMap::new();
+    let mut jobs: Vec<JobKind<'_>> = Vec::new();
     for unit in &prog.units {
         for op in &unit.ops {
             if !op_eligible(prog, unit, op, &mut smt_memo, always_local_ok) {
                 if require_smt && !op.rules.is_empty() {
-                    return Err(format!(
+                    jobs.push(JobKind::Error(format!(
                         "CAIRN_REQUIRE_SMT=1: op `{}.{}` declares `rule`s that cannot be verified via SMT (non-native body or extern/impure callee); fail closed instead of falling back to the representative grid",
                         unit.name, op.name
-                    ));
+                    )));
                 }
                 continue;
             }
             if op.rules.is_empty() {
                 continue;
             }
-            verify_op_smt(prog, unit, op, solver, &mut lia_memo)?;
+            let logic = op_preferred_logic(prog, unit, op, solver, &mut lia_memo);
+            jobs.push(JobKind::Op { unit, op, logic });
         }
         for proto in &unit.protocols {
-            protocols.push(verify_protocol_smt(prog, unit, proto, solver)?);
+            match preferred_proto_logic(prog, unit, proto, solver, &mut lia_memo) {
+                Ok(logic) => jobs.push(JobKind::Proto { unit, proto, logic }),
+                Err(msg) => jobs.push(JobKind::Error(msg)),
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return Ok(SmtReport {
+            proved_protocols: 0,
+            proved_protocol_invariants: 0,
+            inductive_protocols: 0,
+            protocols: Vec::new(),
+        });
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let shard_count = if solver.name == "z3" {
+        workers.min(jobs.len())
+    } else {
+        jobs.len()
+    };
+    let mut shards: Vec<Vec<usize>> = vec![Vec::new(); shard_count.max(1)];
+    let n_shards = shards.len();
+    for ji in 0..jobs.len() {
+        shards[ji % n_shards].push(ji);
+    }
+    let shard_results: Vec<Vec<(usize, JobResult)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = shards
+            .iter()
+            .map(|shard| {
+                let jobs = &jobs;
+                scope.spawn(move || run_smt_shard(prog, solver, jobs, shard))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("SMT worker thread panicked"))
+            .collect()
+    });
+    let mut outcomes: Vec<Option<JobResult>> = (0..jobs.len()).map(|_| None).collect();
+    for resc in shard_results {
+        for (ji, res) in resc {
+            outcomes[ji] = Some(res);
+        }
+    }
+    let mut protocols = Vec::new();
+    for (ji, job) in jobs.iter().enumerate() {
+        let mut res = outcomes[ji]
+            .take()
+            .unwrap_or_else(|| Err("SMT worker returned no result".to_string()));
+        if let Err(e) = &res {
+            match job {
+                JobKind::Op { unit, op, logic }
+                    if *logic == SmtLogic::Nia && !is_fatal_op_err(e) =>
+                {
+                    res = verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv)
+                        .map(|()| None);
+                }
+                JobKind::Proto { unit, proto, logic }
+                    if *logic == SmtLogic::Nia && !is_fatal_proto_err(e) =>
+                {
+                    res = verify_protocol_smt_with_logic(prog, unit, proto, solver, SmtLogic::Bv)
+                        .map(Some);
+                }
+                _ => {}
+            }
+        }
+        match res {
+            Ok(None) => {}
+            Ok(Some(record)) => protocols.push(record),
+            Err(e) => return Err(e),
         }
     }
     Ok(SmtReport {
@@ -670,6 +886,12 @@ impl<'a> SmtWriter<'a> {
     }
 }
 
+struct BranchCheck {
+    line: usize,
+    kind: &'static str,
+    sym: String,
+}
+
 struct SmtBuilder<'a> {
     prog: &'a ResolvedProgram,
     logic: SmtLogic,
@@ -679,6 +901,24 @@ struct SmtBuilder<'a> {
     repeat_budget: u32,
     call_cache: BTreeMap<(String, String), SmtVal>,
     error: Option<String>,
+    branch_checks: Vec<BranchCheck>,
+    collect_branches: bool,
+    path_cond: String,
+    record_branches: bool,
+    path_param_ok: bool,
+    ret_param_ok: bool,
+}
+
+fn expr_param_only(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) => true,
+        Expr::Ident(n) => !n.starts_with(SMT_ALPHA_PREFIX),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            expr_param_only(expr)
+        }
+        Expr::Binary { lhs, rhs, .. } => expr_param_only(lhs) && expr_param_only(rhs),
+        Expr::Call { .. } | Expr::StructLit { .. } => false,
+    }
 }
 
 impl<'a> SmtBuilder<'a> {
@@ -692,6 +932,12 @@ impl<'a> SmtBuilder<'a> {
             repeat_budget: MAX_SMT_TOTAL_UNROLL,
             call_cache: BTreeMap::new(),
             error: None,
+            branch_checks: Vec::new(),
+            collect_branches: false,
+            path_cond: "true".to_string(),
+            record_branches: true,
+            path_param_ok: true,
+            ret_param_ok: true,
         }
     }
 
@@ -889,6 +1135,29 @@ impl<'a> SmtBuilder<'a> {
                 }
             }
             _ => self.def_bool(&format!("(= {} {})", a.as_scalar(), b.as_scalar())),
+        }
+    }
+
+    fn branch_cond(&mut self, reachable: &str, c: &str, negated: bool) -> String {
+        let (t, f) = if negated {
+            ("false", "true")
+        } else {
+            ("true", "false")
+        };
+        if c == t {
+            reachable.to_string()
+        } else if c == f {
+            "false".to_string()
+        } else if reachable == "true" {
+            if negated {
+                self.def_bool(&format!("(not {c})"))
+            } else {
+                c.to_string()
+            }
+        } else if negated {
+            self.def_bool(&format!("(and {reachable} (not {c}))"))
+        } else {
+            self.def_bool(&format!("(and {reachable} {c})"))
         }
     }
 
@@ -1224,6 +1493,26 @@ impl<'a> SmtBuilder<'a> {
         callee: &str,
         args: &[Expr],
     ) -> SmtVal {
+        let saved = self.collect_branches;
+        let saved_path = self.path_cond.clone();
+        let saved_path_ok = self.path_param_ok;
+        let saved_ret_ok = self.ret_param_ok;
+        self.collect_branches = false;
+        let result = self.eval_call_inner(unit, env, callee, args);
+        self.collect_branches = saved;
+        self.path_cond = saved_path;
+        self.path_param_ok = saved_path_ok;
+        self.ret_param_ok = saved_ret_ok;
+        result
+    }
+
+    fn eval_call_inner(
+        &mut self,
+        unit: &Unit,
+        env: &BTreeMap<String, SmtVal>,
+        callee: &str,
+        args: &[Expr],
+    ) -> SmtVal {
         if self.error.is_some() {
             let (target_unit, target_op) = call_target(self.prog, unit, callee);
             let ret_ty = self
@@ -1364,6 +1653,7 @@ impl<'a> SmtBuilder<'a> {
                     };
                     *ret_val = self.ite_val(&active, &v, ret_val);
                     *returned = "true".to_string();
+                    self.ret_param_ok = true;
                 }
                 Stmt::Repeat { count, body, .. } => {
                     if *count > MAX_SMT_REPEAT_UNROLL {
@@ -1381,6 +1671,9 @@ impl<'a> SmtBuilder<'a> {
                     }
                     self.repeat_budget -= *count;
                     let outer_keys: Vec<String> = env.keys().cloned().collect();
+                    let saved_record = self.record_branches;
+                    let saved_path_ok = self.path_param_ok;
+                    self.record_branches = false;
                     let mut loop_assigned = BTreeSet::new();
                     for _ in 0..*count {
                         let mut loop_env = env.clone();
@@ -1409,21 +1702,66 @@ impl<'a> SmtBuilder<'a> {
                             break;
                         }
                     }
+                    self.record_branches = saved_record;
+                    self.path_param_ok = saved_path_ok;
+                    self.ret_param_ok = matches!(returned.as_str(), "true" | "false");
                     assigned.extend(loop_assigned);
                 }
                 Stmt::If {
                     cond,
                     then_body,
                     else_body,
-                    ..
+                    span,
                 } => {
                     let c = self.eval_expr(unit, env, cond).as_scalar().to_string();
                     let outer_keys: Vec<String> = env.keys().cloned().collect();
+                    let outer_path = self.path_cond.clone();
+                    let outer_record = self.record_branches;
+                    let outer_path_ok = self.path_param_ok;
+                    let outer_ret_ok = self.ret_param_ok;
+                    let cond_param = expr_param_only(cond);
+                    let reachable_ok = outer_path_ok && outer_ret_ok && cond_param;
+                    let mut then_path = outer_path.clone();
+                    let mut else_path = outer_path.clone();
+                    if self.collect_branches && outer_record && reachable_ok {
+                        let reachable = if outer_path == "true" {
+                            if returned == "false" {
+                                "true".to_string()
+                            } else {
+                                self.def_bool(&format!("(not {returned})"))
+                            }
+                        } else if returned == "false" {
+                            outer_path.clone()
+                        } else {
+                            self.def_bool(&format!("(and {outer_path} (not {returned}))"))
+                        };
+                        if !then_body.is_empty() {
+                            let q = self.branch_cond(&reachable, &c, false);
+                            self.branch_checks.push(BranchCheck {
+                                line: span.line,
+                                kind: "then",
+                                sym: q.clone(),
+                            });
+                            then_path = q;
+                        }
+                        if !else_body.is_empty() {
+                            let q = self.branch_cond(&reachable, &c, true);
+                            self.branch_checks.push(BranchCheck {
+                                line: span.line,
+                                kind: "else",
+                                sym: q.clone(),
+                            });
+                            else_path = q;
+                        }
+                    }
 
                     let mut t_env = env.clone();
                     let mut t_ret = returned.clone();
                     let mut t_val = ret_val.clone();
                     let mut t_assigned = BTreeSet::new();
+                    self.path_cond = then_path;
+                    self.path_param_ok = reachable_ok;
+                    self.ret_param_ok = outer_ret_ok;
                     self.exec_stmts(
                         unit,
                         then_body,
@@ -1432,11 +1770,15 @@ impl<'a> SmtBuilder<'a> {
                         &mut t_val,
                         &mut t_assigned,
                     );
+                    let t_ret_param = self.ret_param_ok;
 
                     let mut e_env = env.clone();
                     let mut e_ret = returned.clone();
                     let mut e_val = ret_val.clone();
                     let mut e_assigned = BTreeSet::new();
+                    self.path_cond = else_path;
+                    self.path_param_ok = reachable_ok;
+                    self.ret_param_ok = outer_ret_ok;
                     self.exec_stmts(
                         unit,
                         else_body,
@@ -1445,6 +1787,10 @@ impl<'a> SmtBuilder<'a> {
                         &mut e_val,
                         &mut e_assigned,
                     );
+                    let e_ret_param = self.ret_param_ok;
+                    self.path_cond = outer_path;
+                    self.path_param_ok = outer_path_ok;
+                    self.record_branches = outer_record;
 
                     for k in &outer_keys {
                         if t_assigned.contains(k) || e_assigned.contains(k) {
@@ -1458,6 +1804,8 @@ impl<'a> SmtBuilder<'a> {
                         }
                     }
                     *ret_val = self.ite_val(&c, &t_val, &e_val);
+                    let ret_constant = (t_ret == "true" && e_ret == "true")
+                        || (t_ret == "false" && e_ret == "false");
                     *returned = if t_ret == "true" && e_ret == "true" {
                         "true".to_string()
                     } else if t_ret == "false" && e_ret == "false" {
@@ -1465,6 +1813,7 @@ impl<'a> SmtBuilder<'a> {
                     } else {
                         self.def_bool(&format!("(ite {c} {t_ret} {e_ret})"))
                     };
+                    self.ret_param_ok = ret_constant || (cond_param && t_ret_param && e_ret_param);
                 }
                 Stmt::Match {
                     scrutinee, arms, ..
@@ -1479,6 +1828,8 @@ impl<'a> SmtBuilder<'a> {
                         _ => panic!("checked match scrutinee is enum in SMT encoder"),
                     };
                     let outer_keys: Vec<String> = env.keys().cloned().collect();
+                    let outer_path_ok = self.path_param_ok;
+                    let outer_ret_ok = self.ret_param_ok;
                     let mut arm_results = Vec::with_capacity(arms.len());
                     for arm in arms {
                         let cond = if arm
@@ -1504,6 +1855,8 @@ impl<'a> SmtBuilder<'a> {
                                 Some(self.def_bool(&format!("(or {})", eqs.join(" "))))
                             }
                         };
+                        self.path_param_ok = outer_path_ok;
+                        self.ret_param_ok = outer_ret_ok;
                         let mut a_env = env.clone();
                         let mut a_ret = returned.clone();
                         let mut a_val = ret_val.clone();
@@ -1552,6 +1905,8 @@ impl<'a> SmtBuilder<'a> {
                     }
                     *ret_val = acc_val;
                     *returned = acc_ret;
+                    self.path_param_ok = outer_path_ok;
+                    self.ret_param_ok = false;
                 }
             }
         }
@@ -1712,33 +2067,6 @@ fn declare_param(
     }
 }
 
-fn verify_op_smt(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    op: &OpDecl,
-    solver: &SmtSolver,
-    lia_memo: &mut BTreeMap<String, bool>,
-) -> Result<(), String> {
-    if solver.name != "z3" {
-        return verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv);
-    }
-    if op_is_lia_eligible(prog, unit, op, lia_memo) {
-        return verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Lia);
-    }
-    match verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Nia) {
-        Ok(()) => Ok(()),
-        Err(e)
-            if e.contains("COUNTEREXAMPLE:")
-                || e.contains("VACUOUS RULE:")
-                || e.contains("TAUTOLOGICAL RULE:")
-                || e.contains("SMT ENCODING ERROR:") =>
-        {
-            Err(e)
-        }
-        Err(_) => verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv),
-    }
-}
-
 fn smt_header_for_logic(logic: SmtLogic) -> String {
     match logic {
         SmtLogic::Bv => String::from("(set-logic QF_BV)\n(set-option :produce-models true)\n"),
@@ -1779,17 +2107,95 @@ fn smt_header_for_logic(logic: SmtLogic) -> String {
     }
 }
 
-fn verify_op_smt_with_logic(
+struct SmtScript {
+    header: String,
+    decls: String,
+    groups: Vec<Vec<String>>,
+}
+
+impl SmtScript {
+    fn query_count(&self) -> usize {
+        self.groups.iter().map(Vec::len).sum()
+    }
+}
+
+struct OpSmtPlan {
+    script: SmtScript,
+    rules: Vec<(usize, String, String)>,
+    branches: Vec<(usize, &'static str)>,
+    param_leaves: Vec<ParamLeaf>,
+    out_leaves: Vec<TypedLeaf>,
+}
+
+fn smt_statuses(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn push_query(out: &mut String, solver: &SmtSolver, timeout_ms: u64, q: &str) {
+    out.push_str("(push 1)\n");
+    if !q.is_empty() {
+        out.push_str(q);
+        out.push('\n');
+    }
+    emit_check_sat(out, solver, timeout_ms);
+    out.push_str("(pop 1)\n");
+}
+
+fn build_plan_script(
+    solver: &SmtSolver,
+    timeout_ms: u64,
+    scripts: &[&SmtScript],
+) -> (String, usize) {
+    let mut out = String::new();
+    let mut queries = 0usize;
+    let reset = solver.name == "z3";
+    let mut first = true;
+    for script in scripts {
+        if !reset && !first {
+            break;
+        }
+        if !reset {
+            out.push_str(&script.header);
+            out.push_str(&script.decls);
+            first = false;
+        }
+        for group in &script.groups {
+            if group.is_empty() {
+                continue;
+            }
+            if reset {
+                if !first {
+                    out.push_str("(reset)\n");
+                }
+                out.push_str(&script.header);
+                out.push_str(&script.decls);
+                first = false;
+            }
+            for q in group {
+                push_query(&mut out, solver, timeout_ms, q);
+                queries += 1;
+            }
+        }
+    }
+    (out, queries)
+}
+
+fn encode_op_smt(
     prog: &ResolvedProgram,
     unit: &Unit,
     op: &OpDecl,
-    solver: &SmtSolver,
     logic: SmtLogic,
-) -> Result<(), String> {
+    record_branches: bool,
+) -> Result<OpSmtPlan, String> {
     let mut header = smt_header_for_logic(logic);
     let mut param_leaves = Vec::new();
     let mut env = BTreeMap::new();
     let mut builder = SmtBuilder::new(prog, logic);
+    builder.collect_branches = record_branches;
     let op_label = format!("`{}.{}`", unit.name, op.name);
     let op_err = |e: String| {
         format!(
@@ -1817,11 +2223,7 @@ fn verify_op_smt_with_logic(
     }
     let out_val = builder.eval_op_body(unit, op, env.clone());
     if let Some(err) = builder.take_error() {
-        return Err(format!(
-            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
-             SMT ENCODING ERROR: {err} (while verifying `{}.{}`)",
-            unit.name, op.name
-        ));
+        return Err(op_err(err));
     }
     env.insert("out".to_string(), out_val.clone());
 
@@ -1872,79 +2274,95 @@ fn verify_op_smt_with_logic(
         ));
     }
     if let Some(err) = builder.take_error() {
-        return Err(format!(
-            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
-             SMT ENCODING ERROR: {err} (while verifying `{}.{}`)",
-            unit.name, op.name
-        ));
+        return Err(op_err(err));
     }
 
     let mut out_leaves: Vec<TypedLeaf> = Vec::new();
     collect_typed_val_leaves("out", &out_val, &mut out_leaves);
-
-    // Batch soundness, non-vacuity, and tautology checks for all rules of this op
-    // in ONE incremental solver invocation:
-    //   1. `when && !assert` must be `unsat` (soundness: zero counterexamples)
-    //   2. `when` must be `sat` (non-vacuity: precondition is reachable)
-    //   3. `when[fresh_out] && !assert[fresh_out]` must be `sat` (non-tautology:
-    //      rejects `when true => out == out` / `x == x` / `out == out + 0`
-    //      while still allowing real postconditions and reverse rules).
-    let timeout_ms = smt_timeout_ms();
-    let mut batch =
-        String::with_capacity(header.len() + builder.decls.len() + rule_checks.len() * 220);
-    batch.push_str(&header);
-    batch.push_str(&builder.decls);
-    for (_, when_sym, assert_sym, fresh_when_sym, fresh_assert_sym) in &rule_checks {
-        let _ = writeln!(batch, "(push 1)");
-        let _ = writeln!(batch, "(assert (and {when_sym} (not {assert_sym})))");
-        emit_check_sat(&mut batch, solver, timeout_ms);
-        let _ = writeln!(batch, "(pop 1)");
-        let _ = writeln!(batch, "(push 1)");
-        let _ = writeln!(batch, "(assert {when_sym})");
-        emit_check_sat(&mut batch, solver, timeout_ms);
-        let _ = writeln!(batch, "(pop 1)");
-        let _ = writeln!(batch, "(push 1)");
-        let _ = writeln!(
-            batch,
-            "(assert (and {fresh_when_sym} (not {fresh_assert_sym})))"
-        );
-        emit_check_sat(&mut batch, solver, timeout_ms);
-        let _ = writeln!(batch, "(pop 1)");
+    let mut groups = Vec::with_capacity(rule_checks.len() + 1);
+    let mut rules = Vec::with_capacity(rule_checks.len());
+    for (line, when_sym, assert_sym, fresh_when_sym, fresh_assert_sym) in &rule_checks {
+        groups.push(vec![
+            format!("(assert (and {when_sym} (not {assert_sym})))"),
+            format!("(assert {when_sym})"),
+            format!("(assert (and {fresh_when_sym} (not {fresh_assert_sym})))"),
+        ]);
+        rules.push((*line, when_sym.clone(), assert_sym.clone()));
     }
-
-    let raw_out = run_smt_solver_raw(solver, &batch, timeout_ms)
-        .map_err(|e| format!("{e} (while verifying `{}.{}`)", unit.name, op.name))?;
-    let statuses: Vec<&str> = raw_out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
+    let branch_group: Vec<String> = builder
+        .branch_checks
+        .iter()
+        .map(|b| format!("(assert {})", b.sym))
         .collect();
+    let branches: Vec<(usize, &'static str)> = builder
+        .branch_checks
+        .iter()
+        .map(|b| (b.line, b.kind))
+        .collect();
+    if !branch_group.is_empty() {
+        groups.push(branch_group);
+    }
+    Ok(OpSmtPlan {
+        script: SmtScript {
+            header,
+            decls: builder.decls,
+            groups,
+        },
+        rules,
+        branches,
+        param_leaves,
+        out_leaves,
+    })
+}
 
+fn finish_op_smt(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+    plan: &OpSmtPlan,
+    statuses: &[String],
+) -> Result<(), String> {
+    let timeout_ms = smt_timeout_ms();
+    let header = &plan.script.header;
+    let decls = &plan.script.decls;
+    let timeout_err = |phase: &str, idx: usize, line: usize, other: &str| {
+        format!(
+            "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} {phase} check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
+            solver.name,
+            logic.label(),
+            unit.name,
+            op.name
+        )
+    };
     let mut cursor = 0usize;
-    for (idx, (line, when_sym, assert_sym, _fresh_when_sym, _fresh_assert_sym)) in
-        rule_checks.iter().enumerate()
-    {
-        let sound_st = statuses.get(cursor).copied().unwrap_or("timeout");
+    for (idx, (line, when_sym, assert_sym)) in plan.rules.iter().enumerate() {
+        let sound_st = statuses.get(cursor).map_or("timeout", |s| s.as_str());
         cursor += 1;
         match sound_st {
             "unsat" => {}
             "sat" => {
                 // Re-query ONLY the failing rule with `(get-value ...)` for exact witness.
-                let mut q = String::with_capacity(header.len() + builder.decls.len() + 256);
-                q.push_str(&header);
-                q.push_str(&builder.decls);
+                let mut q = String::with_capacity(header.len() + decls.len() + 256);
+                q.push_str(header);
+                q.push_str(decls);
                 let _ = writeln!(q, "(assert (and {when_sym} (not {assert_sym})))");
                 emit_check_sat(&mut q, solver, timeout_ms);
-                let mut get_syms: Vec<String> =
-                    param_leaves.iter().map(|(_, s, _)| s.clone()).collect();
-                for (_, s, _) in &out_leaves {
+                let mut get_syms: Vec<String> = plan
+                    .param_leaves
+                    .iter()
+                    .map(|(_, s, _)| s.clone())
+                    .collect();
+                for (_, s, _) in &plan.out_leaves {
                     get_syms.push(s.clone());
                 }
                 if !get_syms.is_empty() {
                     let _ = writeln!(q, "(get-value ({}))", get_syms.join(" "));
                 }
                 let witness_out = run_smt_solver(solver, &q, timeout_ms).unwrap_or_default();
-                let witness = format_witness(prog, &witness_out, &param_leaves, &out_leaves);
+                let witness =
+                    format_witness(prog, &witness_out, &plan.param_leaves, &plan.out_leaves);
                 return Err(format!(
                     "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
                      COUNTEREXAMPLE: rule #{idx} violated (line {line}, SMT {} / {})\n  \
@@ -1957,17 +2375,9 @@ fn verify_op_smt_with_logic(
                     logic.label().to_ascii_lowercase()
                 ));
             }
-            other => {
-                return Err(format!(
-                    "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} soundness check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
-                    solver.name,
-                    logic.label(),
-                    unit.name,
-                    op.name
-                ));
-            }
+            other => return Err(timeout_err("soundness", idx, *line, other)),
         }
-        let vacuity_st = statuses.get(cursor).copied().unwrap_or("timeout");
+        let vacuity_st = statuses.get(cursor).map_or("timeout", |s| s.as_str());
         cursor += 1;
         match vacuity_st {
             "sat" => {}
@@ -1983,17 +2393,9 @@ fn verify_op_smt_with_logic(
                     op.name
                 ));
             }
-            other => {
-                return Err(format!(
-                    "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} vacuity check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
-                    solver.name,
-                    logic.label(),
-                    unit.name,
-                    op.name
-                ));
-            }
+            other => return Err(timeout_err("vacuity", idx, *line, other)),
         }
-        let taut_st = statuses.get(cursor).copied().unwrap_or("timeout");
+        let taut_st = statuses.get(cursor).map_or("timeout", |s| s.as_str());
         cursor += 1;
         match taut_st {
             "sat" => {}
@@ -2009,18 +2411,39 @@ fn verify_op_smt_with_logic(
                     op.name
                 ));
             }
-            other => {
-                return Err(format!(
-                    "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{}.{}` rule #{idx} tautology check (line {line}); override via CAIRN_SMT_TIMEOUT_MS",
-                    solver.name,
-                    logic.label(),
-                    unit.name,
-                    op.name
-                ));
-            }
+            other => return Err(timeout_err("tautology", idx, *line, other)),
+        }
+    }
+    for (line, kind) in &plan.branches {
+        let st = statuses.get(cursor).map_or("timeout", |s| s.as_str());
+        cursor += 1;
+        if st == "unsat" {
+            return Err(format!(
+                "VERIFICATION FAILED (no artifact or proof emitted):\n\nDEAD BRANCH: unreachable `{kind}` branch of `if` at line {line} in op `{}.{}` is unsatisfiable (SMT {} / {})\n  reason: path condition (prior returns && branch guard) can never hold for any input",
+                unit.name,
+                op.name,
+                logic.label(),
+                solver.name
+            ));
         }
     }
     Ok(())
+}
+
+fn verify_op_smt_with_logic(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Result<(), String> {
+    let plan = encode_op_smt(prog, unit, op, logic, true)?;
+    let timeout_ms = smt_timeout_ms();
+    let (text, _) = build_plan_script(solver, timeout_ms, &[&plan.script]);
+    let raw = run_smt_solver_raw(solver, &text, timeout_ms)
+        .map_err(|e| format!("{e} (while verifying `{}.{}`)", unit.name, op.name))?;
+    let statuses = smt_statuses(&raw);
+    finish_op_smt(prog, unit, op, solver, logic, &plan, &statuses)
 }
 
 fn solver_command(solver: &SmtSolver, timeout_ms: u64) -> Command {
@@ -2445,84 +2868,49 @@ fn declare_action_sym(
     Ok(name.to_string())
 }
 
-fn verify_protocol_smt(
-    prog: &ResolvedProgram,
-    unit: &Unit,
+fn conjoin_syms(syms: &[String]) -> String {
+    if syms.len() == 1 {
+        syms[0].clone()
+    } else if syms.is_empty() {
+        "true".to_string()
+    } else {
+        format!("(and {})", syms.join(" "))
+    }
+}
+
+struct ProtoSmtPlan {
+    script: SmtScript,
+    checks: Vec<(usize, usize, String)>,
+    pre_syms: Vec<String>,
+    post_syms: Vec<String>,
+    init_leaves: Vec<ParamLeaf>,
+    states: Vec<SmtVal>,
+    act_syms: Vec<String>,
+    step_arg_leaves: Vec<Vec<Vec<(String, String, ResolvedType)>>>,
+}
+
+type ProtoOpRef<'a> = (&'a Unit, &'a OpDecl);
+
+fn resolve_protocol_parts<'a>(
+    prog: &'a ResolvedProgram,
+    unit: &'a Unit,
     proto: &ProtocolDecl,
-    solver: &SmtSolver,
-) -> Result<ProtocolProofRecord, String> {
-    let (init_unit, init_op) = resolve_protocol_op(prog, unit, &proto.init_op)?;
+) -> Result<(ProtoOpRef<'a>, Vec<ProtoOpRef<'a>>), String> {
+    let init = resolve_protocol_op(prog, unit, &proto.init_op)?;
     let mut steps = Vec::with_capacity(proto.step_ops.len());
     for sname in &proto.step_ops {
         steps.push(resolve_protocol_op(prog, unit, sname)?);
     }
-
-    if solver.name != "z3" {
-        return verify_protocol_smt_with_logic(
-            prog,
-            unit,
-            proto,
-            (init_unit, init_op),
-            &steps,
-            solver,
-            SmtLogic::Bv,
-        );
-    }
-    let mut lia_memo = BTreeMap::new();
-    let lia_ok = op_is_lia_eligible(prog, init_unit, init_op, &mut lia_memo)
-        && steps
-            .iter()
-            .all(|(su, so)| op_is_lia_eligible(prog, su, so, &mut lia_memo))
-        && proto.invariants.iter().all(|inv| expr_is_lia(&inv.expr));
-    if lia_ok {
-        return verify_protocol_smt_with_logic(
-            prog,
-            unit,
-            proto,
-            (init_unit, init_op),
-            &steps,
-            solver,
-            SmtLogic::Lia,
-        );
-    }
-    match verify_protocol_smt_with_logic(
-        prog,
-        unit,
-        proto,
-        (init_unit, init_op),
-        &steps,
-        solver,
-        SmtLogic::Nia,
-    ) {
-        Ok(record) => Ok(record),
-        Err(e)
-            if e.contains("PROTOCOL COUNTEREXAMPLE:")
-                || e.contains("SMT ENCODING ERROR:")
-                || e.contains("TAUTOLOGICAL INVARIANT:") =>
-        {
-            Err(e)
-        }
-        Err(_) => verify_protocol_smt_with_logic(
-            prog,
-            unit,
-            proto,
-            (init_unit, init_op),
-            &steps,
-            solver,
-            SmtLogic::Bv,
-        ),
-    }
+    Ok((init, steps))
 }
 
-fn verify_protocol_smt_with_logic(
+fn encode_proto_smt(
     prog: &ResolvedProgram,
     unit: &Unit,
     proto: &ProtocolDecl,
-    init: (&Unit, &OpDecl),
-    steps: &[(&Unit, &OpDecl)],
-    solver: &SmtSolver,
     logic: SmtLogic,
-) -> Result<ProtocolProofRecord, String> {
+) -> Result<ProtoSmtPlan, String> {
+    let ((init_unit, init_op), steps) = resolve_protocol_parts(prog, unit, proto)?;
     let proto_label = format!("protocol `{}.{}`", unit.name, proto.name);
     let proto_err = |e: String| {
         format!(
@@ -2531,13 +2919,12 @@ fn verify_protocol_smt_with_logic(
         )
     };
     let state_ty = prog.resolve_type(unit, &proto.state_ty).expect("state ty");
-    let init_leaf_count: u128 = init
-        .1
+    let init_leaf_count: u128 = init_op
         .params
         .iter()
         .map(|p| {
-            let pty = prog.resolve_type(init.0, &p.ty).expect("init param ty");
-            count_smt_leaves(prog, init.0, &pty) as u128
+            let pty = prog.resolve_type(init_unit, &p.ty).expect("init param ty");
+            count_smt_leaves(prog, init_unit, &pty) as u128
         })
         .sum::<u128>()
         + count_smt_leaves(prog, unit, &state_ty) as u128;
@@ -2577,13 +2964,13 @@ fn verify_protocol_smt_with_logic(
     // Step 0: s_0 = init(init_params...)
     let mut init_leaves = Vec::new();
     let mut init_env = BTreeMap::new();
-    for p in &init.1.params {
-        let pty = prog.resolve_type(init.0, &p.ty).expect("init param ty");
+    for p in &init_op.params {
+        let pty = prog.resolve_type(init_unit, &p.ty).expect("init param ty");
         let pv = {
             let mut w = SmtWriter::new(&mut header, &mut builder.caps);
             declare_param(
                 prog,
-                init.0,
+                init_unit,
                 &format!("init_{}", p.name),
                 &["$init".to_string(), p.name.clone()],
                 &pty,
@@ -2596,13 +2983,9 @@ fn verify_protocol_smt_with_logic(
         init_env.insert(p.name.clone(), pv);
     }
     let mut states: Vec<SmtVal> = Vec::with_capacity(proto.bound as usize + 1);
-    states.push(builder.eval_op_body(init.0, init.1, init_env));
+    states.push(builder.eval_op_body(init_unit, init_op, init_env));
     if let Some(err) = builder.take_error() {
-        return Err(format!(
-            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
-             SMT ENCODING ERROR: {err} (while verifying protocol `{}.{}`)",
-            unit.name, proto.name
-        ));
+        return Err(proto_err(err));
     }
 
     // Unroll transitions t = 0..bound
@@ -2654,11 +3037,7 @@ fn verify_protocol_smt_with_logic(
         act_syms.push(act_sym);
         step_arg_leaves.push(per_step_leaves);
         if let Some(err) = builder.take_error() {
-            return Err(format!(
-                "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
-                 SMT ENCODING ERROR: {err} (while verifying protocol `{}.{}`)",
-                unit.name, proto.name
-            ));
+            return Err(proto_err(err));
         }
     }
 
@@ -2677,9 +3056,7 @@ fn verify_protocol_smt_with_logic(
         }
     }
 
-    // Optional 1-step induction check on an arbitrary state `s_ind`:
-    // If all invariants on `s_ind` imply all invariants on `step(s_ind)`, then
-    // the protocol is proved unboundedly for ALL t >= 0!
+    // Optional 1-step induction check on an arbitrary state `s_ind`.
     let mut ind_leaves = Vec::new();
     let s_ind = {
         let mut w = SmtWriter::new(&mut header, &mut builder.caps);
@@ -2729,11 +3106,7 @@ fn verify_protocol_smt_with_logic(
         s_ind_next = builder.ite_val(&cond, &ind_cands[si], &s_ind_next);
     }
     if let Some(err) = builder.take_error() {
-        return Err(format!(
-            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
-             SMT ENCODING ERROR: {err} (while verifying protocol `{}.{}`)",
-            unit.name, proto.name
-        ));
+        return Err(proto_err(err));
     }
     let mut ind_pre_env = BTreeMap::new();
     ind_pre_env.insert("state".to_string(), s_ind);
@@ -2756,69 +3129,73 @@ fn verify_protocol_smt_with_logic(
         );
     }
 
-    let timeout_ms = smt_timeout_ms();
-    let mut batch =
-        String::with_capacity(header.len() + builder.decls.len() + checks.len() * 96 + 160);
-    batch.push_str(&header);
-    batch.push_str(&builder.decls);
-    for (_, _, ok_sym) in &checks {
-        let _ = writeln!(batch, "(push 1)");
-        let _ = writeln!(batch, "(assert (not {ok_sym}))");
-        emit_check_sat(&mut batch, solver, timeout_ms);
-        let _ = writeln!(batch, "(pop 1)");
+    let mut groups = Vec::new();
+    let inv_count = proto.invariants.len();
+    for t in 0..=proto.bound as usize {
+        let start = t * inv_count;
+        if inv_count == 0 || start + inv_count > checks.len() {
+            continue;
+        }
+        let group = checks[start..start + inv_count]
+            .iter()
+            .map(|(_, _, ok_sym)| format!("(assert (not {ok_sym}))"))
+            .collect();
+        groups.push(group);
     }
-    let pre_all = if pre_syms.len() == 1 {
-        pre_syms[0].clone()
-    } else {
-        format!("(and {})", pre_syms.join(" "))
-    };
-    let post_all = if post_syms.len() == 1 {
-        post_syms[0].clone()
-    } else {
-        format!("(and {})", post_syms.join(" "))
-    };
-    let _ = writeln!(batch, "(push 1)");
-    let _ = writeln!(batch, "(assert (and {pre_all} (not {post_all})))");
-    emit_check_sat(&mut batch, solver, timeout_ms);
-    let _ = writeln!(batch, "(pop 1)");
-    // Fresh unconstrained-state tautology probes: an invariant whose negation
-    // is `unsat` over `s_ind` holds for every state and proves nothing.
+    let pre_all = conjoin_syms(&pre_syms);
+    let post_all = conjoin_syms(&post_syms);
+    let mut final_group = Vec::with_capacity(pre_syms.len() + 2);
+    final_group.push(format!("(assert (and {pre_all} (not {post_all})))"));
     for pre_sym in &pre_syms {
-        let _ = writeln!(batch, "(push 1)");
-        let _ = writeln!(batch, "(assert (not {pre_sym}))");
-        emit_check_sat(&mut batch, solver, timeout_ms);
-        let _ = writeln!(batch, "(pop 1)");
+        final_group.push(format!("(assert (not {pre_sym}))"));
     }
+    final_group.push(String::new());
+    groups.push(final_group);
+    Ok(ProtoSmtPlan {
+        script: SmtScript {
+            header,
+            decls: builder.decls,
+            groups,
+        },
+        checks,
+        pre_syms,
+        post_syms,
+        init_leaves,
+        states,
+        act_syms,
+        step_arg_leaves,
+    })
+}
 
-    let raw_out = run_smt_solver_raw(solver, &batch, timeout_ms).map_err(|e| {
-        format!(
-            "{e} (while verifying protocol `{}.{}`)",
-            unit.name, proto.name
-        )
-    })?;
-    let statuses: Vec<&str> = raw_out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    for (idx, (t, ii, ok_sym)) in checks.iter().enumerate() {
-        let st = statuses.get(idx).copied().unwrap_or("timeout");
+fn finish_proto_smt(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+    plan: &ProtoSmtPlan,
+    statuses: &[String],
+) -> Result<ProtocolProofRecord, String> {
+    let timeout_ms = smt_timeout_ms();
+    let header = &plan.script.header;
+    let decls = &plan.script.decls;
+    for (idx, (t, ii, ok_sym)) in plan.checks.iter().enumerate() {
+        let st = statuses.get(idx).map_or("timeout", |s| s.as_str());
         match st {
             "unsat" => {}
             "sat" => {
                 // Re-query minimal-depth violation for concrete step-by-step trace.
-                let mut q = String::with_capacity(header.len() + builder.decls.len() + 512);
-                q.push_str(&header);
-                q.push_str(&builder.decls);
+                let mut q = String::with_capacity(header.len() + decls.len() + 512);
+                q.push_str(header);
+                q.push_str(decls);
                 let _ = writeln!(q, "(assert (not {ok_sym}))");
                 emit_check_sat(&mut q, solver, timeout_ms);
                 let mut get_syms: Vec<String> = Vec::new();
-                for (_, s, _) in &init_leaves {
+                for (_, s, _) in &plan.init_leaves {
                     get_syms.push(s.clone());
                 }
                 let mut state_leaves = Vec::with_capacity(*t + 1);
-                for st_val in &states[..=*t] {
+                for st_val in &plan.states[..=*t] {
                     let mut leaves = Vec::new();
                     collect_typed_val_leaves("state", st_val, &mut leaves);
                     for (_, s, _) in &leaves {
@@ -2826,10 +3203,10 @@ fn verify_protocol_smt_with_logic(
                     }
                     state_leaves.push(leaves);
                 }
-                for act in &act_syms[..*t] {
+                for act in &plan.act_syms[..*t] {
                     get_syms.push(act.clone());
                 }
-                for per_step in &step_arg_leaves[..*t] {
+                for per_step in &plan.step_arg_leaves[..*t] {
                     for sleaves in per_step {
                         for (_, s, _) in sleaves {
                             get_syms.push(s.clone());
@@ -2843,17 +3220,17 @@ fn verify_protocol_smt_with_logic(
                 let vals = parse_smt_values(&witness_out);
 
                 let mut trace = String::new();
-                for step_k in 0..=*t {
+                for (step_k, step_leaves) in state_leaves.iter().enumerate() {
                     let header_label = if step_k == 0 {
                         format!("step 0 [{}]", proto.init_op)
                     } else {
                         let act_idx = vals
-                            .get(&act_syms[step_k - 1])
+                            .get(&plan.act_syms[step_k - 1])
                             .and_then(|v| v.parse::<usize>().ok())
                             .unwrap_or(0);
                         let sname = proto.step_ops.get(act_idx).map_or("?", String::as_str);
                         let mut arg_parts = Vec::new();
-                        if let Some(sleaves) = step_arg_leaves[step_k - 1].get(act_idx) {
+                        if let Some(sleaves) = plan.step_arg_leaves[step_k - 1].get(act_idx) {
                             let prefix = format!("t{}_s{act_idx}_", step_k - 1);
                             for (lbl, sym, ty) in sleaves {
                                 let short = lbl.strip_prefix(&prefix).unwrap_or(lbl);
@@ -2875,7 +3252,7 @@ fn verify_protocol_smt_with_logic(
                         }
                     };
                     let mut fields_str = Vec::new();
-                    for (lbl, sym, einfo) in &state_leaves[step_k] {
+                    for (lbl, sym, einfo) in step_leaves {
                         let raw_v = vals.get(sym).map_or("?", String::as_str);
                         let pretty = format_typed_atom(prog, raw_v, einfo);
                         fields_str.push(format!("{lbl}={pretty}"));
@@ -2912,9 +3289,11 @@ fn verify_protocol_smt_with_logic(
         }
     }
 
-    let probe_base = checks.len() + 1;
-    for ii in 0..pre_syms.len() {
-        let st = statuses.get(probe_base + ii).copied().unwrap_or("timeout");
+    let probe_base = plan.checks.len() + 1;
+    for ii in 0..plan.pre_syms.len() {
+        let st = statuses
+            .get(probe_base + ii)
+            .map_or("timeout", |s| s.as_str());
         match st {
             "sat" => {}
             "unsat" => {
@@ -2946,7 +3325,31 @@ fn verify_protocol_smt_with_logic(
         }
     }
 
-    let inductive = statuses.get(checks.len()).copied() == Some("unsat");
+    let base_idx = plan.checks.len() + 1 + plan.pre_syms.len();
+    let base_st = statuses.get(base_idx).map_or("timeout", |s| s.as_str());
+    match base_st {
+        "sat" => {}
+        "unsat" => {
+            return Err(format!(
+                "VERIFICATION FAILED (no artifact or proof emitted):\n\nVACUOUS PROTOCOL: protocol `{}.{}` initial state and guard constraints are unsatisfiable (SMT {} / {})\n  reason: no initial state exists for the declared parameter domains and transition guards, so the bounded model check would pass trivially",
+                unit.name,
+                proto.name,
+                logic.label(),
+                solver.name
+            ));
+        }
+        other => {
+            return Err(format!(
+                "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for protocol `{}.{}` initial-state satisfiability probe; override via CAIRN_SMT_TIMEOUT_MS",
+                solver.name,
+                logic.label(),
+                unit.name,
+                proto.name
+            ));
+        }
+    }
+
+    let inductive = statuses.get(plan.checks.len()).map_or("", |s| s.as_str()) == "unsat";
     // Joint induction proves every conjunct. Only split the postcondition
     // when the joint query did not close, retaining the full precondition.
     let mut invariants: Vec<_> = proto
@@ -2959,14 +3362,17 @@ fn verify_protocol_smt_with_logic(
         })
         .collect();
     if !inductive {
-        batch.truncate(header.len() + builder.decls.len());
-        for post in &post_syms {
-            let _ = writeln!(batch, "(push 1)");
-            let _ = writeln!(batch, "(assert (and {pre_all} (not {post})))");
-            emit_check_sat(&mut batch, solver, timeout_ms);
-            let _ = writeln!(batch, "(pop 1)");
+        let pre_all = conjoin_syms(&plan.pre_syms);
+        let mut split = String::with_capacity(header.len() + decls.len() + 160);
+        split.push_str(header);
+        split.push_str(decls);
+        for post in &plan.post_syms {
+            let _ = writeln!(split, "(push 1)");
+            let _ = writeln!(split, "(assert (and {pre_all} (not {post})))");
+            emit_check_sat(&mut split, solver, timeout_ms);
+            let _ = writeln!(split, "(pop 1)");
         }
-        let answers = run_smt_solver_raw(solver, &batch, timeout_ms)?;
+        let answers = run_smt_solver_raw(solver, &split, timeout_ms)?;
         for (inv, status) in invariants
             .iter_mut()
             .zip(answers.lines().map(str::trim).filter(|s| !s.is_empty()))
@@ -2985,6 +3391,102 @@ fn verify_protocol_smt_with_logic(
         inductive,
         invariants,
     })
+}
+
+fn verify_protocol_smt_with_logic(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Result<ProtocolProofRecord, String> {
+    let plan = encode_proto_smt(prog, unit, proto, logic)?;
+    let timeout_ms = smt_timeout_ms();
+    let (text, _) = build_plan_script(solver, timeout_ms, &[&plan.script]);
+    let raw = run_smt_solver_raw(solver, &text, timeout_ms).map_err(|e| {
+        format!(
+            "{e} (while verifying protocol `{}.{}`)",
+            unit.name, proto.name
+        )
+    })?;
+    let statuses = smt_statuses(&raw);
+    finish_proto_smt(prog, unit, proto, solver, logic, &plan, &statuses)
+}
+
+/// Check whether all conditional `rule when` preconditions of `op` cover the
+/// full input domain (`>= 2` rules). Returns an uncovered counterexample
+/// witness string when the disjunction of preconditions is not total.
+pub fn check_op_rule_totality(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+) -> Result<Option<String>, String> {
+    if op.rules.len() < 2 || !op_is_smt_eligible(prog, unit, op) {
+        return Ok(None);
+    }
+    let mut memo = BTreeMap::new();
+    let logic = op_preferred_logic(prog, unit, op, solver, &mut memo);
+    match run_op_totality_once(prog, unit, op, solver, logic) {
+        Err(e) if logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
+            run_op_totality_once(prog, unit, op, solver, SmtLogic::Bv)
+        }
+        other => other,
+    }
+}
+
+fn run_op_totality_once(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Result<Option<String>, String> {
+    let plan = encode_op_smt(prog, unit, op, logic, false)?;
+    let whens: Vec<&str> = plan.rules.iter().map(|(_, w, _)| w.as_str()).collect();
+    let uncovered = format!("(not (or {}))", whens.join(" "));
+    let timeout_ms = smt_timeout_ms();
+    let mut q = String::with_capacity(plan.script.header.len() + plan.script.decls.len() + 256);
+    q.push_str(&plan.script.header);
+    q.push_str(&plan.script.decls);
+    let _ = writeln!(q, "(assert {uncovered})");
+    emit_check_sat(&mut q, solver, timeout_ms);
+    let raw = run_smt_solver_raw(solver, &q, timeout_ms).map_err(|e| {
+        format!(
+            "{e} (while checking rule totality of `{}.{}`)",
+            unit.name, op.name
+        )
+    })?;
+    let first = smt_statuses(&raw).into_iter().next();
+    match first.as_deref() {
+        Some("unsat") => Ok(None),
+        Some("sat") => {
+            let syms: Vec<&str> = plan
+                .param_leaves
+                .iter()
+                .map(|(_, s, _)| s.as_str())
+                .collect();
+            if syms.is_empty() {
+                return Ok(Some(String::new()));
+            }
+            let _ = writeln!(q, "(get-value ({}))", syms.join(" "));
+            let witness_out = run_smt_solver(solver, &q, timeout_ms).unwrap_or_default();
+            Ok(Some(format_witness(
+                prog,
+                &witness_out,
+                &plan.param_leaves,
+                &[],
+            )))
+        }
+        other => Err(format!(
+            "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{}` for rule totality check of `{}.{}`; override via CAIRN_SMT_TIMEOUT_MS",
+            solver.name,
+            logic.label(),
+            other.unwrap_or("no status"),
+            unit.name,
+            op.name
+        )),
+    }
 }
 
 #[cfg(test)]

@@ -1677,7 +1677,18 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
     let mut rule_env = env.clone();
     rule_env.insert("out".to_string(), ret_ty.clone());
     let self_q = format!("{}.{}", unit.name, op.name);
+    let mut seen_rules: Vec<(&Expr, &Expr, usize)> = Vec::new();
     for r in &op.rules {
+        if let Some((_, _, first_line)) = seen_rules
+            .iter()
+            .find(|(w, a, _)| *w == &r.when && *a == &r.assert)
+        {
+            return Err(format!(
+                "{}:{}: duplicate rule clause in op `{}`: identical `when`/`assert` repeats the rule at line {first_line}",
+                r.span.line, r.span.col, op.name
+            ));
+        }
+        seen_rules.push((&r.when, &r.assert, r.span.line));
         let mut rule_callees = Vec::new();
         let wt = check_expr_collecting(prog, unit, &rule_env, &r.when, &mut rule_callees).map_err(
             |e| {
@@ -2240,6 +2251,30 @@ fn check_stmts(
                         span.line,
                         span.col,
                         diag_type(&ct)
+                    ));
+                }
+                if expr_is_trivially_false(cond) && !then_body.is_empty() {
+                    return Err(format!(
+                        "{}:{}: DEAD BRANCH: `if` condition is trivially false in unit `{}`",
+                        span.line, span.col, unit.name
+                    ));
+                }
+                if expr_is_trivially_true(cond) && !else_body.is_empty() {
+                    return Err(format!(
+                        "{}:{}: DEAD BRANCH: `else` branch after trivially true `if` condition in unit `{}`",
+                        span.line, span.col, unit.name
+                    ));
+                }
+                if let Some(Stmt::If {
+                    cond: inner_cond,
+                    span: inner_span,
+                    ..
+                }) = else_body.first()
+                    && inner_cond == cond
+                {
+                    return Err(format!(
+                        "{}:{}: shadowed `else if` condition in unit `{}` repeats the outer `if` condition at line {} and can never be taken",
+                        inner_span.line, inner_span.col, unit.name, span.line
                     ));
                 }
                 let mut then_env = env.clone();
