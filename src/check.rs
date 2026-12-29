@@ -359,6 +359,10 @@ pub struct ResolvedProgram {
 }
 
 impl ResolvedProgram {
+    pub fn c_symbol_table(&self) -> CSymbolTable {
+        c_symbol_table_for_units(&self.units)
+    }
+
     pub fn find_op(&self, qname: &str) -> Option<&OpDecl> {
         let (uname, idx) = self.op_index.get(qname)?;
         self.units
@@ -713,6 +717,196 @@ impl ResolvedProgram {
     }
 }
 
+const C_RESERVED_ORDINARY: &[&str] = &[
+    "main",
+    "cairn_rt_reset",
+    "cairn_rt_step",
+    "cairn_rt_trace",
+    "cairn_rt_extern_budget",
+    "cairn_rt_extern_fail",
+    "cairn_rt_suspend_rule_effects",
+    "cairn_rt_resume_rule_effects",
+    "cairn_rt_exec",
+    "cairn_i32_div",
+    "cairn_i32_rem",
+    "cairn_i64_div",
+    "cairn_i64_rem",
+    "__cairn_sdiv",
+    "__cairn_sdiv64",
+    "__cairn_srem",
+    "__cairn_srem64",
+    "TRACE_NAMES",
+    "TRACE_IS_IO",
+];
+
+fn alloc_unique_c_name(base: &str, used: &mut BTreeSet<String>) -> String {
+    let mut cand = base.to_string();
+    let mut n = 2usize;
+    while !used.insert(cand.clone()) {
+        cand = format!("{base}__{n}");
+        n += 1;
+    }
+    cand
+}
+
+/// Program-wide deterministic, injective C/LLVM symbol and macro table.
+///
+/// Preserves legacy `cairn_<unit>__<op>`, `cairn_<unit>_<Type>`,
+/// `cairn_extwrap_<unit>__<op>`, `cairn_eq_<tbase>`, and
+/// `CAIRN_<UNIT>_<TYPE>_<VARIANT>` spellings whenever they are collision-free,
+/// and disambiguates collisions deterministically across unit dot/underscore
+/// boundaries, cross-boundary type/op names, and case-colliding macros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CSymbolTable {
+    pub ops: BTreeMap<(String, String), String>,
+    pub types: BTreeMap<(String, String), String>,
+    pub extern_wrappers: BTreeMap<(String, String), String>,
+    pub struct_eqs: BTreeMap<(String, String), String>,
+    pub enum_macros: BTreeMap<(String, String, String), String>,
+}
+
+impl CSymbolTable {
+    pub fn op_symbol(&self, unit_name: &str, op_name: &str) -> String {
+        self.ops
+            .get(&(unit_name.to_string(), op_name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| format!("cairn_{}__{}", unit_name.replace('.', "_"), op_name))
+    }
+
+    pub fn type_name(&self, unit_name: &str, type_name: &str) -> String {
+        self.types
+            .get(&(unit_name.to_string(), type_name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| format!("cairn_{}_{}", unit_name.replace('.', "_"), type_name))
+    }
+
+    pub fn extern_wrapper(&self, unit_name: &str, op_name: &str) -> String {
+        self.extern_wrappers
+            .get(&(unit_name.to_string(), op_name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| {
+                format!("cairn_extwrap_{}__{}", unit_name.replace('.', "_"), op_name)
+            })
+    }
+
+    pub fn struct_eq_helper(&self, unit_name: &str, type_name: &str) -> String {
+        self.struct_eqs
+            .get(&(unit_name.to_string(), type_name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| format!("cairn_eq_{}", self.type_name(unit_name, type_name)))
+    }
+
+    pub fn enum_macro(&self, unit_name: &str, type_name: &str, variant: &str) -> String {
+        self.enum_macros
+            .get(&(
+                unit_name.to_string(),
+                type_name.to_string(),
+                variant.to_string(),
+            ))
+            .cloned()
+            .unwrap_or_else(|| {
+                format!(
+                    "CAIRN_{}_{}_{}",
+                    unit_name.replace('.', "_").to_uppercase(),
+                    type_name.to_uppercase(),
+                    variant.to_uppercase()
+                )
+            })
+    }
+}
+
+pub fn c_symbol_table_for_units(units: &[Unit]) -> CSymbolTable {
+    let mut used_ordinary: BTreeSet<String> = C_RESERVED_ORDINARY
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let mut ops = BTreeMap::new();
+    let mut native_ops: Vec<(&str, &OpDecl)> = Vec::new();
+    let mut extern_c_ops: Vec<(&str, &str)> = Vec::new();
+    let mut all_types: Vec<(&str, &TypeDecl)> = Vec::new();
+
+    for u in units {
+        for td in &u.types {
+            all_types.push((u.name.as_str(), td));
+            if let Some(fields) = td.fields() {
+                for f in fields {
+                    used_ordinary.insert(crate::llvm::c_ident(&f.name));
+                }
+            }
+        }
+        for op in &u.ops {
+            for p in &op.params {
+                used_ordinary.insert(crate::llvm::c_ident(&p.name));
+            }
+            match &op.body {
+                OpBody::ExternC { symbol } => {
+                    used_ordinary.insert(symbol.clone());
+                    ops.insert((u.name.clone(), op.name.clone()), symbol.clone());
+                    extern_c_ops.push((u.name.as_str(), op.name.as_str()));
+                }
+                OpBody::Native(_) | OpBody::ExternExec { .. } => {
+                    native_ops.push((u.name.as_str(), op));
+                }
+            }
+        }
+    }
+
+    native_ops.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    for (uname, op) in native_ops {
+        let base = c_symbol_for(uname, op);
+        let sym = alloc_unique_c_name(&base, &mut used_ordinary);
+        ops.insert((uname.to_string(), op.name.clone()), sym);
+    }
+
+    all_types.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    let mut types = BTreeMap::new();
+    for (uname, td) in &all_types {
+        let base = format!("cairn_{}_{}", uname.replace('.', "_"), td.name);
+        let tname = alloc_unique_c_name(&base, &mut used_ordinary);
+        types.insert(((*uname).to_string(), td.name.clone()), tname);
+    }
+
+    extern_c_ops.sort_unstable();
+    let mut extern_wrappers = BTreeMap::new();
+    for (uname, oname) in extern_c_ops {
+        let base = format!("cairn_extwrap_{}__{}", uname.replace('.', "_"), oname);
+        let wname = alloc_unique_c_name(&base, &mut used_ordinary);
+        extern_wrappers.insert((uname.to_string(), oname.to_string()), wname);
+    }
+
+    let mut struct_eqs = BTreeMap::new();
+    for (uname, td) in &all_types {
+        if td.fields().is_some() {
+            let tbase = &types[&((*uname).to_string(), td.name.clone())];
+            let eq_name = alloc_unique_c_name(&format!("cairn_eq_{tbase}"), &mut used_ordinary);
+            struct_eqs.insert(((*uname).to_string(), td.name.clone()), eq_name);
+        }
+    }
+
+    let mut used_macros = used_ordinary;
+    used_macros.insert("CAIRN_GENERATED_H".to_string());
+    let mut enum_macros = BTreeMap::new();
+    for (uname, td) in &all_types {
+        if let TypeKind::Enum { variants } = &td.kind {
+            let uprefix = uname.replace('.', "_").to_uppercase();
+            let tupper = td.name.to_uppercase();
+            for v in variants {
+                let base = format!("CAIRN_{uprefix}_{tupper}_{}", v.to_uppercase());
+                let mname = alloc_unique_c_name(&base, &mut used_macros);
+                enum_macros.insert(((*uname).to_string(), td.name.clone(), v.clone()), mname);
+            }
+        }
+    }
+
+    CSymbolTable {
+        ops,
+        types,
+        extern_wrappers,
+        struct_eqs,
+        enum_macros,
+    }
+}
+
 pub fn c_symbol_for(unit_name: &str, op: &OpDecl) -> String {
     match &op.body {
         OpBody::ExternC { symbol } => symbol.clone(),
@@ -844,9 +1038,16 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
                 ));
             }
             op_index.insert(qname.clone(), (u.name.clone(), idx));
-            trace_ids.insert(qname.clone(), next_trace_id);
+            trace_ids.insert(qname, next_trace_id);
             next_trace_id += 1;
-            c_symbols.insert(qname, c_symbol_for(&u.name, op));
+        }
+    }
+
+    let c_names = c_symbol_table_for_units(&ordered);
+    for u in &ordered {
+        for op in &u.ops {
+            let qname = format!("{}.{}", u.name, op.name);
+            c_symbols.insert(qname, c_names.op_symbol(&u.name, &op.name));
         }
     }
 

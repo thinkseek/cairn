@@ -1630,7 +1630,7 @@ fn collect_ids(toks: &[CTok], out: &mut BTreeSet<String>) {
 const QUALS: &str = "static inline const volatile register extern restrict";
 const BUILTINS: &str = "bool _Bool int signed unsigned short long char float double void int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t int8 int16 int32 int64 size_t ssize_t ptrdiff_t intptr_t uintptr_t wchar_t";
 
-fn build_cairn_types(prog: &ResolvedProgram) -> R<CTbl> {
+fn build_cairn_types(prog: &ResolvedProgram, c_names: &crate::check::CSymbolTable) -> R<CTbl> {
     let mut m = BTreeMap::new();
     for u in &prog.units {
         for td in &u.types {
@@ -1652,7 +1652,7 @@ fn build_cairn_types(prog: &ResolvedProgram) -> R<CTbl> {
                     });
                 }
             }
-            let base = crate::llvm::cairn_type_base(&u.name, &td.name);
+            let base = c_names.type_name(&u.name, &td.name);
             m.insert(
                 base,
                 CT {
@@ -2339,21 +2339,18 @@ struct Semantics<'a> {
 
 impl<'a> Semantics<'a> {
     fn new(prog: &'a ResolvedProgram, inputs: &[Vec<u8>]) -> Self {
+        let c_names = prog.c_symbol_table();
         let mut macros = BTreeMap::new();
         for u in &prog.units {
-            let up = u.name.replace('.', "_").to_uppercase();
             for td in &u.types {
                 if let TypeKind::Enum { variants } = &td.kind {
                     for (i, v) in variants.iter().enumerate() {
-                        macros.insert(
-                            format!("CAIRN_{up}_{}_{}", td.name.to_uppercase(), v.to_uppercase()),
-                            i as i64,
-                        );
+                        macros.insert(c_names.enum_macro(&u.name, &td.name, v), i as i64);
                     }
                 }
             }
         }
-        let (ct, initial) = match build_cairn_types(prog) {
+        let (ct, initial) = match build_cairn_types(prog, &c_names) {
             Ok(t) => (t, Vec::new()),
             Err(e) => (CTbl::new(), vec![e]),
         };

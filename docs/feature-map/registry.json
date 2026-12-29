@@ -199,6 +199,7 @@
         "src/verified_kernel.rs",
         "src/verify.rs",
         "tests/audit64_hardening.rs",
+        "tests/audit82_c_injectivity.rs",
         "tests/audit82_emitters.rs",
         "tests/audit82_hardening.rs",
         "tests/audit126_smt_cli.rs",
@@ -242,6 +243,7 @@
         "commits": [],
         "tests": [
           "tests/audit64_hardening.rs",
+          "tests/audit82_c_injectivity.rs",
           "tests/audit82_emitters.rs",
           "tests/audit82_hardening.rs",
           "tests/audit126_smt_cli.rs",
