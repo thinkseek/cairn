@@ -815,7 +815,14 @@ fn proof_diff_ignores_source_order_and_reports_signed_drift() {
     assert_eq!(changed.get("ok"), Some(&Json::Bool(false)));
     assert_eq!(changed.get("identical"), Some(&Json::Bool(false)));
     assert_eq!(changed.get("cases_delta"), Some(&Json::Number(-1)));
-    for field in ["ir_changed", "backend_changed", "sources_changed"] {
+    for field in [
+        "ir_changed",
+        "backend_changed",
+        "sources_changed",
+        "artifacts_changed",
+        "externs_changed",
+        "protocols_changed",
+    ] {
         assert_eq!(changed.get(field), Some(&Json::Bool(false)));
     }
     let drift_human = run_cairnc(
@@ -827,6 +834,44 @@ fn proof_diff_ignores_source_order_and_reports_signed_drift() {
     assert_eq!(drift_human.status.code(), Some(5));
     assert!(stdout_str(&drift_human).is_empty());
     assert!(stderr_str(&drift_human).contains("cases_delta=-1"));
+
+    // Artifact digest drift alone (same IR/backend/cases/sources) must report drift.
+    let (code, art_drift) = diff(with_json_field(
+        &reordered,
+        "native_archive_sha256",
+        Json::String("e".repeat(64)),
+    ));
+    assert_eq!(code, Some(5));
+    assert_eq!(art_drift.get("identical"), Some(&Json::Bool(false)));
+    assert_eq!(art_drift.get("artifacts_changed"), Some(&Json::Bool(true)));
+    for field in [
+        "ir_changed",
+        "backend_changed",
+        "sources_changed",
+        "externs_changed",
+        "protocols_changed",
+    ] {
+        assert_eq!(art_drift.get(field), Some(&Json::Bool(false)));
+    }
+
+    // Extern policy drift alone must never report identical=true.
+    let (code, ext_drift) = diff(with_json_field(
+        &reordered,
+        "extern_policy",
+        Json::String("allow_stubs".into()),
+    ));
+    assert_eq!(code, Some(5));
+    assert_eq!(ext_drift.get("identical"), Some(&Json::Bool(false)));
+    assert_eq!(ext_drift.get("externs_changed"), Some(&Json::Bool(true)));
+    for field in [
+        "ir_changed",
+        "backend_changed",
+        "sources_changed",
+        "artifacts_changed",
+        "protocols_changed",
+    ] {
+        assert_eq!(ext_drift.get(field), Some(&Json::Bool(false)));
+    }
 
     // IR + backend drift => exit 5 with accurate flags.
     let mut drifted = with_json_field(

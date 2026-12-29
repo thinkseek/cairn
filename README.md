@@ -164,26 +164,28 @@ Proofs must list `emitted_targets` (an empty list means no optional sources); ea
 ## CLI Contract & Environment Controls
 
 ```text
+cairnc lint <file.ca...> [--json]
 cairnc check <file.ca...> [--json]
 cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs]
              [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>]
-             [--emit-ts] [--emit-py] [--emit-all] [--json]
+             [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]
 cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs]
               [--lock <cairn.lock.json>] [--json]
 cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
 cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
+cairnc proof diff <old.proof.json> <new.proof.json> [--json]
 cairnc self-verify [--json]
 ```
 
 | Exit Code | Status | Meaning |
 | ---: | :--- | :--- |
-| `0` | `Ok` | Command succeeded (including `--lock` cache hit and valid proof) |
+| `0` | `Ok` | Command succeeded (including clean `lint`, `--lock` cache hit, valid proof, and identical `proof diff`) |
 | `2` | `Usage` | Unknown subcommand/flag or invalid CLI argument |
-| `3` | `Check` | File read, parse, type, DAG, effect, or budget violation |
+| `3` | `Check` | File read, parse, type, DAG, effect, budget, or `lint` anti-bloat violation |
 | `4` | `Verify` | SMT or native counterexample, fail-closed missing extern, or toolchain failure |
-| `5` | `Drift` | Lockfile mismatch/tamper or invalid/mismatched `cairn.proof.json` |
+| `5` | `Drift` | Lockfile mismatch/tamper, invalid/mismatched `cairn.proof.json`, or `proof diff` drift |
 
-Key environment flags (`1` / `true` / `yes`): `CAIRN_REQUIRE_SMT=1`, `CAIRN_DISABLE_SMT=1`, `CAIRN_SMT_BIN=<path>`, `CAIRN_REQUIRE_LLVM=1`, `CAIRN_FORCE_C99_FALLBACK=1`.
+Key environment flags (`1` / `true` / `yes`): `CAIRN_REQUIRE_SMT=1`, `CAIRN_DISABLE_SMT=1`, `CAIRN_SMT_BIN=<path>`, `CAIRN_REQUIRE_LLVM=1`, `CAIRN_FORCE_C99_FALLBACK=1`, `CAIRN_PR_BASE=<git-ref>` (for local PR bloat checks via `scripts/check-cairn.py`).
 
 See [`docs/CAIRN-MANUAL.tree.md`](docs/CAIRN-MANUAL.tree.md) for the concise SSOT compiler specification.
 

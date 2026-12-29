@@ -47,21 +47,9 @@ op normalize_envelope(env: GuardEnvelope) -> GuardEnvelope
   rule   when true => out.policy_code == env.policy_code
 {
   if env.attempts < 0 {
-    return GuardEnvelope {
-      risk: env.risk,
-      tool_id: env.tool_id,
-      attempts: 0,
-      budget_tag: env.budget_tag,
-      policy_code: env.policy_code
-    };
+    return GuardEnvelope { attempts: 0, ..env };
   }
-  return GuardEnvelope {
-    risk: env.risk,
-    tool_id: env.tool_id,
-    attempts: env.attempts,
-    budget_tag: env.budget_tag,
-    policy_code: env.policy_code
-  };
+  return env;
 }
 
 // Native caller of the >16B struct op plus field-by-field struct equality inside

@@ -374,12 +374,7 @@ impl CliOutcome {
 enum ExecOutcome {
     Standard(CliOutcome),
     Lint(Vec<LintWarning>),
-    ProofDiff {
-        ir_changed: bool,
-        backend_changed: bool,
-        cases_delta: i64,
-        sources_changed: bool,
-    },
+    ProofDiff(ProofDiffReport),
     ProofSummary(ProofSummary),
 }
 
@@ -428,19 +423,7 @@ fn main() -> ExitCode {
             let (json, name) = (cmd.is_json(), cmd.command_name());
             match execute(cmd) {
                 Ok(ExecOutcome::Lint(warnings)) => report_lint(warnings, json).to_exit_code(),
-                Ok(ExecOutcome::ProofDiff {
-                    ir_changed,
-                    backend_changed,
-                    cases_delta,
-                    sources_changed,
-                }) => report_proof_diff(
-                    ir_changed,
-                    backend_changed,
-                    cases_delta,
-                    sources_changed,
-                    json,
-                )
-                .to_exit_code(),
+                Ok(ExecOutcome::ProofDiff(diff)) => report_proof_diff(&diff, json).to_exit_code(),
                 Ok(ExecOutcome::Standard(out)) => {
                     println!(
                         "{}",
@@ -869,34 +852,99 @@ fn load_and_check(files: &[PathBuf]) -> Result<CheckedProgram, CliError> {
     Ok((prog, digests, ir_sha256))
 }
 
-type LintWarning = (String, &'static str, &'static str);
+struct LintWarning {
+    op: String,
+    code: &'static str,
+    message: &'static str,
+}
+
 type LintSink<'a> = dyn FnMut(&'static str, &'static str) + 'a;
 
-fn report_proof_diff(
+struct ProofDiffReport {
     ir_changed: bool,
     backend_changed: bool,
     cases_delta: i64,
     sources_changed: bool,
-    json: bool,
-) -> ExitStatus {
-    let identical = !ir_changed && !backend_changed && cases_delta == 0 && !sources_changed;
+    artifacts_changed: bool,
+    externs_changed: bool,
+    protocols_changed: bool,
+}
+
+impl ProofDiffReport {
+    const fn identical(&self) -> bool {
+        !self.ir_changed
+            && !self.backend_changed
+            && self.cases_delta == 0
+            && !self.sources_changed
+            && !self.artifacts_changed
+            && !self.externs_changed
+            && !self.protocols_changed
+    }
+}
+
+fn diff_proofs(old: &cairn::proof::ProofChain, new: &cairn::proof::ProofChain) -> ProofDiffReport {
+    let delta = i128::from(new.verified_cases) - i128::from(old.verified_cases);
+    let cases_delta = i64::try_from(delta).unwrap_or(if delta > 0 { i64::MAX } else { i64::MIN });
+    let artifacts_changed = old.compiler != new.compiler
+        || old.verify_llvm_ir_sha256 != new.verify_llvm_ir_sha256
+        || old.release_llvm_ir_sha256 != new.release_llvm_ir_sha256
+        || old.native_archive_sha256 != new.native_archive_sha256
+        || old.header_sha256 != new.header_sha256
+        || old.rust_sha256 != new.rust_sha256
+        || old.go_package != new.go_package
+        || old.go_sha256 != new.go_sha256
+        || old.ts_sha256 != new.ts_sha256
+        || old.py_sha256 != new.py_sha256;
+    let externs_changed = old.extern_policy != new.extern_policy
+        || old.extern_stubbed != new.extern_stubbed
+        || old.extern_inputs != new.extern_inputs
+        || old.extern_bindings != new.extern_bindings;
+    ProofDiffReport {
+        ir_changed: old.canonical_ir_sha256 != new.canonical_ir_sha256,
+        backend_changed: old.backend != new.backend,
+        cases_delta,
+        sources_changed: old.sources != new.sources,
+        artifacts_changed,
+        externs_changed,
+        protocols_changed: old.protocols != new.protocols,
+    }
+}
+
+fn report_proof_diff(diff: &ProofDiffReport, json: bool) -> ExitStatus {
+    let identical = diff.identical();
     if json {
         let report = Json::Object(vec![
             ("schema".into(), Json::String(CLI_SCHEMA.into())),
             ("command".into(), Json::String("proof diff".into())),
             ("ok".into(), Json::Bool(identical)),
             ("identical".into(), Json::Bool(identical)),
-            ("ir_changed".into(), Json::Bool(ir_changed)),
-            ("backend_changed".into(), Json::Bool(backend_changed)),
-            ("cases_delta".into(), Json::Number(cases_delta)),
-            ("sources_changed".into(), Json::Bool(sources_changed)),
+            ("ir_changed".into(), Json::Bool(diff.ir_changed)),
+            ("backend_changed".into(), Json::Bool(diff.backend_changed)),
+            ("cases_delta".into(), Json::Number(diff.cases_delta)),
+            ("sources_changed".into(), Json::Bool(diff.sources_changed)),
+            (
+                "artifacts_changed".into(),
+                Json::Bool(diff.artifacts_changed),
+            ),
+            ("externs_changed".into(), Json::Bool(diff.externs_changed)),
+            (
+                "protocols_changed".into(),
+                Json::Bool(diff.protocols_changed),
+            ),
         ]);
         println!("{}", report.to_json());
     } else if identical {
         println!("cairnc proof diff: identical");
     } else {
         eprintln!(
-            "cairnc proof diff: drift (ir_changed={ir_changed}, backend_changed={backend_changed}, cases_delta={cases_delta}, sources_changed={sources_changed})"
+            "cairnc proof diff: drift (ir_changed={}, backend_changed={}, cases_delta={}, sources_changed={}, artifacts_changed={}, externs_changed={}, protocols_changed={})",
+            diff.ir_changed,
+            diff.backend_changed,
+            diff.cases_delta,
+            diff.sources_changed,
+            diff.artifacts_changed,
+            diff.externs_changed,
+            diff.protocols_changed
         );
     }
     if identical {
@@ -914,6 +962,19 @@ fn load_proof_for_diff(path: &Path) -> Result<cairn::proof::ProofChain, CliError
     let mut proof = parse_proof(&text)
         .map_err(|e| CliError::new(CliErrorKind::Input, format!("{}: {e}", path.display())))?;
     proof.sources.sort_unstable();
+    proof.extern_stubbed.sort_unstable();
+    proof.extern_inputs.sort_unstable();
+    proof.extern_bindings.sort_by(|a, b| {
+        (&a.op, &a.c_symbol, &a.command, a.boundary_rules).cmp(&(
+            &b.op,
+            &b.c_symbol,
+            &b.command,
+            b.boundary_rules,
+        ))
+    });
+    proof
+        .protocols
+        .sort_by(|a, b| (&a.unit, &a.name).cmp(&(&b.unit, &b.name)));
     Ok(proof)
 }
 
@@ -922,11 +983,11 @@ fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
     if json {
         let items = warnings
             .into_iter()
-            .map(|(op, code, message)| {
+            .map(|w| {
                 Json::Object(vec![
-                    ("op".into(), Json::String(op)),
-                    ("code".into(), Json::String(code.into())),
-                    ("message".into(), Json::String(message.into())),
+                    ("op".into(), Json::String(w.op)),
+                    ("code".into(), Json::String(w.code.into())),
+                    ("message".into(), Json::String(w.message.into())),
                 ])
             })
             .collect();
@@ -940,8 +1001,8 @@ fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
     } else if ok {
         println!("cairnc lint: OK");
     } else {
-        for (op, code, message) in warnings {
-            eprintln!("{op}: {code}: {message}");
+        for w in warnings {
+            eprintln!("{}: {}: {}", w.op, w.code, w.message);
         }
     }
     if ok {
@@ -969,7 +1030,13 @@ fn lint(files: &[PathBuf]) -> Result<Vec<LintWarning>, CliError> {
                 continue;
             };
             let name = format!("{}.{}", unit.name, op.name);
-            let mut warn = |code, message| warnings.push((name.clone(), code, message));
+            let mut warn = |code, message| {
+                warnings.push(LintWarning {
+                    op: name.clone(),
+                    code,
+                    message,
+                })
+            };
             if op.budget.steps > 64 {
                 let checked_op = checked_unit
                     .ops
@@ -1314,15 +1381,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
         Command::ProofDiff { old, new, .. } => {
             let old = load_proof_for_diff(&old)?;
             let new = load_proof_for_diff(&new)?;
-            let delta = i128::from(new.verified_cases) - i128::from(old.verified_cases);
-            let cases_delta =
-                i64::try_from(delta).unwrap_or(if delta > 0 { i64::MAX } else { i64::MIN });
-            Ok(ExecOutcome::ProofDiff {
-                ir_changed: old.canonical_ir_sha256 != new.canonical_ir_sha256,
-                backend_changed: old.backend != new.backend,
-                cases_delta,
-                sources_changed: old.sources != new.sources,
-            })
+            Ok(ExecOutcome::ProofDiff(diff_proofs(&old, &new)))
         }
         Command::ProofVerify {
             proof_path,

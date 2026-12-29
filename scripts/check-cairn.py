@@ -157,6 +157,44 @@ def run_rust_gates() -> None:
         or payload.get("command") != "self-verify"
     ):
         fail(f"cairnc self-verify --json unexpected payload: {payload!r}")
+    run_repo_cairn_lint(env)
+
+
+LINT_UNIT_GROUPS = (
+    ("spec/intent/kernel.ca",),
+    ("examples/spawn-lease-protocol/lease_protocol.ca",),
+    ("examples/fintech-ledger/ledger.ca",),
+    ("examples/safety-bms/bms.ca",),
+    (
+        "examples/pa/approval.ca",
+        "examples/pa/guard.ca",
+        "examples/pa/policy_struct.ca",
+        "examples/pa/tools.ca",
+    ),
+    (
+        "examples/cairnx-exchange/kernel/types.ca",
+        "examples/cairnx-exchange/kernel/fees.ca",
+        "examples/cairnx-exchange/kernel/risk.ca",
+        "examples/cairnx-exchange/kernel/matching.ca",
+        "examples/cairnx-exchange/kernel/liquidation.ca",
+    ),
+)
+
+
+def run_repo_cairn_lint(env: dict[str, str]) -> None:
+    for group in LINT_UNIT_GROUPS:
+        args = ["cargo", "run", "--offline", "--quiet", "--bin", "cairnc", "--", "lint", *group, "--json"]
+        proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
+        if proc.returncode != 0 or proc.stderr:
+            sys.stderr.write(proc.stdout)
+            sys.stderr.write(proc.stderr)
+            fail(f"cairnc lint failed on {' '.join(group)}")
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            fail(f"cairnc lint invalid JSON on {' '.join(group)}: {exc}")
+        if payload.get("ok") is not True or payload.get("warnings") != []:
+            fail(f"cairnc lint unexpected output on {' '.join(group)}: {payload!r}")
 
 
 def detect_backend_label() -> str:
