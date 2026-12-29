@@ -593,3 +593,165 @@ fn lint_reports_body_warnings_but_not_rules_or_spreads() {
         Some(&Json::Array(vec![]))
     );
 }
+
+#[test]
+fn lint_skips_struct_copy_bloat_for_cross_struct_projections() {
+    let dir = TempDir::new("lint_cross_struct");
+    let src = r#"unit demo v1
+    type State = { tracking: bool, mtime_ms: i64, now_ms: i64, rounds: i32 }
+    type StepInput = { tracking: bool, mtime_ms: i64, now_ms: i64, grace_ms: i64 }
+
+    op make_state(now_ms: i64) -> State
+      budget mem <= 0B, steps <= 8
+    {
+      return State { tracking: true, mtime_ms: now_ms, now_ms: now_ms, rounds: 1 };
+    }
+
+    op consume(req: StepInput) -> bool
+      budget mem <= 0B, steps <= 8
+    {
+      return req.tracking;
+    }
+
+    op project_param(s: State, grace_ms: i64) -> bool
+      budget mem <= 0B, steps <= 32
+    {
+      return consume(StepInput {
+        tracking: s.tracking,
+        mtime_ms: s.mtime_ms,
+        now_ms: s.now_ms,
+        grace_ms: grace_ms
+      });
+    }
+
+    op project_lets(s: State, grace_ms: i64) -> StepInput
+      budget mem <= 0B, steps <= 48
+    {
+      let from_lit: State = State { tracking: false, mtime_ms: 1i64, now_ms: 2i64, rounds: 0 };
+      let from_ident: State = s;
+      let from_call: State = make_state(s.now_ms);
+      let ok1: bool = consume(StepInput {
+        tracking: from_lit.tracking,
+        mtime_ms: from_lit.mtime_ms,
+        now_ms: from_lit.now_ms,
+        grace_ms: grace_ms
+      });
+      let ok2: bool = consume(StepInput {
+        tracking: from_ident.tracking,
+        mtime_ms: from_ident.mtime_ms,
+        now_ms: from_ident.now_ms,
+        grace_ms: grace_ms
+      });
+      if ok1 && ok2 {
+        return StepInput {
+          tracking: from_call.tracking,
+          mtime_ms: from_call.mtime_ms,
+          now_ms: from_call.now_ms,
+          grace_ms: grace_ms
+        };
+      }
+      let s: StepInput = StepInput {
+        tracking: s.tracking,
+        mtime_ms: s.mtime_ms,
+        now_ms: s.now_ms,
+        grace_ms: grace_ms
+      };
+      return s;
+    }"#;
+    fs::write(dir.path().join("demo.ca"), src).unwrap();
+
+    let out = run_cairnc(dir.path(), &["lint", "demo.ca", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_str(&out),
+        stderr_str(&out)
+    );
+    let report = parse_single_json_line(&out);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(report.get("warnings"), Some(&Json::Array(vec![])));
+}
+
+#[test]
+fn lint_flags_same_struct_copy_bloat_for_params_lets_and_shadowing() {
+    let dir = TempDir::new("lint_same_struct");
+    let src = r#"unit demo v1
+    type S = { a: i32, b: i32, c: i32, d: i32 }
+    type Other = { a: i32, b: i32, c: i32, extra: i32 }
+
+    op make_s(v: i32) -> S
+      budget mem <= 0B, steps <= 8
+    {
+      return S { a: v, b: v, c: v, d: 0 };
+    }
+
+    op from_param(s: S) -> S
+      budget mem <= 0B, steps <= 16
+    {
+      return S { a: s.a, b: s.b, c: s.c, d: 1 };
+    }
+
+    op from_let_lit(v: i32) -> S
+      budget mem <= 0B, steps <= 16
+    {
+      let s: S = S { a: v, b: v, c: v, d: 0 };
+      return S { a: s.a, b: s.b, c: s.c, d: 1 };
+    }
+
+    op from_let_ident(s: S) -> S
+      budget mem <= 0B, steps <= 16
+    {
+      let alias: S = s;
+      return S { a: alias.a, b: alias.b, c: alias.c, d: 1 };
+    }
+
+    op from_let_call(v: i32) -> S
+      budget mem <= 0B, steps <= 32
+    {
+      let s: S = make_s(v);
+      return S { a: s.a, b: s.b, c: s.c, d: 1 };
+    }
+
+    op shadow_restores_scope(s: S, flag: bool) -> S
+      budget mem <= 0B, steps <= 32
+    {
+      if flag {
+        let s: Other = Other { a: s.a, b: s.b, c: s.c, extra: 1 };
+        return S { a: s.a, b: s.b, c: s.c, d: 2 };
+      }
+      return S { a: s.a, b: s.b, c: s.c, d: 3 };
+    }"#;
+    fs::write(dir.path().join("demo.ca"), src).unwrap();
+
+    let out = run_cairnc(dir.path(), &["lint", "demo.ca", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        stdout_str(&out),
+        stderr_str(&out)
+    );
+    let report = parse_single_json_line(&out);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(false)));
+    let warnings = report.get("warnings").unwrap().as_array().unwrap();
+    let pairs: Vec<(&str, &str)> = warnings
+        .iter()
+        .map(|w| {
+            (
+                w.get("op").and_then(Json::as_str).unwrap(),
+                w.get("code").and_then(Json::as_str).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("demo.from_param", "struct_copy_bloat"),
+            ("demo.from_let_lit", "struct_copy_bloat"),
+            ("demo.from_let_ident", "struct_copy_bloat"),
+            ("demo.from_let_call", "struct_copy_bloat"),
+            ("demo.shadow_restores_scope", "struct_copy_bloat"),
+        ]
+    );
+}
