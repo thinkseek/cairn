@@ -415,9 +415,28 @@ fn format_proof_summary_human(summary: &ProofSummary) -> String {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let json_hint = detect_json_flag(&args);
-    let cmd_hint = detect_command_name(&args);
+    let raw: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    let lossy: Vec<String> = raw
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let json_hint = detect_json_flag(&lossy);
+    let cmd_hint = detect_command_name(&lossy);
+    let args = match raw
+        .into_iter()
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(args) => args,
+        Err(bad) => {
+            let err = CliError::usage(format!(
+                "command-line argument is not valid UTF-8: {}",
+                bad.to_string_lossy()
+            ));
+            emit_error(&cmd_hint, &err, json_hint);
+            return err.exit_status().to_exit_code();
+        }
+    };
     match parse_args(&args) {
         Ok(cmd) => {
             let (json, name) = (cmd.is_json(), cmd.command_name());
@@ -897,6 +916,7 @@ fn diff_proofs(old: &cairn::proof::ProofChain, new: &cairn::proof::ProofChain) -
         || old.py_sha256 != new.py_sha256;
     let externs_changed = old.extern_policy != new.extern_policy
         || old.extern_stubbed != new.extern_stubbed
+        || old.has_stub_list() != new.has_stub_list()
         || old.extern_inputs != new.extern_inputs
         || old.extern_bindings != new.extern_bindings;
     ProofDiffReport {

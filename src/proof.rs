@@ -51,6 +51,13 @@ pub struct ProofChain {
     pub protocols: Vec<ProtocolProofRecord>,
 }
 
+impl ProofChain {
+    /// True when the parsed proof JSON explicitly carried `extern_stubbed`.
+    pub fn has_stub_list(&self) -> bool {
+        self.has_stub_list
+    }
+}
+
 /// One `extern` declaration bound into the proof (`extern_bindings` entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternBinding {

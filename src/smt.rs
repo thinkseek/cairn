@@ -106,48 +106,114 @@ fn resolve_executable(cmd: &Path) -> Option<PathBuf> {
 /// not change the pure return-value semantics encoded by SMT, so they never
 /// disable SMT rule/vacuity/tautology proving for the op.
 pub fn op_is_smt_eligible(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
-    if !matches!(op.body, OpBody::Native(_)) {
-        return false;
-    }
-    let mut visited = BTreeSet::new();
-    callees_all_native(prog, unit, op, &mut visited)
+    op_eligible(prog, unit, op, &mut BTreeMap::new(), always_local_ok)
 }
 
-fn callees_all_native(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    op: &OpDecl,
-    visited: &mut BTreeSet<String>,
-) -> bool {
+fn always_local_ok(_op: &OpDecl, _stmts: &[Stmt]) -> bool {
+    true
+}
+
+struct EligibleFrame<'a> {
+    q: String,
+    ok: bool,
+    callees: Vec<(&'a Unit, &'a OpDecl)>,
+    next: usize,
+}
+
+fn eligible_frame<'a>(
+    prog: &'a ResolvedProgram,
+    unit: &'a Unit,
+    op: &'a OpDecl,
+    local_ok: fn(&OpDecl, &[Stmt]) -> bool,
+) -> EligibleFrame<'a> {
     let q = format!("{}.{}", unit.name, op.name);
-    if !visited.insert(q) {
-        return true;
-    }
     let OpBody::Native(stmts) = &op.body else {
-        return false;
+        return EligibleFrame {
+            q,
+            ok: false,
+            callees: Vec::new(),
+            next: 0,
+        };
     };
+    let mut ok = local_ok(op, stmts);
     let mut callees = Vec::new();
-    collect_stmts_callees(stmts, &mut callees);
-    for r in &op.rules {
-        collect_expr_callees(&r.when, &mut callees);
-        collect_expr_callees(&r.assert, &mut callees);
-    }
-    for callee_name in callees {
-        let Some(target_q) = prog.resolve_callee(unit, &callee_name) else {
-            return false;
-        };
-        let Some(target_op) = prog.find_op(&target_q) else {
-            return false;
-        };
-        let (owner_name, _) = &prog.op_index[&target_q];
-        let Some(owner_unit) = prog.units.iter().find(|u| &u.name == owner_name) else {
-            return false;
-        };
-        if !callees_all_native(prog, owner_unit, target_op, visited) {
-            return false;
+    if ok {
+        let mut names = Vec::new();
+        collect_stmts_callees(stmts, &mut names);
+        for r in &op.rules {
+            collect_expr_callees(&r.when, &mut names);
+            collect_expr_callees(&r.assert, &mut names);
+        }
+        for name in names {
+            let resolved = prog.resolve_callee(unit, &name).and_then(|tq| {
+                let target = prog.find_op(&tq)?;
+                let (owner_name, _) = prog.op_index.get(&tq)?;
+                let owner = prog.units.iter().find(|u| &u.name == owner_name)?;
+                Some((owner, target))
+            });
+            match resolved {
+                Some(callee) => callees.push(callee),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
         }
     }
-    true
+    EligibleFrame {
+        q,
+        ok,
+        callees,
+        next: 0,
+    }
+}
+
+fn op_eligible<'a>(
+    prog: &'a ResolvedProgram,
+    unit: &'a Unit,
+    op: &'a OpDecl,
+    memo: &mut BTreeMap<String, bool>,
+    local_ok: fn(&OpDecl, &[Stmt]) -> bool,
+) -> bool {
+    let root_q = format!("{}.{}", unit.name, op.name);
+    if let Some(&v) = memo.get(&root_q) {
+        return v;
+    }
+    let mut on_stack: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<EligibleFrame<'a>> = vec![eligible_frame(prog, unit, op, local_ok)];
+    on_stack.insert(root_q.clone());
+    while let Some(top) = stack.last() {
+        if !top.ok || top.next >= top.callees.len() {
+            let done = stack.pop().expect("non-empty eligibility stack");
+            memo.insert(done.q.clone(), done.ok);
+            on_stack.remove(&done.q);
+            if !done.ok
+                && let Some(parent) = stack.last_mut()
+            {
+                parent.ok = false;
+            }
+            continue;
+        }
+        let (cu, cop) = top.callees[top.next];
+        let cq = format!("{}.{}", cu.name, cop.name);
+        if let Some(&v) = memo.get(&cq) {
+            let parent = stack.last_mut().expect("non-empty eligibility stack");
+            if v {
+                parent.next += 1;
+            } else {
+                parent.ok = false;
+            }
+            continue;
+        }
+        if on_stack.contains(&cq) {
+            stack.last_mut().expect("non-empty eligibility stack").next += 1;
+            continue;
+        }
+        stack.last_mut().expect("non-empty eligibility stack").next += 1;
+        on_stack.insert(cq);
+        stack.push(eligible_frame(prog, cu, cop, local_ok));
+    }
+    memo.get(&root_q).copied().unwrap_or(false)
 }
 
 fn collect_stmts_callees(stmts: &[Stmt], out: &mut Vec<String>) {
@@ -244,9 +310,6 @@ pub struct ProtocolProofRecord {
 /// Summary of an SMT verification pass across a program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmtReport {
-    pub solver_name: &'static str,
-    pub proved_ops: usize,
-    pub proved_rules: usize,
     pub proved_protocols: usize,
     pub proved_protocol_invariants: usize,
     pub inductive_protocols: usize,
@@ -255,15 +318,15 @@ pub struct SmtReport {
 
 /// Verify every SMT-eligible op's rules and every `protocol` block in `prog`.
 pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<SmtReport, String> {
-    let mut proved_ops = 0usize;
-    let mut proved_rules = 0usize;
     let mut protocols = Vec::new();
+    let mut smt_memo: BTreeMap<String, bool> = BTreeMap::new();
+    let mut lia_memo: BTreeMap<String, bool> = BTreeMap::new();
     let require_smt = std::env::var("CAIRN_REQUIRE_SMT")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
     for unit in &prog.units {
         for op in &unit.ops {
-            if !op_is_smt_eligible(prog, unit, op) {
+            if !op_eligible(prog, unit, op, &mut smt_memo, always_local_ok) {
                 if require_smt && !op.rules.is_empty() {
                     return Err(format!(
                         "CAIRN_REQUIRE_SMT=1: op `{}.{}` declares `rule`s that cannot be verified via SMT (non-native body or extern/impure callee); fail closed instead of falling back to the representative grid",
@@ -273,21 +336,15 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
                 continue;
             }
             if op.rules.is_empty() {
-                proved_ops += 1;
                 continue;
             }
-            verify_op_smt(prog, unit, op, solver)?;
-            proved_ops += 1;
-            proved_rules += op.rules.len();
+            verify_op_smt(prog, unit, op, solver, &mut lia_memo)?;
         }
         for proto in &unit.protocols {
             protocols.push(verify_protocol_smt(prog, unit, proto, solver)?);
         }
     }
     Ok(SmtReport {
-        solver_name: solver.name,
-        proved_ops,
-        proved_rules,
         proved_protocols: protocols.len(),
         proved_protocol_invariants: protocols.iter().map(|p| p.invariants.len()).sum(),
         inductive_protocols: protocols.iter().filter(|p| p.inductive).count(),
@@ -416,49 +473,21 @@ fn stmts_are_lia(stmts: &[Stmt]) -> bool {
     })
 }
 
+fn lia_local_ok(op: &OpDecl, stmts: &[Stmt]) -> bool {
+    stmts_are_lia(stmts)
+        && op
+            .rules
+            .iter()
+            .all(|r| expr_is_lia(&r.when) && expr_is_lia(&r.assert))
+}
+
 fn op_is_lia_eligible(
     prog: &ResolvedProgram,
     unit: &Unit,
     op: &OpDecl,
-    visited: &mut BTreeSet<String>,
+    memo: &mut BTreeMap<String, bool>,
 ) -> bool {
-    let q = format!("{}.{}", unit.name, op.name);
-    if !visited.insert(q) {
-        return true;
-    }
-    let OpBody::Native(stmts) = &op.body else {
-        return false;
-    };
-    if !stmts_are_lia(stmts) {
-        return false;
-    }
-    for r in &op.rules {
-        if !expr_is_lia(&r.when) || !expr_is_lia(&r.assert) {
-            return false;
-        }
-    }
-    let mut callees = Vec::new();
-    collect_stmts_callees(stmts, &mut callees);
-    for r in &op.rules {
-        collect_expr_callees(&r.when, &mut callees);
-        collect_expr_callees(&r.assert, &mut callees);
-    }
-    for callee_name in callees {
-        let Some(target_q) = prog.resolve_callee(unit, &callee_name) else {
-            return false;
-        };
-        let Some(target_op) = prog.find_op(&target_q) else {
-            return false;
-        };
-        let (owner_name, _) = &prog.op_index[&target_q];
-        let Some(owner_unit) = prog.units.iter().find(|u| &u.name == owner_name) else {
-            return false;
-        };
-        if !op_is_lia_eligible(prog, owner_unit, target_op, visited) {
-            return false;
-        }
-    }
-    true
+    op_eligible(prog, unit, op, memo, lia_local_ok)
 }
 
 /// Maximum `repeat N` count that the SMT encoder will unroll. Bounds
@@ -471,6 +500,29 @@ pub const MAX_SMT_REPEAT_UNROLL: u32 = 1024;
 /// `repeat 256 { repeat 256 { ... } }` from hanging even though each loop is
 /// individually under [`MAX_SMT_REPEAT_UNROLL`].
 pub const MAX_SMT_TOTAL_UNROLL: u32 = 2048;
+
+/// Hard cap on fresh SSA symbols emitted by one SMT encoder (fail-closed).
+pub const MAX_SMT_FRESH_VARS: usize = 100_000;
+
+/// Hard cap on generated SMT declaration bytes (fail-closed anti-OOM).
+pub const MAX_SMT_DECLS_BYTES: usize = 8 * 1024 * 1024;
+
+fn smt_val_key(val: &SmtVal) -> String {
+    match val {
+        SmtVal::Bool(s) => format!("b:{s}"),
+        SmtVal::I32(s) => format!("i32:{s}"),
+        SmtVal::I64(s) => format!("i64:{s}"),
+        SmtVal::Enum { unit, name, sym } => format!("e:{unit}.{name}:{sym}"),
+        SmtVal::Struct { unit, name, fields } => {
+            let mut out = format!("s:{unit}.{name}{{");
+            for (k, v) in fields {
+                let _ = write!(out, "{k}={},", smt_val_key(v));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
 
 /// Prefix for alpha-renamed `let` bindings in the SMT encoder. `$` is legal in
 /// SMT-LIB2 simple symbols but cannot appear in a Cairn identifier, so these
@@ -626,12 +678,25 @@ fn smt_rename_stmts(
     out
 }
 
+fn call_target<'b>(prog: &'b ResolvedProgram, unit: &Unit, callee: &str) -> (&'b Unit, &'b OpDecl) {
+    let q = prog.resolve_callee(unit, callee).expect("callee");
+    let op = prog.find_op(&q).expect("target op");
+    let (owner_name, _) = &prog.op_index[&q];
+    let owner = prog
+        .units
+        .iter()
+        .find(|u| &u.name == owner_name)
+        .expect("owner unit");
+    (owner, op)
+}
+
 struct SmtBuilder<'a> {
     prog: &'a ResolvedProgram,
     logic: SmtLogic,
     decls: String,
     next_id: usize,
     repeat_budget: u32,
+    call_cache: BTreeMap<(String, String), SmtVal>,
     error: Option<String>,
 }
 
@@ -643,6 +708,7 @@ impl<'a> SmtBuilder<'a> {
             decls: String::new(),
             next_id: 0,
             repeat_budget: MAX_SMT_TOTAL_UNROLL,
+            call_cache: BTreeMap::new(),
             error: None,
         }
     }
@@ -660,6 +726,12 @@ impl<'a> SmtBuilder<'a> {
     fn fresh(&mut self, prefix: &str) -> String {
         let id = self.next_id;
         self.next_id += 1;
+        if self.next_id > MAX_SMT_FRESH_VARS || self.decls.len() > MAX_SMT_DECLS_BYTES {
+            self.set_error(format!(
+                "SMT encoding exceeded hard cap ({MAX_SMT_FRESH_VARS} fresh vars / {MAX_SMT_DECLS_BYTES} decl bytes)"
+            ));
+            return format!("_cap_{id}");
+        }
         format!("_{prefix}_{id}")
     }
 
@@ -1103,23 +1175,7 @@ impl<'a> SmtBuilder<'a> {
                     }
                 }
             }
-            Expr::Call { callee, args } => {
-                let q = self.prog.resolve_callee(unit, callee).expect("callee");
-                let target_op = self.prog.find_op(&q).expect("target op");
-                let (owner_name, _) = &self.prog.op_index[&q];
-                let owner_unit = self
-                    .prog
-                    .units
-                    .iter()
-                    .find(|u| &u.name == owner_name)
-                    .expect("owner unit");
-                let mut call_env = BTreeMap::new();
-                for (p, a) in target_op.params.iter().zip(args) {
-                    let av = self.eval_expr(unit, env, a);
-                    call_env.insert(p.name.clone(), av);
-                }
-                self.eval_op_body(owner_unit, target_op, call_env)
-            }
+            Expr::Call { callee, args } => self.eval_call(unit, env, callee, args),
             Expr::StructLit { name, fields, .. } => {
                 let owner = self
                     .prog
@@ -1165,6 +1221,80 @@ impl<'a> SmtBuilder<'a> {
         }
     }
 
+    fn eval_call(
+        &mut self,
+        unit: &Unit,
+        env: &BTreeMap<String, SmtVal>,
+        callee: &str,
+        args: &[Expr],
+    ) -> SmtVal {
+        if self.error.is_some() {
+            let (target_unit, target_op) = call_target(self.prog, unit, callee);
+            let ret_ty = self
+                .prog
+                .resolve_type(target_unit, &target_op.ret)
+                .expect("ret ty");
+            return self.default_val(&ret_ty);
+        }
+        let (mut cur_unit, mut cur_op) = call_target(self.prog, unit, callee);
+        let mut call_env = BTreeMap::new();
+        for (p, a) in cur_op.params.iter().zip(args) {
+            let av = self.eval_expr(unit, env, a);
+            call_env.insert(p.name.clone(), av);
+        }
+        let mut pending: Vec<(String, String)> = Vec::new();
+        let v = loop {
+            if self.error.is_some() {
+                let ret_ty = self
+                    .prog
+                    .resolve_type(cur_unit, &cur_op.ret)
+                    .expect("ret ty");
+                break self.default_val(&ret_ty);
+            }
+            let mut arg_sig = String::new();
+            for p in &cur_op.params {
+                if let Some(v) = call_env.get(&p.name) {
+                    let _ = write!(arg_sig, "{};", smt_val_key(v));
+                }
+            }
+            let key = (format!("{}.{}", cur_unit.name, cur_op.name), arg_sig);
+            if let Some(cached) = self.call_cache.get(&key) {
+                break cached.clone();
+            }
+            pending.push(key);
+            let tail = match &cur_op.body {
+                OpBody::Native(stmts) if stmts.len() == 1 => match &stmts[0] {
+                    Stmt::Return { expr, .. } => Some(expr),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(Expr::Call {
+                callee: next_callee,
+                args: next_args,
+            }) = tail
+            {
+                let (next_unit, next_op) = call_target(self.prog, cur_unit, next_callee);
+                let mut next_env = BTreeMap::new();
+                for (p, a) in next_op.params.iter().zip(next_args) {
+                    let av = self.eval_expr(cur_unit, &call_env, a);
+                    next_env.insert(p.name.clone(), av);
+                }
+                cur_unit = next_unit;
+                cur_op = next_op;
+                call_env = next_env;
+                continue;
+            }
+            break self.eval_op_body(cur_unit, cur_op, call_env);
+        };
+        if self.error.is_none() {
+            for key in pending {
+                self.call_cache.insert(key, v.clone());
+            }
+        }
+        v
+    }
+
     fn eval_op_body(
         &mut self,
         unit: &Unit,
@@ -1172,6 +1302,9 @@ impl<'a> SmtBuilder<'a> {
         mut env: BTreeMap<String, SmtVal>,
     ) -> SmtVal {
         let ret_ty = self.prog.resolve_type(unit, &op.ret).expect("ret ty");
+        if self.error.is_some() {
+            return self.default_val(&ret_ty);
+        }
         let mut ret_val = self.default_val(&ret_ty);
         let mut returned = "false".to_string();
         let OpBody::Native(stmts) = &op.body else {
@@ -1450,6 +1583,19 @@ fn smt_symbol_for_path(path: &[String]) -> String {
     out
 }
 
+type ParamLeaf = (String, String, ResolvedType);
+
+fn push_param_leaf(
+    leaves: &mut Option<&mut Vec<ParamLeaf>>,
+    label: &str,
+    sym: &str,
+    ty: &ResolvedType,
+) {
+    if let Some(out) = leaves.as_deref_mut() {
+        out.push((label.to_string(), sym.to_string(), ty.clone()));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn declare_param(
     prog: &ResolvedProgram,
@@ -1459,13 +1605,13 @@ fn declare_param(
     ty: &ResolvedType,
     logic: SmtLogic,
     decls: &mut String,
-    leaves: &mut Vec<(String, String, ResolvedType)>,
+    mut leaves: Option<&mut Vec<ParamLeaf>>,
 ) -> SmtVal {
     let sym = smt_symbol_for_path(sym_path);
     match ty {
         ResolvedType::Bool => {
             let _ = writeln!(decls, "(declare-const {sym} Bool)");
-            leaves.push((label_prefix.to_string(), sym.clone(), ResolvedType::Bool));
+            push_param_leaf(&mut leaves, label_prefix, &sym, &ResolvedType::Bool);
             SmtVal::Bool(sym)
         }
         ResolvedType::I32 => {
@@ -1475,7 +1621,7 @@ fn declare_param(
             } else {
                 let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 32))");
             }
-            leaves.push((label_prefix.to_string(), sym.clone(), ResolvedType::I32));
+            push_param_leaf(&mut leaves, label_prefix, &sym, &ResolvedType::I32);
             SmtVal::I32(sym)
         }
         ResolvedType::I64 => {
@@ -1485,7 +1631,7 @@ fn declare_param(
             } else {
                 let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 64))");
             }
-            leaves.push((label_prefix.to_string(), sym.clone(), ResolvedType::I64));
+            push_param_leaf(&mut leaves, label_prefix, &sym, &ResolvedType::I64);
             SmtVal::I64(sym)
         }
         ResolvedType::Enum {
@@ -1505,7 +1651,7 @@ fn declare_param(
                     vs.len() as u32
                 );
             }
-            leaves.push((label_prefix.to_string(), sym.clone(), ty.clone()));
+            push_param_leaf(&mut leaves, label_prefix, &sym, ty);
             SmtVal::Enum {
                 unit: eunit.clone(),
                 name: ename.clone(),
@@ -1524,11 +1670,20 @@ fn declare_param(
                 let fp = if label_prefix.is_empty() {
                     fd.name.clone()
                 } else {
-                    format!("{label_prefix}__{}", fd.name)
+                    format!("{label_prefix}.{}", fd.name)
                 };
                 let mut child_path = sym_path.to_vec();
                 child_path.push(fd.name.clone());
-                let fv = declare_param(prog, u, &fp, &child_path, &fty, logic, decls, leaves);
+                let fv = declare_param(
+                    prog,
+                    u,
+                    &fp,
+                    &child_path,
+                    &fty,
+                    logic,
+                    decls,
+                    leaves.as_deref_mut(),
+                );
                 fields.insert(fd.name.clone(), fv);
             }
             SmtVal::Struct {
@@ -1540,29 +1695,17 @@ fn declare_param(
     }
 }
 
-fn collect_val_leaves(prefix: &str, val: &SmtVal, out: &mut Vec<(String, String)>) {
-    match val {
-        SmtVal::Bool(s) | SmtVal::I32(s) | SmtVal::I64(s) | SmtVal::Enum { sym: s, .. } => {
-            out.push((prefix.to_string(), s.clone()));
-        }
-        SmtVal::Struct { fields, .. } => {
-            for (k, v) in fields {
-                collect_val_leaves(&format!("{prefix}.{k}"), v, out);
-            }
-        }
-    }
-}
-
 fn verify_op_smt(
     prog: &ResolvedProgram,
     unit: &Unit,
     op: &OpDecl,
     solver: &SmtSolver,
+    lia_memo: &mut BTreeMap<String, bool>,
 ) -> Result<(), String> {
     if solver.name != "z3" {
         return verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv);
     }
-    if op_is_lia_eligible(prog, unit, op, &mut BTreeSet::new()) {
+    if op_is_lia_eligible(prog, unit, op, lia_memo) {
         return verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Lia);
     }
     match verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Nia) {
@@ -1632,7 +1775,7 @@ fn verify_op_smt_with_logic(
             &pty,
             logic,
             &mut header,
-            &mut param_leaves,
+            Some(&mut param_leaves),
         );
         env.insert(p.name.clone(), pval);
     }
@@ -1661,7 +1804,6 @@ fn verify_op_smt_with_logic(
         // Tautology probe: evaluate the assertion with a fresh, unconstrained
         // `out` value so postconditions like `out == out + 0` are detected even
         // though the real output satisfies them.
-        let mut fresh_leaves = Vec::new();
         let fresh_out = declare_param(
             prog,
             unit,
@@ -1670,7 +1812,7 @@ fn verify_op_smt_with_logic(
             &out_ty,
             logic,
             &mut builder.decls,
-            &mut fresh_leaves,
+            None,
         );
         let mut fresh_env = env.clone();
         fresh_env.insert("out".to_string(), fresh_out);
@@ -1698,8 +1840,8 @@ fn verify_op_smt_with_logic(
         ));
     }
 
-    let mut out_leaves = Vec::new();
-    collect_val_leaves("out", &out_val, &mut out_leaves);
+    let mut out_leaves: Vec<TypedLeaf> = Vec::new();
+    collect_typed_val_leaves("out", &out_val, &mut out_leaves);
 
     // Batch soundness, non-vacuity, and tautology checks for all rules of this op
     // in ONE incremental solver invocation:
@@ -1756,14 +1898,14 @@ fn verify_op_smt_with_logic(
                 emit_check_sat(&mut q, solver, timeout_ms);
                 let mut get_syms: Vec<String> =
                     param_leaves.iter().map(|(_, s, _)| s.clone()).collect();
-                for (_, s) in &out_leaves {
+                for (_, s, _) in &out_leaves {
                     get_syms.push(s.clone());
                 }
                 if !get_syms.is_empty() {
                     let _ = writeln!(q, "(get-value ({}))", get_syms.join(" "));
                 }
                 let witness_out = run_smt_solver(solver, &q, timeout_ms).unwrap_or_default();
-                let witness = format_witness(&witness_out, &param_leaves, &out_leaves);
+                let witness = format_witness(prog, &witness_out, &param_leaves, &out_leaves);
                 return Err(format!(
                     "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
                      COUNTEREXAMPLE: rule #{idx} violated (line {line}, SMT {} / {})\n  \
@@ -2102,9 +2244,10 @@ fn run_smt_solver(solver: &SmtSolver, script: &str, timeout_ms: u64) -> Result<S
 }
 
 fn format_witness(
+    prog: &ResolvedProgram,
     stdout: &str,
-    params: &[(String, String, ResolvedType)],
-    outs: &[(String, String)],
+    params: &[ParamLeaf],
+    outs: &[TypedLeaf],
 ) -> String {
     let mut vals: BTreeMap<String, String> = BTreeMap::new();
     for line in stdout.lines().skip(1) {
@@ -2127,13 +2270,19 @@ fn format_witness(
         }
     }
     let mut s = String::new();
-    for (label, sym, _) in params {
+    for (label, sym, ty) in params {
         let v = vals.get(sym).map_or("?", String::as_str);
-        let _ = writeln!(s, "  param {} = {v}", label.replace("__", "."));
+        let enum_info = match ty {
+            ResolvedType::Enum { unit, name } => Some((unit.clone(), name.clone())),
+            _ => None,
+        };
+        let pretty = format_typed_atom(prog, v, &enum_info);
+        let _ = writeln!(s, "  param {label} = {pretty}");
     }
-    for (label, sym) in outs {
+    for (label, sym, enum_info) in outs {
         let v = vals.get(sym).map_or("?", String::as_str);
-        let _ = writeln!(s, "  {label} = {v}");
+        let pretty = format_typed_atom(prog, v, enum_info);
+        let _ = writeln!(s, "  {label} = {pretty}");
     }
     s
 }
@@ -2293,11 +2442,11 @@ fn verify_protocol_smt(
             SmtLogic::Bv,
         );
     }
-    let mut visited = BTreeSet::new();
-    let lia_ok = op_is_lia_eligible(prog, init_unit, init_op, &mut visited)
+    let mut lia_memo = BTreeMap::new();
+    let lia_ok = op_is_lia_eligible(prog, init_unit, init_op, &mut lia_memo)
         && steps
             .iter()
-            .all(|(su, so)| op_is_lia_eligible(prog, su, so, &mut visited))
+            .all(|(su, so)| op_is_lia_eligible(prog, su, so, &mut lia_memo))
         && proto.invariants.iter().all(|inv| expr_is_lia(&inv.expr));
     if lia_ok {
         return verify_protocol_smt_with_logic(
@@ -2358,7 +2507,7 @@ fn verify_protocol_smt_with_logic(
             &pty,
             logic,
             &mut header,
-            &mut init_leaves,
+            Some(&mut init_leaves),
         );
         init_env.insert(p.name.clone(), pv);
     }
@@ -2396,7 +2545,7 @@ fn verify_protocol_smt_with_logic(
                     &pty,
                     logic,
                     &mut header,
-                    &mut sleaves,
+                    Some(&mut sleaves),
                 );
                 senv.insert(p.name.clone(), pv);
             }
@@ -2449,7 +2598,7 @@ fn verify_protocol_smt_with_logic(
         &state_ty,
         logic,
         &mut header,
-        &mut ind_leaves,
+        Some(&mut ind_leaves),
     );
     let act_ind = declare_action_sym("_act_ind", steps.len(), logic, &mut header);
     let mut ind_cands = Vec::with_capacity(steps.len());
@@ -2466,7 +2615,7 @@ fn verify_protocol_smt_with_logic(
                 &pty,
                 logic,
                 &mut header,
-                &mut ind_leaves,
+                Some(&mut ind_leaves),
             );
             senv.insert(p.name.clone(), pv);
         }
@@ -2561,7 +2710,7 @@ fn verify_protocol_smt_with_logic(
                 let mut state_leaves = Vec::with_capacity(*t + 1);
                 for st_val in &states[..=*t] {
                     let mut leaves = Vec::new();
-                    collect_typed_val_leaves("", st_val, &mut leaves);
+                    collect_typed_val_leaves("state", st_val, &mut leaves);
                     for (_, s, _) in &leaves {
                         get_syms.push(s.clone());
                     }
