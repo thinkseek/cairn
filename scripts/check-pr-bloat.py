@@ -52,9 +52,12 @@ def is_prod_rust(rel: str) -> bool:
 def format_rust_in_memory(source: str, edition: str, label: str) -> str:
     if not source.strip():
         return ""
-    proc = subprocess.run(
-        ["rustfmt", f"--edition={edition}"], input=source, capture_output=True, text=True, check=False
-    )
+    try:
+        proc = subprocess.run(
+            ["rustfmt", f"--edition={edition}"], input=source, capture_output=True, text=True, check=False
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("rustfmt not found on PATH; install rustfmt to run PR anti-bloat gate") from exc
     if proc.returncode != 0:
         raise RuntimeError(f"rustfmt failed on {label}: {(proc.stderr or proc.stdout).strip()}")
     return proc.stdout

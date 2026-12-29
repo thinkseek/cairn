@@ -465,6 +465,26 @@ protocol Partial {
         .replace("\"inductive\":false", "\"inductive\":true");
     assert_ne!(forged, proof);
     let _ = parse_proof(&forged).expect("forged statuses must still parse consistently");
+    // Forged protocol statuses must also be flagged by `cairnc proof diff`.
+    let forged_path = dir.join("forged.proof.json");
+    fs::write(&forged_path, &forged).unwrap();
+    let diff_out = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(&dir)
+        .args([
+            "proof",
+            "diff",
+            "cairn.proof.json",
+            "forged.proof.json",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(5), "{diff_out:?}");
+    let diff_json = parse_json(std::str::from_utf8(&diff_out.stdout).unwrap()).unwrap();
+    assert_eq!(diff_json.get("identical"), Some(&Json::Bool(false)));
+    assert_eq!(diff_json.get("protocols_changed"), Some(&Json::Bool(true)));
+    assert_eq!(diff_json.get("ir_changed"), Some(&Json::Bool(false)));
+
     fs::write(&path, forged).unwrap();
     let bad = verify_with_solver();
     assert_eq!(bad.status.code(), Some(5), "{bad:?}");

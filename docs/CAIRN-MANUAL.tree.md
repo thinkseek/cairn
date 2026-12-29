@@ -40,6 +40,6 @@ thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零�
 │   └── Domains     ──> 跨领域零 FFI 5 后端旗舰实例：`examples/cairnx-exchange/`（8,300+ LOC 4 语言端到端可运行衍生品清算交易所，5-unit DAG + Z3 2^64 证明 + Go WAL/SSE + Browser TS + Python 压测审计 + Rust 独立验真，`tests/cairnx_kernel.rs` + `run_e2e.py`）、`examples/fintech-ledger/ledger.ca`（金融手续费守恒/保证金风控/订单状态机）与 `examples/safety-bms/bms.ca`（嵌入式 EV BMS 急停联锁与热降额，`tests/domain_examples.rs`）
 │
 └── 4_Verification_Gate (离线确定性门禁 · <5s)
-    ├── `scripts/check-cairn.py`    ──> 卫生检查 + `docs/feature-map/registry.json` 零野文件 + 自举 SHA-256 校验 + 防写肥门禁（离线自检 + PR CI / `CAIRN_PR_BASE` 差量执行）+ `cargo test --offline` + `cargo clippy --offline --all-targets -- -D warnings` + `cairnc self-verify --json`
+    ├── `scripts/check-cairn.py`    ──> 卫生检查 + `docs/feature-map/registry.json` 零野文件 + 自举 SHA-256 校验 + 防写肥门禁（离线自检 + PR CI / `CAIRN_PR_BASE` 差量执行）+ `cargo test --offline` + `cargo clippy --offline --all-targets -- -D warnings` + `cairnc self-verify --json` + 全仓 `.ca` 零告警 `cairnc lint`
     └── `scripts/check-pr-bloat.py` ──> PR 内存 `rustfmt` 差量 LOC（防单行压缩绕过且免疫未改文件漂移）+ `src/**/*.rs` 触达/新增文件数上限 + 新增 `#[allow(...)]`/横幅注释拦截
 ```
