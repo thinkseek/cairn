@@ -236,7 +236,43 @@ fn enumerate_values(
 const C_MAX_RECURSION: usize = 128;
 const C_MAX_TOKENS: usize = 100_000;
 const MAX_PARAM_COUNT: usize = 64;
-const SEMANTIC_FUEL: usize = 5_000_000;
+/// Per-case fuel budget: each individual semantic case (native op execution
+/// plus its bound C callee) gets a fresh budget so large-arity valid ops
+/// cannot exhaust a shared counter.
+const SEMANTIC_FUEL_PER_CASE: usize = 5_000_000;
+/// Generous program-wide safety cap bounding total semantic work.
+const SEMANTIC_FUEL_OVERALL: usize = 500_000_000;
+
+/// Split fuel tracker: `case` resets for every representative argument tuple,
+/// `overall` is shared across the whole semantic verification pass.
+struct Fuel {
+    case: usize,
+    overall: usize,
+}
+
+impl Fuel {
+    fn new(overall: usize) -> Self {
+        Self { case: 0, overall }
+    }
+
+    fn reset_case(&mut self) {
+        self.case = SEMANTIC_FUEL_PER_CASE;
+    }
+
+    fn burn(&mut self, n: usize) -> Result<(), String> {
+        let case = self
+            .case
+            .checked_sub(n)
+            .ok_or_else(|| "semantic evaluation fuel exhausted".to_string())?;
+        let overall = self
+            .overall
+            .checked_sub(n)
+            .ok_or_else(|| "semantic re-verification overall fuel budget exhausted".to_string())?;
+        self.case = case;
+        self.overall = overall;
+        Ok(())
+    }
+}
 
 fn walk_param_cases(
     per_param: &[Vec<Value>],
@@ -283,7 +319,7 @@ pub fn verify_proof_semantics(
     extern_inputs: &[Vec<u8>],
 ) -> Result<(), String> {
     let sem = Semantics::new(prog, extern_inputs);
-    let mut fuel = SEMANTIC_FUEL;
+    let mut fuel = Fuel::new(SEMANTIC_FUEL_OVERALL);
 
     for unit in &prog.units {
         for op in &unit.ops {
@@ -306,6 +342,7 @@ pub fn verify_proof_semantics(
                 per_param.push(enumerate_values(prog, unit, &p.ty, &pd.domain)?);
             }
             walk_param_cases(&per_param, &mut |args| {
+                fuel.reset_case();
                 let mut interp = Interp::new(&sem, stubbed_symbols, &mut fuel);
                 interp.record_traces = needs_trace_check;
                 let out = interp.exec_op(unit, op, args.to_vec())?;
@@ -336,7 +373,7 @@ struct Interp<'s, 'p> {
     trace: Vec<i32>,
     trace_overflow: bool,
     record_traces: bool,
-    fuel: &'s mut usize,
+    fuel: &'s mut Fuel,
     depth: usize,
 }
 
@@ -344,7 +381,7 @@ impl<'s, 'p> Interp<'s, 'p> {
     fn new(
         sem: &'s Semantics<'p>,
         stubbed_symbols: &'s BTreeSet<String>,
-        fuel: &'s mut usize,
+        fuel: &'s mut Fuel,
     ) -> Self {
         Self {
             sem,
@@ -358,11 +395,7 @@ impl<'s, 'p> Interp<'s, 'p> {
     }
 
     fn burn(&mut self, n: usize) -> Result<(), String> {
-        let remaining = (*self.fuel)
-            .checked_sub(n)
-            .ok_or_else(|| "semantic evaluation fuel exhausted".to_string())?;
-        *self.fuel = remaining;
-        Ok(())
+        self.fuel.burn(n)
     }
 
     fn record_trace(&mut self, id: i32) {
@@ -441,13 +474,30 @@ impl<'s, 'p> Interp<'s, 'p> {
                     let out = if self.stubbed_symbols.contains(symbol) {
                         default_value(self.sem.prog, unit, &op.ret)?
                     } else {
+                        let expected_params: Vec<CType> = op
+                            .params
+                            .iter()
+                            .map(|p| {
+                                self.sem
+                                    .prog
+                                    .resolve_type(unit, &p.ty)
+                                    .map_err(|e| format!("resolve param type: {}", e.message()))
+                                    .and_then(|r| ctype_from_resolved(&r))
+                            })
+                            .collect::<Result<_, String>>()?;
+                        let expected_ret = ctype_from_resolved(&ret_rty)?;
                         let cargs: Vec<CVal> = args
                             .iter()
                             .map(|v| value_to_loose_cval(self.sem.prog, v))
                             .collect::<Result<_, String>>()?;
-                        let ret_cval = self
-                            .sem
-                            .call_c_function(symbol, &cargs, self.fuel, self.depth, None)?;
+                        let ret_cval = self.sem.call_c_function(
+                            symbol,
+                            &cargs,
+                            self.fuel,
+                            self.depth,
+                            None,
+                            Some((&expected_params, &expected_ret)),
+                        )?;
                         cval_to_value(self.sem.prog, &ret_cval, &ret_rty)?
                     };
                     // The generated extern wrapper enforces boundary rules at
@@ -993,34 +1043,6 @@ fn convert_cval(val: &CVal, target: &CType) -> Result<CVal, String> {
     }
 }
 
-fn default_cval(prog: &ResolvedProgram, ty: &CType) -> Result<CVal, String> {
-    match ty {
-        CType::Bool => Ok(CVal::Bool(false)),
-        CType::I32 => Ok(CVal::Int(0, CType::I32)),
-        CType::I64 => Ok(CVal::Int(0, CType::I64)),
-        CType::Struct { unit, name } => {
-            let fields = prog
-                .structs
-                .get(&(unit.clone(), name.clone()))
-                .ok_or_else(|| format!("unknown struct type `{unit}.{name}`"))?;
-            let owner = prog
-                .units
-                .iter()
-                .find(|u| &u.name == unit)
-                .ok_or_else(|| format!("missing owner unit `{unit}`"))?;
-            let mut map = BTreeMap::new();
-            for fd in fields {
-                let rty = prog
-                    .resolve_type(owner, &fd.ty)
-                    .map_err(|e| format!("resolve field type: {}", e.message()))?;
-                let cty = ctype_from_resolved(&rty)?;
-                map.insert(c_ident(&fd.name), default_cval(prog, &cty)?);
-            }
-            Ok(CVal::Struct(map))
-        }
-    }
-}
-
 fn ctype_from_resolved(ty: &ResolvedType) -> Result<CType, String> {
     match ty {
         ResolvedType::Bool => Ok(CType::Bool),
@@ -1205,22 +1227,31 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
                 k += 1;
             }
             let rest = text[j..k].trim();
-            let valid_include = if let Some(after) = rest.strip_prefix('<') {
-                after.find('>').is_some_and(|pos| {
-                    let tail = after[pos + 1..].trim();
-                    tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")
-                })
-            } else if let Some(after) = rest.strip_prefix('"') {
-                after.find('"').is_some_and(|pos| {
-                    let tail = after[pos + 1..].trim();
-                    tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")
-                })
-            } else {
-                false
-            };
-            if !valid_include {
+            if rest.starts_with('"') {
+                return Err(format!(
+                    "line {line}: quoted C `#include \"...\"` directive `{rest}` is not supported (only pure standard system headers are allowed)"
+                ));
+            }
+            let Some(after) = rest.strip_prefix('<') else {
                 return Err(format!(
                     "line {line}: malformed C `#include` directive `{rest}`"
+                ));
+            };
+            let Some(pos) = after.find('>') else {
+                return Err(format!(
+                    "line {line}: malformed C `#include` directive `{rest}`"
+                ));
+            };
+            let header = &after[..pos];
+            let tail = after[pos + 1..].trim();
+            if !(tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")) {
+                return Err(format!(
+                    "line {line}: malformed C `#include` directive `{rest}`"
+                ));
+            }
+            if !matches!(header, "stdint.h" | "stdbool.h" | "stddef.h" | "limits.h") {
+                return Err(format!(
+                    "line {line}: unsupported C system header `#include <{header}>` (allowed headers: <stdint.h>, <stdbool.h>, <stddef.h>, <limits.h>)"
                 ));
             }
             i = k;
@@ -1494,6 +1525,8 @@ struct Semantics<'a> {
     tu_statics: Vec<BTreeMap<String, CFunction>>,
     /// Fail-closed diagnostics for duplicate or invalid global definitions.
     c_name_errors: BTreeMap<String, String>,
+    /// Names of C functions/prototypes declared in any bound input.
+    c_declared_names: BTreeSet<String>,
     macros: BTreeMap<String, i64>,
     c_errors: Vec<String>,
     binary_input_present: bool,
@@ -1525,6 +1558,7 @@ impl<'a> Semantics<'a> {
             cfuncs: BTreeMap::new(),
             tu_statics: Vec::new(),
             c_name_errors: BTreeMap::new(),
+            c_declared_names: BTreeSet::new(),
             macros,
             c_errors: Vec::new(),
             binary_input_present: false,
@@ -1544,7 +1578,8 @@ impl<'a> Semantics<'a> {
             let tu_id = sem.tu_statics.len();
             sem.tu_statics.push(BTreeMap::new());
             match sem.parse_c_translation_unit(text, tu_id) {
-                Ok(funcs) => {
+                Ok((funcs, declared)) => {
+                    sem.c_declared_names.extend(declared);
                     for f in funcs {
                         if f.is_static {
                             if sem.tu_statics[tu_id].contains_key(&f.name) {
@@ -1634,9 +1669,10 @@ impl<'a> Semantics<'a> {
         &mut self,
         text: &str,
         tu_id: usize,
-    ) -> Result<Vec<CFunction>, String> {
+    ) -> Result<(Vec<CFunction>, BTreeSet<String>), String> {
         let toks = lex_c(text)?;
         let mut funcs = Vec::new();
+        let mut declared = BTreeSet::new();
         let mut i = 0usize;
         while i < toks.len() {
             if toks[i].is_punct(";") {
@@ -1667,11 +1703,90 @@ impl<'a> Semantics<'a> {
                 return Err("unterminated C top-level declaration".into());
             };
             if !is_fn {
-                // Prototype / typedef / global declaration: not a definition.
-                i = at + 1;
-                continue;
+                let decl = &toks[start..at];
+                if decl.is_empty() {
+                    i = at + 1;
+                    continue;
+                }
+                // Benign type declarations: `typedef ...;` or forward
+                // `struct/union/enum Tag;` declarations carry no runtime
+                // semantics for the interpreter.
+                let benign_type = decl[0].is_ident("typedef")
+                    || (matches!(
+                        decl.first().and_then(CTok::ident),
+                        Some("struct" | "union" | "enum")
+                    ) && decl.len() == 2
+                        && decl[1].ident().is_some());
+                if benign_type {
+                    for t in decl {
+                        if let Some(id) = t.ident() {
+                            declared.insert(id.to_string());
+                        }
+                    }
+                    i = at + 1;
+                    continue;
+                }
+                // Function prototypes are declarations, not definitions; accept
+                // them but record the name so magic constants cannot shadow them.
+                if let Some(pname) = c_function_prototype_name(decl) {
+                    declared.insert(pname);
+                    i = at + 1;
+                    continue;
+                }
+                return Err(format!(
+                    "line {}: unsupported C top-level non-function declaration (global variables/initializers are not supported)",
+                    decl[0].line
+                ));
             }
             let header = &toks[start..at];
+            let is_type_prefix = matches!(
+                header.first().and_then(CTok::ident),
+                Some("typedef" | "struct" | "union" | "enum")
+            );
+            if is_type_prefix && !header.iter().any(|t| t.is_punct("(")) {
+                // `struct S { ... };` / `typedef struct { ... } Name;`
+                let mut brace_depth = 1i32;
+                let mut j = at + 1;
+                while j < toks.len() && brace_depth > 0 {
+                    if toks[j].is_punct("{") {
+                        brace_depth += 1;
+                    } else if toks[j].is_punct("}") {
+                        brace_depth -= 1;
+                    }
+                    j += 1;
+                }
+                if brace_depth != 0 {
+                    return Err(format!(
+                        "line {}: unterminated C type declaration",
+                        toks[at].line
+                    ));
+                }
+                if header[0].is_ident("typedef") {
+                    while j < toks.len() && !toks[j].is_punct(";") {
+                        j += 1;
+                    }
+                    if j >= toks.len() {
+                        return Err(format!(
+                            "line {}: unterminated C typedef declaration",
+                            toks[at].line
+                        ));
+                    }
+                    i = j + 1;
+                } else if j < toks.len() && toks[j].is_punct(";") {
+                    i = j + 1;
+                } else {
+                    return Err(format!(
+                        "line {}: unsupported C top-level global declaration with brace initializer",
+                        toks[start].line
+                    ));
+                }
+                for t in &toks[start..i] {
+                    if let Some(id) = t.ident() {
+                        declared.insert(id.to_string());
+                    }
+                }
+                continue;
+            }
             if header.last().is_none_or(|t| !t.is_punct(")")) {
                 return Err(format!(
                     "line {}: unsupported C top-level brace construct",
@@ -1733,6 +1848,7 @@ impl<'a> Semantics<'a> {
                 ));
             }
             let body = toks[body_start..j - 1].to_vec();
+            declared.insert(name.to_string());
             funcs.push(CFunction {
                 name: name.to_string(),
                 ret_type,
@@ -1744,7 +1860,7 @@ impl<'a> Semantics<'a> {
             });
             i = j;
         }
-        Ok(funcs)
+        Ok((funcs, declared))
     }
 
     fn parse_c_params(&self, toks: &[CTok]) -> Result<Vec<(String, CType)>, String> {
@@ -1828,14 +1944,42 @@ impl<'a> Semantics<'a> {
         &self,
         name: &str,
         args: &[CVal],
-        fuel: &mut usize,
+        fuel: &mut Fuel,
         depth: usize,
         caller_tu: Option<usize>,
+        expected_sig: Option<(&[CType], &CType)>,
     ) -> Result<CVal, String> {
         if depth > C_MAX_RECURSION {
             return Err("semantic C interpreter recursion depth exceeded".into());
         }
         let f = self.resolve_c_function(name, caller_tu)?;
+        if let Some((expected_params, expected_ret)) = expected_sig {
+            if f.params.len() != expected_params.len() {
+                return Err(format!(
+                    "semantic re-verification: C signature mismatch for extern symbol `{name}`: Cairn declares {} parameter(s) but C definition has {} (line {})",
+                    expected_params.len(),
+                    f.params.len(),
+                    f.line
+                ));
+            }
+            for (idx, ((pname, pty), expected)) in
+                f.params.iter().zip(expected_params.iter()).enumerate()
+            {
+                if pty != expected {
+                    return Err(format!(
+                        "semantic re-verification: C signature mismatch for extern symbol `{name}`: parameter #{} (`{pname}`) has type {pty:?}, but Cairn declaration expects {expected:?} (line {})",
+                        idx + 1,
+                        f.line
+                    ));
+                }
+            }
+            if &f.ret_type != expected_ret {
+                return Err(format!(
+                    "semantic re-verification: C signature mismatch for extern symbol `{name}`: C return type is {:?}, but Cairn declaration expects {expected_ret:?} (line {})",
+                    f.ret_type, f.line
+                ));
+            }
+        }
         if args.len() != f.params.len() {
             return Err(format!(
                 "C function `{name}` expects {} args, got {} (line {})",
@@ -1846,7 +1990,7 @@ impl<'a> Semantics<'a> {
         }
         let mut frame = BTreeMap::new();
         for ((pname, pty), arg) in f.params.iter().zip(args) {
-            frame.insert(pname.clone(), (pty.clone(), convert_cval(arg, pty)?));
+            frame.insert(pname.clone(), (pty.clone(), Some(convert_cval(arg, pty)?)));
         }
         let mut cx = Cx {
             toks: &f.body,
@@ -1898,24 +2042,25 @@ const MAX_CAST_LOOKAHEAD: usize = 32;
 struct Cx<'a> {
     toks: &'a [CTok],
     pos: usize,
-    scopes: Vec<BTreeMap<String, (CType, CVal)>>,
-    fuel: &'a mut usize,
+    scopes: Vec<BTreeMap<String, (CType, Option<CVal>)>>,
+    fuel: &'a mut Fuel,
     evaluate: bool,
     rec_depth: usize,
     tu_id: usize,
 }
 
-fn c_dummy() -> CVal {
-    CVal::Int(0, CType::I32)
+fn c_typed_dummy(ty: &CType) -> CVal {
+    match ty {
+        CType::Bool => CVal::Bool(false),
+        CType::I32 => CVal::Int(0, CType::I32),
+        CType::I64 => CVal::Int(0, CType::I64),
+        CType::Struct { .. } => CVal::Struct(BTreeMap::new()),
+    }
 }
 
 impl<'a> Cx<'a> {
     fn burn(&mut self) -> Result<(), String> {
-        let remaining = (*self.fuel)
-            .checked_sub(1)
-            .ok_or_else(|| "semantic C evaluation fuel exhausted".to_string())?;
-        *self.fuel = remaining;
-        Ok(())
+        self.fuel.burn(1)
     }
 
     fn enter_rec(&mut self) -> Result<(), String> {
@@ -1974,7 +2119,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<(CType, CVal)> {
+    fn lookup(&self, name: &str) -> Option<(CType, Option<CVal>)> {
         self.scopes
             .iter()
             .rev()
@@ -2119,7 +2264,7 @@ impl<'a> Cx<'a> {
                 self.pos += 1;
                 let rhs = self.parse_expr(sem, depth)?;
                 self.expect_punct(";")?;
-                let (root_ty, _) = self
+                let (root_ty, root_val) = self
                     .lookup(&root)
                     .ok_or_else(|| format!("assignment to unknown C variable `{root}`"))?;
                 let target_ty = if fields.is_empty() {
@@ -2137,15 +2282,15 @@ impl<'a> Cx<'a> {
                 let new_val = if op == "=" {
                     rhs
                 } else {
+                    if !matches!(target_ty, CType::I32 | CType::I64) {
+                        return Err("compound assignment target is not integer".into());
+                    }
                     let old_val = if fields.is_empty() {
-                        self.lookup(&root)
-                            .map(|(_, v)| v)
-                            .ok_or_else(|| format!("unknown C variable `{root}`"))?
+                        root_val
+                            .ok_or_else(|| format!("read of uninitialized C variable `{root}`"))?
                     } else {
-                        let mut v = self
-                            .lookup(&root)
-                            .map(|(_, v)| v)
-                            .ok_or_else(|| format!("unknown C variable `{root}`"))?;
+                        let mut v = root_val
+                            .ok_or_else(|| format!("read of uninitialized C variable `{root}`"))?;
                         for f in &fields {
                             let CVal::Struct(map) = v else {
                                 return Err("field assignment on non-struct".into());
@@ -2157,42 +2302,27 @@ impl<'a> Cx<'a> {
                         }
                         v
                     };
-                    let CVal::Int(old, _) = old_val else {
-                        return Err("compound assignment target is not integer".into());
-                    };
-                    let (a, ty) = cval_as_int(&rhs)?;
-                    let res = match op {
-                        "+=" => old.wrapping_add(a),
-                        "-=" => old.wrapping_sub(a),
-                        "*=" => old.wrapping_mul(a),
-                        "/=" => {
-                            if a == 0 {
-                                return Err("C division by zero".into());
-                            }
-                            old.wrapping_div(a)
-                        }
-                        "%=" => {
-                            if a == 0 {
-                                return Err("C remainder by zero".into());
-                            }
-                            old.wrapping_rem(a)
-                        }
+                    let binop = match op {
+                        "+=" => "+",
+                        "-=" => "-",
+                        "*=" => "*",
+                        "/=" => "/",
+                        "%=" => "%",
                         _ => return Err(format!("unsupported C assignment operator `{op}`")),
                     };
-                    let res = if matches!(target_ty, CType::I32) {
-                        wrap_c_i32(res)
-                    } else {
-                        res
-                    };
-                    CVal::Int(res, ty)
+                    let res = apply_c_binop(binop, old_val, rhs)?;
+                    convert_cval(&res, &target_ty)?
                 };
                 let converted = convert_cval(&new_val, &target_ty)?;
                 for frame in self.scopes.iter_mut().rev() {
                     if let Some((_, slot)) = frame.get_mut(&root) {
                         if fields.is_empty() {
-                            *slot = converted;
+                            *slot = Some(converted);
                         } else {
-                            assign_c_field(slot, &fields, converted)?;
+                            let target = slot.as_mut().ok_or_else(|| {
+                                format!("write to uninitialized C struct `{root}`")
+                            })?;
+                            assign_c_field(target, &fields, converted)?;
                         }
                         return Ok(Flow::Normal);
                     }
@@ -2319,12 +2449,12 @@ impl<'a> Cx<'a> {
         let val = if self.take_punct("=") {
             let v = self.parse_expr(sem, depth)?;
             if self.evaluate {
-                convert_cval(&v, &cty)?
+                Some(convert_cval(&v, &cty)?)
             } else {
-                default_cval(sem.prog, &cty)?
+                None
             }
         } else {
-            default_cval(sem.prog, &cty)?
+            None
         };
         self.expect_punct(";")?;
         if self.scopes.last().is_some_and(|f| f.contains_key(&name)) {
@@ -2386,17 +2516,26 @@ impl<'a> Cx<'a> {
     fn parse_ternary_inner(&mut self, sem: &Semantics<'_>, depth: usize) -> Result<CVal, String> {
         let cond = self.parse_binary(sem, depth, 0)?;
         if self.take_punct("?") {
-            if !self.evaluate {
-                let _ = self.parse_with_eval(sem, depth, false)?;
-                self.expect_punct(":")?;
-                let _ = self.parse_with_eval(sem, depth, false)?;
-                return Ok(c_dummy());
-            }
-            let truthy = cval_truthy(&cond)?;
-            let then_val = self.parse_with_eval(sem, depth, truthy)?;
+            let evaluate = self.evaluate;
+            let truthy = if evaluate { cval_truthy(&cond)? } else { false };
+            // Both arms are parsed; only the selected arm is evaluated. The
+            // unselected arm is parsed in type-only mode so the conditional's
+            // C usual-arithmetic common type can still be computed.
+            let then_val = self.parse_with_eval(sem, depth, evaluate && truthy)?;
             self.expect_punct(":")?;
-            let else_val = self.parse_with_eval(sem, depth, !truthy)?;
-            Ok(if truthy { then_val } else { else_val })
+            let else_val = self.parse_with_eval(sem, depth, evaluate && !truthy)?;
+            let common = conditional_common_type(&then_val, &else_val)?;
+            if !evaluate {
+                return Ok(match common {
+                    Some(ty) => c_typed_dummy(&ty),
+                    None => then_val,
+                });
+            }
+            let selected = if truthy { then_val } else { else_val };
+            match common {
+                Some(ty) => convert_cval(&selected, &ty),
+                None => Ok(selected),
+            }
         } else {
             Ok(cond)
         }
@@ -2418,7 +2557,7 @@ impl<'a> Cx<'a> {
             if op == "&&" {
                 if !self.evaluate {
                     let _ = self.parse_binary(sem, depth, prec + 1)?;
-                    lhs = c_dummy();
+                    lhs = CVal::Bool(false);
                     continue;
                 }
                 let lt = cval_truthy(&lhs)?;
@@ -2438,7 +2577,7 @@ impl<'a> Cx<'a> {
             if op == "||" {
                 if !self.evaluate {
                     let _ = self.parse_binary(sem, depth, prec + 1)?;
-                    lhs = c_dummy();
+                    lhs = CVal::Bool(false);
                     continue;
                 }
                 let lt = cval_truthy(&lhs)?;
@@ -2459,7 +2598,7 @@ impl<'a> Cx<'a> {
             lhs = if self.evaluate {
                 apply_c_binop(op, lhs, rhs)?
             } else {
-                c_dummy()
+                c_binop_type_dummy(op, &lhs, &rhs)?
             };
         }
         Ok(lhs)
@@ -2544,7 +2683,7 @@ impl<'a> Cx<'a> {
                     return if self.evaluate {
                         convert_cval(&inner, &cty)
                     } else {
-                        Ok(c_dummy())
+                        Ok(c_typed_dummy(&cty))
                     };
                 }
             }
@@ -2552,7 +2691,7 @@ impl<'a> Cx<'a> {
             let inner = self.parse_expr(sem, depth)?;
             self.expect_punct(")")?;
             let projected = self.parse_postfix(inner)?;
-            return Ok(if self.evaluate { projected } else { c_dummy() });
+            return Ok(projected);
         }
         if let Some(CTok {
             kind: CTokKind::Punct(p),
@@ -2564,15 +2703,32 @@ impl<'a> Cx<'a> {
                 self.pos += 1;
                 let inner = self.parse_unary(sem, depth)?;
                 if !self.evaluate {
-                    return Ok(c_dummy());
+                    let ty = match op.as_str() {
+                        "!" => CType::Bool,
+                        _ => match cval_promoted_type(&inner)? {
+                            Some(ty) => ty,
+                            None => CType::I32,
+                        },
+                    };
+                    return Ok(c_typed_dummy(&ty));
                 }
                 return match (op.as_str(), inner) {
                     ("!", v) => Ok(CVal::Bool(!cval_truthy(&v)?)),
-                    ("+", v) => Ok(v),
+                    ("+", CVal::Bool(b)) => Ok(CVal::Int(i64::from(b), CType::I32)),
+                    ("+", v @ CVal::Int(_, _)) => Ok(v),
                     ("-", CVal::Int(v, ty)) => {
                         let out = match ty {
-                            CType::I32 => wrap_c_i32(v.wrapping_neg()),
-                            CType::I64 => v.wrapping_neg(),
+                            CType::I32 => {
+                                if v == i64::from(i32::MIN) {
+                                    return Err(
+                                        "C signed overflow in unary negation of INT32_MIN".into()
+                                    );
+                                }
+                                wrap_c_i32(-v)
+                            }
+                            CType::I64 => v
+                                .checked_neg()
+                                .ok_or_else(|| "C signed overflow in unary negation".to_string())?,
                             _ => return Err("invalid integer width".into()),
                         };
                         Ok(CVal::Int(out, ty))
@@ -2594,7 +2750,7 @@ impl<'a> Cx<'a> {
         }
         let primary = self.parse_primary(sem, depth)?;
         let projected = self.parse_postfix(primary)?;
-        Ok(if self.evaluate { projected } else { c_dummy() })
+        Ok(projected)
     }
 
     fn parse_postfix(&mut self, mut val: CVal) -> Result<CVal, String> {
@@ -2626,21 +2782,22 @@ impl<'a> Cx<'a> {
         match tok.kind {
             CTokKind::Num(v, is64) => {
                 self.pos += 1;
-                if !self.evaluate {
-                    return Ok(c_dummy());
-                }
-                if is64 || v < i64::from(i32::MIN) || v > i64::from(i32::MAX) {
-                    Ok(CVal::Int(v, CType::I64))
+                let ty = if is64 || v < i64::from(i32::MIN) || v > i64::from(i32::MAX) {
+                    CType::I64
                 } else {
-                    Ok(CVal::Int(v, CType::I32))
+                    CType::I32
+                };
+                if !self.evaluate {
+                    return Ok(c_typed_dummy(&ty));
                 }
+                Ok(CVal::Int(v, ty))
             }
             CTokKind::Char(c) => {
                 self.pos += 1;
                 Ok(if self.evaluate {
                     CVal::Int(c, CType::I32)
                 } else {
-                    c_dummy()
+                    c_typed_dummy(&CType::I32)
                 })
             }
             CTokKind::Str => Err("C string literals are not supported in expressions".into()),
@@ -2648,24 +2805,43 @@ impl<'a> Cx<'a> {
                 self.pos += 1;
                 let v = self.parse_expr(sem, depth)?;
                 self.expect_punct(")")?;
-                Ok(if self.evaluate { v } else { c_dummy() })
+                Ok(v)
             }
             CTokKind::Punct(p) => Err(format!("unexpected C token `{p}` in expression")),
             CTokKind::Ident(name) => {
                 self.pos += 1;
                 self.burn()?;
+                // Local/parameter bindings resolve before `true`/`false`
+                // keywords and magic constants, matching C scoping.
+                if let Some((ty, slot)) = self.lookup(&name) {
+                    if self.peek_punct("(") {
+                        return Err(format!(
+                            "call of non-function value `{name}` is not supported"
+                        ));
+                    }
+                    if !self.evaluate {
+                        return Ok(c_typed_dummy(&ty));
+                    }
+                    let Some(v) = slot else {
+                        return Err(format!(
+                            "semantic C interpreter: read of uninitialized C variable `{name}` (line {})",
+                            tok.line
+                        ));
+                    };
+                    return Ok(v);
+                }
                 if name == "true" {
                     return Ok(if self.evaluate {
                         CVal::Bool(true)
                     } else {
-                        c_dummy()
+                        c_typed_dummy(&CType::Bool)
                     });
                 }
                 if name == "false" {
                     return Ok(if self.evaluate {
                         CVal::Bool(false)
                     } else {
-                        c_dummy()
+                        c_typed_dummy(&CType::Bool)
                     });
                 }
                 if self.take_punct("(") {
@@ -2686,6 +2862,7 @@ impl<'a> Cx<'a> {
                             self.fuel,
                             depth + 1,
                             Some(self.tu_id),
+                            None,
                         );
                     }
                     let f = sem.resolve_c_function(&name, Some(self.tu_id))?;
@@ -2697,23 +2874,26 @@ impl<'a> Cx<'a> {
                             f.line
                         ));
                     }
-                    return Ok(c_dummy());
+                    return Ok(c_typed_dummy(&f.ret_type));
                 }
-                if let Some(v) = self.lookup(&name) {
-                    return Ok(if self.evaluate { v.1 } else { c_dummy() });
-                }
-                let const_val = match name.as_str() {
-                    "INT32_MIN" => Some((i64::from(i32::MIN), CType::I32)),
-                    "INT32_MAX" => Some((i64::from(i32::MAX), CType::I32)),
-                    "INT64_MIN" => Some((i64::MIN, CType::I64)),
-                    "INT64_MAX" => Some((i64::MAX, CType::I64)),
-                    _ => sem.macros.get(&name).map(|v| (*v, CType::I32)),
+                // Never substitute magic `CAIRN_*`/`INT*` constants when a C
+                // function/prototype with that name is declared.
+                let const_val = if sem.c_declared_names.contains(&name) {
+                    None
+                } else {
+                    match name.as_str() {
+                        "INT32_MIN" => Some((i64::from(i32::MIN), CType::I32)),
+                        "INT32_MAX" => Some((i64::from(i32::MAX), CType::I32)),
+                        "INT64_MIN" => Some((i64::MIN, CType::I64)),
+                        "INT64_MAX" => Some((i64::MAX, CType::I64)),
+                        _ => sem.macros.get(&name).map(|v| (*v, CType::I32)),
+                    }
                 };
                 if let Some((v, ty)) = const_val {
                     return Ok(if self.evaluate {
                         CVal::Int(v, ty)
                     } else {
-                        c_dummy()
+                        c_typed_dummy(&ty)
                     });
                 }
                 Err(format!(
@@ -2723,6 +2903,43 @@ impl<'a> Cx<'a> {
             }
         }
     }
+}
+
+/// Return the function name for a top-level prototype declaration (`T name(params);`)
+/// or `None` for other non-definition declarations.
+fn c_function_prototype_name(decl: &[CTok]) -> Option<String> {
+    if decl.first().is_some_and(|t| t.is_ident("typedef")) {
+        return None;
+    }
+    if decl.iter().any(|t| t.is_punct("=")) {
+        return None;
+    }
+    let open = decl.iter().position(|t| t.is_punct("("))?;
+    if open < 2 {
+        return None;
+    }
+    let name = decl[open - 1].ident()?.to_string();
+    if decl[open - 2].is_punct("*") {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = None;
+    for (idx, t) in decl.iter().enumerate().skip(open) {
+        if t.is_punct("(") {
+            depth += 1;
+        } else if t.is_punct(")") {
+            depth -= 1;
+            if depth == 0 {
+                close = Some(idx);
+                break;
+            }
+        }
+    }
+    let close = close?;
+    if close + 1 != decl.len() {
+        return None;
+    }
+    Some(name)
 }
 
 fn assign_c_field(target: &mut CVal, fields: &[String], val: CVal) -> Result<(), String> {
@@ -2755,6 +2972,57 @@ fn cval_as_int(val: &CVal) -> Result<(i64, CType), String> {
     }
 }
 
+fn cval_promoted_type(val: &CVal) -> Result<Option<CType>, String> {
+    match val {
+        CVal::Bool(_) => Ok(Some(CType::I32)),
+        CVal::Int(_, CType::I64) => Ok(Some(CType::I64)),
+        CVal::Int(_, _) => Ok(Some(CType::I32)),
+        CVal::Struct(_) => Ok(None),
+    }
+}
+
+/// Usual-arithmetic common type for the C conditional operator, or `None`
+/// when both branches are structs (returned as-is; mixed struct/scalar fails).
+fn conditional_common_type(then_val: &CVal, else_val: &CVal) -> Result<Option<CType>, String> {
+    let t1 = cval_promoted_type(then_val)?;
+    let t2 = cval_promoted_type(else_val)?;
+    Ok(match (t1, t2) {
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err("C conditional operator mixes struct and arithmetic operands".into());
+        }
+        (Some(a), Some(b)) => Some(if matches!(a, CType::I64) || matches!(b, CType::I64) {
+            CType::I64
+        } else {
+            CType::I32
+        }),
+    })
+}
+
+fn c_binop_type_dummy(op: &str, lhs: &CVal, rhs: &CVal) -> Result<CVal, String> {
+    match op {
+        "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => Ok(CVal::Bool(false)),
+        "<<" | ">>" => {
+            let ty = cval_promoted_type(lhs)?
+                .ok_or_else(|| "struct used in integer expression".to_string())?;
+            Ok(c_typed_dummy(&ty))
+        }
+        "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
+            let ta = cval_promoted_type(lhs)?
+                .ok_or_else(|| "struct used in integer expression".to_string())?;
+            let tb = cval_promoted_type(rhs)?
+                .ok_or_else(|| "struct used in integer expression".to_string())?;
+            let ty = if matches!(ta, CType::I64) || matches!(tb, CType::I64) {
+                CType::I64
+            } else {
+                CType::I32
+            };
+            Ok(c_typed_dummy(&ty))
+        }
+        _ => Err(format!("unsupported C binary operator `{op}`")),
+    }
+}
+
 fn apply_c_binop(op: &str, lhs: CVal, rhs: CVal) -> Result<CVal, String> {
     match op {
         "==" | "!=" => {
@@ -2771,34 +3039,83 @@ fn apply_c_binop(op: &str, lhs: CVal, rhs: CVal) -> Result<CVal, String> {
             Ok(CVal::Bool(if op == "==" { eq } else { !eq }))
         }
         "<" | "<=" | ">" | ">=" => {
-            let (a, _) = cval_as_int(&lhs)?;
-            let (b, _) = cval_as_int(&rhs)?;
-            let res = match op {
-                "<" => a < b,
-                "<=" => a <= b,
-                ">" => a > b,
-                ">=" => a >= b,
-                _ => unreachable!(),
+            let (a, ta) = cval_as_int(&lhs)?;
+            let (b, tb) = cval_as_int(&rhs)?;
+            let ty = if matches!(ta, CType::I64) || matches!(tb, CType::I64) {
+                CType::I64
+            } else {
+                CType::I32
+            };
+            let res = if matches!(ty, CType::I32) {
+                let (a, b) = (a as i32, b as i32);
+                match op {
+                    "<" => a < b,
+                    "<=" => a <= b,
+                    ">" => a > b,
+                    ">=" => a >= b,
+                    _ => unreachable!(),
+                }
+            } else {
+                match op {
+                    "<" => a < b,
+                    "<=" => a <= b,
+                    ">" => a > b,
+                    ">=" => a >= b,
+                    _ => unreachable!(),
+                }
             };
             Ok(CVal::Bool(res))
         }
         "<<" | ">>" => {
             let (v, ty) = cval_as_int(&lhs)?;
             let (b, _) = cval_as_int(&rhs)?;
-            let shift = (b as u32) & 63;
-            let res = if op == "<<" {
-                v.wrapping_shl(shift)
-            } else {
-                v.wrapping_shr(shift)
-            };
-            Ok(CVal::Int(
-                if matches!(ty, CType::I32) {
-                    wrap_c_i32(res)
+            let width: i64 = if matches!(ty, CType::I64) { 64 } else { 32 };
+            if b < 0 || b >= width {
+                return Err(format!(
+                    "C shift count {b} is out of range for {width}-bit operand (undefined behavior)"
+                ));
+            }
+            if op == "<<" {
+                let res = if matches!(ty, CType::I32) {
+                    if v < 0 {
+                        return Err(
+                            "C left shift of negative signed value is undefined behavior".into(),
+                        );
+                    }
+                    let widened = (v as i128).checked_shl(b as u32).ok_or_else(|| {
+                        "C signed left shift overflows result type (undefined behavior)".to_string()
+                    })?;
+                    if widened > i128::from(i32::MAX) {
+                        return Err(
+                            "C signed left shift overflows result type (undefined behavior)".into(),
+                        );
+                    }
+                    widened as i64
                 } else {
-                    res
-                },
-                ty,
-            ))
+                    if v < 0 {
+                        return Err(
+                            "C left shift of negative signed value is undefined behavior".into(),
+                        );
+                    }
+                    let widened = (v as i128).checked_shl(b as u32).ok_or_else(|| {
+                        "C signed left shift overflows result type (undefined behavior)".to_string()
+                    })?;
+                    if widened > i128::from(i64::MAX) {
+                        return Err(
+                            "C signed left shift overflows result type (undefined behavior)".into(),
+                        );
+                    }
+                    widened as i64
+                };
+                Ok(CVal::Int(res, ty))
+            } else {
+                let res = if matches!(ty, CType::I32) {
+                    wrap_c_i32(i64::from((v as i32) >> (b as u32)))
+                } else {
+                    v >> (b as u32)
+                };
+                Ok(CVal::Int(res, ty))
+            }
         }
         "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
             let (a, ta) = cval_as_int(&lhs)?;
@@ -2808,55 +3125,77 @@ fn apply_c_binop(op: &str, lhs: CVal, rhs: CVal) -> Result<CVal, String> {
             } else {
                 CType::I32
             };
+            if matches!(ty, CType::I32) {
+                let (ai, bi) = (a as i32, b as i32);
+                let raw = match op {
+                    "+" => ai
+                        .checked_add(bi)
+                        .ok_or_else(|| "C signed overflow in int32_t addition".to_string())?,
+                    "-" => ai
+                        .checked_sub(bi)
+                        .ok_or_else(|| "C signed overflow in int32_t subtraction".to_string())?,
+                    "*" => ai
+                        .checked_mul(bi)
+                        .ok_or_else(|| "C signed overflow in int32_t multiplication".to_string())?,
+                    "/" => {
+                        if bi == 0 {
+                            return Err("C division by zero".into());
+                        }
+                        if ai == i32::MIN && bi == -1 {
+                            return Err("C signed overflow in int32_t division".into());
+                        }
+                        ai / bi
+                    }
+                    "%" => {
+                        if bi == 0 {
+                            return Err("C remainder by zero".into());
+                        }
+                        if ai == i32::MIN && bi == -1 {
+                            return Err("C signed overflow in int32_t remainder".into());
+                        }
+                        ai % bi
+                    }
+                    "&" => ai & bi,
+                    "|" => ai | bi,
+                    "^" => ai ^ bi,
+                    _ => unreachable!(),
+                };
+                return Ok(CVal::Int(i64::from(raw), CType::I32));
+            }
             let raw = match op {
-                "+" => a.wrapping_add(b),
-                "-" => a.wrapping_sub(b),
-                "*" => a.wrapping_mul(b),
+                "+" => a
+                    .checked_add(b)
+                    .ok_or_else(|| "C signed overflow in int64_t addition".to_string())?,
+                "-" => a
+                    .checked_sub(b)
+                    .ok_or_else(|| "C signed overflow in int64_t subtraction".to_string())?,
+                "*" => a
+                    .checked_mul(b)
+                    .ok_or_else(|| "C signed overflow in int64_t multiplication".to_string())?,
                 "/" => {
                     if b == 0 {
                         return Err("C division by zero".into());
                     }
-                    if matches!(ty, CType::I32) {
-                        if a as i32 == i32::MIN && b as i32 == -1 {
-                            i64::from(i32::MIN)
-                        } else {
-                            (a as i32 / b as i32) as i64
-                        }
-                    } else if a == i64::MIN && b == -1 {
-                        i64::MIN
-                    } else {
-                        a / b
+                    if a == i64::MIN && b == -1 {
+                        return Err("C signed overflow in int64_t division".into());
                     }
+                    a / b
                 }
                 "%" => {
                     if b == 0 {
                         return Err("C remainder by zero".into());
                     }
-                    if matches!(ty, CType::I32) {
-                        if a as i32 == i32::MIN && b as i32 == -1 {
-                            0
-                        } else {
-                            i64::from(a as i32 % b as i32)
-                        }
-                    } else if a == i64::MIN && b == -1 {
-                        0
-                    } else {
-                        a % b
+                    if a == i64::MIN && b == -1 {
+                        return Err("C signed overflow in int64_t remainder".into());
                     }
+                    a % b
                 }
                 "&" => a & b,
                 "|" => a | b,
                 "^" => a ^ b,
                 _ => unreachable!(),
             };
-            Ok(CVal::Int(
-                if matches!(ty, CType::I32) {
-                    wrap_c_i32(raw)
-                } else {
-                    raw
-                },
-                ty,
-            ))
+            Ok(CVal::Int(raw, CType::I64))
         }
         _ => Err(format!("unsupported C binary operator `{op}`")),
     }

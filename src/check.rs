@@ -624,13 +624,6 @@ impl ResolvedProgram {
         }
     }
 
-    pub fn resolve_variant(&self, unit: &Unit, ident: &str) -> Option<(String, i32)> {
-        match self.resolve_variant_resolved(unit, ident)? {
-            (ResolvedType::Enum { name, .. }, disc) => Some((name, disc)),
-            _ => None,
-        }
-    }
-
     pub fn check_call_graph_dag(&self) -> Result<(), CallCycle> {
         let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for unit in &self.units {
@@ -729,6 +722,16 @@ pub fn c_symbol_for(unit_name: &str, op: &OpDecl) -> String {
     }
 }
 
+fn reject_dotted_decl_name(kind: &str, name: &str, span: Span) -> Result<(), String> {
+    if name.contains('.') {
+        return Err(format!(
+            "{}:{}: invalid {kind} name `{name}`: dotted identifiers are only allowed in unit names and qualified references",
+            span.line, span.col
+        ));
+    }
+    Ok(())
+}
+
 pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
     let mut by_name: BTreeMap<String, Unit> = BTreeMap::new();
     for u in units {
@@ -769,6 +772,19 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
 
     for u in &ordered {
         for td in &u.types {
+            reject_dotted_decl_name("type", &td.name, td.span)?;
+            match &td.kind {
+                TypeKind::Enum { variants } => {
+                    for v in variants {
+                        reject_dotted_decl_name("variant", v, td.span)?;
+                    }
+                }
+                TypeKind::Struct { fields } => {
+                    for f in fields {
+                        reject_dotted_decl_name("field", &f.name, td.span)?;
+                    }
+                }
+            }
             let key = (u.name.clone(), td.name.clone());
             if enums.contains_key(&key) || structs.contains_key(&key) {
                 return Err(format!(
@@ -816,6 +832,10 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
             }
         }
         for (idx, op) in u.ops.iter().enumerate() {
+            reject_dotted_decl_name("op", &op.name, op.span)?;
+            for p in &op.params {
+                reject_dotted_decl_name("parameter", &p.name, op.span)?;
+            }
             let qname = format!("{}.{}", u.name, op.name);
             if op_index.contains_key(&qname) {
                 return Err(format!(
@@ -1601,9 +1621,18 @@ const C_RESERVED_KEYWORDS: &[&str] = &[
     "void",
     "volatile",
     "while",
+    "asm",
+    "typeof",
+    "typeof_unqual",
+    "__attribute__",
+    "constexpr",
+    "nullptr",
+    "static_assert",
+    "thread_local",
     "_Alignas",
     "_Alignof",
     "_Atomic",
+    "_BitInt",
     "_Bool",
     "_Complex",
     "_Generic",

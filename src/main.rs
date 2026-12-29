@@ -8,7 +8,6 @@
 //!   cairnc --help | -h
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -26,8 +25,9 @@ use cairn::smt::ProtocolProofRecord;
 use cairn::verify::{
     BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
     LockStatus, evaluate_lock_spec, evaluate_lock_spec_with_targets, hash_extern_inputs,
-    load_units_from_paths, lock_status_message, validate_safe_path, verify_and_build_with_policy,
-    verify_and_build_with_targets, verify_emitted_requested, write_lock_spec_with_targets,
+    load_units_from_paths, lock_status_message, read_regular_file_bounded, validate_safe_path,
+    verify_and_build_with_policy, verify_and_build_with_targets, verify_emitted_requested,
+    write_lock_spec_with_targets,
 };
 
 pub const CLI_SCHEMA: &str = "cairn.cli.v1";
@@ -924,12 +924,14 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             let report = verify_and_build_with_targets(&prog, &opts, extern_policy, &emit_targets)
                 .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
             if let (Some(lock), Some(digests)) = (&lock_path, &extern_digests) {
-                let header_bytes = fs::read(&report.header_path).map_err(|e| {
-                    CliError::new(
-                        CliErrorKind::Lock,
-                        format!("read header `{}`: {e}", report.header_path.display()),
-                    )
-                })?;
+                let header_bytes =
+                    read_regular_file_bounded(&report.header_path, 16 * 1024 * 1024, "header")
+                        .map_err(|e| {
+                            CliError::new(
+                                CliErrorKind::Lock,
+                                format!("read header `{}`: {e}", report.header_path.display()),
+                            )
+                        })?;
                 let header_sha256 = sha256_hex(&header_bytes);
                 let spec = LockSpec {
                     sources: &source_digests,

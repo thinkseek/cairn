@@ -17,11 +17,11 @@ use std::process::Command;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::go_emit::{
-    go_field_name_for, go_op_name_in_program, go_type_for_resolved, go_type_name,
-    go_variant_name_for,
+    go_field_name_for, go_op_name_in_program, go_type_for_resolved_in_program,
+    go_type_name_in_program, go_variant_name_for,
 };
 use crate::llvm::{c_ident, cairn_type_base};
-use crate::rust_emit::{rust_ident, rust_op_name_in_program, rust_type_name};
+use crate::rust_emit::{rust_ident, rust_op_name_in_program, rust_type_name_in_program};
 
 const MAX_BOUNDARY_VECTORS_PER_OP: usize = 96;
 const PRNG_VECTORS_PER_OP: usize = 128;
@@ -662,13 +662,16 @@ fn run_c_oracle(
         .collect())
 }
 
-fn rust_oracle_type(ty: &ResolvedType) -> String {
+fn rust_oracle_type(prog: &ResolvedProgram, ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "bool".into(),
         ResolvedType::I32 => "i32".into(),
         ResolvedType::I64 => "i64".into(),
         ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
-            format!("cairn_verified::{}", rust_type_name(unit, name))
+            format!(
+                "cairn_verified::{}",
+                rust_type_name_in_program(prog, unit, name)
+            )
         }
     }
 }
@@ -700,7 +703,7 @@ fn rust_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
             let v = enum_variant_name(prog, unit, name, *idx);
             format!(
                 "cairn_verified::{}::{}",
-                rust_type_name(unit, name),
+                rust_type_name_in_program(prog, unit, name),
                 rust_ident(&v)
             )
         }
@@ -711,7 +714,7 @@ fn rust_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
                 .collect();
             format!(
                 "cairn_verified::{} {{ {} }}",
-                rust_type_name(unit, name),
+                rust_type_name_in_program(prog, unit, name),
                 inner.join(", ")
             )
         }
@@ -760,7 +763,7 @@ fn run_rust_target(
     );
     for (unit, name) in struct_types(prog) {
         let id = cairn_type_base(unit, name);
-        let ty = rust_type_name(unit, name);
+        let ty = rust_type_name_in_program(prog, unit, name);
         let _ = writeln!(
             src,
             "fn fmt_struct_{id}(buf: &mut String, v: &cairn_verified::{ty}) {{"
@@ -787,7 +790,7 @@ fn run_rust_target(
             let _ = writeln!(src, "    struct Args{oi} {{");
             for (i, p) in op.params.iter().enumerate() {
                 let ty = prog.resolve_type(u, &p.ty).expect("param ty");
-                let _ = writeln!(src, "        p{i}: {},", rust_oracle_type(&ty));
+                let _ = writeln!(src, "        p{i}: {},", rust_oracle_type(prog, &ty));
             }
             let _ = writeln!(src, "    }}\n    static VECS: &[Args{oi}] = &[");
             for args in vecs {
@@ -888,7 +891,11 @@ fn go_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
                     )
                 })
                 .collect();
-            format!("{}{{{}}}", go_type_name(unit, name), inner.join(", "))
+            format!(
+                "{}{{{}}}",
+                go_type_name_in_program(prog, unit, name),
+                inner.join(", ")
+            )
         }
     }
 }
@@ -936,7 +943,7 @@ fn run_go_target(
     );
     for (unit, name) in struct_types(prog) {
         let id = cairn_type_base(unit, name);
-        let ty = go_type_name(unit, name);
+        let ty = go_type_name_in_program(prog, unit, name);
         let _ = writeln!(src, "func printStruct_{id}(buf *bytes.Buffer, v {ty}) {{");
         src.push_str("\tbuf.WriteByte('{')\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
@@ -961,7 +968,11 @@ fn run_go_target(
             src.push_str("\tvecs := []struct {\n");
             for (i, p) in op.params.iter().enumerate() {
                 let ty = prog.resolve_type(u, &p.ty).expect("param ty");
-                let _ = writeln!(src, "\t\tp{i} {}", go_type_for_resolved(&ty));
+                let _ = writeln!(
+                    src,
+                    "\t\tp{i} {}",
+                    go_type_for_resolved_in_program(prog, &ty)
+                );
             }
             src.push_str("\t}{\n");
             for args in vecs {

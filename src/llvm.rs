@@ -1943,9 +1943,11 @@ pub(crate) fn c_ident(name: &str) -> String {
         | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
         | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
         | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
-        | "volatile" | "while" | "_Alignas" | "_Alignof" | "_Atomic" | "_Bool" | "_Complex"
-        | "_Generic" | "_Imaginary" | "_Noreturn" | "_Static_assert" | "_Thread_local"
-        | "alignas" | "alignof" | "bool" | "true" | "false" | "NULL" => {
+        | "volatile" | "while" | "asm" | "typeof" | "typeof_unqual" | "__attribute__"
+        | "constexpr" | "nullptr" | "static_assert" | "thread_local" | "_Alignas" | "_Alignof"
+        | "_Atomic" | "_BitInt" | "_Bool" | "_Complex" | "_Generic" | "_Imaginary"
+        | "_Noreturn" | "_Static_assert" | "_Thread_local" | "alignas" | "alignof" | "bool"
+        | "true" | "false" | "NULL" => {
             format!("cairn_k_{name}")
         }
         _ => name.to_string(),

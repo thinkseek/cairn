@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::{self, Write};
 use std::fs;
-use std::io::{ErrorKind, Read as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
@@ -193,13 +194,21 @@ pub struct ExternCoverage {
 /// An `extern "c"` op left without a real implementation under [`ExternPolicy::RequireReal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternRefusal {
-    Uncovered { op: String, symbol: String },
+    Uncovered {
+        op: String,
+        symbol: String,
+    },
+    /// An extern input path could not be read (missing/symlink/non-regular/oversized).
+    Io {
+        reason: String,
+    },
 }
 
 impl fmt::Display for ExternRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Uncovered { op, symbol } => write!(f, "`{op}` (symbol `{symbol}`)"),
+            Self::Io { reason } => write!(f, "extern input error: {reason}"),
         }
     }
 }
@@ -241,8 +250,7 @@ pub struct ArtifactDigests {
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes =
-        fs::read(path).map_err(|e| format!("failed to read artifact `{}`: {e}", path.display()))?;
+    let bytes = read_regular_file_bounded(path, MAX_EXTERN_INPUT_BYTES, "artifact")?;
     Ok(sha256_hex(&bytes))
 }
 
@@ -288,12 +296,13 @@ pub fn evaluate_extern_coverage(
         });
     }
 
-    let input_bytes: Vec<Vec<u8>> = extern_inputs
-        .iter()
-        .map(|p| {
-            read_regular_file_bounded(p, MAX_EXTERN_INPUT_BYTES, "extern input").unwrap_or_default()
-        })
-        .collect();
+    let mut input_bytes: Vec<Vec<u8>> = Vec::with_capacity(extern_inputs.len());
+    for p in extern_inputs {
+        match read_regular_file_bounded(p, MAX_EXTERN_INPUT_BYTES, "extern input") {
+            Ok(bytes) => input_bytes.push(bytes),
+            Err(reason) => return Err(vec![ExternRefusal::Io { reason }]),
+        }
+    }
     let missing: Vec<(String, String)> = extern_c_ops
         .iter()
         .filter(|(_, symbol)| {
@@ -428,19 +437,19 @@ const MAX_EXTERN_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_LOCK_BYTES: u64 = 16 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
-fn nofollow_nonblock_flags() -> i32 {
+pub(crate) fn nofollow_nonblock_flags() -> i32 {
     // O_NOFOLLOW | O_NONBLOCK (asm-generic fcntl.h)
     0o400000 | 0o4000
 }
 
 #[cfg(target_os = "macos")]
-fn nofollow_nonblock_flags() -> i32 {
+pub(crate) fn nofollow_nonblock_flags() -> i32 {
     // O_NOFOLLOW | O_NONBLOCK
     0x0100 | 0x0004
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn nofollow_nonblock_flags() -> i32 {
+pub(crate) fn nofollow_nonblock_flags() -> i32 {
     0
 }
 
@@ -944,8 +953,8 @@ fn verify_and_build_with_targets_inner(
         }
     }
 
-    let archive_bytes =
-        fs::read(&archive_path).map_err(|e| format!("read libcairn.a for hash: {e}"))?;
+    let archive_bytes = read_regular_file_bounded(&archive_path, MAX_EXTERN_INPUT_BYTES, "archive")
+        .map_err(|e| format!("read libcairn.a for hash: {e}"))?;
     let archive_sha256 = sha256_hex(&archive_bytes);
 
     let (rust_path, rust_sha256) = if let Some((src, sha)) = rust_artifact {
@@ -3902,6 +3911,83 @@ fn ensure_lock_parent(lock_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+static LOCK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Write `contents` to `lock_path` atomically: reject symlink/directory
+/// targets, write a unique `create_new` temp file in the same directory,
+/// `sync_all`, `rename` into place, then sync the parent directory.
+fn write_lock_atomic(lock_path: &Path, contents: &str) -> Result<(), String> {
+    ensure_lock_parent(lock_path)?;
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to follow symlink lock `{}`",
+                    lock_path.display()
+                ));
+            }
+            if meta.is_dir() {
+                return Err(format!(
+                    "refusing to overwrite directory lock `{}`",
+                    lock_path.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect lock `{}`: {e}",
+                lock_path.display()
+            ));
+        }
+    }
+    let parent = lock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = lock_path
+        .file_name()
+        .ok_or_else(|| format!("lock path `{}` has no file name", lock_path.display()))?;
+    let base = file_name.to_string_lossy();
+    let (tmp_path, mut file) = loop {
+        let seq = LOCK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base}.tmp.{}.{}", std::process::id(), seq));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("create lock temp `{}`: {e}", candidate.display()));
+            }
+        }
+    };
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(contents.as_bytes())
+            .map_err(|e| format!("write lock temp `{}`: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("sync lock temp `{}`: {e}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, lock_path)
+            .map_err(|e| format!("rename lock temp to `{}`: {e}", lock_path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        let dir = fs::File::open(parent)
+            .map_err(|e| format!("open lock dir `{}`: {e}", parent.display()))?;
+        dir.sync_all()
+            .map_err(|e| format!("sync lock dir `{}`: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
 fn format_lock_entries(entries: &[(String, String)]) -> String {
     if entries.is_empty() {
         return "[]".to_string();
@@ -3937,7 +4023,7 @@ pub fn write_lock_file(
         esc(archive_sha256),
         format_lock_entries(sources)
     );
-    fs::write(lock_path, out).map_err(|e| format!("write lock `{}`: {e}", lock_path.display()))
+    write_lock_atomic(lock_path, &out)
 }
 
 /// Write a hardened `cairn.lock.json` sealing `header_sha256`, `extern_policy`, and sorted
@@ -3979,7 +4065,6 @@ pub fn write_lock_spec_with_targets(
     header_sha256: &str,
     emitted: &EmittedSourceDigests<'_>,
 ) -> Result<(), String> {
-    ensure_lock_parent(lock_path)?;
     let mut extra = String::new();
     if let Some(s) = emitted.rust_sha256 {
         let _ = writeln!(extra, "  \"rust_sha256\": \"{}\",", esc(s));
@@ -4017,7 +4102,7 @@ pub fn write_lock_spec_with_targets(
         format_lock_entries(spec.sources),
         format_lock_entries(spec.extern_inputs)
     );
-    fs::write(lock_path, out).map_err(|e| format!("write lock `{}`: {e}", lock_path.display()))
+    write_lock_atomic(lock_path, &out)
 }
 
 fn parse_lock_sources(val: &Json, field: &str) -> Result<Vec<LockSource>, String> {
@@ -4212,7 +4297,7 @@ fn evaluate_lock_core(
             archive_path.display()
         )));
     }
-    let bytes = match fs::read(archive_path) {
+    let bytes = match read_regular_file_bounded(archive_path, MAX_EXTERN_INPUT_BYTES, "archive") {
         Ok(bytes) => bytes,
         Err(e) => {
             return Some(cache_miss(format!(
@@ -4305,7 +4390,7 @@ fn check_locked_emitted_file(
                 path.display()
             )));
         }
-        let bytes = match fs::read(&path) {
+        let bytes = match read_regular_file_bounded(&path, MAX_EXTERN_INPUT_BYTES, label) {
             Ok(bytes) => bytes,
             Err(e) => {
                 return Some(cache_miss(format!(
@@ -4346,15 +4431,16 @@ pub fn evaluate_lock_spec_with_targets(
                 spec.header_path.display()
             ));
         }
-        let bytes = match fs::read(spec.header_path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return cache_miss(format!(
-                    "cannot read header `{}`: {e}",
-                    spec.header_path.display()
-                ));
-            }
-        };
+        let bytes =
+            match read_regular_file_bounded(spec.header_path, MAX_EXTERN_INPUT_BYTES, "header") {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return cache_miss(format!(
+                        "cannot read header `{}`: {e}",
+                        spec.header_path.display()
+                    ));
+                }
+            };
         if sha256_hex(&bytes) != *expected_header {
             return tampered("cairn.h");
         }

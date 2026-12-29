@@ -91,6 +91,39 @@ pub fn ts_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
+/// Program-wide injective, collision-free TypeScript type names for all
+/// nominal types, preserving legacy spellings when collision-free.
+pub fn ts_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+    let mut items: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for td in &u.types {
+            items.push((u.name.clone(), td.name.clone()));
+        }
+    }
+    items.sort_unstable();
+    let mut used = BTreeSet::new();
+    let mut assigned = BTreeMap::new();
+    for (uname, tname) in items {
+        let base = ts_type_name(&uname, &tname);
+        let mut cand = base.clone();
+        let mut n = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{base}__{n}");
+            n += 1;
+        }
+        assigned.insert((uname, tname), cand);
+    }
+    assigned
+}
+
+/// Injective, collision-free TypeScript type name across the whole program.
+pub fn ts_type_name_in_program(prog: &ResolvedProgram, unit_name: &str, type_name: &str) -> String {
+    ts_type_name_map(prog)
+        .get(&(unit_name.to_string(), type_name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| ts_type_name(unit_name, type_name))
+}
+
 /// Deterministic TypeScript function name for a native Cairn op.
 pub fn ts_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
@@ -100,12 +133,9 @@ pub fn ts_op_name(unit_name: &str, op_name: &str) -> String {
 /// native ops, preserving legacy spellings when collision-free.
 pub fn ts_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
     let mut used: BTreeSet<String> = BTreeSet::new();
-    for u in &prog.units {
-        for td in &u.types {
-            let t = ts_type_name(&u.name, &td.name);
-            used.insert(format!("cairnEq{t}"));
-            used.insert(t);
-        }
+    for t in ts_type_name_map(prog).values() {
+        used.insert(format!("cairnEq{t}"));
+        used.insert(t.clone());
     }
     for helper in [
         "cairnI32Div",
@@ -149,20 +179,27 @@ pub fn ts_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &
         .unwrap_or_else(|| ts_op_name(unit_name, op_name))
 }
 
-fn ts_type(ty: &ResolvedType) -> String {
+fn ts_type(ty: &ResolvedType, type_names: &BTreeMap<(String, String), String>) -> String {
     match ty {
         ResolvedType::Bool => "boolean".to_string(),
         ResolvedType::I32 => "number".to_string(),
         ResolvedType::I64 => "bigint".to_string(),
-        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
-            ts_type_name(unit, name)
-        }
+        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => type_names
+            .get(&(unit.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_else(|| ts_type_name(unit, name)),
     }
 }
 
-fn ts_eq_fn_name(ty: &ResolvedType) -> String {
+fn ts_eq_fn_name(ty: &ResolvedType, type_names: &BTreeMap<(String, String), String>) -> String {
     match ty {
-        ResolvedType::Struct { unit, name } => format!("cairnEq{}", ts_type_name(unit, name)),
+        ResolvedType::Struct { unit, name } => format!(
+            "cairnEq{}",
+            type_names
+                .get(&(unit.clone(), name.clone()))
+                .cloned()
+                .unwrap_or_else(|| ts_type_name(unit, name))
+        ),
         _ => unreachable!("structural equality needs a struct"),
     }
 }
@@ -182,20 +219,24 @@ struct TsFnGen<'a> {
     unit: &'a Unit,
     /// Program-wide injective op name allocation.
     op_names: &'a BTreeMap<(String, String), String>,
+    /// Program-wide injective type name allocation.
+    type_names: &'a BTreeMap<(String, String), String>,
     /// Struct types compared with `==`/`!=` in the current function.
     eq_structs: BTreeSet<ResolvedType>,
 }
 
 impl<'a> TsFnGen<'a> {
+    fn type_name(&self, unit: &str, name: &str) -> String {
+        self.type_names
+            .get(&(unit.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| ts_type_name(unit, name))
+    }
+
     /// Local/param identifier: escapes reserved words, helper names
     /// (`cairn*` / `_cairn*`) and emitted globals a local would shadow.
     fn ts_local(&self, name: &str) -> String {
-        let shadows_type = self
-            .prog
-            .enums
-            .keys()
-            .chain(self.prog.structs.keys())
-            .any(|(u, t)| ts_type_name(u, t) == name);
+        let shadows_type = self.type_names.values().any(|t| t == name);
         let shadows_op = self.op_names.values().any(|n| n == name);
         let escape = name.trim_start_matches('_').starts_with("cairn")
             || shadows_type
@@ -281,9 +322,17 @@ impl<'a> TsFnGen<'a> {
                         .bindings
                         .insert(name.clone(), (rty.clone(), ts_name.clone()));
                     if let Some(val) = val {
-                        let _ = writeln!(out, "{pad}let {ts_name}: {} = {val};", ts_type(&rty));
+                        let _ = writeln!(
+                            out,
+                            "{pad}let {ts_name}: {} = {val};",
+                            ts_type(&rty, self.type_names)
+                        );
                     } else if writes_in_rest > 0 {
-                        let _ = writeln!(out, "{pad}let {ts_name}!: {};", ts_type(&rty));
+                        let _ = writeln!(
+                            out,
+                            "{pad}let {ts_name}!: {};",
+                            ts_type(&rty, self.type_names)
+                        );
                     }
                 }
                 Stmt::Assign { name, expr, .. } => {
@@ -364,7 +413,7 @@ impl<'a> TsFnGen<'a> {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, &env)
                             .expect("checked match scrutinee is enum");
-                    let ts_enum = ts_type_name(&enum_unit, &enum_name);
+                    let ts_enum = self.type_name(&enum_unit, &enum_name);
                     let sc = self.emit_expr(scrutinee, scope, PREC_TOP);
                     let _ = writeln!(out, "{pad}switch ({sc}) {{");
                     let last_idx = arms.len().saturating_sub(1);
@@ -427,7 +476,7 @@ impl<'a> TsFnGen<'a> {
                         .expect("checked variant");
                     match rty {
                         ResolvedType::Enum { unit, name: tname } => {
-                            format!("{}.{}", ts_type_name(&unit, &tname), name)
+                            format!("{}.{}", self.type_name(&unit, &tname), name)
                         }
                         _ => panic!("checked enum variant `{name}`"),
                     }
@@ -515,7 +564,7 @@ impl<'a> TsFnGen<'a> {
                 let s = match self.infer_expr_type(lhs, scope) {
                     Some(ty @ ResolvedType::Struct { .. }) => {
                         self.eq_structs.insert(ty.clone());
-                        let call = format!("{}({l}, {r})", ts_eq_fn_name(&ty));
+                        let call = format!("{}({l}, {r})", ts_eq_fn_name(&ty, self.type_names));
                         if *op == BinOp::Eq {
                             call
                         } else {
@@ -601,7 +650,7 @@ impl<'a> TsFnGen<'a> {
                         .prog
                         .resolve_type(self.unit, &TypeRef::Named(tname.clone()))
                 {
-                    return format!("{}.{}", ts_type_name(&unit, &name), field);
+                    return format!("{}.{}", self.type_name(&unit, &name), field);
                 }
                 let base_s = self.emit_expr(base, scope, PREC_TOP);
                 if field == "__proto__" {
@@ -624,7 +673,11 @@ impl<'a> TsFnGen<'a> {
 
 /// Emit a field-wise structural equality function for every struct in `needed`
 /// plus, recursively, every struct nested in one of its fields.
-fn emit_eq_fns(prog: &ResolvedProgram, needed: &BTreeSet<ResolvedType>) -> String {
+fn emit_eq_fns(
+    prog: &ResolvedProgram,
+    needed: &BTreeSet<ResolvedType>,
+    type_names: &BTreeMap<(String, String), String>,
+) -> String {
     let mut done = BTreeSet::new();
     let mut queue: Vec<ResolvedType> = needed.iter().cloned().collect();
     let mut out = String::new();
@@ -657,7 +710,7 @@ fn emit_eq_fns(prog: &ResolvedProgram, needed: &BTreeSet<ResolvedType>) -> Strin
             conds.push(match fty {
                 nested @ ResolvedType::Struct { .. } => {
                     queue.push(nested.clone());
-                    format!("{}({a}, {b})", ts_eq_fn_name(&nested))
+                    format!("{}({a}, {b})", ts_eq_fn_name(&nested, type_names))
                 }
                 _ => format!("{a} === {b}"),
             });
@@ -667,7 +720,7 @@ fn emit_eq_fns(prog: &ResolvedProgram, needed: &BTreeSet<ResolvedType>) -> Strin
         } else {
             conds.join(" && ")
         };
-        let (name, ty) = (ts_eq_fn_name(&ty), ts_type(&ty));
+        let (name, ty) = (ts_eq_fn_name(&ty, type_names), ts_type(&ty, type_names));
         let _ = writeln!(
             out,
             "function {name}(a: {ty}, b: {ty}): boolean {{\n    return {body};\n}}\n"
@@ -721,9 +774,13 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
         }
     }
 
+    let type_names = ts_type_name_map(prog);
     for u in &prog.units {
         for td in &u.types {
-            let tname = ts_type_name(&u.name, &td.name);
+            let tname = type_names
+                .get(&(u.name.clone(), td.name.clone()))
+                .cloned()
+                .unwrap_or_else(|| ts_type_name(&u.name, &td.name));
             match &td.kind {
                 TypeKind::Enum { variants } => {
                     let body: Vec<String> = variants
@@ -747,8 +804,10 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                 TypeKind::Struct { fields } => {
                     let _ = writeln!(out, "export interface {tname} {{");
                     for f in fields {
-                        let fty =
-                            ts_type(&prog.resolve_type(u, &f.ty).expect("checked field type"));
+                        let fty = ts_type(
+                            &prog.resolve_type(u, &f.ty).expect("checked field type"),
+                            &type_names,
+                        );
                         let _ = writeln!(out, "    readonly {}: {fty};", f.name);
                     }
                     out.push('}');
@@ -772,6 +831,7 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                 prog,
                 unit: u,
                 op_names: &op_names,
+                type_names: &type_names,
                 eq_structs: BTreeSet::new(),
             };
             let mut scope = Scope {
@@ -784,19 +844,23 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                 let referenced =
                     live_in.contains(&p.name) || max_live_writes(&p.name, stmts, &empty_live) > 0;
                 let ts_name = fn_gen.ts_local(&p.name);
-                let pname = if referenced {
+                let base = if referenced {
                     ts_name
                 } else {
                     format!("_{ts_name}")
                 };
+                let (mut pname, mut n) = (base.clone(), 0usize);
+                while !scope.taken.insert(pname.clone()) {
+                    n += 1;
+                    pname = format!("{base}_{n}");
+                }
                 if referenced && rty == ResolvedType::I32 {
                     // Untyped JS callers and `-0` cannot break the 32-bit invariant.
                     let _ = writeln!(norms, "    {pname} = {pname} | 0;");
                 } else if referenced && rty == ResolvedType::I64 {
                     let _ = writeln!(norms, "    {pname} = BigInt.asIntN(64, {pname});");
                 }
-                params.push(format!("{pname}: {}", ts_type(&rty)));
-                scope.taken.insert(pname.clone());
+                params.push(format!("{pname}: {}", ts_type(&rty, &type_names)));
                 scope.bindings.insert(p.name.clone(), (rty, pname));
             }
             let fname = op_names
@@ -807,7 +871,7 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                 body,
                 "export function {fname}({}): {} {{\n{norms}",
                 params.join(", "),
-                ts_type(&fn_gen.resolve(&op.ret))
+                ts_type(&fn_gen.resolve(&op.ret), &type_names)
             );
             fn_gen.emit_stmts(&mut body, stmts, &mut scope, 1, &empty_live);
             if !stmts_rust_always_return(stmts) {
@@ -818,7 +882,7 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
         }
     }
 
-    out.push_str(&emit_eq_fns(prog, &eq_structs));
+    out.push_str(&emit_eq_fns(prog, &eq_structs, &type_names));
     out.push_str(&body);
     Ok(out)
 }
