@@ -29,7 +29,7 @@ thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零�
 │   └── ProofVerify ──> `json.rs` (纯标准库严格 JSON 解析/序列化) + `proof.rs` (`cairnc proof verify` 独立可证伪证明校验：零编译器/归档器子进程，校验 `cairn.proof.v1`、源码 SHA-256、重算 `cairn.ir.v2`、`verify.ll`/`release.ll` 与全部已发射零 FFI 源码摘要并核对磁盘产物；`emitted_targets` 显式列出发射目标且未声明摘要的磁盘产物 fail-closed；当求解器可用时重跑 SMT 校验全部 `rule` 与 `protocol` BMC/归纳证书；`--require-real-externs` 必须绑定非空有序 `extern_inputs` 摘要且解析到定义全部 `extern "c"` 符号的真实输入；不重新编译归档，未签名清单本身只证明一致性与契约重验，验证外来包应使用来自可信构建渠道的 `--proof-sha256 <hex>`）
 │
 ├── 2_CLI_And_Lock_Contract (`src/main.rs`)
-│   ├── Commands    ──> `lint` / `check` / `build` / `verify` / `proof verify` / `proof summary` / `self-verify` / `--help|-h`；标志 `--out`、`--extern`、`--allow-extern-stubs`、`--lock`、`--source-root`、`--emit-rust`、`--emit-go`、`--go-package`、`--emit-ts`、`--emit-py`、`--emit-all`、`--json`
+│   ├── Commands    ──> `lint` / `check` / `build` / `verify` / `proof verify` / `proof summary` / `proof diff` / `self-verify` / `--help|-h`；标志 `--out`、`--extern`、`--allow-extern-stubs`、`--lock`、`--source-root`、`--emit-rust`、`--emit-go`、`--go-package`、`--emit-ts`、`--emit-py`、`--emit-all`、`--json`
 │   ├── ExitCodes   ──> `0` (Ok) / `2` (Usage: `usage`) / `3` (Check: `input`|`check`) / `4` (Verify: `verify`) / `5` (Drift: `lock`|`proof`)
 │   ├── JsonSchema  ──> `--json` 单行 stdout 输出 `cairn.cli.v1` (`schema`/`ok`/`command` + 非空 `kind`/`message`/`verified_cases`/`ir_sha256`)
 │   └── ContentLock ──> `--lock <cairn.lock.json>` (`cairn.lock.v1`，`sources` 按路径排序；`build` 命中 `CacheHit` 免重编，`verify --lock` 零编译器漂移门禁，缺失或篡改返回退出码 `5`)
