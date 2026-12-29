@@ -1935,7 +1935,50 @@ impl<'a> FnCodegen<'a> {
     }
 }
 
-/// Escape C99/C11 keywords so generated `cairn.h` and C harnesses stay valid C99.
+const C_STD_TYPEDEFS: &[&str] = &[
+    "int32_t",
+    "int64_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "intptr_t",
+    "uintptr_t",
+    "size_t",
+    "ssize_t",
+    "ptrdiff_t",
+    "wchar_t",
+];
+
+const C_STD_MACROS: &[&str] = &[
+    "INT8_MIN",
+    "INT8_MAX",
+    "INT16_MIN",
+    "INT16_MAX",
+    "INT32_MIN",
+    "INT32_MAX",
+    "INT64_MIN",
+    "INT64_MAX",
+    "UINT8_MAX",
+    "UINT16_MAX",
+    "UINT32_MAX",
+    "UINT64_MAX",
+    "EOF",
+    "EXIT_SUCCESS",
+    "EXIT_FAILURE",
+    "RAND_MAX",
+    "stdin",
+    "stdout",
+    "stderr",
+    "BUFSIZ",
+    "FILENAME_MAX",
+    "SEEK_SET",
+    "SEEK_CUR",
+    "SEEK_END",
+];
+
+/// Escape C99/C11 keywords, compiler-reserved identifiers, and standard
+/// typedef/macro names so generated `cairn.h` and C harnesses stay valid C99.
 pub(crate) fn c_ident(name: &str) -> String {
     // Injective escaping: generated identifiers/temporaries live under the
     // `cairn_` / `_cairn` prefixes, so escape user identifiers that already
@@ -1945,10 +1988,24 @@ pub(crate) fn c_ident(name: &str) -> String {
         return format!("cairn_u_{name}");
     }
     if crate::check::C_RESERVED_KEYWORDS.contains(&name) {
-        format!("cairn_k_{name}")
-    } else {
-        name.to_string()
+        return format!("cairn_k_{name}");
     }
+    if name.starts_with("__")
+        || (name.starts_with('_')
+            && name
+                .as_bytes()
+                .get(1)
+                .is_some_and(|b| b.is_ascii_uppercase()))
+    {
+        return format!("cairn_r_{name}");
+    }
+    if C_STD_TYPEDEFS.contains(&name) {
+        return format!("cairn_t_{name}");
+    }
+    if C_STD_MACROS.contains(&name) {
+        return format!("cairn_m_{name}");
+    }
+    name.to_string()
 }
 
 /// Emits a clean C99 header usable directly by C, Rust FFI, Swift bridging, and JNI.

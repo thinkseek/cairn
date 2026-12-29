@@ -1045,7 +1045,11 @@ enum CType {
 enum CVal {
     Int(i64, CType),
     Bool(bool),
-    Struct(BTreeMap<String, CVal>),
+    Struct {
+        unit: String,
+        name: String,
+        fields: BTreeMap<String, CVal>,
+    },
 }
 
 fn wrap_c_i32(v: i64) -> i64 {
@@ -1057,13 +1061,13 @@ fn convert_cval(val: &CVal, target: &CType) -> Result<CVal, String> {
         CType::Bool => Ok(CVal::Bool(match val {
             CVal::Bool(b) => *b,
             CVal::Int(v, _) => *v != 0,
-            CVal::Struct(_) => return Err("cannot convert struct to bool".into()),
+            CVal::Struct { .. } => return Err("cannot convert struct to bool".into()),
         })),
         CType::I32 => Ok(CVal::Int(
             match val {
                 CVal::Bool(b) => i64::from(*b),
                 CVal::Int(v, _) => wrap_c_i32(*v),
-                CVal::Struct(_) => return Err("cannot convert struct to int32_t".into()),
+                CVal::Struct { .. } => return Err("cannot convert struct to int32_t".into()),
             },
             CType::I32,
         )),
@@ -1071,19 +1075,29 @@ fn convert_cval(val: &CVal, target: &CType) -> Result<CVal, String> {
             match val {
                 CVal::Bool(b) => i64::from(*b),
                 CVal::Int(v, _) => *v,
-                CVal::Struct(_) => return Err("cannot convert struct to int64_t".into()),
+                CVal::Struct { .. } => return Err("cannot convert struct to int64_t".into()),
             },
             CType::I64,
         )),
         CType::Struct { unit, name, .. } => {
-            let CVal::Struct(fields) = val else {
+            let CVal::Struct {
+                unit: su,
+                name: sn,
+                fields,
+            } = val
+            else {
                 return Err(format!("cannot convert non-struct to {unit}.{name}"));
             };
-            let mut out = BTreeMap::new();
-            for (k, v) in fields {
-                out.insert(k.clone(), v.clone());
+            if su != unit || sn != name {
+                return Err(format!(
+                    "cannot convert struct `{su}.{sn}` to `{unit}.{name}`"
+                ));
             }
-            Ok(CVal::Struct(out))
+            Ok(CVal::Struct {
+                unit: unit.clone(),
+                name: name.clone(),
+                fields: fields.clone(),
+            })
         }
     }
 }
@@ -1137,7 +1151,11 @@ fn value_to_loose_cval(prog: &ResolvedProgram, val: &Value) -> Result<CVal, Stri
                     .ok_or_else(|| format!("missing struct field `{}`", fd.name))?;
                 out.insert(c_ident(&fd.name), value_to_loose_cval(prog, v)?);
             }
-            Ok(CVal::Struct(out))
+            Ok(CVal::Struct {
+                unit: unit.clone(),
+                name: name.clone(),
+                fields: out,
+            })
         }
     }
 }
@@ -1147,17 +1165,17 @@ fn cval_to_value(prog: &ResolvedProgram, val: &CVal, ty: &ResolvedType) -> Resul
         ResolvedType::Bool => match val {
             CVal::Bool(b) => Ok(Value::Bool(*b)),
             CVal::Int(v, _) => Ok(Value::Bool(*v != 0)),
-            CVal::Struct(_) => Err("expected bool from C, got struct".into()),
+            CVal::Struct { .. } => Err("expected bool from C, got struct".into()),
         },
         ResolvedType::I32 => match val {
             CVal::Int(v, _) => Ok(Value::I32(*v as i32)),
             CVal::Bool(b) => Ok(Value::I32(i32::from(*b))),
-            CVal::Struct(_) => Err("expected i32 from C, got struct".into()),
+            CVal::Struct { .. } => Err("expected i32 from C, got struct".into()),
         },
         ResolvedType::I64 => match val {
             CVal::Int(v, _) => Ok(Value::I64(*v)),
             CVal::Bool(b) => Ok(Value::I64(i64::from(*b))),
-            CVal::Struct(_) => Err("expected i64 from C, got struct".into()),
+            CVal::Struct { .. } => Err("expected i64 from C, got struct".into()),
         },
         ResolvedType::Enum { unit, name } => match val {
             CVal::Int(v, _) => {
@@ -1183,9 +1201,19 @@ fn cval_to_value(prog: &ResolvedProgram, val: &CVal, ty: &ResolvedType) -> Resul
             unit: su,
             name: sname,
         } => {
-            let CVal::Struct(fields) = val else {
+            let CVal::Struct {
+                unit: vu,
+                name: vn,
+                fields,
+            } = val
+            else {
                 return Err(format!("expected struct `{su}.{sname}` from C"));
             };
+            if vu != su || vn != sname {
+                return Err(format!(
+                    "C returned struct `{vu}.{vn}` where `{su}.{sname}` was expected"
+                ));
+            }
             let owner = prog
                 .units
                 .iter()
@@ -2492,7 +2520,7 @@ impl<'a> Semantics<'a> {
     }
 
     fn validate_c_body(&self, f: &CFunction) -> R<()> {
-        const BAD: &str = "goto for switch do break continue sizeof _Alignof typeof typeof_unqual float double unsigned short char typedef auto asm __asm __asm__ _Complex _Generic _Static_assert static_assert _Atomic _Thread_local thread_local _Alignas alignas";
+        const BAD: &str = "goto for switch do break continue sizeof _Alignof typeof typeof_unqual float double unsigned short char typedef auto asm __asm __asm__ _Complex _Generic _Static_assert static_assert _Atomic _Thread_local thread_local _Alignas alignas static extern";
         for (k, t) in f.body.iter().enumerate() {
             if let Some(id) = t.ident() {
                 if word_in(id, BAD) {
@@ -2583,12 +2611,14 @@ fn c_typed_dummy(ty: &CType) -> CVal {
         CType::Bool => CVal::Bool(false),
         CType::I32 => CVal::Int(0, CType::I32),
         CType::I64 => CVal::Int(0, CType::I64),
-        CType::Struct { fields, .. } => CVal::Struct(
-            fields
+        CType::Struct { unit, name, fields } => CVal::Struct {
+            unit: unit.clone(),
+            name: name.clone(),
+            fields: fields
                 .iter()
-                .map(|(name, ft)| (name.clone(), c_typed_dummy(ft)))
+                .map(|(n, ft)| (n.clone(), c_typed_dummy(ft)))
                 .collect(),
-        ),
+        },
     }
 }
 
@@ -2837,7 +2867,7 @@ impl<'a> Cx<'a> {
                         let mut v = root_val
                             .ok_or_else(|| format!("read of uninitialized C variable `{root}`"))?;
                         for f in &fields {
-                            let CVal::Struct(map) = v else {
+                            let CVal::Struct { fields: map, .. } = v else {
                                 return Err("field assignment on non-struct".into());
                             };
                             v = map
@@ -3328,7 +3358,7 @@ impl<'a> Cx<'a> {
             let field = self
                 .take_ident()
                 .ok_or_else(|| "expected field name after `.`".to_string())?;
-            let CVal::Struct(mut fields) = val else {
+            let CVal::Struct { mut fields, .. } = val else {
                 return Err("field projection `.` on non-struct".to_string());
             };
             val = fields
@@ -3489,7 +3519,7 @@ fn assign_c_field(target: &mut CVal, fields: &[String], val: CVal) -> Result<(),
         *target = val;
         return Ok(());
     }
-    let CVal::Struct(map) = target else {
+    let CVal::Struct { fields: map, .. } = target else {
         return Err("field assignment on non-struct".into());
     };
     let next = map
@@ -3502,7 +3532,7 @@ fn cval_truthy(val: &CVal) -> Result<bool, String> {
     match val {
         CVal::Bool(b) => Ok(*b),
         CVal::Int(v, _) => Ok(*v != 0),
-        CVal::Struct(_) => Err("struct used as boolean condition".into()),
+        CVal::Struct { .. } => Err("struct used as boolean condition".into()),
     }
 }
 
@@ -3510,7 +3540,7 @@ fn cval_as_int(val: &CVal) -> Result<(i64, CType), String> {
     match val {
         CVal::Int(v, ty) => Ok((*v, ty.clone())),
         CVal::Bool(b) => Ok((i64::from(*b), CType::I32)),
-        CVal::Struct(_) => Err("struct used in integer expression".into()),
+        CVal::Struct { .. } => Err("struct used in integer expression".into()),
     }
 }
 
@@ -3519,7 +3549,7 @@ fn cval_promoted_type(val: &CVal) -> Result<Option<CType>, String> {
         CVal::Bool(_) => Ok(Some(CType::I32)),
         CVal::Int(_, CType::I64) => Ok(Some(CType::I64)),
         CVal::Int(_, _) => Ok(Some(CType::I32)),
-        CVal::Struct(_) => Ok(None),
+        CVal::Struct { .. } => Ok(None),
     }
 }
 
@@ -3543,7 +3573,19 @@ fn conditional_common_type(then_val: &CVal, else_val: &CVal) -> Result<Option<CT
 
 fn c_binop_type_dummy(op: &str, lhs: &CVal, rhs: &CVal) -> Result<CVal, String> {
     match op {
-        "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => Ok(CVal::Bool(false)),
+        "==" | "!=" => {
+            if matches!(lhs, CVal::Struct { .. }) || matches!(rhs, CVal::Struct { .. }) {
+                return Err("C does not allow `==` or `!=` on structs".into());
+            }
+            Ok(CVal::Bool(false))
+        }
+        "<" | "<=" | ">" | ">=" => {
+            if matches!(lhs, CVal::Struct { .. }) || matches!(rhs, CVal::Struct { .. }) {
+                return Err("C does not allow relational comparison on structs".into());
+            }
+            Ok(CVal::Bool(false))
+        }
+        "&&" | "||" => Ok(CVal::Bool(false)),
         "<<" | ">>" => {
             let ty = cval_promoted_type(lhs)?
                 .ok_or_else(|| "struct used in integer expression".to_string())?;
@@ -3568,14 +3610,11 @@ fn c_binop_type_dummy(op: &str, lhs: &CVal, rhs: &CVal) -> Result<CVal, String> 
 fn apply_c_binop(op: &str, lhs: CVal, rhs: CVal) -> Result<CVal, String> {
     match op {
         "==" | "!=" => {
+            if matches!(&lhs, CVal::Struct { .. }) || matches!(&rhs, CVal::Struct { .. }) {
+                return Err("C does not allow `==` or `!=` on structs".into());
+            }
             let eq = match (&lhs, &rhs) {
-                (CVal::Struct(a), CVal::Struct(b)) => {
-                    a.len() == b.len()
-                        && a.iter()
-                            .all(|(k, va)| b.get(k).is_some_and(|vb| cval_equal(va, vb)))
-                }
                 (CVal::Bool(a), CVal::Bool(b)) => a == b,
-                (CVal::Struct(_), _) | (_, CVal::Struct(_)) => false,
                 _ => cval_as_int(&lhs)?.0 == cval_as_int(&rhs)?.0,
             };
             Ok(CVal::Bool(if op == "==" { eq } else { !eq }))
@@ -3740,20 +3779,5 @@ fn apply_c_binop(op: &str, lhs: CVal, rhs: CVal) -> Result<CVal, String> {
             Ok(CVal::Int(raw, CType::I64))
         }
         _ => Err(format!("unsupported C binary operator `{op}`")),
-    }
-}
-
-fn cval_equal(a: &CVal, b: &CVal) -> bool {
-    match (a, b) {
-        (CVal::Bool(x), CVal::Bool(y)) => x == y,
-        (CVal::Bool(x), CVal::Int(y, _)) | (CVal::Int(y, _), CVal::Bool(x)) => i64::from(*x) == *y,
-        (CVal::Int(x, _), CVal::Int(y, _)) => x == y,
-        (CVal::Struct(fa), CVal::Struct(fb)) => {
-            fa.len() == fb.len()
-                && fa
-                    .iter()
-                    .all(|(k, va)| fb.get(k).is_some_and(|vb| cval_equal(va, vb)))
-        }
-        _ => false,
     }
 }

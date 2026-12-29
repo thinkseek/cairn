@@ -15,12 +15,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::ast::*;
-use crate::check::{ResolvedProgram, ResolvedType};
+use crate::check::{CSymbolTable, ResolvedProgram, ResolvedType};
 use crate::go_emit::{GoNameAlloc, build_go_names, go_field_name, go_field_names_in_decl};
-use crate::llvm::{c_ident, cairn_type_base};
+use crate::llvm::c_ident;
 use crate::py_emit::{py_ident, py_op_name, py_op_name_map, py_type_name, py_type_name_map};
 use crate::rust_emit::{
     rust_ident, rust_op_name, rust_op_name_map, rust_type_name, rust_type_name_map,
+    rust_variant_name,
 };
 use crate::ts_emit::{ts_member, ts_op_name, ts_op_name_map, ts_type_name, ts_type_name_map};
 
@@ -568,7 +569,7 @@ fn c_const_literal(val: &ConcreteVal) -> String {
     }
 }
 
-fn emit_c_print(out: &mut String, expr: &str, ty: &ResolvedType) {
+fn emit_c_print(out: &mut String, expr: &str, ty: &ResolvedType, c_names: &CSymbolTable) {
     match ty {
         ResolvedType::I32 | ResolvedType::Enum { .. } => {
             let _ = writeln!(out, "    printf(\"%d\", (int)({expr}));");
@@ -583,7 +584,7 @@ fn emit_c_print(out: &mut String, expr: &str, ty: &ResolvedType) {
             let _ = writeln!(
                 out,
                 "    print_struct_{}({expr});",
-                cairn_type_base(unit, name)
+                c_names.type_name(unit, name)
             );
         }
     }
@@ -599,17 +600,18 @@ fn run_c_oracle(
     let abs_header = header_path
         .canonicalize()
         .unwrap_or_else(|_| header_path.to_path_buf());
+    let c_names = prog.c_symbol_table();
     let mut src = String::from("#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n");
     let _ = writeln!(src, "#include \"{}\"\n", abs_header.display());
     for (unit, name) in struct_types(prog) {
-        let ty = cairn_type_base(unit, name);
+        let ty = c_names.type_name(unit, name);
         let _ = writeln!(src, "static void print_struct_{ty}({ty} v) {{");
         src.push_str("    putchar('{');\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
             if i > 0 {
                 src.push_str("    putchar(',');\n");
             }
-            emit_c_print(&mut src, &format!("v.{}", c_ident(field)), ty);
+            emit_c_print(&mut src, &format!("v.{}", c_ident(field)), ty, &c_names);
         }
         src.push_str("    putchar('}');\n}\n");
     }
@@ -647,7 +649,7 @@ fn run_c_oracle(
             let _ = writeln!(src, "    {ret_c} r = {sym}({});", call_args(op, "vecs[vi]"));
             let _ = writeln!(src, "    printf(\"{oi}:%zu:\", vi);");
         }
-        emit_c_print(&mut src, "r", &ret_ty);
+        emit_c_print(&mut src, "r", &ret_ty, &c_names);
         src.push_str("    putchar('\\n');\n");
         if !op.params.is_empty() {
             src.push_str("    }\n");
@@ -738,10 +740,11 @@ fn rust_literal(enums: &EnumVariantMap<'_>, type_names: &NameMap, val: &Concrete
         }
         ConcreteVal::Enum { unit, name, idx } => {
             let v = enum_variant(enums, unit, name, *idx);
+            let vname = rust_variant_name(enums[&(unit.as_str(), name.as_str())], v);
             format!(
                 "cairn_verified::{}::{}",
                 lookup_name(type_names, unit, name, rust_type_name),
-                rust_ident(v)
+                vname
             )
         }
         ConcreteVal::Struct { unit, name, fields } => {
@@ -758,7 +761,7 @@ fn rust_literal(enums: &EnumVariantMap<'_>, type_names: &NameMap, val: &Concrete
     }
 }
 
-fn emit_rust_print(out: &mut String, expr: &str, ty: &ResolvedType) {
+fn emit_rust_print(out: &mut String, expr: &str, ty: &ResolvedType, type_names: &NameMap) {
     match ty {
         ResolvedType::I32 | ResolvedType::I64 => {
             let _ = writeln!(out, "        let _ = write!(buf, \"{{}}\", {expr});");
@@ -779,7 +782,7 @@ fn emit_rust_print(out: &mut String, expr: &str, ty: &ResolvedType) {
             let _ = writeln!(
                 out,
                 "    fmt_struct_{}(buf, &{expr});",
-                cairn_type_base(unit, name)
+                lookup_name(type_names, unit, name, rust_type_name)
             );
         }
     }
@@ -802,18 +805,22 @@ fn run_rust_target(
         "#![allow(dead_code, unused_variables, non_snake_case)]\nuse std::fmt::Write;\nmod cairn_verified;\n",
     );
     for (unit, name) in struct_types(prog) {
-        let id = cairn_type_base(unit, name);
         let ty = lookup_name(&type_names, unit, name, rust_type_name);
         let _ = writeln!(
             src,
-            "fn fmt_struct_{id}(buf: &mut String, v: &cairn_verified::{ty}) {{"
+            "fn fmt_struct_{ty}(buf: &mut String, v: &cairn_verified::{ty}) {{"
         );
         src.push_str("    buf.push('{');\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
             if i > 0 {
                 src.push_str("    buf.push(',');\n");
             }
-            emit_rust_print(&mut src, &format!("v.{}", rust_ident(field)), ty);
+            emit_rust_print(
+                &mut src,
+                &format!("v.{}", rust_ident(field)),
+                ty,
+                &type_names,
+            );
         }
         src.push_str("    buf.push('}');\n}\n");
     }
@@ -850,7 +857,7 @@ fn run_rust_target(
             );
             let _ = writeln!(src, "        let _ = write!(buf, \"{oi}:{{vi}}:\");");
         }
-        emit_rust_print(&mut src, "r", &ret_ty);
+        emit_rust_print(&mut src, "r", &ret_ty, &type_names);
         src.push_str("        buf.push('\\n');\n");
         if !op.params.is_empty() {
             src.push_str("    }\n");
@@ -949,7 +956,7 @@ fn go_literal(
     }
 }
 
-fn emit_go_print(out: &mut String, expr: &str, ty: &ResolvedType) {
+fn emit_go_print(out: &mut String, expr: &str, ty: &ResolvedType, names: &GoNameAlloc) {
     match ty {
         ResolvedType::I32 | ResolvedType::I64 => {
             let _ = writeln!(out, "\t\tfmt.Fprintf(buf, \"%d\", {expr})");
@@ -964,7 +971,7 @@ fn emit_go_print(out: &mut String, expr: &str, ty: &ResolvedType) {
             let _ = writeln!(
                 out,
                 "    printStruct_{}(buf, {expr})",
-                cairn_type_base(unit, name)
+                names.type_name(unit, name)
             );
         }
     }
@@ -998,9 +1005,8 @@ fn run_go_target(
         "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc b2i(b bool) int { if b { return 1 }; return 0 }\n\n",
     );
     for (unit, name) in struct_types(prog) {
-        let id = cairn_type_base(unit, name);
         let ty = names.type_name(unit, name);
-        let _ = writeln!(src, "func printStruct_{id}(buf *bytes.Buffer, v {ty}) {{");
+        let _ = writeln!(src, "func printStruct_{ty}(buf *bytes.Buffer, v {ty}) {{");
         src.push_str("\tbuf.WriteByte('{')\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
             if i > 0 {
@@ -1010,6 +1016,7 @@ fn run_go_target(
                 &mut src,
                 &format!("v.{}", go_field_lookup(&field_maps, unit, name, field)),
                 ty,
+                &names,
             );
         }
         src.push_str("\tbuf.WriteByte('}')\n}\n");
@@ -1039,7 +1046,7 @@ fn run_go_target(
             let _ = writeln!(src, "\t\tr := {fn_name}({})", call_args(op, "a"));
             let _ = writeln!(src, "\t\tfmt.Fprintf(buf, \"{oi}:%d:\", vi)");
         }
-        emit_go_print(&mut src, "r", &ret_ty);
+        emit_go_print(&mut src, "r", &ret_ty, &names);
         src.push_str("\t\tbuf.WriteByte('\\n')\n");
         if !op.params.is_empty() {
             src.push_str("\t}\n");
@@ -1104,14 +1111,17 @@ fn ts_literal(enums: &EnumVariantMap<'_>, type_names: &NameMap, val: &ConcreteVa
     }
 }
 
-fn ts_fmt_expr(expr: &str, ty: &ResolvedType) -> String {
+fn ts_fmt_expr(expr: &str, ty: &ResolvedType, type_names: &NameMap) -> String {
     match ty {
         ResolvedType::I32 | ResolvedType::I64 | ResolvedType::Enum { .. } => {
             format!("String({expr})")
         }
         ResolvedType::Bool => format!("(({expr}) ? \"1\" : \"0\")"),
         ResolvedType::Struct { unit, name } => {
-            format!("fmt_{}({expr})", cairn_type_base(unit, name))
+            format!(
+                "fmt_{}({expr})",
+                lookup_name(type_names, unit, name, ts_type_name)
+            )
         }
     }
 }
@@ -1138,10 +1148,10 @@ fn run_ts_target(
         .map_err(|e| format!("diff-oracle write cairn_verified.ts: {e}"))?;
     let mut src = String::from("import * as k from \"./cairn_verified.ts\";\n\n");
     for (unit, name) in struct_types(prog) {
-        let id = cairn_type_base(unit, name);
+        let id = lookup_name(&type_names, unit, name, ts_type_name);
         let parts: Vec<String> = struct_fields_by_unit(prog, unit, name)
             .iter()
-            .map(|(field, ty)| ts_fmt_expr(&format!("v[{field:?}]"), ty))
+            .map(|(field, ty)| ts_fmt_expr(&format!("v[{field:?}]"), ty, &type_names))
             .collect();
         let body = if parts.is_empty() {
             "\"{}\"".to_string()
@@ -1157,7 +1167,7 @@ fn run_ts_target(
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
         let fn_name = lookup_name(&op_names, &u.name, &op.name, ts_op_name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
-        let fmt = ts_fmt_expr("r", &ret_ty);
+        let fmt = ts_fmt_expr("r", &ret_ty, &type_names);
         src.push_str("{\n");
         if op.params.is_empty() {
             let _ = writeln!(
@@ -1234,13 +1244,16 @@ fn py_literal(enums: &EnumVariantMap<'_>, type_names: &NameMap, val: &ConcreteVa
     }
 }
 
-fn py_fmt_expr(expr: &str, ty: &ResolvedType) -> String {
+fn py_fmt_expr(expr: &str, ty: &ResolvedType, type_names: &NameMap) -> String {
     match ty {
         ResolvedType::I32 | ResolvedType::I64 => format!("str({expr})"),
         ResolvedType::Bool => format!("(\"1\" if {expr} else \"0\")"),
         ResolvedType::Enum { .. } => format!("str(int({expr}))"),
         ResolvedType::Struct { unit, name } => {
-            format!("fmt_{}({expr})", cairn_type_base(unit, name))
+            format!(
+                "fmt_{}({expr})",
+                lookup_name(type_names, unit, name, py_type_name)
+            )
         }
     }
 }
@@ -1262,10 +1275,16 @@ fn run_py_target(
         "import os\nimport sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\nimport cairn_verified as k\n\n",
     );
     for (unit, name) in struct_types(prog) {
-        let id = cairn_type_base(unit, name);
+        let id = lookup_name(&type_names, unit, name, py_type_name);
         let parts: Vec<String> = struct_fields_by_unit(prog, unit, name)
             .iter()
-            .map(|(field, ty)| py_fmt_expr(&format!("getattr(v, {:?})", py_ident(field)), ty))
+            .map(|(field, ty)| {
+                py_fmt_expr(
+                    &format!("getattr(v, {:?})", py_ident(field)),
+                    ty,
+                    &type_names,
+                )
+            })
             .collect();
         let body = if parts.is_empty() {
             "return \"{}\"".to_string()
@@ -1281,7 +1300,7 @@ fn run_py_target(
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
         let fn_name = lookup_name(&op_names, &u.name, &op.name, py_op_name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
-        let fmt = py_fmt_expr("r", &ret_ty);
+        let fmt = py_fmt_expr("r", &ret_ty, &type_names);
         if op.params.is_empty() {
             let _ = writeln!(src, "r = k.{fn_name}()\nout.append(\"{oi}:0:\" + {fmt})");
         } else {
