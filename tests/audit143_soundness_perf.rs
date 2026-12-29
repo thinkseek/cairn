@@ -345,7 +345,7 @@ fn p2_sound_3a_smt_nia_short_circuits_tautology_and_encoding_error() {
     // Fake z3 records every invocation and returns:
     //   soundness = unsat, vacuity = sat, tautology = unsat -> TAUTOLOGICAL RULE
     let script = format!(
-        "#!/bin/sh\necho call >> '{}'\ncat >/dev/null\nprintf 'unsat\\nsat\\nunsat\\n'\n",
+        "#!/bin/sh\nif [ \"$1\" != \"--version\" ]; then echo call >> '{}'; fi\ncat >/dev/null\nprintf 'unsat\\nsat\\nunsat\\n'\n",
         count_path.display()
     );
     fs::write(&solver_path, script).expect("write fake z3");

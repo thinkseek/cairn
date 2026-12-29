@@ -29,7 +29,7 @@ use crate::verify::{
 };
 
 #[derive(Debug, Clone, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     Bool(bool),
     I32(i32),
     I64(i64),
@@ -46,7 +46,7 @@ enum Value {
 }
 
 impl Value {
-    fn as_bool(&self) -> Result<bool, String> {
+    pub(crate) fn as_bool(&self) -> Result<bool, String> {
         match self {
             Value::Bool(b) => Ok(*b),
             _ => Err(format!("expected bool value, got {self:?}")),
@@ -54,7 +54,11 @@ impl Value {
     }
 }
 
-fn default_value(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Result<Value, String> {
+pub(crate) fn default_value(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    ty: &TypeRef,
+) -> Result<Value, String> {
     match prog
         .resolve_type(unit, ty)
         .map_err(|e| format!("resolve type: {}", e.message()))?
@@ -85,7 +89,7 @@ fn default_value(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Result<Va
     }
 }
 
-fn values_equal(a: &Value, b: &Value) -> bool {
+pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::I32(x), Value::I32(y)) => x == y,
@@ -112,7 +116,7 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn div_i32(a: i32, b: i32) -> i32 {
+pub(crate) fn div_i32(a: i32, b: i32) -> i32 {
     if b == 0 {
         0
     } else if a == i32::MIN && b == -1 {
@@ -122,7 +126,7 @@ fn div_i32(a: i32, b: i32) -> i32 {
     }
 }
 
-fn rem_i32(a: i32, b: i32) -> i32 {
+pub(crate) fn rem_i32(a: i32, b: i32) -> i32 {
     if b == 0 || (a == i32::MIN && b == -1) {
         0
     } else {
@@ -130,7 +134,7 @@ fn rem_i32(a: i32, b: i32) -> i32 {
     }
 }
 
-fn div_i64(a: i64, b: i64) -> i64 {
+pub(crate) fn div_i64(a: i64, b: i64) -> i64 {
     if b == 0 {
         0
     } else if a == i64::MIN && b == -1 {
@@ -140,7 +144,7 @@ fn div_i64(a: i64, b: i64) -> i64 {
     }
 }
 
-fn rem_i64(a: i64, b: i64) -> i64 {
+pub(crate) fn rem_i64(a: i64, b: i64) -> i64 {
     if b == 0 || (a == i64::MIN && b == -1) {
         0
     } else {
@@ -155,7 +159,7 @@ enum Flow<T> {
 
 type CFlow = Flow<CVal>;
 
-fn enumerate_values(
+pub(crate) fn enumerate_values(
     prog: &ResolvedProgram,
     unit: &Unit,
     ty: &TypeRef,
@@ -243,21 +247,21 @@ const MAX_PARAM_COUNT: usize = 64;
 /// cannot exhaust a shared counter.
 const SEMANTIC_FUEL_PER_CASE: usize = 5_000_000;
 /// Generous program-wide safety cap bounding total semantic work.
-const SEMANTIC_FUEL_OVERALL: usize = 500_000_000;
+pub(crate) const SEMANTIC_FUEL_OVERALL: usize = 500_000_000;
 
 /// Split fuel tracker: `case` resets for every representative argument tuple,
 /// `overall` is shared across the whole semantic verification pass.
-struct Fuel {
+pub(crate) struct Fuel {
     case: usize,
     overall: usize,
 }
 
 impl Fuel {
-    fn new(overall: usize) -> Self {
+    pub(crate) fn new(overall: usize) -> Self {
         Self { case: 0, overall }
     }
 
-    fn reset_case(&mut self) {
+    pub(crate) fn reset_case(&mut self) {
         self.case = SEMANTIC_FUEL_PER_CASE;
     }
 
@@ -276,7 +280,7 @@ impl Fuel {
     }
 }
 
-fn walk_param_cases(
+pub(crate) fn walk_param_cases(
     per_param: &[Vec<Value>],
     cb: &mut dyn FnMut(&[Value]) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -408,18 +412,19 @@ pub fn verify_proof_semantics(
 
 // ===================== Cairn AST interpreter =====================
 
-struct Interp<'s, 'p> {
+pub(crate) struct Interp<'s, 'p> {
     sem: &'s Semantics<'p>,
     stubbed_symbols: &'s BTreeSet<String>,
     trace: Vec<i32>,
     trace_overflow: bool,
-    record_traces: bool,
+    pub(crate) record_traces: bool,
     fuel: &'s mut Fuel,
     depth: usize,
+    pub(crate) steps: u64,
 }
 
 impl<'s, 'p> Interp<'s, 'p> {
-    fn new(
+    pub(crate) fn new(
         sem: &'s Semantics<'p>,
         stubbed_symbols: &'s BTreeSet<String>,
         fuel: &'s mut Fuel,
@@ -432,6 +437,7 @@ impl<'s, 'p> Interp<'s, 'p> {
             record_traces: false,
             fuel,
             depth: 0,
+            steps: 0,
         }
     }
 
@@ -468,19 +474,26 @@ impl<'s, 'p> Interp<'s, 'p> {
         Err(format!("assignment to unknown binding `{name}`"))
     }
 
-    fn exec_op(&mut self, unit: &Unit, op: &OpDecl, args: &[Value]) -> Result<Value, String> {
+    pub(crate) fn exec_op(
+        &mut self,
+        unit: &Unit,
+        op: &OpDecl,
+        args: &[Value],
+    ) -> Result<Value, String> {
         if self.depth >= 128 {
             return Err("semantic evaluation recursion depth exceeded".into());
         }
         self.burn(1)?;
         let q = format!("{}.{}", unit.name, op.name);
-        let trace_id = *self
-            .sem
-            .prog
-            .trace_ids
-            .get(&q)
-            .ok_or_else(|| format!("internal: missing trace id for `{q}`"))?;
-        self.record_trace(trace_id);
+        if self.record_traces {
+            let trace_id = *self
+                .sem
+                .prog
+                .trace_ids
+                .get(&q)
+                .ok_or_else(|| format!("internal: missing trace id for `{q}`"))?;
+            self.record_trace(trace_id);
+        }
         self.depth += 1;
         let result = (|| -> Result<Value, String> {
             match &op.body {
@@ -577,6 +590,7 @@ impl<'s, 'p> Interp<'s, 'p> {
     ) -> Result<Flow<Value>, String> {
         for stmt in stmts {
             self.burn(1)?;
+            self.steps = self.steps.saturating_add(1);
             match stmt {
                 Stmt::Let { name, expr, .. } => {
                     let v = self.eval_expr(unit, scopes, expr)?;
@@ -856,7 +870,7 @@ impl<'s, 'p> Interp<'s, 'p> {
         env
     }
 
-    fn check_rules(
+    pub(crate) fn check_rules(
         &mut self,
         unit: &Unit,
         op: &OpDecl,
@@ -886,7 +900,7 @@ impl<'s, 'p> Interp<'s, 'p> {
         result
     }
 
-    fn check_traces(
+    pub(crate) fn check_traces(
         &mut self,
         unit: &Unit,
         op: &OpDecl,
@@ -2357,7 +2371,7 @@ fn parse_tu(c: &CTbl, text: &str, tu_id: usize) -> R<TuParse> {
     })
 }
 
-struct Semantics<'a> {
+pub(crate) struct Semantics<'a> {
     prog: &'a ResolvedProgram,
     cairn_types: CTbl,
     cfuncs: BTreeMap<String, Rc<CFunction>>,
@@ -2370,7 +2384,7 @@ struct Semantics<'a> {
 }
 
 impl<'a> Semantics<'a> {
-    fn new(prog: &'a ResolvedProgram, inputs: &[Vec<u8>]) -> Self {
+    pub(crate) fn new(prog: &'a ResolvedProgram, inputs: &[Vec<u8>]) -> Self {
         let c_names = prog.c_symbol_table();
         let mut macros = BTreeMap::new();
         for u in &prog.units {

@@ -12,11 +12,14 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
+use crate::sha256::sha256_hex;
 
 /// Available external SMT-LIB2 solver binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,6 +347,184 @@ fn preferred_proto_logic(
     Ok(if lia_ok { SmtLogic::Lia } else { SmtLogic::Nia })
 }
 
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn solver_version(solver: &SmtSolver) -> String {
+    static VERSIONS: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
+    let versions = VERSIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = versions.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(v) = guard.get(&solver.path) {
+        return v.clone();
+    }
+    let version = Command::new(&solver.path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    guard.insert(solver.path.clone(), version.clone());
+    version
+}
+
+fn smt_cache_dir() -> Option<PathBuf> {
+    if std::env::var("CAIRN_SMT_CACHE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false"))
+    {
+        return None;
+    }
+    let env_dir = |k| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(d) = env_dir("CAIRN_SMT_CACHE_DIR") {
+        return Some(d);
+    }
+    if let Some(d) = env_dir("XDG_CACHE_HOME") {
+        return Some(d.join("cairn/smt-v1"));
+    }
+    Some(env_dir("HOME")?.join(".cache/cairn/smt-v1"))
+}
+
+fn smt_cache_path(solver: &SmtSolver, script: &str) -> Option<PathBuf> {
+    let dir = smt_cache_dir()?;
+    let mut buf = format!(
+        "cairn-smt-cache-v1\0{}\0{}\0",
+        solver.name,
+        solver_version(solver)
+    );
+    buf.push_str(script);
+    Some(dir.join(format!("{}.txt", sha256_hex(buf.as_bytes()))))
+}
+
+fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn smt_cache_get(solver: &SmtSolver, script: &str) -> Option<String> {
+    let path = smt_cache_path(solver, script)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    text.strip_prefix("ok\n").map(str::to_owned)
+}
+
+fn smt_cache_put(solver: &SmtSolver, script: &str, body: &str) {
+    let Some(path) = smt_cache_path(solver, script) else {
+        return;
+    };
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if ensure_cache_dir(dir).is_err() {
+        return;
+    }
+    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+    let ok =
+        std::fs::write(&tmp, format!("ok\n{body}")).is_ok() && std::fs::rename(&tmp, &path).is_ok();
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn proto_record_cache(rec: &ProtocolProofRecord) -> String {
+    let mut s = format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        rec.unit,
+        rec.name,
+        rec.bound,
+        rec.solver,
+        rec.logic,
+        u8::from(rec.inductive)
+    );
+    for inv in &rec.invariants {
+        let _ = writeln!(s, "{}\t{}\t{}", inv.name, inv.bmc, inv.inductive);
+    }
+    s
+}
+
+fn parse_proto_record_cache(
+    body: &str,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Option<ProtocolProofRecord> {
+    let mut lines = body.lines();
+    let head: Vec<&str> = lines.next()?.split('\t').collect();
+    if head.len() != 6 {
+        return None;
+    }
+    let bound = head[2].parse::<u32>().ok()?;
+    let inductive = match head[5] {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    if head[0] != unit.name
+        || head[1] != proto.name
+        || bound != proto.bound
+        || head[3] != solver.name
+        || head[4] != logic.label()
+    {
+        return None;
+    }
+    let mut invariants = Vec::new();
+    for line in lines {
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() != 3 || p[1] != "unsat" || !matches!(p[2], "unsat" | "sat" | "unknown") {
+            return None;
+        }
+        invariants.push(ProtocolInvariantProof {
+            name: p[0].into(),
+            bmc: p[1].into(),
+            inductive: p[2].into(),
+        });
+    }
+    if invariants.len() != proto.invariants.len()
+        || !invariants
+            .iter()
+            .zip(&proto.invariants)
+            .all(|(a, b)| a.name == b.name)
+    {
+        return None;
+    }
+    Some(ProtocolProofRecord {
+        unit: unit.name.clone(),
+        name: proto.name.clone(),
+        bound,
+        solver: head[3].into(),
+        logic: head[4].into(),
+        inductive,
+        invariants,
+    })
+}
+
+fn cache_store_ok(solver: &SmtSolver, timeout_ms: u64, plan: &JobPlan, result: &JobResult) {
+    let body = match (plan, result) {
+        (JobPlan::Op(_), Ok(None)) => String::new(),
+        (JobPlan::Proto(_), Ok(Some(rec))) => proto_record_cache(rec),
+        _ => return,
+    };
+    let (text, _) = build_plan_script(solver, timeout_ms, &[plan.script()]);
+    smt_cache_put(solver, &text, &body);
+}
+
 fn run_smt_shard(
     prog: &ResolvedProgram,
     solver: &SmtSolver,
@@ -371,14 +552,38 @@ fn run_smt_shard(
         return out;
     }
     let timeout_ms = smt_timeout_ms();
-    let scripts: Vec<&SmtScript> = plans.iter().map(|(_, p)| p.script()).collect();
+    let mut misses: Vec<(usize, JobPlan)> = Vec::new();
+    for (ji, plan) in plans {
+        let (single, _) = build_plan_script(solver, timeout_ms, &[plan.script()]);
+        let cached = smt_cache_get(solver, &single);
+        let hit = match (&jobs[ji], &plan, cached) {
+            (JobKind::Op { .. }, JobPlan::Op(_), Some(body)) if body.is_empty() => Some(Ok(None)),
+            (
+                JobKind::Proto {
+                    unit, proto, logic, ..
+                },
+                JobPlan::Proto(_),
+                Some(body),
+            ) => parse_proto_record_cache(&body, unit, proto, solver, *logic)
+                .map(|rec| Ok(Some(rec))),
+            _ => None,
+        };
+        match hit {
+            Some(res) => out.push((ji, res)),
+            None => misses.push((ji, plan)),
+        }
+    }
+    if misses.is_empty() {
+        return out;
+    }
+    let scripts: Vec<&SmtScript> = misses.iter().map(|(_, p)| p.script()).collect();
     let (text, total_queries) = build_plan_script(solver, timeout_ms, &scripts);
     let statuses = run_smt_solver_raw(solver, &text, timeout_ms)
         .ok()
         .map(|raw| smt_statuses(&raw));
     if let Some(statuses) = statuses.as_ref().filter(|s| s.len() == total_queries) {
         let mut cursor = 0usize;
-        for (ji, plan) in &plans {
+        for (ji, plan) in &misses {
             let count = plan.script().query_count();
             let slice = &statuses[cursor..cursor + count];
             cursor += count;
@@ -391,11 +596,14 @@ fn run_smt_shard(
                 }
                 _ => continue,
             };
+            if res.is_ok() {
+                cache_store_ok(solver, timeout_ms, plan, &res);
+            }
             out.push((*ji, res));
         }
         return out;
     }
-    for (ji, _) in plans {
+    for (ji, _) in misses {
         let res = match &jobs[ji] {
             JobKind::Op { unit, op, logic } => {
                 verify_op_smt_with_logic(prog, unit, op, solver, *logic).map(|()| None)
@@ -2441,10 +2649,15 @@ fn verify_op_smt_with_logic(
     let plan = encode_op_smt(prog, unit, op, logic, true)?;
     let timeout_ms = smt_timeout_ms();
     let (text, _) = build_plan_script(solver, timeout_ms, &[&plan.script]);
+    if smt_cache_get(solver, &text).is_some_and(|body| body.is_empty()) {
+        return Ok(());
+    }
     let raw = run_smt_solver_raw(solver, &text, timeout_ms)
         .map_err(|e| format!("{e} (while verifying `{}.{}`)", unit.name, op.name))?;
     let statuses = smt_statuses(&raw);
-    finish_op_smt(prog, unit, op, solver, logic, &plan, &statuses)
+    finish_op_smt(prog, unit, op, solver, logic, &plan, &statuses)?;
+    smt_cache_put(solver, &text, "");
+    Ok(())
 }
 
 fn solver_command(solver: &SmtSolver, timeout_ms: u64) -> Command {
@@ -3404,6 +3617,11 @@ fn verify_protocol_smt_with_logic(
     let plan = encode_proto_smt(prog, unit, proto, logic)?;
     let timeout_ms = smt_timeout_ms();
     let (text, _) = build_plan_script(solver, timeout_ms, &[&plan.script]);
+    if let Some(body) = smt_cache_get(solver, &text)
+        && let Some(rec) = parse_proto_record_cache(&body, unit, proto, solver, logic)
+    {
+        return Ok(rec);
+    }
     let raw = run_smt_solver_raw(solver, &text, timeout_ms).map_err(|e| {
         format!(
             "{e} (while verifying protocol `{}.{}`)",
@@ -3411,7 +3629,9 @@ fn verify_protocol_smt_with_logic(
         )
     })?;
     let statuses = smt_statuses(&raw);
-    finish_proto_smt(prog, unit, proto, solver, logic, &plan, &statuses)
+    let rec = finish_proto_smt(prog, unit, proto, solver, logic, &plan, &statuses)?;
+    smt_cache_put(solver, &text, &proto_record_cache(&rec));
+    Ok(rec)
 }
 
 /// Check whether all conditional `rule when` preconditions of `op` cover the

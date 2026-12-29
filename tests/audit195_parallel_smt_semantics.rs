@@ -268,7 +268,11 @@ protocol P {
             && err.contains("initial state and guard constraints are unsatisfiable"),
         "expected VACUOUS PROTOCOL diagnostic, got:\n{err}"
     );
-    let healthy = fake_solver(&tmp, "printf 'unsat\\nunsat\\nunsat\\nsat\\nsat\\n'");
+    let tmp_healthy = TempDir::new("vacproto_healthy");
+    let healthy = fake_solver(
+        &tmp_healthy,
+        "printf 'unsat\\nunsat\\nunsat\\nsat\\nsat\\n'",
+    );
     let report = verify_program_smt(&prog, &healthy).expect("satisfiable base constraints pass");
     assert_eq!(report.proved_protocols, 1);
     assert_eq!(report.proved_protocol_invariants, 1);

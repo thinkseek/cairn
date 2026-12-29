@@ -31,8 +31,8 @@ use cairn::verify::{
     BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
     LockStatus, evaluate_lock_spec, evaluate_lock_spec_with_targets, hash_extern_inputs,
     load_units_from_paths, lock_status_message, read_regular_file_bounded, validate_safe_path,
-    verify_and_build_with_policy, verify_and_build_with_targets, verify_emitted_requested,
-    write_lock_spec_with_targets,
+    verify_and_build_fast_with_targets, verify_and_build_with_policy,
+    verify_and_build_with_targets, verify_emitted_requested, write_lock_spec_with_targets,
 };
 
 pub const CLI_SCHEMA: &str = "cairn.cli.v1";
@@ -124,6 +124,7 @@ pub enum Command {
         extern_policy: ExternPolicy,
         lock_path: Option<PathBuf>,
         emit_targets: EmitTargets,
+        fast: bool,
         json: bool,
     },
     Verify {
@@ -620,6 +621,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let (mut out_dir, mut lock_path) = (None, None);
     let mut extern_policy = ExternPolicy::RequireReal;
     let mut emit_targets = EmitTargets::default();
+    let mut fast = false;
     let mut check_total_rules = false;
     let build_flags = matches!(cmd, "build" | "verify");
     let mut i = 0;
@@ -662,6 +664,8 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             emit_targets.py = true;
         } else if cmd == "build" && arg == "--verify-emitted" {
             emit_targets.verify_emitted = true;
+        } else if cmd == "build" && matches!(arg, "--fast" | "--no-native-lib") {
+            fast = true;
         } else if cmd == "build" && arg == "--emit-all" {
             emit_targets.rust = true;
             emit_targets.go = true;
@@ -704,6 +708,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             extern_policy,
             lock_path,
             emit_targets,
+            fast,
             json,
         },
         _ => Command::Verify {
@@ -1303,8 +1308,15 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             extern_policy,
             lock_path,
             emit_targets,
+            fast,
             json,
         } => {
+            if fast && lock_path.is_some() {
+                return Err(CliError::new(
+                    CliErrorKind::Usage,
+                    "--fast/--no-native-lib does not emit libcairn.a and cannot be combined with --lock",
+                ));
+            }
             let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
             let archive_path = out_dir.join("libcairn.a");
             let header_path = out_dir.join("cairn.h");
@@ -1361,8 +1373,12 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 extern_inputs,
                 source_digests: source_digests.clone(),
             };
-            let report = verify_and_build_with_targets(&prog, &opts, extern_policy, &emit_targets)
-                .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
+            let report = if fast {
+                verify_and_build_fast_with_targets(&prog, &opts, extern_policy, &emit_targets)
+            } else {
+                verify_and_build_with_targets(&prog, &opts, extern_policy, &emit_targets)
+            }
+            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
             if let (Some(lock), Some(digests)) = (&lock_path, &extern_digests) {
                 let header_bytes =
                     read_regular_file_bounded(&report.header_path, 16 * 1024 * 1024, "header")
@@ -1566,7 +1582,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint <file.ca...> [--check-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc lint <file.ca...> [--check-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -1659,6 +1675,7 @@ mod tests {
                     rust: true,
                     ..EmitTargets::default()
                 },
+                fast: false,
                 json: true,
             }
         );
@@ -1684,6 +1701,7 @@ mod tests {
                     py: true,
                     verify_emitted: false
                 },
+                fast: false,
                 json: false,
             }
         );
