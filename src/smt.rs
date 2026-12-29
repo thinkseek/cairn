@@ -718,12 +718,22 @@ impl<'a> SmtBuilder<'a> {
         format!("_{prefix}_{id}")
     }
 
+    fn append_decl(&mut self, line: &str) {
+        if self.decls.len().saturating_add(line.len()) > MAX_SMT_DECLS_BYTES {
+            self.set_error(format!(
+                "SMT encoding exceeded hard cap ({MAX_SMT_FRESH_VARS} fresh vars / {MAX_SMT_DECLS_BYTES} decl bytes)"
+            ));
+        } else {
+            self.decls.push_str(line);
+        }
+    }
+
     fn def_bool(&mut self, expr: &str) -> String {
         if expr == "true" || expr == "false" {
             return expr.to_string();
         }
         let n = self.fresh("b");
-        let _ = writeln!(self.decls, "(define-fun {n} () Bool {expr})");
+        self.append_decl(&format!("(define-fun {n} () Bool {expr})\n"));
         n
     }
 
@@ -734,7 +744,7 @@ impl<'a> SmtBuilder<'a> {
         } else {
             "(_ BitVec 32)"
         };
-        let _ = writeln!(self.decls, "(define-fun {n} () {sort} {expr})");
+        self.append_decl(&format!("(define-fun {n} () {sort} {expr})\n"));
         n
     }
 
@@ -745,7 +755,7 @@ impl<'a> SmtBuilder<'a> {
         } else {
             "(_ BitVec 64)"
         };
-        let _ = writeln!(self.decls, "(define-fun {n} () {sort} {expr})");
+        self.append_decl(&format!("(define-fun {n} () {sort} {expr})\n"));
         n
     }
 
@@ -883,6 +893,9 @@ impl<'a> SmtBuilder<'a> {
     }
 
     fn eval_expr(&mut self, unit: &Unit, env: &BTreeMap<String, SmtVal>, expr: &Expr) -> SmtVal {
+        if self.error.is_some() {
+            return SmtVal::Bool("false".to_string());
+        }
         match expr {
             Expr::Bool(b) => SmtVal::Bool(if *b { "true" } else { "false" }.to_string()),
             Expr::Int(v) => SmtVal::I32(self.i32_const(*v)),
@@ -3077,5 +3090,49 @@ mod watchdog_tests {
         }
         assert!(!process_alive(gpid), "grandchild {gpid} survived kill");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod decl_cap_tests {
+    use super::*;
+
+    #[test]
+    fn decl_byte_cap_skips_overshoot_and_short_circuits_eval_expr() {
+        let prog = crate::check::check_program(vec![
+            crate::parser::parse_unit(
+                "unit smtcap v1\nop f() -> i32\n  budget mem <= 0B, steps <= 4\n{\n  return 1;\n}\n",
+            )
+            .expect("parse"),
+        ])
+        .expect("check");
+        let mut builder = SmtBuilder::new(&prog, SmtLogic::Bv);
+        builder.decls.push_str(&"x".repeat(MAX_SMT_DECLS_BYTES - 8));
+        let before = builder.decls.len();
+        let _ = builder.def_bool("x");
+        let _ = builder.def_i32("x");
+        let _ = builder.def_i64("x");
+        let err = builder.take_error().expect("decl byte cap must set error");
+        assert!(
+            err.contains("hard cap") && err.contains("decl bytes"),
+            "unexpected cap error: {err}"
+        );
+        assert_eq!(
+            builder.decls.len(),
+            before,
+            "overshooting declarations must not be appended"
+        );
+
+        builder.set_error("capped".to_string());
+        let before = builder.decls.len();
+        let unit = &prog.units[0];
+        let env = BTreeMap::new();
+        let expr = Expr::Ident("never_resolved_when_capped".to_string());
+        let _ = builder.eval_expr(unit, &env, &expr);
+        assert_eq!(
+            builder.decls.len(),
+            before,
+            "eval_expr must short-circuit once an error is set"
+        );
     }
 }

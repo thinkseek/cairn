@@ -962,7 +962,10 @@ fn emit_go_print(out: &mut String, expr: &str, ty: &ResolvedType, names: &GoName
             let _ = writeln!(out, "\t\tfmt.Fprintf(buf, \"%d\", {expr})");
         }
         ResolvedType::Bool => {
-            let _ = writeln!(out, "\t\tfmt.Fprintf(buf, \"%d\", b2i({expr}))");
+            let _ = writeln!(
+                out,
+                "\t\tfmt.Fprintf(buf, \"%d\", _cairnOracle_b2i({expr}))"
+            );
         }
         ResolvedType::Enum { .. } => {
             let _ = writeln!(out, "\t\tfmt.Fprintf(buf, \"%d\", int32({expr}))");
@@ -970,7 +973,7 @@ fn emit_go_print(out: &mut String, expr: &str, ty: &ResolvedType, names: &GoName
         ResolvedType::Struct { unit, name } => {
             let _ = writeln!(
                 out,
-                "    printStruct_{}(buf, {expr})",
+                "    _cairnOracle_printStruct_{}(buf, {expr})",
                 names.type_name(unit, name)
             );
         }
@@ -1002,11 +1005,14 @@ fn run_go_target(
         .map_err(|e| format!("diff-oracle write cairn_verified.go: {e}"))?;
 
     let mut src = String::from(
-        "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc b2i(b bool) int { if b { return 1 }; return 0 }\n\n",
+        "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc _cairnOracle_b2i(b bool) int { if b { return 1 }; return 0 }\n\n",
     );
     for (unit, name) in struct_types(prog) {
         let ty = names.type_name(unit, name);
-        let _ = writeln!(src, "func printStruct_{ty}(buf *bytes.Buffer, v {ty}) {{");
+        let _ = writeln!(
+            src,
+            "func _cairnOracle_printStruct_{ty}(buf *bytes.Buffer, v {ty}) {{"
+        );
         src.push_str("\tbuf.WriteByte('{')\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
             if i > 0 {
@@ -1024,7 +1030,7 @@ fn run_go_target(
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
         let fn_name = names.op_name(&u.name, &op.name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
-        let _ = writeln!(src, "func runOp_{oi}(buf *bytes.Buffer) {{");
+        let _ = writeln!(src, "func _cairnOracle_runOp_{oi}(buf *bytes.Buffer) {{");
         if op.params.is_empty() {
             let _ = writeln!(src, "\tr := {fn_name}()\n\tbuf.WriteString(\"{oi}:0:\")");
         } else {
@@ -1055,7 +1061,7 @@ fn run_go_target(
     }
     src.push_str("func main() {\n\tvar buf bytes.Buffer\n");
     for oi in 0..op_vectors.len() {
-        let _ = writeln!(src, "\trunOp_{oi}(&buf)");
+        let _ = writeln!(src, "\t_cairnOracle_runOp_{oi}(&buf)");
     }
     src.push_str("\t_, _ = os.Stdout.Write(buf.Bytes())\n}\n");
     fs::write(go_dir.join("main.go"), src)

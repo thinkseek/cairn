@@ -79,6 +79,9 @@ pub(crate) fn py_ident(name: &str) -> String {
     if name == "_" || name.starts_with("_cairn") || name.starts_with("cairn_") {
         return format!("cairn_u_{name}");
     }
+    if name.starts_with("__") || (name.len() >= 3 && name.starts_with('_') && name.ends_with('_')) {
+        return format!("cairn_{name}");
+    }
     match name {
         "False"
         | "None"
