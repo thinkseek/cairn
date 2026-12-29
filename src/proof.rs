@@ -931,102 +931,223 @@ fn strip_c_comments_and_strings(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Remove preprocessor directives and blank out inactive `#if 0` / unknown
-/// conditional regions from comment/string-stripped C text so symbol scanning
-/// can never accept definitions that the compiler would discard.
-fn strip_preprocessor_inactive(stripped: &str) -> String {
-    struct Frame {
-        parent_active: bool,
-        unknown: bool,
-        taken: bool,
-        branch_active: bool,
+/// True for horizontal C whitespace characters accepted before/inside a
+/// preprocessor directive (form-feed and vertical tab included).
+fn is_c_hspace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | 0x0b | 0x0c)
+}
+
+/// Length of a C newline sequence at `i` (`\r\n`, `\n`, or bare `\r`).
+fn c_newline_len(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes.get(i)? {
+        b'\n' => Some(1),
+        b'\r' => Some(if bytes.get(i + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        }),
+        _ => None,
     }
-    let mut out = String::with_capacity(stripped.len());
-    let mut frames: Vec<Frame> = Vec::new();
-    let blank_line = |out: &mut String, line: &str| {
-        for ch in line.chars() {
-            out.push(if ch == '\n' { '\n' } else { ' ' });
+}
+
+fn c_err<T>(m: &str) -> Result<T, String> {
+    Err(m.to_string())
+}
+
+/// Unified fail-closed C preprocessor directive scanner shared by the proof
+/// verifier and the semantic C interpreter. Only the four pure standard system
+/// header `#include <...>` directives are accepted; every other directive,
+/// comment-adjacent `#/*...*/include`, `%:` digraph, and backslash line
+/// splice fails closed. Comments, strings, CR/LF endings, form-feed and
+/// vertical tab are handled consistently.
+pub(crate) fn validate_c_source_preprocessor(text: &str) -> Result<(), String> {
+    let b = text.as_bytes();
+    let (mut i, mut ls) = (0usize, true);
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' && matches!(b.get(i + 1), Some(b'\n' | b'\r')) {
+            return c_err("backslash line continuation");
         }
-    };
-    let eval_cond = |arg: &str| -> Option<bool> {
-        match arg {
-            "0" | "(0)" | "false" => Some(false),
-            "1" | "(1)" | "true" => Some(true),
-            _ => None,
-        }
-    };
-    for line in stripped.split_inclusive('\n') {
-        let parent_active = frames.iter().all(|f| f.branch_active);
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix('#') {
-            let rest = rest.trim_start();
-            let dir_end = rest
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .unwrap_or(rest.len());
-            let dir = &rest[..dir_end];
-            let arg = rest[dir_end..].trim();
-            match dir {
-                "if" | "ifdef" | "ifndef" => {
-                    let cond = if dir == "if" { eval_cond(arg) } else { None };
-                    let branch_active = match cond {
-                        Some(true) => parent_active,
-                        Some(false) => false,
-                        // Unknown guards are excluded (fail closed).
-                        None => false,
-                    };
-                    let taken = match cond {
-                        Some(false) => false,
-                        Some(true) => true,
-                        None => true,
-                    };
-                    frames.push(Frame {
-                        parent_active,
-                        unknown: cond.is_none(),
-                        taken,
-                        branch_active,
-                    });
-                }
-                "elif" => {
-                    if let Some(f) = frames.last_mut() {
-                        let cond = eval_cond(arg);
-                        let parent = f.parent_active;
-                        let was_unknown = f.unknown;
-                        let was_taken = f.taken;
-                        let branch_active =
-                            matches!(cond, Some(true) if parent && !was_unknown && !was_taken);
-                        if cond == Some(true) && !was_unknown {
-                            f.taken = true;
-                        }
-                        if cond.is_none() {
-                            f.unknown = true;
-                        }
-                        f.branch_active = branch_active;
-                    }
-                }
-                "else" => {
-                    if let Some(f) = frames.last_mut() {
-                        let parent = f.parent_active;
-                        let unknown = f.unknown;
-                        let was_taken = f.taken;
-                        f.branch_active = parent && !unknown && !was_taken;
-                        f.taken = true;
-                    }
-                }
-                "endif" => {
-                    frames.pop();
-                }
-                _ => {}
-            }
-            blank_line(&mut out, line);
+        if let Some(n) = c_newline_len(b, i) {
+            i += n;
+            ls = true;
             continue;
         }
-        if parent_active {
-            out.push_str(line);
+        if ls && is_c_hspace(c) {
+            i += 1;
+            continue;
+        }
+        if c == b'%' && b.get(i + 1) == Some(&b':') {
+            return c_err("C `%:` digraph");
+        }
+        if ls && c == b'#' {
+            let mut j = i + 1;
+            while j < b.len() && is_c_hspace(b[j]) {
+                j += 1;
+            }
+            if b.get(j) == Some(&b'/') && matches!(b.get(j + 1), Some(b'/') | Some(b'*')) {
+                return c_err("comment-adjacent C directive");
+            }
+            let ds = j;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            if &text[ds..j] != "include" {
+                return c_err("unsupported C preprocessor directive");
+            }
+            let mut k = j;
+            while k < b.len() && c_newline_len(b, k).is_none() {
+                if b[k] == b'\\' && matches!(b.get(k + 1), Some(b'\n' | b'\r')) {
+                    return c_err("backslash line continuation");
+                }
+                k += 1;
+            }
+            let r = text[j..k].trim_start_matches([' ', '\t', '\x0b', '\x0c']);
+            if r.starts_with('"') {
+                return c_err("quoted C include");
+            }
+            let Some(after) = r.strip_prefix('<') else {
+                return c_err("malformed C include");
+            };
+            let Some(p) = after.find('>') else {
+                return c_err("malformed C include");
+            };
+            if !matches!(
+                &after[..p],
+                "stdint.h" | "stdbool.h" | "stddef.h" | "limits.h"
+            ) {
+                return c_err("unsupported C system header");
+            }
+            let tb = &after.as_bytes()[p + 1..];
+            let mut t = 0usize;
+            loop {
+                while t < tb.len() && is_c_hspace(tb[t]) {
+                    t += 1;
+                }
+                if t == tb.len() {
+                    break;
+                }
+                if tb[t] == b'/' && tb.get(t + 1) == Some(&b'/') {
+                    break;
+                }
+                if tb[t] == b'/' && tb.get(t + 1) == Some(&b'*') {
+                    let Some(q) = tb[t + 2..].windows(2).position(|w| w == b"*/") else {
+                        return c_err("malformed C include");
+                    };
+                    t += q + 4;
+                    continue;
+                }
+                return c_err("malformed C include");
+            }
+            i = k;
+            ls = false;
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && c_newline_len(b, i).is_none() {
+                if b[i] == b'\\' && matches!(b.get(i + 1), Some(b'\n' | b'\r')) {
+                    return c_err("backslash line continuation");
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut closed = false;
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if b[i] == b'\\' && matches!(b.get(i + 1), Some(b'\n' | b'\r')) {
+                    return c_err("backslash line continuation");
+                }
+                if let Some(n) = c_newline_len(b, i) {
+                    i += n;
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return c_err("unterminated C comment");
+            }
+            ls = false;
+            continue;
+        }
+        if c == b'#' {
+            return c_err("stray C `#`");
+        }
+        if c == b'"' || c == b'\'' {
+            let q = c;
+            i += 1;
+            let mut closed = false;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    if matches!(b.get(i + 1), Some(b'\n' | b'\r')) {
+                        return c_err("backslash line continuation");
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c_newline_len(b, i).is_some() {
+                    return c_err("unterminated C literal");
+                }
+                if b[i] == q {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return c_err("unterminated C literal");
+            }
+            ls = false;
+            continue;
+        }
+        ls = false;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Remove preprocessor directives from comment/string-stripped C text after
+/// validating it with the unified fail-closed directive scanner.
+fn strip_preprocessor_inactive(stripped: &str) -> Result<String, String> {
+    validate_c_source_preprocessor(stripped)?;
+    let bytes = stripped.as_bytes();
+    let mut out = String::with_capacity(stripped.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+            i += 1;
+        }
+        let line = &stripped[start..i];
+        let mut j = 0usize;
+        while j < line.len() && matches!(line.as_bytes()[j], b' ' | b'\t' | 0x0b | 0x0c) {
+            j += 1;
+        }
+        if line.as_bytes().get(j) == Some(&b'#') {
+            for _ in 0..line.len() {
+                out.push(' ');
+            }
         } else {
-            blank_line(&mut out, line);
+            out.push_str(line);
+        }
+        if i < bytes.len() {
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                out.push_str("\r\n");
+                i += 2;
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 fn prefix_has_static(prefix: &str) -> bool {
@@ -1051,7 +1172,9 @@ fn prefix_has_static(prefix: &str) -> bool {
 }
 
 fn text_defines_symbol(stripped: &str, sym: &str) -> bool {
-    let text = strip_preprocessor_inactive(stripped);
+    let Ok(text) = strip_preprocessor_inactive(stripped) else {
+        return false;
+    };
     let b = text.as_bytes();
     let is_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -1299,120 +1422,7 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
 /// quoted includes and arbitrary headers could rename macros/symbols or
 /// override constants and are rejected fail-closed.
 pub(crate) fn c_source_include_error(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut line_start = true;
-    let mut in_block = false;
-    let mut line = 1usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_block {
-            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                in_block = false;
-                i += 2;
-            } else {
-                if b == b'\n' {
-                    line += 1;
-                    line_start = true;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\n' {
-            line += 1;
-            line_start = true;
-            i += 1;
-            continue;
-        }
-        if line_start && matches!(b, b' ' | b'\t' | b'\r') {
-            i += 1;
-            continue;
-        }
-        if line_start && b == b'#' {
-            let mut j = i + 1;
-            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                j += 1;
-            }
-            let dstart = j;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            let directive = &text[dstart..j];
-            let mut k = j;
-            while k < bytes.len() && bytes[k] != b'\n' {
-                k += 1;
-            }
-            let rest = text[j..k].trim();
-            if directive == "include" {
-                if rest.starts_with('"') {
-                    return Some(format!(
-                        "line {line}: quoted C `#include \"...\"` directive `{rest}` is not supported"
-                    ));
-                }
-                let Some(after) = rest.strip_prefix('<') else {
-                    return Some(format!(
-                        "line {line}: malformed C `#include` directive `{rest}`"
-                    ));
-                };
-                let Some(pos) = after.find('>') else {
-                    return Some(format!(
-                        "line {line}: malformed C `#include` directive `{rest}`"
-                    ));
-                };
-                let header = &after[..pos];
-                let tail = after[pos + 1..].trim_start();
-                if !(tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")) {
-                    return Some(format!(
-                        "line {line}: malformed C `#include` directive `{rest}`"
-                    ));
-                }
-                if !matches!(header, "stdint.h" | "stdbool.h" | "stddef.h" | "limits.h") {
-                    return Some(format!(
-                        "line {line}: unsupported C system header `#include <{header}>`"
-                    ));
-                }
-            }
-            line_start = false;
-            i = k;
-            continue;
-        }
-        line_start = false;
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            in_block = true;
-            i += 2;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            let quote = b;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                if bytes[i] == b'\n' {
-                    line += 1;
-                    line_start = true;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    None
+    validate_c_source_preprocessor(text).err()
 }
 
 pub fn extern_symbol_defined_in_input(bytes: &[u8], sym: &str) -> bool {
@@ -1821,6 +1831,21 @@ fn verify_chain(
             });
         }
         resolved_inputs.push(bytes);
+    }
+    // P0-6: an `extern_stubbed` declaration must never shadow a symbol that
+    // is actually defined in a bound extern input (fail closed regardless of
+    // the recorded extern policy).
+    for sym in &chain.extern_stubbed {
+        if resolved_inputs
+            .iter()
+            .any(|bytes| extern_symbol_defined_in_input(bytes, sym))
+        {
+            return Ok(ProofStatus::Malformed {
+                reason: format!(
+                    "stubbed symbol `{sym}` in `extern_stubbed` is actually defined in a bound extern input"
+                ),
+            });
+        }
     }
     // Fail closed on any bound C source with quoted/non-allowlisted includes
     // before symbol/coverage or semantic checks can ignore them.

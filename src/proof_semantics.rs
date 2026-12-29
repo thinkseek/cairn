@@ -16,10 +16,12 @@
 //!   closed with an error instead of being skipped.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::llvm::c_ident;
+use crate::proof::validate_c_source_preprocessor;
 use crate::smt::op_is_smt_eligible;
 use crate::verify::{
     Domain, TRACE_CAPACITY, all_traces_statically_proven, op_exceeds_concrete_cap, op_is_io_source,
@@ -312,7 +314,10 @@ fn walk_param_cases(
 }
 
 /// Re-verify every rule and runtime trace contract that is not already fully
-/// covered by SMT rule proving or by conservative static trace proof.
+/// covered by SMT rule proving or by conservative static trace proof. Every
+/// non-stubbed `extern "c"` op is signature-checked and its bound C body is
+/// validated even when it has no rules/traces; any parse/lex error in any
+/// bound translation unit fails closed.
 pub fn verify_proof_semantics(
     prog: &ResolvedProgram,
     stubbed_symbols: &BTreeSet<String>,
@@ -320,17 +325,53 @@ pub fn verify_proof_semantics(
 ) -> Result<(), String> {
     let sem = Semantics::new(prog, extern_inputs);
     let mut fuel = Fuel::new(SEMANTIC_FUEL_OVERALL);
+    if let Some(err) = sem.c_errors.first() {
+        return Err(format!("semantic re-verification failed: {err}"));
+    }
+    if let Some((name, err)) = sem.c_name_errors.iter().next() {
+        return Err(format!(
+            "semantic re-verification failed for `{name}`: {err}"
+        ));
+    }
+    sem.validate_all_c_bodies()?;
 
     for unit in &prog.units {
         for op in &unit.ops {
+            let mut force_validate = false;
+            if let OpBody::ExternC { symbol } = &op.body
+                && !stubbed_symbols.contains(symbol)
+            {
+                // P0-7: exact C ABI signature validation runs unconditionally
+                // before any rule/trace-static skip.
+                let expected_params: Vec<CType> = op
+                    .params
+                    .iter()
+                    .map(|p| {
+                        prog.resolve_type(unit, &p.ty)
+                            .map_err(|e| e.message().to_string())
+                            .and_then(|r| ctype_from_resolved(prog, &r))
+                    })
+                    .collect::<Result<_, String>>()?;
+                let expected_ret = ctype_from_resolved(
+                    prog,
+                    &prog
+                        .resolve_type(unit, &op.ret)
+                        .map_err(|e| e.message().to_string())?,
+                )?;
+                let f = sem
+                    .resolve_c_function(symbol, None)
+                    .map_err(|e| format!("semantic re-verification failed: {e}"))?;
+                sem.check_c_signature(symbol, &f, &expected_params, &expected_ret)?;
+                force_validate = true;
+            }
             let static_traces = all_traces_statically_proven(prog, unit, op);
             let smt_covers_rules = !op.rules.is_empty() && op_is_smt_eligible(prog, unit, op);
             let needs_trace_check = !op.traces.is_empty() && !static_traces;
             let needs_rule_check = !op.rules.is_empty() && !smt_covers_rules;
-            if !needs_trace_check && !needs_rule_check {
+            if !needs_trace_check && !needs_rule_check && !force_validate {
                 continue;
             }
-            if op_exceeds_concrete_cap(prog, unit, op) {
+            if (needs_trace_check || needs_rule_check) && op_exceeds_concrete_cap(prog, unit, op) {
                 return Err(format!(
                     "semantic re-verification cannot cover compacted domain contracts of op `{}.{}` (trace clauses={}, unsupported rules={})",
                     unit.name, op.name, needs_trace_check, needs_rule_check
@@ -345,7 +386,7 @@ pub fn verify_proof_semantics(
                 fuel.reset_case();
                 let mut interp = Interp::new(&sem, stubbed_symbols, &mut fuel);
                 interp.record_traces = needs_trace_check;
-                let out = interp.exec_op(unit, op, args.to_vec())?;
+                let out = interp.exec_op(unit, op, args)?;
                 if needs_trace_check {
                     if interp.trace_overflow {
                         return Err(format!(
@@ -427,7 +468,7 @@ impl<'s, 'p> Interp<'s, 'p> {
         Err(format!("assignment to unknown binding `{name}`"))
     }
 
-    fn exec_op(&mut self, unit: &Unit, op: &OpDecl, args: Vec<Value>) -> Result<Value, String> {
+    fn exec_op(&mut self, unit: &Unit, op: &OpDecl, args: &[Value]) -> Result<Value, String> {
         if self.depth >= 128 {
             return Err("semantic evaluation recursion depth exceeded".into());
         }
@@ -454,7 +495,7 @@ impl<'s, 'p> Interp<'s, 'p> {
                     let params: BTreeMap<String, Value> = op
                         .params
                         .iter()
-                        .zip(args)
+                        .zip(args.iter().cloned())
                         .map(|(p, v)| (p.name.clone(), v))
                         .collect();
                     let mut scopes: Vec<BTreeMap<String, Value>> = vec![params, BTreeMap::new()];
@@ -482,15 +523,15 @@ impl<'s, 'p> Interp<'s, 'p> {
                                     .prog
                                     .resolve_type(unit, &p.ty)
                                     .map_err(|e| format!("resolve param type: {}", e.message()))
-                                    .and_then(|r| ctype_from_resolved(&r))
+                                    .and_then(|r| ctype_from_resolved(self.sem.prog, &r))
                             })
                             .collect::<Result<_, String>>()?;
-                        let expected_ret = ctype_from_resolved(&ret_rty)?;
+                        let expected_ret = ctype_from_resolved(self.sem.prog, &ret_rty)?;
                         let cargs: Vec<CVal> = args
                             .iter()
                             .map(|v| value_to_loose_cval(self.sem.prog, v))
                             .collect::<Result<_, String>>()?;
-                        let ret_cval = self.sem.call_c_function(
+                        let ret_cval = self.sem.call_c(
                             symbol,
                             &cargs,
                             self.fuel,
@@ -503,7 +544,7 @@ impl<'s, 'p> Interp<'s, 'p> {
                     // The generated extern wrapper enforces boundary rules at
                     // the call site, with trace/step effects suspended.
                     if !op.rules.is_empty() {
-                        self.check_rules(unit, op, &args, &out)?;
+                        self.check_rules(unit, op, args, &out)?;
                     }
                     Ok(out)
                 }
@@ -748,7 +789,7 @@ impl<'s, 'p> Interp<'s, 'p> {
                 for a in args {
                     values.push(self.eval_expr(unit, scopes, a)?);
                 }
-                self.exec_op(owner_unit, target, values)
+                self.exec_op(owner_unit, target, &values)
             }
             Expr::StructLit { name, fields, .. } => {
                 let owner = self
@@ -988,12 +1029,16 @@ impl<'s, 'p> Interp<'s, 'p> {
 
 // ===================== Fail-closed C subset interpreter =====================
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CType {
     Bool,
     I32,
     I64,
-    Struct { unit: String, name: String },
+    Struct {
+        unit: String,
+        name: String,
+        fields: Vec<(String, CType)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1030,7 +1075,7 @@ fn convert_cval(val: &CVal, target: &CType) -> Result<CVal, String> {
             },
             CType::I64,
         )),
-        CType::Struct { unit, name } => {
+        CType::Struct { unit, name, .. } => {
             let CVal::Struct(fields) = val else {
                 return Err(format!("cannot convert non-struct to {unit}.{name}"));
             };
@@ -1043,15 +1088,34 @@ fn convert_cval(val: &CVal, target: &CType) -> Result<CVal, String> {
     }
 }
 
-fn ctype_from_resolved(ty: &ResolvedType) -> Result<CType, String> {
+fn ctype_from_resolved(prog: &ResolvedProgram, ty: &ResolvedType) -> Result<CType, String> {
     match ty {
         ResolvedType::Bool => Ok(CType::Bool),
         ResolvedType::I32 | ResolvedType::Enum { .. } => Ok(CType::I32),
         ResolvedType::I64 => Ok(CType::I64),
-        ResolvedType::Struct { unit, name } => Ok(CType::Struct {
-            unit: unit.clone(),
-            name: name.clone(),
-        }),
+        ResolvedType::Struct { unit, name } => {
+            let decls = prog
+                .structs
+                .get(&(unit.clone(), name.clone()))
+                .ok_or("unknown struct")?;
+            let owner = prog
+                .units
+                .iter()
+                .find(|u| &u.name == unit)
+                .ok_or("missing owner unit")?;
+            let mut fields = Vec::with_capacity(decls.len());
+            for fd in decls {
+                let rty = prog
+                    .resolve_type(owner, &fd.ty)
+                    .map_err(|e| e.message().to_string())?;
+                fields.push((c_ident(&fd.name), ctype_from_resolved(prog, &rty)?));
+            }
+            Ok(CType::Struct {
+                unit: unit.clone(),
+                name: name.clone(),
+                fields,
+            })
+        }
     }
 }
 
@@ -1096,11 +1160,23 @@ fn cval_to_value(prog: &ResolvedProgram, val: &CVal, ty: &ResolvedType) -> Resul
             CVal::Struct(_) => Err("expected i64 from C, got struct".into()),
         },
         ResolvedType::Enum { unit, name } => match val {
-            CVal::Int(v, _) => Ok(Value::Enum {
-                unit: unit.clone(),
-                name: name.clone(),
-                disc: *v as i32,
-            }),
+            CVal::Int(v, _) => {
+                let n = prog
+                    .enums
+                    .get(&(unit.clone(), name.clone()))
+                    .ok_or("unknown enum")?
+                    .len();
+                if *v < 0 || (*v as usize) >= n {
+                    return Err(format!(
+                        "C returned out-of-range discriminant {v} for enum `{unit}.{name}`"
+                    ));
+                }
+                Ok(Value::Enum {
+                    unit: unit.clone(),
+                    name: name.clone(),
+                    disc: *v as i32,
+                })
+            }
             _ => Err("expected enum discriminant int from C".into()),
         },
         ResolvedType::Struct {
@@ -1153,6 +1229,7 @@ enum CTokKind {
 struct CTok {
     kind: CTokKind,
     line: usize,
+    idx: usize,
 }
 
 impl CTok {
@@ -1171,6 +1248,7 @@ impl CTok {
 }
 
 fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
+    validate_c_source_preprocessor(text)?;
     let bytes = text.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
@@ -1190,10 +1268,16 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             continue;
         }
         if b == b'\r' {
-            i += 1;
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line += 1;
+            line_start = true;
             continue;
         }
-        if b.is_ascii_whitespace() {
+        if b.is_ascii_whitespace() || b == 0x0b {
             i += 1;
             continue;
         }
@@ -1203,56 +1287,12 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             ));
         }
         if line_start && b == b'#' {
-            let mut j = i + 1;
-            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                j += 1;
-            }
-            let dstart = j;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                j += 1;
-            }
-            let directive = &text[dstart..j];
-            if directive != "include" {
-                return Err(format!(
-                    "line {line}: unsupported C preprocessor directive `#{directive}`"
-                ));
-            }
-            let mut k = j;
-            while k < bytes.len() && bytes[k] != b'\n' {
+            let mut k = i + 1;
+            while k < bytes.len() && !matches!(bytes[k], b'\n' | b'\r') {
                 if bytes[k] == b'\\' {
-                    return Err(format!(
-                        "line {line}: backslash line continuation in C preprocessor directive is not supported"
-                    ));
+                    return ce("bad C preprocessor directive");
                 }
                 k += 1;
-            }
-            let rest = text[j..k].trim();
-            if rest.starts_with('"') {
-                return Err(format!(
-                    "line {line}: quoted C `#include \"...\"` directive `{rest}` is not supported (only pure standard system headers are allowed)"
-                ));
-            }
-            let Some(after) = rest.strip_prefix('<') else {
-                return Err(format!(
-                    "line {line}: malformed C `#include` directive `{rest}`"
-                ));
-            };
-            let Some(pos) = after.find('>') else {
-                return Err(format!(
-                    "line {line}: malformed C `#include` directive `{rest}`"
-                ));
-            };
-            let header = &after[..pos];
-            let tail = after[pos + 1..].trim();
-            if !(tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")) {
-                return Err(format!(
-                    "line {line}: malformed C `#include` directive `{rest}`"
-                ));
-            }
-            if !matches!(header, "stdint.h" | "stdbool.h" | "stddef.h" | "limits.h") {
-                return Err(format!(
-                    "line {line}: unsupported C system header `#include <{header}>` (allowed headers: <stdint.h>, <stdbool.h>, <stddef.h>, <limits.h>)"
-                ));
             }
             i = k;
             continue;
@@ -1260,7 +1300,7 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
         line_start = false;
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\n' | b'\r')
                 {
                     return Err(format!(
@@ -1275,8 +1315,11 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             i += 2;
             let mut closed = false;
             while i + 1 < bytes.len() {
-                if bytes[i] == b'\n' {
+                if matches!(bytes[i], b'\n' | b'\r') {
                     line += 1;
+                    if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                        i += 1;
+                    }
                 }
                 if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'\n' | b'\r')
                 {
@@ -1316,7 +1359,7 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
                     closed = true;
                     break;
                 }
-                if bytes[i] == b'\n' {
+                if matches!(bytes[i], b'\n' | b'\r') {
                     return Err(format!("line {line}: unterminated C string literal"));
                 }
                 i += 1;
@@ -1327,6 +1370,7 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             out.push(CTok {
                 kind: CTokKind::Str,
                 line,
+                idx: out.len(),
             });
             continue;
         }
@@ -1367,6 +1411,7 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             out.push(CTok {
                 kind: CTokKind::Char(i64::from(v)),
                 line,
+                idx: out.len(),
             });
             continue;
         }
@@ -1457,6 +1502,7 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             out.push(CTok {
                 kind: CTokKind::Num(val, suffix_l),
                 line,
+                idx: out.len(),
             });
             continue;
         }
@@ -1468,6 +1514,7 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             out.push(CTok {
                 kind: CTokKind::Ident(text[start..i].to_string()),
                 line,
+                idx: out.len(),
             });
             continue;
         }
@@ -1486,6 +1533,7 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             out.push(CTok {
                 kind: CTokKind::Punct(op.to_string()),
                 line,
+                idx: out.len(),
             });
             i += op.len();
             continue;
@@ -1494,6 +1542,7 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
             out.push(CTok {
                 kind: CTokKind::Punct((b as char).to_string()),
                 line,
+                idx: out.len(),
             });
             i += 1;
             continue;
@@ -1506,7 +1555,35 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
+type R<T> = Result<T, String>;
+type Fields = Vec<(String, CType)>;
+type Ids = BTreeSet<String>;
+type OptU = Option<usize>;
+type SigOpt<'a> = Option<(&'a [CType], &'a CType)>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct CProto {
+    ret: CType,
+    params: Vec<CType>,
+}
+
+#[derive(Default)]
+struct CTypes {
+    typedefs: BTreeMap<String, CType>,
+    unions: BTreeSet<String>,
+    tags: BTreeMap<String, CType>,
+    enum_tags: BTreeSet<String>,
+    enum_consts: BTreeMap<String, i64>,
+    protos: BTreeMap<String, Vec<(usize, CProto, usize)>>,
+}
+
+enum Spec {
+    Scalar(CType),
+    Struct(CType),
+    Union,
+    Enum(Vec<i64>),
+}
+
 struct CFunction {
     name: String,
     ret_type: CType,
@@ -1517,391 +1594,839 @@ struct CFunction {
     tu_id: usize,
 }
 
+struct CT {
+    unit: String,
+    name: String,
+    st: Option<CType>,
+    en: usize,
+}
+
+type CTbl = BTreeMap<String, CT>;
+
+fn ce<T>(msg: &str) -> R<T> {
+    Err(msg.to_string())
+}
+
+macro_rules! chk {
+    ($c:expr, $m:expr) => {
+        if !$c {
+            return Err($m.to_string());
+        }
+    };
+}
+
+fn word_in(s: &str, list: &str) -> bool {
+    list.split_ascii_whitespace().any(|x| x == s)
+}
+
+fn collect_ids(toks: &[CTok], out: &mut BTreeSet<String>) {
+    for t in toks {
+        if let Some(id) = t.ident() {
+            out.insert(id.to_string());
+        }
+    }
+}
+
+const QUALS: &str = "static inline const volatile register extern restrict";
+const BUILTINS: &str = "bool _Bool int signed unsigned short long char float double void int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t int8 int16 int32 int64 size_t ssize_t ptrdiff_t intptr_t uintptr_t wchar_t";
+
+fn build_cairn_types(prog: &ResolvedProgram) -> R<CTbl> {
+    let mut m = BTreeMap::new();
+    for u in &prog.units {
+        for td in &u.types {
+            let (mut st, mut en) = (None, 0);
+            match &td.kind {
+                TypeKind::Enum { variants } => en = variants.len(),
+                TypeKind::Struct { fields } => {
+                    let mut fs = Vec::with_capacity(fields.len());
+                    for fd in fields {
+                        let rty = prog
+                            .resolve_type(u, &fd.ty)
+                            .map_err(|e| e.message().to_string())?;
+                        fs.push((c_ident(&fd.name), ctype_from_resolved(prog, &rty)?));
+                    }
+                    st = Some(CType::Struct {
+                        unit: u.name.clone(),
+                        name: td.name.clone(),
+                        fields: fs,
+                    });
+                }
+            }
+            let base = crate::llvm::cairn_type_base(&u.name, &td.name);
+            m.insert(
+                base,
+                CT {
+                    unit: u.name.clone(),
+                    name: td.name.clone(),
+                    st,
+                    en,
+                },
+            );
+        }
+    }
+    Ok(m)
+}
+
+fn resolve_words(tu: &CTypes, cairn: &CTbl, w: &[String]) -> R<CType> {
+    let j = w.join(" ");
+    match j.as_str() {
+        "bool" | "_Bool" => return Ok(CType::Bool),
+        "int" | "signed" | "signed int" | "int32" | "int32_t" => return Ok(CType::I32),
+        "int64"
+        | "int64_t"
+        | "long"
+        | "long int"
+        | "long long"
+        | "long long int"
+        | "signed long"
+        | "signed long long"
+        | "signed long int"
+        | "signed long long int" => return Ok(CType::I64),
+        _ => {}
+    }
+    if w.len() != 1 {
+        return Err(format!("unsupported C type `{j}`"));
+    }
+    let k = &w[0];
+    if let Some(t) = tu.typedefs.get(k) {
+        return Ok(t.clone());
+    }
+    if tu.unions.contains(k) {
+        return Err(format!("C union type `{k}` is not supported"));
+    }
+    if let Some(i) = cairn.get(k) {
+        return Ok(i.st.clone().unwrap_or(CType::I32));
+    }
+    Err(format!("unsupported C type `{j}`"))
+}
+
+fn is_type_word(id: &str, tu: &CTypes, cairn: &CTbl) -> bool {
+    word_in(id, BUILTINS)
+        || tu.typedefs.contains_key(id)
+        || tu.unions.contains(id)
+        || cairn.contains_key(id)
+}
+
+fn consume_type(cairn: &CTbl, tu: &CTypes, toks: &[CTok], mut p: usize) -> R<(CType, usize)> {
+    while toks
+        .get(p)
+        .and_then(CTok::ident)
+        .is_some_and(|i| word_in(i, QUALS))
+    {
+        p += 1;
+    }
+    let Some(first) = toks.get(p).and_then(CTok::ident) else {
+        return ce("missing C type");
+    };
+    if matches!(first, "struct" | "union" | "enum") {
+        let Some(tag) = toks.get(p + 1).and_then(CTok::ident) else {
+            return ce("anonymous C aggregate type");
+        };
+        if toks.get(p + 2).is_some_and(|t| t.is_punct("{")) {
+            return ce("inline C aggregate definition");
+        }
+        p += 2;
+        if first == "struct" {
+            if let Some(t) = tu.tags.get(tag) {
+                return Ok((t.clone(), p));
+            }
+            return match cairn.get(tag) {
+                Some(i) if i.st.is_some() => Ok((i.st.clone().unwrap_or(CType::I32), p)),
+                Some(_) => ce("C struct conflicts with Cairn enum"),
+                None => ce("unknown C struct type"),
+            };
+        }
+        if first == "union" {
+            return if cairn.contains_key(tag) {
+                ce("C union cannot satisfy Cairn type")
+            } else {
+                ce("C union type is not supported")
+            };
+        }
+        return match cairn.get(tag) {
+            Some(i) if i.st.is_none() => Ok((CType::I32, p)),
+            Some(_) => ce("C enum conflicts with Cairn struct"),
+            None if tu.enum_tags.contains(tag) => Ok((CType::I32, p)),
+            None => ce("unknown C enum type"),
+        };
+    }
+    let mut ws: Vec<String> = Vec::new();
+    while let Some(id) = toks.get(p).and_then(CTok::ident) {
+        if word_in(id, QUALS) {
+            p += 1;
+            continue;
+        }
+        if !is_type_word(id, tu, cairn) {
+            break;
+        }
+        let cont = ws.len() == 1
+            && matches!(ws[0].as_str(), "long" | "signed" | "unsigned" | "short")
+            && matches!(id, "int" | "long" | "short" | "char");
+        if !ws.is_empty() && !cont {
+            break;
+        }
+        ws.push(id.to_string());
+        p += 1;
+        if ws.len() == 2
+            && matches!(ws[0].as_str(), "signed" | "long")
+            && matches!(id, "int" | "long")
+            && toks
+                .get(p)
+                .and_then(CTok::ident)
+                .is_some_and(|n| n == "int" || n == "long")
+        {
+            continue;
+        }
+        if resolve_words(tu, cairn, &ws).is_ok() {
+            break;
+        }
+    }
+    chk!(!(ws.is_empty()), "missing C type");
+    resolve_words(tu, cairn, &ws).map(|t| (t, p))
+}
+
+fn type_slice(cairn: &CTbl, tu: &CTypes, toks: &[CTok]) -> R<CType> {
+    chk!(!(toks.is_empty()), "missing C type");
+    let (t, n) = consume_type(cairn, tu, toks, 0)?;
+    if n != toks.len() {
+        let tok = &toks[n];
+        return if tok.is_punct("*") {
+            ce("C pointer types are not supported")
+        } else {
+            ce("unsupported C type syntax")
+        };
+    }
+    Ok(t)
+}
+
+fn enum_value(toks: &[CTok], cs: &BTreeMap<String, i64>) -> R<i64> {
+    let mut i = 0usize;
+    let neg = toks.get(i).is_some_and(|t| t.is_punct("-"));
+    if toks
+        .get(i)
+        .is_some_and(|t| t.is_punct("+") || t.is_punct("-"))
+    {
+        i += 1;
+    }
+    let v = match toks.get(i).map(|t| &t.kind) {
+        Some(CTokKind::Num(x, _)) => *x,
+        Some(CTokKind::Ident(n)) => *cs.get(n).ok_or("C enum unknown constant")?,
+        _ => return Err("unsupported C enum expression".into()),
+    };
+    let v = if neg {
+        v.checked_neg().ok_or("C enum overflow")?
+    } else {
+        v
+    };
+    if i + 1 != toks.len() {
+        return Err("unsupported C enum expression".into());
+    }
+    Ok(v)
+}
+
+fn parse_fields(c: &CTbl, tu: &CTypes, k: &[CTok], open: usize) -> R<(Fields, usize)> {
+    let mut fs = Vec::new();
+    let mut st = open + 1;
+    let mut j = open + 1;
+    loop {
+        let Some(t) = k.get(j) else {
+            return ce("unterminated C struct");
+        };
+        if t.is_punct("{") {
+            return ce("nested C struct");
+        }
+        if t.is_punct("}") {
+            chk!(st >= j, "missing `;` in C struct");
+            break;
+        }
+        if !t.is_punct(";") {
+            j += 1;
+            continue;
+        }
+        let seg = &k[st..j];
+        chk!(
+            !(seg.is_empty() || seg.iter().any(|t| t.ident().is_none() && !t.is_punct(","))),
+            "bad C struct field"
+        );
+        let (fty, mut n) = consume_type(c, tu, seg, 0)?;
+        while n < seg.len() {
+            let Some(name) = seg[n].ident() else {
+                return ce("bad C struct field");
+            };
+            chk!(
+                !(fs.iter().any(|(x, _): &(String, CType)| x == name)),
+                "duplicate C struct field"
+            );
+            fs.push((name.to_string(), fty.clone()));
+            n += 1;
+            if n < seg.len() {
+                chk!(seg[n].is_punct(","), "bad C struct field");
+                n += 1;
+            }
+        }
+        st = j + 1;
+        j += 1;
+    }
+    chk!(!(fs.is_empty()), "empty C struct");
+    Ok((fs, j + 1))
+}
+
+fn parse_enum_body(tu: &mut CTypes, k: &[CTok], open: usize) -> R<(Vec<i64>, usize)> {
+    let Some(off) = k[open + 1..].iter().position(|t| t.is_punct("}")) else {
+        return ce("unterminated C enum");
+    };
+    let close = open + 1 + off;
+    let body = &k[open + 1..close];
+    if body.iter().any(|t| t.is_punct("{") || t.is_punct("[")) {
+        return ce("nested C enum");
+    }
+    let segs: Vec<&[CTok]> = body.split(|t| t.is_punct(",")).collect();
+    let mut vals = Vec::new();
+    let mut next = 0i64;
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.is_empty() {
+            if i + 1 == segs.len() {
+                continue;
+            }
+            return ce("empty C enumerator");
+        }
+        let Some(name) = seg[0].ident() else {
+            return ce("bad C enumerator");
+        };
+        chk!(
+            !(tu.enum_consts.contains_key(name)),
+            "duplicate C enumerator"
+        );
+        let val = if seg.len() == 1 {
+            next
+        } else if seg.get(1).is_some_and(|t| t.is_punct("=")) {
+            enum_value(&seg[2..], &tu.enum_consts)?
+        } else {
+            return ce("C enumerator missing `=`");
+        };
+        chk!(
+            !(val < i64::from(i32::MIN) || val > i64::from(i32::MAX)),
+            "C enum out of range"
+        );
+        tu.enum_consts.insert(name.to_string(), val);
+        vals.push(val);
+        next = val.checked_add(1).ok_or("C enum overflow")?;
+    }
+    Ok((vals, close + 1))
+}
+
+fn check_named(cairn: &CTbl, name: &str, spec: &Spec) -> R<Option<CType>> {
+    let Some(info) = cairn.get(name) else {
+        return Ok(None);
+    };
+    let ok = match spec {
+        Spec::Struct(c) | Spec::Scalar(c @ CType::Struct { .. }) if info.st.is_some() => {
+            let CType::Struct {
+                unit,
+                name: n,
+                fields,
+                ..
+            } = c
+            else {
+                unreachable!()
+            };
+            let CType::Struct { fields: wf, .. } = info.st.as_ref().unwrap() else {
+                unreachable!()
+            };
+            fields == wf && (unit.is_empty() || (unit == &info.unit && n == &info.name))
+        }
+        Spec::Enum(v) if info.st.is_none() => {
+            v.len() == info.en && v.iter().enumerate().all(|(i, x)| *x == i as i64)
+        }
+        Spec::Scalar(CType::I32) if info.st.is_none() => true,
+        _ => false,
+    };
+    if ok {
+        Ok(Some(info.st.clone().unwrap_or(CType::I32)))
+    } else {
+        Err(format!(
+            "C definition incompatible with Cairn `{}.{}`",
+            info.unit, info.name
+        ))
+    }
+}
+
+fn parse_agg(c: &CTbl, tu: &mut CTypes, k: &[CTok], start: usize) -> R<(Spec, usize)> {
+    let Some(kw) = k[start].ident() else {
+        return ce("C aggregate");
+    };
+    let mut p = start + 1;
+    let tag = k.get(p).and_then(CTok::ident).and_then(|i| {
+        if matches!(i, "struct" | "union" | "enum" | "const" | "volatile") {
+            None
+        } else {
+            p += 1;
+            Some(i.to_string())
+        }
+    });
+    if kw == "enum" {
+        if k.get(p).is_some_and(|t| t.is_punct("{")) {
+            let (vs, nx) = parse_enum_body(tu, k, p)?;
+            let sp = Spec::Enum(vs);
+            if let Some(t) = &tag {
+                chk!(
+                    !(check_named(c, t, &sp)?.is_none() && t.starts_with("cairn_")),
+                    "reserved C enum tag"
+                );
+                tu.enum_tags.insert(t.clone());
+            }
+            return Ok((sp, nx));
+        }
+        let Some(t) = tag else {
+            return ce("malformed C enum");
+        };
+        return match c.get(&t) {
+            Some(i) if i.st.is_some() => ce("C enum conflicts with Cairn struct"),
+            Some(_) => Ok((Spec::Enum(vec![]), p)),
+            None if tu.enum_tags.contains(&t) => Ok((Spec::Enum(vec![]), p)),
+            None => ce("unknown C enum type"),
+        };
+    }
+    if k.get(p).is_some_and(|t| t.is_punct("{")) {
+        let (fs, nx) = parse_fields(c, tu, k, p)?;
+        if kw == "struct" {
+            let raw = CType::Struct {
+                unit: String::new(),
+                name: tag.clone().unwrap_or_default(),
+                fields: fs,
+            };
+            if let Some(t) = &tag {
+                if let Some(cn) = check_named(c, t, &Spec::Struct(raw.clone()))? {
+                    tu.tags.insert(t.clone(), cn.clone());
+                    return Ok((Spec::Struct(cn), nx));
+                }
+                chk!(!(t.starts_with("cairn_")), "reserved C struct tag");
+                tu.tags.insert(t.clone(), raw.clone());
+            }
+            return Ok((Spec::Struct(raw), nx));
+        }
+        if let Some(t) = &tag {
+            chk!(
+                !(c.contains_key(t) || t.starts_with("cairn_")),
+                "C union conflict"
+            );
+            tu.unions.insert(t.clone());
+        }
+        return Ok((Spec::Union, nx));
+    }
+    let Some(t) = tag else {
+        return ce("expected C aggregate tag");
+    };
+    if kw == "struct" {
+        if let Some(x) = tu.tags.get(&t) {
+            return Ok((Spec::Struct(x.clone()), p));
+        }
+        return match c.get(&t) {
+            Some(i) if i.st.is_some() => Ok((Spec::Struct(i.st.clone().unwrap_or(CType::I32)), p)),
+            Some(_) => ce("C struct conflicts with Cairn enum"),
+            None if t.starts_with("cairn_") => ce("reserved C struct tag"),
+            None => ce("unknown C struct type"),
+        };
+    }
+    chk!(!(c.contains_key(&t)), "C union conflict");
+    ce("C union type is not supported")
+}
+
+fn insert_td(tu: &mut CTypes, name: &str, ct: CType) -> R<()> {
+    if let Some(prev) = tu.typedefs.get(name) {
+        chk!(!(prev != &ct), "incompatible C typedef");
+        return Ok(());
+    }
+    chk!(!(tu.unions.contains(name)), "incompatible C typedef");
+    tu.typedefs.insert(name.to_string(), ct);
+    Ok(())
+}
+
+fn parse_typedef(c: &CTbl, k: &[CTok], p: usize, tu: &mut CTypes, decl: &mut Ids) -> R<usize> {
+    let mut pos = p + 1;
+    let spec = if matches!(
+        k.get(pos).and_then(CTok::ident),
+        Some("struct" | "union" | "enum")
+    ) {
+        let (s, n) = parse_agg(c, tu, k, pos)?;
+        pos = n;
+        s
+    } else {
+        let (t, n) = consume_type(c, tu, k, pos)?;
+        pos = n;
+        Spec::Scalar(t)
+    };
+    let Some(tok) = k.get(pos) else {
+        return ce("unterminated C typedef");
+    };
+    let Some(name) = tok.ident() else {
+        return ce("bad C typedef");
+    };
+    pos += 1;
+    let bad = k
+        .get(pos)
+        .is_some_and(|t| t.is_punct("*") || t.is_punct("[") || t.is_punct("("));
+    chk!(!bad, "bad C typedef declarator");
+    chk!(
+        k.get(pos).is_some_and(|t| t.is_punct(";")),
+        "bad C typedef syntax"
+    );
+    pos += 1;
+    collect_ids(&k[p..pos], decl);
+    let nl = tok.line;
+    if word_in(name, BUILTINS) {
+        return Err(format!(
+            "line {nl}: C typedef `{name}` must not rebind a builtin type spelling"
+        ));
+    }
+    if let Some(t) = check_named(c, name, &spec)? {
+        insert_td(tu, name, t)?;
+        return Ok(pos);
+    }
+    chk!(!(name.starts_with("cairn_")), "reserved C typedef prefix");
+    match &spec {
+        Spec::Scalar(t) => insert_td(tu, name, t.clone())?,
+        Spec::Struct(t) => {
+            let ct = match t {
+                CType::Struct { unit, .. } if !unit.is_empty() => t.clone(),
+                CType::Struct { fields, .. } => CType::Struct {
+                    unit: String::new(),
+                    name: name.to_string(),
+                    fields: fields.clone(),
+                },
+                _ => unreachable!(),
+            };
+            insert_td(tu, name, ct)?;
+        }
+        Spec::Union => {
+            chk!(
+                !tu.typedefs.contains_key(name) && tu.unions.insert(name.to_string()),
+                "incompatible C typedef"
+            );
+        }
+        Spec::Enum(_) => insert_td(tu, name, CType::I32)?,
+    }
+    Ok(pos)
+}
+
+fn parse_params(cairn: &CTbl, tu: &CTypes, toks: &[CTok]) -> R<Vec<(Option<String>, CType)>> {
+    chk!(
+        !(toks.is_empty()),
+        "old-style C declaration `()` is not supported (use `(void)`)"
+    );
+    if toks.len() == 1 && toks[0].is_ident("void") {
+        return Ok(Vec::new());
+    }
+    chk!(
+        !(toks.iter().any(|t| t.is_punct("(") || t.is_punct(")"))),
+        "C function pointer parameters are not supported"
+    );
+    let mut out = Vec::new();
+    for seg in toks.split(|t| t.is_punct(",")) {
+        chk!(!(seg.is_empty()), "empty C parameter");
+        let (cty, n) = consume_type(cairn, tu, seg, 0)?;
+        let name = if n == seg.len() {
+            None
+        } else if n + 1 == seg.len() {
+            Some(seg[n].ident().ok_or("bad C parameter")?.to_string())
+        } else {
+            return ce("unsupported C parameter syntax");
+        };
+        out.push((name, cty));
+    }
+    Ok(out)
+}
+
+struct CAttrs {
+    name: String,
+    idx: usize,
+    ret: CType,
+    params: Vec<(Option<String>, CType)>,
+    is_static: bool,
+    line: usize,
+}
+
+fn parse_header(c: &CTbl, tu: &CTypes, h: &[CTok]) -> R<CAttrs> {
+    chk!(
+        h.last().is_some_and(|t| t.is_punct(")")),
+        "malformed C function"
+    );
+    let Some(open) = h[..h.len() - 1].iter().rposition(|t| t.is_punct("(")) else {
+        return ce("malformed C function");
+    };
+    chk!(open != 0, "missing C function name");
+    let tok = &h[open - 1];
+    let Some(name) = tok.ident() else {
+        return ce("bad C function name");
+    };
+    chk!(open >= 2, "missing C return type");
+    let rts = &h[..open - 1];
+    let is_static = rts.iter().any(|t| t.is_ident("static"));
+    let (ret, n) = consume_type(c, tu, rts, 0)?;
+    chk!(n == rts.len(), "bad C return type");
+    let params = parse_params(c, tu, &h[open + 1..h.len() - 1])?;
+    Ok(CAttrs {
+        name: name.to_string(),
+        idx: tok.idx,
+        ret,
+        params,
+        is_static,
+        line: tok.line,
+    })
+}
+
+fn add_proto(tu: &mut CTypes, name: &str, idx: usize, sig: CProto, line: usize) -> R<()> {
+    if let Some(es) = tu.protos.get(name)
+        && let Some((_, prev, pl)) = es.last()
+        && *prev != sig
+    {
+        return Err(format!(
+            "line {line}: incompatible C redeclaration of `{name}` (line {pl})"
+        ));
+    }
+    tu.protos
+        .entry(name.to_string())
+        .or_default()
+        .push((idx, sig, line));
+    Ok(())
+}
+
+struct TuParse {
+    funcs: Vec<CFunction>,
+    declared: BTreeSet<String>,
+    types: CTypes,
+}
+
+fn parse_tu(c: &CTbl, text: &str, tu_id: usize) -> R<TuParse> {
+    let k = lex_c(text)?;
+    let mut tu = CTypes::default();
+    let mut funcs = Vec::new();
+    let mut declared = BTreeSet::new();
+    let mut p = 0usize;
+    while p < k.len() {
+        if k[p].is_punct(";") {
+            p += 1;
+            continue;
+        }
+        if k[p].is_ident("typedef") {
+            p = parse_typedef(c, &k, p, &mut tu, &mut declared)?;
+            continue;
+        }
+        if matches!(k[p].ident(), Some("struct" | "union" | "enum")) {
+            let kw = k[p].ident().unwrap();
+            let mut look = p + 1;
+            let tag = k.get(look).and_then(CTok::ident).map(|id| {
+                look += 1;
+                id.to_string()
+            });
+            if let Some(t) = tag.as_deref()
+                && k.get(look).is_some_and(|tok| tok.is_punct(";"))
+            {
+                let kind = c
+                    .get(t)
+                    .map(|i| if i.st.is_some() { "struct" } else { "enum" });
+                chk!(
+                    !(kind.is_some() && kind != Some(kw)),
+                    "conflicting C aggregate kind"
+                );
+                if kind.is_none() {
+                    chk!(!(t.starts_with("cairn_")), "reserved C aggregate prefix");
+                    match kw {
+                        "union" => {
+                            tu.unions.insert(t.to_string());
+                        }
+                        "enum" => {
+                            tu.enum_tags.insert(t.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                declared.insert(t.to_string());
+                p = look + 1;
+                continue;
+            }
+            if k.get(look).is_some_and(|t| t.is_punct("{")) {
+                let (_, nx) = parse_agg(c, &mut tu, &k, p)?;
+                chk!(
+                    k.get(nx).is_some_and(|t| t.is_punct(";")),
+                    "unsupported C top-level declaration (global)"
+                );
+                collect_ids(&k[p..=nx], &mut declared);
+                p = nx + 1;
+                continue;
+            }
+        }
+        let Some(at) = k[p..]
+            .iter()
+            .position(|t| t.is_punct(";") || t.is_punct("{"))
+            .map(|x| x + p)
+        else {
+            return Err("unterminated C top-level declaration".into());
+        };
+        let is_fn = k[at].is_punct("{");
+        let h = &k[p..at];
+        if h.is_empty() {
+            p = at + 1;
+            continue;
+        }
+        if !is_fn {
+            chk!(h.iter().any(|t| t.is_punct("(")), "unsupported C global");
+        }
+        let pr = parse_header(c, &tu, h)?;
+        collect_ids(h, &mut declared);
+        if !is_fn {
+            let sig = CProto {
+                ret: pr.ret,
+                params: pr.params.iter().map(|(_, t)| t.clone()).collect(),
+            };
+            add_proto(&mut tu, &pr.name, pr.idx, sig, pr.line)?;
+            p = at + 1;
+            continue;
+        }
+        let mut params = Vec::with_capacity(pr.params.len());
+        for (n, t) in &pr.params {
+            let Some(name) = n else {
+                return ce("C parameter missing a name");
+            };
+            params.push((name.clone(), t.clone()));
+        }
+        let mut bd = 1i32;
+        let mut n = at + 1;
+        while n < k.len() && bd > 0 {
+            if k[n].is_punct("{") {
+                bd += 1;
+            } else if k[n].is_punct("}") {
+                bd -= 1;
+            }
+            n += 1;
+        }
+        chk!(bd == 0, "unterminated C function");
+        let sig = CProto {
+            ret: pr.ret.clone(),
+            params: params.iter().map(|(_, t)| t.clone()).collect(),
+        };
+        add_proto(&mut tu, &pr.name, pr.idx, sig, pr.line)?;
+        declared.insert(pr.name.clone());
+        funcs.push(CFunction {
+            name: pr.name,
+            ret_type: pr.ret,
+            params,
+            body: k[at + 1..n - 1].to_vec(),
+            line: k[at].line,
+            is_static: pr.is_static,
+            tu_id,
+        });
+        p = n;
+    }
+    Ok(TuParse {
+        funcs,
+        declared,
+        types: tu,
+    })
+}
+
 struct Semantics<'a> {
     prog: &'a ResolvedProgram,
-    /// Non-`static` C function definitions, globally linkable from extern "c".
-    cfuncs: BTreeMap<String, CFunction>,
-    /// Per-translation-unit `static` functions (internal linkage).
-    tu_statics: Vec<BTreeMap<String, CFunction>>,
-    /// Fail-closed diagnostics for duplicate or invalid global definitions.
+    cairn_types: CTbl,
+    cfuncs: BTreeMap<String, Rc<CFunction>>,
+    tu_statics: Vec<BTreeMap<String, Rc<CFunction>>>,
+    tu_types: Vec<CTypes>,
     c_name_errors: BTreeMap<String, String>,
-    /// Names of C functions/prototypes declared in any bound input.
     c_declared_names: BTreeSet<String>,
     macros: BTreeMap<String, i64>,
     c_errors: Vec<String>,
-    binary_input_present: bool,
-    c_input_present: bool,
 }
 
 impl<'a> Semantics<'a> {
-    fn new(prog: &'a ResolvedProgram, extern_inputs: &[Vec<u8>]) -> Self {
+    fn new(prog: &'a ResolvedProgram, inputs: &[Vec<u8>]) -> Self {
         let mut macros = BTreeMap::new();
         for u in &prog.units {
-            let uprefix = u.name.replace('.', "_").to_uppercase();
+            let up = u.name.replace('.', "_").to_uppercase();
             for td in &u.types {
                 if let TypeKind::Enum { variants } = &td.kind {
-                    for (idx, v) in variants.iter().enumerate() {
+                    for (i, v) in variants.iter().enumerate() {
                         macros.insert(
-                            format!(
-                                "CAIRN_{uprefix}_{}_{}",
-                                td.name.to_uppercase(),
-                                v.to_uppercase()
-                            ),
-                            idx as i64,
+                            format!("CAIRN_{up}_{}_{}", td.name.to_uppercase(), v.to_uppercase()),
+                            i as i64,
                         );
                     }
                 }
             }
         }
+        let (ct, initial) = match build_cairn_types(prog) {
+            Ok(t) => (t, Vec::new()),
+            Err(e) => (CTbl::new(), vec![e]),
+        };
         let mut sem = Self {
             prog,
+            cairn_types: ct,
             cfuncs: BTreeMap::new(),
             tu_statics: Vec::new(),
+            tu_types: Vec::new(),
             c_name_errors: BTreeMap::new(),
             c_declared_names: BTreeSet::new(),
             macros,
-            c_errors: Vec::new(),
-            binary_input_present: false,
-            c_input_present: false,
+            c_errors: initial,
         };
-        for bytes in extern_inputs {
-            if bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"!<arch>") || bytes.contains(&0)
-            {
-                sem.binary_input_present = true;
-                continue;
-            }
+        for bytes in inputs {
             let Ok(text) = std::str::from_utf8(bytes) else {
-                sem.binary_input_present = true;
                 continue;
             };
-            sem.c_input_present = true;
-            let tu_id = sem.tu_statics.len();
+            let id = sem.tu_statics.len();
             sem.tu_statics.push(BTreeMap::new());
-            match sem.parse_c_translation_unit(text, tu_id) {
-                Ok((funcs, declared)) => {
-                    sem.c_declared_names.extend(declared);
-                    for f in funcs {
-                        if f.is_static {
-                            if sem.tu_statics[tu_id].contains_key(&f.name) {
-                                sem.c_errors.push(format!(
-                                    "duplicate static C definition of `{}` in the same translation unit (line {})",
-                                    f.name, f.line
-                                ));
-                                sem.c_name_errors.insert(
-                                    f.name.clone(),
-                                    format!(
-                                        "duplicate static C definition of `{}` in the same translation unit (line {})",
-                                        f.name, f.line
-                                    ),
-                                );
-                            } else {
-                                sem.tu_statics[tu_id].insert(f.name.clone(), f);
-                            }
-                        } else if sem.cfuncs.contains_key(&f.name)
-                            || sem.c_name_errors.contains_key(&f.name)
-                        {
-                            let msg = format!(
-                                "duplicate non-static C definition of `{}` across extern inputs (line {})",
-                                f.name, f.line
-                            );
-                            sem.c_errors.push(msg.clone());
-                            sem.c_name_errors.insert(f.name.clone(), msg);
-                        } else {
-                            sem.cfuncs.insert(f.name.clone(), f);
-                        }
-                    }
+            sem.tu_types.push(CTypes::default());
+            let parsed = match parse_tu(&sem.cairn_types, text, id) {
+                Ok(p) => p,
+                Err(e) => {
+                    sem.c_errors.push(e);
+                    continue;
                 }
-                Err(e) => sem.c_errors.push(e),
+            };
+            sem.c_declared_names.extend(parsed.declared);
+            sem.tu_types[id] = parsed.types;
+            for f in parsed.funcs {
+                let f = Rc::new(f);
+                let dup = if f.is_static {
+                    sem.tu_statics[id].contains_key(&f.name)
+                } else {
+                    sem.cfuncs.contains_key(&f.name) || sem.c_name_errors.contains_key(&f.name)
+                };
+                if dup {
+                    let msg = format!("duplicate C definition of `{}`", f.name);
+                    sem.c_errors.push(msg.clone());
+                    sem.c_name_errors.insert(f.name.clone(), msg);
+                } else if f.is_static {
+                    sem.tu_statics[id].insert(f.name.clone(), f);
+                } else {
+                    sem.cfuncs.insert(f.name.clone(), f);
+                }
+            }
+        }
+        for i in 0..sem.tu_types.len() {
+            for (name, es) in sem.tu_types[i].protos.clone() {
+                let Some(f) = sem.tu_statics[i]
+                    .get(&name)
+                    .cloned()
+                    .or_else(|| sem.cfuncs.get(&name).cloned())
+                else {
+                    continue;
+                };
+                let fp: Vec<CType> = f.params.iter().map(|(_, t)| t.clone()).collect();
+                if es
+                    .iter()
+                    .any(|(_, sig, _)| sig.ret != f.ret_type || sig.params != fp)
+                {
+                    sem.c_errors
+                        .push(format!("incompatible C prototype/definition for `{name}`"));
+                }
             }
         }
         sem
     }
 
-    fn resolve_c_type(&self, toks: &[CTok]) -> Result<CType, String> {
-        let mut idents = Vec::new();
-        for t in toks {
-            let Some(id) = t.ident() else {
-                if t.is_punct("*") {
-                    return Err("C pointer types are not supported".into());
-                }
-                continue;
-            };
-            if matches!(
-                id,
-                "static" | "inline" | "const" | "volatile" | "register" | "extern" | "struct"
-            ) {
-                continue;
-            }
-            idents.push(id.to_string());
-        }
-        if idents.is_empty() {
-            return Err("missing C type".into());
-        }
-        let joined = idents.join(" ");
-        match joined.as_str() {
-            "bool" => return Ok(CType::Bool),
-            "int" | "int32_t" | "signed" => {
-                return Ok(CType::I32);
-            }
-            "int64_t" | "long" | "long long" | "int64" => {
-                return Ok(CType::I64);
-            }
-            _ => {}
-        }
-        for u in &self.prog.units {
-            for td in &u.types {
-                let tbase = crate::llvm::cairn_type_base(&u.name, &td.name);
-                if joined == tbase || idents.last().is_some_and(|last| last == &tbase) {
-                    return match &td.kind {
-                        TypeKind::Struct { .. } => Ok(CType::Struct {
-                            unit: u.name.clone(),
-                            name: td.name.clone(),
-                        }),
-                        TypeKind::Enum { .. } => Ok(CType::I32),
-                    };
-                }
-            }
-        }
-        Err(format!("unsupported C type `{joined}`"))
-    }
-
-    fn parse_c_translation_unit(
-        &mut self,
-        text: &str,
-        tu_id: usize,
-    ) -> Result<(Vec<CFunction>, BTreeSet<String>), String> {
-        let toks = lex_c(text)?;
-        let mut funcs = Vec::new();
-        let mut declared = BTreeSet::new();
-        let mut i = 0usize;
-        while i < toks.len() {
-            if toks[i].is_punct(";") {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            let mut paren = 0i32;
-            let mut delim = None;
-            while i < toks.len() {
-                if toks[i].is_punct("(") {
-                    paren += 1;
-                } else if toks[i].is_punct(")") {
-                    paren -= 1;
-                    if paren < 0 {
-                        return Err(format!("line {}: unbalanced parentheses", toks[i].line));
-                    }
-                } else if paren == 0 && toks[i].is_punct(";") {
-                    delim = Some((false, i));
-                    break;
-                } else if paren == 0 && toks[i].is_punct("{") {
-                    delim = Some((true, i));
-                    break;
-                }
-                i += 1;
-            }
-            let Some((is_fn, at)) = delim else {
-                return Err("unterminated C top-level declaration".into());
-            };
-            if !is_fn {
-                let decl = &toks[start..at];
-                if decl.is_empty() {
-                    i = at + 1;
-                    continue;
-                }
-                // Benign type declarations: `typedef ...;` or forward
-                // `struct/union/enum Tag;` declarations carry no runtime
-                // semantics for the interpreter.
-                let benign_type = decl[0].is_ident("typedef")
-                    || (matches!(
-                        decl.first().and_then(CTok::ident),
-                        Some("struct" | "union" | "enum")
-                    ) && decl.len() == 2
-                        && decl[1].ident().is_some());
-                if benign_type {
-                    for t in decl {
-                        if let Some(id) = t.ident() {
-                            declared.insert(id.to_string());
-                        }
-                    }
-                    i = at + 1;
-                    continue;
-                }
-                // Function prototypes are declarations, not definitions; accept
-                // them but record the name so magic constants cannot shadow them.
-                if let Some(pname) = c_function_prototype_name(decl) {
-                    declared.insert(pname);
-                    i = at + 1;
-                    continue;
-                }
-                return Err(format!(
-                    "line {}: unsupported C top-level non-function declaration (global variables/initializers are not supported)",
-                    decl[0].line
-                ));
-            }
-            let header = &toks[start..at];
-            let is_type_prefix = matches!(
-                header.first().and_then(CTok::ident),
-                Some("typedef" | "struct" | "union" | "enum")
-            );
-            if is_type_prefix && !header.iter().any(|t| t.is_punct("(")) {
-                // `struct S { ... };` / `typedef struct { ... } Name;`
-                let mut brace_depth = 1i32;
-                let mut j = at + 1;
-                while j < toks.len() && brace_depth > 0 {
-                    if toks[j].is_punct("{") {
-                        brace_depth += 1;
-                    } else if toks[j].is_punct("}") {
-                        brace_depth -= 1;
-                    }
-                    j += 1;
-                }
-                if brace_depth != 0 {
-                    return Err(format!(
-                        "line {}: unterminated C type declaration",
-                        toks[at].line
-                    ));
-                }
-                if header[0].is_ident("typedef") {
-                    while j < toks.len() && !toks[j].is_punct(";") {
-                        j += 1;
-                    }
-                    if j >= toks.len() {
-                        return Err(format!(
-                            "line {}: unterminated C typedef declaration",
-                            toks[at].line
-                        ));
-                    }
-                    i = j + 1;
-                } else if j < toks.len() && toks[j].is_punct(";") {
-                    i = j + 1;
-                } else {
-                    return Err(format!(
-                        "line {}: unsupported C top-level global declaration with brace initializer",
-                        toks[start].line
-                    ));
-                }
-                for t in &toks[start..i] {
-                    if let Some(id) = t.ident() {
-                        declared.insert(id.to_string());
-                    }
-                }
-                continue;
-            }
-            if header.last().is_none_or(|t| !t.is_punct(")")) {
-                return Err(format!(
-                    "line {}: unsupported C top-level brace construct",
-                    toks[at].line
-                ));
-            }
-            let close = header.len() - 1;
-            let mut depth = 0i32;
-            let mut open = None;
-            for j in (0..=close).rev() {
-                if header[j].is_punct(")") {
-                    depth += 1;
-                } else if header[j].is_punct("(") {
-                    depth -= 1;
-                    if depth == 0 {
-                        open = Some(j);
-                        break;
-                    }
-                }
-            }
-            let open = open.ok_or_else(|| {
-                format!("line {}: malformed C function declaration", toks[at].line)
-            })?;
-            if open == 0 {
-                return Err(format!("line {}: missing C function name", toks[at].line));
-            }
-            let name = header[open - 1].ident().ok_or_else(|| {
-                format!(
-                    "line {}: C function name is not an identifier",
-                    toks[at].line
-                )
-            })?;
-            let is_static = header[..open - 1].iter().any(|t| t.is_ident("static"));
-            let ret_type = self.resolve_c_type(&header[..open - 1])?;
-            let params_toks = &header[open + 1..close];
-            let params = if params_toks.is_empty()
-                || (params_toks.len() == 1 && params_toks[0].is_ident("void"))
-            {
-                Vec::new()
-            } else {
-                self.parse_c_params(params_toks)?
-            };
-            // Collect function body matching braces.
-            let body_start = at + 1;
-            let mut brace_depth = 1i32;
-            let mut j = body_start;
-            while j < toks.len() && brace_depth > 0 {
-                if toks[j].is_punct("{") {
-                    brace_depth += 1;
-                } else if toks[j].is_punct("}") {
-                    brace_depth -= 1;
-                }
-                j += 1;
-            }
-            if brace_depth != 0 {
-                return Err(format!(
-                    "line {}: unterminated C function `{name}`",
-                    toks[at].line
-                ));
-            }
-            let body = toks[body_start..j - 1].to_vec();
-            declared.insert(name.to_string());
-            funcs.push(CFunction {
-                name: name.to_string(),
-                ret_type,
-                params,
-                body,
-                line: toks[at].line,
-                is_static,
-                tu_id,
-            });
-            i = j;
-        }
-        Ok((funcs, declared))
-    }
-
-    fn parse_c_params(&self, toks: &[CTok]) -> Result<Vec<(String, CType)>, String> {
-        let mut params = Vec::new();
-        let mut start = 0usize;
-        let mut depth = 0i32;
-        let mut segments = Vec::new();
-        for (idx, t) in toks.iter().enumerate() {
-            if t.is_punct("(") {
-                depth += 1;
-            } else if t.is_punct(")") {
-                depth -= 1;
-            } else if depth == 0 && t.is_punct(",") {
-                segments.push(&toks[start..idx]);
-                start = idx + 1;
-            }
-        }
-        segments.push(&toks[start..]);
-        for seg in segments {
-            if seg.is_empty() {
-                continue;
-            }
-            let Some(last) = seg.last() else { continue };
-            let pname = last
-                .ident()
-                .ok_or_else(|| "unsupported C parameter syntax".to_string())?;
-            let ty = self.resolve_c_type(&seg[..seg.len() - 1])?;
-            params.push((pname.to_string(), ty));
-        }
-        Ok(params)
-    }
-
-    fn resolve_c_function(
-        &self,
-        name: &str,
-        caller_tu: Option<usize>,
-    ) -> Result<CFunction, String> {
-        if let Some(err) = self.c_name_errors.get(name) {
-            return Err(format!(
-                "semantic re-verification cannot cover extern symbol `{name}`: {err}"
-            ));
+    fn resolve_c_function(&self, name: &str, caller_tu: Option<usize>) -> R<Rc<CFunction>> {
+        if let Some(e) = self.c_name_errors.get(name) {
+            return Err(format!("semantic re-verification `{name}`: {e}"));
         }
         if let Some(tu) = caller_tu
             && let Some(f) = self.tu_statics.get(tu).and_then(|m| m.get(name))
@@ -1916,122 +2441,140 @@ impl<'a> Semantics<'a> {
             .iter()
             .any(|m| m.get(name).is_some_and(|f| f.is_static))
         {
+            return Err(format!("semantic re-verification `{name}`: static"));
+        }
+        if !self.c_errors.is_empty() {
             return Err(format!(
-                "semantic re-verification cannot cover extern symbol `{name}`: definition is `static` (internal linkage) and not externally visible"
+                "semantic re-verification `{name}`: {}",
+                self.c_errors[0]
             ));
         }
-        Err(if self.binary_input_present {
-            format!(
-                "semantic re-verification cannot cover extern symbol `{name}` from binary/object input"
-            )
-        } else if !self.c_errors.is_empty() {
-            format!(
-                "semantic re-verification cannot cover extern symbol `{name}`: {}",
-                self.c_errors[0]
-            )
-        } else if !self.c_input_present {
-            format!(
-                "semantic re-verification cannot cover extern symbol `{name}`: no extern C source is bound"
-            )
-        } else {
-            format!(
-                "semantic re-verification cannot find C definition of `{name}` in bound extern inputs"
-            )
-        })
+        Err(format!(
+            "semantic re-verification cannot find C definition of `{name}`"
+        ))
     }
 
-    fn call_c_function(
-        &self,
-        name: &str,
-        args: &[CVal],
-        fuel: &mut Fuel,
-        depth: usize,
-        caller_tu: Option<usize>,
-        expected_sig: Option<(&[CType], &CType)>,
-    ) -> Result<CVal, String> {
-        if depth > C_MAX_RECURSION {
-            return Err("semantic C interpreter recursion depth exceeded".into());
+    fn check_c_signature(&self, name: &str, f: &CFunction, ep: &[CType], er: &CType) -> R<()> {
+        if f.params.len() != ep.len() {
+            return Err(format!(
+                "signature mismatch `{name}`: parameter count {} != {}",
+                ep.len(),
+                f.params.len()
+            ));
         }
-        let f = self.resolve_c_function(name, caller_tu)?;
-        if let Some((expected_params, expected_ret)) = expected_sig {
-            if f.params.len() != expected_params.len() {
+        for (i, ((_, pt), e)) in f.params.iter().zip(ep).enumerate() {
+            if pt != e {
                 return Err(format!(
-                    "semantic re-verification: C signature mismatch for extern symbol `{name}`: Cairn declares {} parameter(s) but C definition has {} (line {})",
-                    expected_params.len(),
-                    f.params.len(),
-                    f.line
+                    "signature mismatch `{name}`: parameter #{} {pt:?} != {e:?}",
+                    i + 1
                 ));
             }
-            for (idx, ((pname, pty), expected)) in
-                f.params.iter().zip(expected_params.iter()).enumerate()
-            {
-                if pty != expected {
+        }
+        if &f.ret_type != er {
+            return Err(format!(
+                "signature mismatch `{name}`: return {:?} != {er:?}",
+                f.ret_type
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_c_call(&self, n: &str, tid: usize, idx: usize) -> R<(CProto, Rc<CFunction>)> {
+        let entry = self
+            .tu_types
+            .get(tid)
+            .and_then(|tu| tu.protos.get(n))
+            .and_then(|es| es.iter().filter(|e| e.0 <= idx).max_by_key(|e| e.0))
+            .ok_or_else(|| format!("C call to `{n}` has no visible prototype"))?;
+        let f = self.resolve_c_function(n, Some(tid))?;
+        let fp: Vec<CType> = f.params.iter().map(|(_, t)| t.clone()).collect();
+        if entry.1.ret != f.ret_type || entry.1.params != fp {
+            return Err(format!("incompatible C call-site prototype for `{n}`"));
+        }
+        Ok((entry.1.clone(), f))
+    }
+
+    fn validate_all_c_bodies(&self) -> R<()> {
+        for f in self
+            .cfuncs
+            .values()
+            .chain(self.tu_statics.iter().flat_map(|m| m.values()))
+        {
+            self.validate_c_body(f)?;
+        }
+        Ok(())
+    }
+
+    fn validate_c_body(&self, f: &CFunction) -> R<()> {
+        const BAD: &str = "goto for switch do break continue sizeof _Alignof typeof typeof_unqual float double unsigned short char typedef auto asm __asm __asm__ _Complex _Generic _Static_assert static_assert _Atomic _Thread_local thread_local _Alignas alignas";
+        for (k, t) in f.body.iter().enumerate() {
+            if let Some(id) = t.ident() {
+                if word_in(id, BAD) {
                     return Err(format!(
-                        "semantic re-verification: C signature mismatch for extern symbol `{name}`: parameter #{} (`{pname}`) has type {pty:?}, but Cairn declaration expects {expected:?} (line {})",
-                        idx + 1,
-                        f.line
+                        "line {}: semantic re-verification cannot cover C construct",
+                        t.line
                     ));
                 }
-            }
-            if &f.ret_type != expected_ret {
-                return Err(format!(
-                    "semantic re-verification: C signature mismatch for extern symbol `{name}`: C return type is {:?}, but Cairn declaration expects {expected_ret:?} (line {})",
-                    f.ret_type, f.line
-                ));
+                if !matches!(id, "if" | "while" | "return")
+                    && f.body.get(k + 1).is_some_and(|x| x.is_punct("("))
+                {
+                    chk!(
+                        !(k > 0 && f.body[k - 1].is_punct(".")),
+                        "C field call unsupported"
+                    );
+                    self.resolve_c_call(id, f.tu_id, t.idx)
+                        .map_err(|e| format!("line {}: unresolved C call `{id}`: {e}", t.line))?;
+                }
+            } else {
+                chk!(
+                    !(matches!(&t.kind, CTokKind::Punct(p) if matches!(p.as_str(), "++" | "--" | "->" | "[" | "]"))),
+                    "semantic re-verification cannot cover C operator"
+                );
             }
         }
-        if args.len() != f.params.len() {
+        Ok(())
+    }
+
+    fn call_c(
+        &self,
+        n: &str,
+        a: &[CVal],
+        fu: &mut Fuel,
+        d: usize,
+        tu: OptU,
+        s: SigOpt<'_>,
+    ) -> R<CVal> {
+        if d > C_MAX_RECURSION {
+            return Err("semantic C interpreter recursion depth exceeded".into());
+        }
+        let f = self.resolve_c_function(n, tu)?;
+        if let Some((ep, er)) = s {
+            self.check_c_signature(n, &f, ep, er)?;
+        }
+        if a.len() != f.params.len() {
             return Err(format!(
-                "C function `{name}` expects {} args, got {} (line {})",
+                "C function `{n}` expects {} args, got {}",
                 f.params.len(),
-                args.len(),
-                f.line
+                a.len()
             ));
         }
         let mut frame = BTreeMap::new();
-        for ((pname, pty), arg) in f.params.iter().zip(args) {
-            frame.insert(pname.clone(), (pty.clone(), Some(convert_cval(arg, pty)?)));
+        for ((pn, pt), arg) in f.params.iter().zip(a) {
+            frame.insert(pn.clone(), (pt.clone(), Some(convert_cval(arg, pt)?)));
         }
         let mut cx = Cx {
             toks: &f.body,
             pos: 0,
             scopes: vec![frame],
-            fuel,
+            fuel: fu,
             evaluate: true,
-            rec_depth: depth,
+            rec_depth: d,
             tu_id: f.tu_id,
         };
-        let flow = cx.exec_stmts(self, &f.ret_type, depth + 1)?;
-        match flow {
+        match cx.exec_stmts(self, &f.ret_type, d + 1)? {
             Flow::Return(v) => convert_cval(&v, &f.ret_type),
-            Flow::Normal => Err(format!(
-                "C function `{name}` fell off the end without returning (line {})",
-                f.line
-            )),
+            Flow::Normal => Err(format!("C function `{n}` fell off the end")),
         }
-    }
-
-    fn struct_field_ctype(&self, unit: &str, name: &str, field: &str) -> Result<CType, String> {
-        let decls = self
-            .prog
-            .structs
-            .get(&(unit.to_string(), name.to_string()))
-            .ok_or_else(|| format!("unknown struct `{unit}.{name}`"))?;
-        let owner = self
-            .prog
-            .units
-            .iter()
-            .find(|u| u.name == unit)
-            .ok_or_else(|| format!("missing owner unit `{unit}`"))?;
-        let fd = decls
-            .iter()
-            .find(|fd| c_ident(&fd.name) == field || fd.name == field)
-            .ok_or_else(|| format!("unknown field `{field}` on `{unit}.{name}`"))?;
-        let rty = self
-            .prog
-            .resolve_type(owner, &fd.ty)
-            .map_err(|e| format!("resolve field type: {}", e.message()))?;
-        ctype_from_resolved(&rty)
     }
 }
 
@@ -2241,14 +2784,21 @@ impl<'a> Cx<'a> {
                 _ => {}
             }
             // Local variable declaration: `<known C type> <ident> ...`
-            if self
-                .toks
-                .get(self.pos..self.pos + 2)
-                .is_some_and(|w| self.peek_type_tokens(sem, w).is_some())
-            {
+            if self.peek_decl_type(sem).is_some() {
                 self.exec_decl(sem, depth)?;
                 return Ok(Flow::Normal);
             }
+        }
+        // Benign discarded `(void)expr;` statement (common C idiom).
+        if self
+            .toks
+            .get(self.pos..self.pos + 3)
+            .is_some_and(|w| w[0].is_punct("(") && w[1].is_ident("void") && w[2].is_punct(")"))
+        {
+            self.pos += 3;
+            let _ = self.parse_expr(sem, depth)?;
+            self.expect_punct(";")?;
+            return Ok(Flow::Normal);
         }
         // Assignment to local / field lvalue.
         let save = self.pos;
@@ -2272,10 +2822,14 @@ impl<'a> Cx<'a> {
                 } else {
                     let mut cur = root_ty.clone();
                     for f in &fields {
-                        let CType::Struct { unit, name } = cur else {
+                        let CType::Struct { fields: decls, .. } = cur else {
                             return Err(format!("field assignment on non-struct `{root}`"));
                         };
-                        cur = sem.struct_field_ctype(&unit, &name, f)?;
+                        cur = decls
+                            .iter()
+                            .find(|(n, _)| n == f)
+                            .map(|(_, t)| t.clone())
+                            .ok_or_else(|| format!("unknown C struct field `{f}`"))?;
                     }
                     cur
                 };
@@ -2376,12 +2930,20 @@ impl<'a> Cx<'a> {
                 }
                 return Ok(());
             }
-            if kw == "while" || kw == "for" || kw == "switch" {
+            if kw == "while" {
                 self.pos += 1;
                 self.expect_punct("(")?;
                 self.skip_balanced_parens()?;
                 self.skip_stmt()?;
                 return Ok(());
+            }
+            if matches!(
+                kw.as_str(),
+                "for" | "switch" | "do" | "goto" | "break" | "continue"
+            ) {
+                return Err(format!(
+                    "semantic re-verification cannot cover C `{kw}` statement"
+                ));
             }
         }
         let mut paren = 0i32;
@@ -2425,27 +2987,37 @@ impl<'a> Cx<'a> {
         Err("unterminated C parentheses".into())
     }
 
-    fn peek_type_tokens(&self, sem: &Semantics<'_>, window: &[CTok]) -> Option<()> {
-        if window.len() < 2 {
-            return None;
-        }
-        if window[0].ident().is_none() || window[1].ident().is_none() {
-            return None;
-        }
-        sem.resolve_c_type(&window[..1]).ok()?;
-        Some(())
+    fn peek_decl_type(&self, sem: &Semantics<'_>) -> Option<CType> {
+        let slice = self.toks.get(self.pos..)?;
+        let tu = sem.tu_types.get(self.tu_id)?;
+        let (cty, consumed) = consume_type(&sem.cairn_types, tu, slice, 0).ok()?;
+        let name_tok = self.toks.get(self.pos + consumed)?;
+        name_tok.ident()?;
+        Some(cty)
     }
 
     fn exec_decl(&mut self, sem: &Semantics<'_>, depth: usize) -> Result<(), String> {
-        let type_start = self.pos;
-        self.pos += 1;
-        let cty = sem.resolve_c_type(&self.toks[type_start..type_start + 1])?;
+        let tu = sem
+            .tu_types
+            .get(self.tu_id)
+            .ok_or_else(|| format!("internal: missing C translation unit #{}", self.tu_id))?;
+        let (cty, consumed) = consume_type(&sem.cairn_types, tu, &self.toks[self.pos..], 0)?;
+        self.pos += consumed;
         let name = self
             .take_ident()
             .ok_or_else(|| "C declaration missing variable name".to_string())?;
         if self.peek_punct("[") {
             return Err("C array declarations are not supported".into());
         }
+        if self.scopes.last().is_some_and(|f| f.contains_key(&name)) {
+            return Err(format!("duplicate C local `{name}` in same scope"));
+        }
+        // P1-6: C scope begins immediately after the declarator, so the new
+        // binding is visible (uninitialized) while evaluating its initializer.
+        self.scopes
+            .last_mut()
+            .expect("C scope frame")
+            .insert(name.clone(), (cty.clone(), None));
         let val = if self.take_punct("=") {
             let v = self.parse_expr(sem, depth)?;
             if self.evaluate {
@@ -2457,13 +3029,15 @@ impl<'a> Cx<'a> {
             None
         };
         self.expect_punct(";")?;
-        if self.scopes.last().is_some_and(|f| f.contains_key(&name)) {
-            return Err(format!("duplicate C local `{name}` in same scope"));
+        if let Some(v) = val
+            && let Some((_, slot)) = self
+                .scopes
+                .last_mut()
+                .expect("C scope frame")
+                .get_mut(&name)
+        {
+            *slot = Some(v);
         }
-        self.scopes
-            .last_mut()
-            .expect("C scope frame")
-            .insert(name, (cty, val));
         Ok(())
     }
 
@@ -2647,7 +3221,11 @@ impl<'a> Cx<'a> {
         if self.peek_punct("(") {
             // Try a cast `(type) unary`; otherwise parse parenthesized expr.
             let start = self.pos + 1;
-            let looks_like_cast = self.toks.get(start).and_then(CTok::ident).is_some();
+            let looks_like_cast = self
+                .toks
+                .get(start)
+                .and_then(CTok::ident)
+                .is_some_and(|id| self.lookup(id).is_none());
             if looks_like_cast {
                 let mut depth_p = 1i32;
                 let mut j = start;
@@ -2676,7 +3254,8 @@ impl<'a> Cx<'a> {
                 }
                 if depth_p == 0
                     && scanned <= MAX_CAST_LOOKAHEAD
-                    && let Ok(cty) = sem.resolve_c_type(&self.toks[start..j])
+                    && let Some(tu) = sem.tu_types.get(self.tu_id)
+                    && let Ok(cty) = type_slice(&sem.cairn_types, tu, &self.toks[start..j])
                 {
                     self.pos = j + 1;
                     let inner = self.parse_unary(sem, depth)?;
@@ -2855,26 +3434,38 @@ impl<'a> Cx<'a> {
                             self.expect_punct(",")?;
                         }
                     }
+                    let (proto, def) = sem.resolve_c_call(&name, self.tu_id, tok.idx)?;
+                    if args.len() != proto.params.len() {
+                        return Err(format!(
+                            "C function `{name}` expects {} args, got {} (line {})",
+                            proto.params.len(),
+                            args.len(),
+                            def.line
+                        ));
+                    }
                     if self.evaluate {
-                        return sem.call_c_function(
+                        return sem.call_c(
                             &name,
                             &args,
                             self.fuel,
                             depth + 1,
                             Some(self.tu_id),
-                            None,
+                            Some((&proto.params, &proto.ret)),
                         );
                     }
-                    let f = sem.resolve_c_function(&name, Some(self.tu_id))?;
-                    if args.len() != f.params.len() {
-                        return Err(format!(
-                            "C function `{name}` expects {} args, got {} (line {})",
-                            f.params.len(),
-                            args.len(),
-                            f.line
-                        ));
-                    }
-                    return Ok(c_typed_dummy(&f.ret_type));
+                    return Ok(c_typed_dummy(&proto.ret));
+                }
+                if let Some(v) = sem
+                    .tu_types
+                    .get(self.tu_id)
+                    .and_then(|tu| tu.enum_consts.get(&name))
+                    .copied()
+                {
+                    return Ok(if self.evaluate {
+                        CVal::Int(v, CType::I32)
+                    } else {
+                        c_typed_dummy(&CType::I32)
+                    });
                 }
                 // Never substitute magic `CAIRN_*`/`INT*` constants when a C
                 // function/prototype with that name is declared.
@@ -2903,43 +3494,6 @@ impl<'a> Cx<'a> {
             }
         }
     }
-}
-
-/// Return the function name for a top-level prototype declaration (`T name(params);`)
-/// or `None` for other non-definition declarations.
-fn c_function_prototype_name(decl: &[CTok]) -> Option<String> {
-    if decl.first().is_some_and(|t| t.is_ident("typedef")) {
-        return None;
-    }
-    if decl.iter().any(|t| t.is_punct("=")) {
-        return None;
-    }
-    let open = decl.iter().position(|t| t.is_punct("("))?;
-    if open < 2 {
-        return None;
-    }
-    let name = decl[open - 1].ident()?.to_string();
-    if decl[open - 2].is_punct("*") {
-        return None;
-    }
-    let mut depth = 0i32;
-    let mut close = None;
-    for (idx, t) in decl.iter().enumerate().skip(open) {
-        if t.is_punct("(") {
-            depth += 1;
-        } else if t.is_punct(")") {
-            depth -= 1;
-            if depth == 0 {
-                close = Some(idx);
-                break;
-            }
-        }
-    }
-    let close = close?;
-    if close + 1 != decl.len() {
-        return None;
-    }
-    Some(name)
 }
 
 fn assign_c_field(target: &mut CVal, fields: &[String], val: CVal) -> Result<(), String> {
