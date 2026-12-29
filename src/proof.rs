@@ -25,7 +25,12 @@ use crate::verify::{Domain, ExternPolicy, nofollow_nonblock_flags, op_param_doma
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
 pub const PROOF_SUMMARY_SCHEMA: &str = "cairn.proof-summary.v1";
-const VALID_BACKENDS: [&str; 3] = ["clang-llvm", "zig-cc-llvm", "c99-fallback"];
+const VALID_BACKENDS: [&str; 4] = [
+    "clang-llvm",
+    "zig-cc-llvm",
+    "c99-fallback",
+    "inproc-eval-smt",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofChain {
@@ -441,7 +446,14 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     let canonical_ir_sha256 = req_field(ProofField::CanonicalIr)?;
     let verify_llvm_ir_sha256 = req_field(ProofField::VerifyLlvmIr)?;
     let release_llvm_ir_sha256 = req_field(ProofField::ReleaseLlvmIr)?;
-    let native_archive_sha256 = req_field(ProofField::NativeArchive)?;
+    let native_archive_sha256 = if backend == "inproc-eval-smt" {
+        match root.get(ProofField::NativeArchive.as_str()) {
+            Some(_) => req_field(ProofField::NativeArchive)?,
+            None => String::new(),
+        }
+    } else {
+        req_field(ProofField::NativeArchive)?
+    };
     let verified_cases = root
         .get(ProofField::VerifiedCases.as_str())
         .and_then(Json::as_u64)
@@ -1679,12 +1691,14 @@ fn verify_chain(
             ir_mismatch.get_or_insert(mismatch);
         }
     }
-    if let Some(missing) = record_file_digest(
-        &out_dir.join("libcairn.a"),
-        ProofField::NativeArchive,
-        &chain.native_archive_sha256,
-        &mut archive_mismatch,
-    )? {
+    if chain.backend != "inproc-eval-smt"
+        && let Some(missing) = record_file_digest(
+            &out_dir.join("libcairn.a"),
+            ProofField::NativeArchive,
+            &chain.native_archive_sha256,
+            &mut archive_mismatch,
+        )?
+    {
         return Ok(missing);
     }
 
