@@ -1,4 +1,5 @@
 //! `cairnc` CLI:
+//!   cairnc lint <file.ca...> [--json]
 //!   cairnc check <file.ca...> [--json]
 //!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]
 //!   cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
@@ -7,12 +8,13 @@
 //!   cairnc self-verify [--json]
 //!   cairnc --help | -h
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cairn::ast::OpBody;
-use cairn::check::{ResolvedProgram, check_program};
+use cairn::ast::{BinOp, Expr, OpBody, Stmt};
+use cairn::check::{ResolvedProgram, check_op_budget, check_program};
 use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
@@ -103,6 +105,10 @@ impl CliError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Lint {
+        files: Vec<PathBuf>,
+        json: bool,
+    },
     Check {
         files: Vec<PathBuf>,
         json: bool,
@@ -150,6 +156,7 @@ pub enum Command {
 impl Command {
     pub const fn command_name(&self) -> &'static str {
         match self {
+            Self::Lint { .. } => "lint",
             Self::Check { .. } => "check",
             Self::Build { .. } => "build",
             Self::Verify { .. } => "verify",
@@ -162,7 +169,8 @@ impl Command {
 
     pub const fn is_json(&self) -> bool {
         match self {
-            Self::Check { json, .. }
+            Self::Lint { json, .. }
+            | Self::Check { json, .. }
             | Self::Build { json, .. }
             | Self::Verify { json, .. }
             | Self::ProofVerify { json, .. }
@@ -357,6 +365,7 @@ impl CliOutcome {
 
 enum ExecOutcome {
     Standard(CliOutcome),
+    Lint(Vec<LintWarning>),
     ProofSummary(ProofSummary),
 }
 
@@ -404,6 +413,7 @@ fn main() -> ExitCode {
         Ok(cmd) => {
             let (json, name) = (cmd.is_json(), cmd.command_name());
             match execute(cmd) {
+                Ok(ExecOutcome::Lint(warnings)) => report_lint(warnings, json).to_exit_code(),
                 Ok(ExecOutcome::Standard(out)) => {
                     println!(
                         "{}",
@@ -488,7 +498,7 @@ fn detect_command_name(args: &[String]) -> String {
                 }
                 .to_owned();
             }
-            a @ ("check" | "build" | "verify" | "self-verify") => return a.to_owned(),
+            a @ ("lint" | "check" | "build" | "verify" | "self-verify") => return a.to_owned(),
             _ => break,
         }
     }
@@ -547,7 +557,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, CliError> {
     match cmd {
         "proof" => parse_proof_args(rest, json),
         "self-verify" => parse_self_verify_args(rest, json),
-        "check" | "build" | "verify" => parse_unit_command(cmd, rest, json),
+        "lint" | "check" | "build" | "verify" => parse_unit_command(cmd, rest, json),
         _ => Err(CliError::usage(format!(
             "unknown subcommand `{cmd}`\n{}",
             usage()
@@ -577,7 +587,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let (mut out_dir, mut lock_path) = (None, None);
     let mut extern_policy = ExternPolicy::RequireReal;
     let mut emit_targets = EmitTargets::default();
-    let build_flags = cmd != "check";
+    let build_flags = matches!(cmd, "build" | "verify");
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -640,6 +650,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     }
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
     Ok(match cmd {
+        "lint" => Command::Lint { files, json },
         "check" => Command::Check { files, json },
         "build" => Command::Build {
             files,
@@ -808,6 +819,170 @@ fn load_and_check(files: &[PathBuf]) -> Result<CheckedProgram, CliError> {
     Ok((prog, digests, ir_sha256))
 }
 
+type LintWarning = (String, &'static str, &'static str);
+type LintSink<'a> = dyn FnMut(&'static str, &'static str) + 'a;
+
+fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
+    let ok = warnings.is_empty();
+    if json {
+        let items = warnings
+            .into_iter()
+            .map(|(op, code, message)| {
+                Json::Object(vec![
+                    ("op".into(), Json::String(op)),
+                    ("code".into(), Json::String(code.into())),
+                    ("message".into(), Json::String(message.into())),
+                ])
+            })
+            .collect();
+        let report = Json::Object(vec![
+            ("schema".into(), Json::String(CLI_SCHEMA.into())),
+            ("command".into(), Json::String("lint".into())),
+            ("ok".into(), Json::Bool(ok)),
+            ("warnings".into(), Json::Array(items)),
+        ]);
+        println!("{}", report.to_json());
+    } else if ok {
+        println!("cairnc lint: OK");
+    } else {
+        for (op, code, message) in warnings {
+            eprintln!("{op}: {code}: {message}");
+        }
+    }
+    if ok {
+        ExitStatus::Ok
+    } else {
+        ExitStatus::Check
+    }
+}
+
+fn lint(files: &[PathBuf]) -> Result<Vec<LintWarning>, CliError> {
+    let (mut units, _) =
+        load_units_from_paths(files).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+    // Retain source literals: `check_program` desugars `..base` into field copies.
+    let prog = check_program(units.clone()).map_err(|e| CliError::new(CliErrorKind::Check, e))?;
+    units.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut warnings = Vec::new();
+    for unit in &units {
+        let checked_unit = prog
+            .units
+            .iter()
+            .find(|u| u.name == unit.name)
+            .unwrap_or(unit);
+        for op in &unit.ops {
+            let OpBody::Native(body) = &op.body else {
+                continue;
+            };
+            let name = format!("{}.{}", unit.name, op.name);
+            let mut warn = |code, message| warnings.push((name.clone(), code, message));
+            if op.budget.steps > 64 {
+                let checked_op = checked_unit
+                    .ops
+                    .iter()
+                    .find(|o| o.name == op.name)
+                    .unwrap_or(op);
+                let cost = check_op_budget(&prog, checked_unit, checked_op)
+                    .map_err(|e| CliError::new(CliErrorKind::Check, e.message()))?;
+                if op.budget.steps > cost.steps.saturating_mul(4) {
+                    warn("lazy_budget", "Tighten the declared step budget");
+                }
+            }
+            let mut vars = op.params.iter().map(|p| p.name.as_str()).collect();
+            lint_block(body, &mut vars, &mut warn);
+        }
+    }
+    Ok(warnings)
+}
+
+fn lint_block<'a>(body: &'a [Stmt], vars: &mut Vec<&'a str>, warn: &mut LintSink) -> bool {
+    let scope = vars.len();
+    let mut returns = false;
+    for stmt in body {
+        match stmt {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                lint_expr(cond, vars, warn);
+                let then_returns = lint_block(then_body, vars, warn);
+                if then_returns && !else_body.is_empty() {
+                    warn("redundant_else", "Drop the else after a returning branch");
+                }
+                let else_returns = lint_block(else_body, vars, warn);
+                returns |= then_returns && else_returns;
+            }
+            Stmt::Repeat { count, body, .. } => {
+                returns |= lint_block(body, vars, warn) && *count > 0;
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                lint_expr(scrutinee, vars, warn);
+                let mut all = !arms.is_empty();
+                for arm in arms {
+                    all &= lint_block(&arm.body, vars, warn);
+                }
+                returns |= all;
+            }
+            Stmt::Let { expr, name, .. } => {
+                lint_expr(expr, vars, warn);
+                vars.push(name);
+            }
+            Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+                lint_expr(expr, vars, warn);
+                returns |= matches!(stmt, Stmt::Return { .. });
+            }
+        }
+    }
+    vars.truncate(scope);
+    returns
+}
+
+fn lint_expr(expr: &Expr, vars: &[&str], warn: &mut LintSink) {
+    match expr {
+        Expr::Binary { op, lhs, rhs } => {
+            if matches!(op, BinOp::Eq | BinOp::Ne)
+                && matches!((&**lhs, &**rhs), (Expr::Bool(_), _) | (_, Expr::Bool(_)))
+            {
+                warn("bool_verbosity", "Avoid comparing a boolean to a literal");
+            }
+            lint_expr(lhs, vars, warn);
+            lint_expr(rhs, vars, warn);
+        }
+        Expr::StructLit { fields, spread, .. } => {
+            let mut copies = BTreeMap::new();
+            for (name, value) in fields {
+                if spread.is_none()
+                    && let Expr::Field { base, field } = value
+                    && name == field
+                    && let Expr::Ident(id) = &**base
+                    && vars.contains(&id.as_str())
+                {
+                    *copies.entry(id).or_insert(0usize) += 1;
+                }
+                lint_expr(value, vars, warn);
+            }
+            if copies.values().any(|&n| n >= 3) {
+                warn("struct_copy_bloat", "Use ..base for unchanged fields");
+            }
+            if let Some(base) = spread {
+                lint_expr(base, vars, warn);
+            }
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            lint_expr(expr, vars, warn)
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                lint_expr(arg, vars, warn);
+            }
+        }
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
+    }
+}
+
 fn format_verified_line(subcmd: &str, report: &BuildReport, lock: Option<&Path>) -> String {
     let mut extra = String::new();
     for (label, path) in [
@@ -843,6 +1018,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             None,
             None,
         ))),
+        Command::Lint { files, .. } => lint(&files).map(ExecOutcome::Lint),
         Command::Check { files, .. } => {
             let (prog, _, ir_sha256) = load_and_check(&files)?;
             let line = format!(
@@ -1121,7 +1297,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc lint <file.ca...> [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -1161,6 +1337,21 @@ mod tests {
 
     #[test]
     fn parse_args_valid_commands_and_global_json() {
+        assert!(usage().contains("cairnc lint"));
+        assert_eq!(
+            parse_args(&args(&["lint", "a.ca", "b.ca"])).unwrap(),
+            Command::Lint {
+                files: vec!["a.ca".into(), "b.ca".into()],
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["--json", "lint", "a.ca"])).unwrap(),
+            Command::Lint {
+                files: vec!["a.ca".into()],
+                json: true
+            }
+        );
         assert_eq!(
             parse_args(&args(&["check", "a.ca", "b.ca"])).unwrap(),
             Command::Check {
@@ -1345,6 +1536,7 @@ mod tests {
             (&["--help"][..], false),
             (&["-h"][..], false),
             (&["--json", "--help"][..], true),
+            (&["lint", "--help"][..], false),
             (&["check", "--help"][..], false),
             (&["proof", "-h"][..], false),
             (&["proof", "verify", "--help"][..], false),
@@ -1357,12 +1549,15 @@ mod tests {
 
     #[test]
     fn parse_args_rejects_usage_errors() {
-        let cases: [&[&str]; 23] = [
+        let cases: [&[&str]; 26] = [
             &[],
             &["--json"],
             &["bogus"],
             &["--unknown"],
             &["-x"],
+            &["lint"],
+            &["lint", "--out", "out", "a.ca"],
+            &["lint", "--emit-rust", "a.ca"],
             &["check"],
             &["check", "--out", "out", "a.ca"],
             &["check", "--emit-rust", "a.ca"],

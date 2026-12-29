@@ -15,7 +15,8 @@ use cairn::verify::{LOCK_SCHEMA, load_units_from_paths};
 
 const CLI_SCHEMA: &str = "cairn.cli.v1";
 
-const REQUIRED_USAGE_TOKENS: [&str; 9] = [
+const REQUIRED_USAGE_TOKENS: [&str; 10] = [
+    "lint",
     "check",
     "build",
     "verify",
@@ -525,4 +526,70 @@ fn proof_verify_corrupted_valid_and_tampered_exit_codes() {
         Some("proof verify")
     );
     assert_eq!(jt.get("kind").and_then(Json::as_str), Some("proof"));
+}
+
+#[test]
+fn lint_reports_body_warnings_but_not_rules_or_spreads() {
+    let dir = TempDir::new("lint");
+    let src = r#"unit demo v1
+    type S = { a: bool, b: bool, c: bool, d: bool }
+    op copy(s: S) -> S
+      budget mem <= 0B, steps <= 100
+      rule when s.a == true => out.a == true
+    {
+      if true == s.a {
+        return S { a: s.a, b: s.b, c: s.c, d: true };
+      } else {
+        return S { d: false, ..s };
+      }
+    }"#;
+    fs::write(dir.path().join("demo.ca"), src).unwrap();
+
+    let human = run_cairnc(dir.path(), &["lint", "demo.ca"]);
+    assert_eq!(human.status.code(), Some(3));
+    assert!(stdout_str(&human).is_empty());
+    let herr = stderr_str(&human);
+    for code in [
+        "bool_verbosity",
+        "lazy_budget",
+        "redundant_else",
+        "struct_copy_bloat",
+    ] {
+        assert!(herr.contains(code), "missing `{code}` in stderr:\n{herr}");
+    }
+
+    let out = run_cairnc(dir.path(), &["--json", "lint", "demo.ca"]);
+    let report = parse_single_json_line(&out);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(report.get("command").and_then(Json::as_str), Some("lint"));
+    assert_eq!(report.get("ok"), Some(&Json::Bool(false)));
+    let warnings = report.get("warnings").unwrap().as_array().unwrap();
+    let mut codes = Vec::new();
+    for w in warnings {
+        assert_eq!(w.get("op").and_then(Json::as_str), Some("demo.copy"));
+        codes.push(w.get("code").unwrap().as_str().unwrap());
+    }
+    codes.sort();
+    assert_eq!(
+        codes,
+        [
+            "bool_verbosity",
+            "lazy_budget",
+            "redundant_else",
+            "struct_copy_bloat"
+        ]
+    );
+
+    fs::write(dir.path().join("demo.ca"), VALID_CA).unwrap();
+    let clean_human = run_cairnc(dir.path(), &["lint", "demo.ca"]);
+    assert!(clean_human.status.success());
+    assert!(stderr_str(&clean_human).is_empty());
+    assert!(stdout_str(&clean_human).contains("cairnc lint: OK"));
+
+    let clean = run_cairnc(dir.path(), &["lint", "demo.ca", "--json"]);
+    assert!(clean.status.success());
+    assert_eq!(
+        parse_single_json_line(&clean).get("warnings"),
+        Some(&Json::Array(vec![]))
+    );
 }
