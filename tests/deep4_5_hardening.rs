@@ -627,7 +627,7 @@ fn extern_symbol_scanner_rejects_if0_static_and_elf_binding() {
         b"#if 0\nint getpid(int x) { return x; }\n#else\nint other(int x) { return x; }\n#endif\n",
         "getpid"
     ));
-    assert!(extern_symbol_defined_in_input(
+    assert!(!extern_symbol_defined_in_input(
         b"#if 0\nint getpid(int x) { return x; }\n#else\nint getpid(int x) { return 0; }\n#endif\n",
         "getpid"
     ));

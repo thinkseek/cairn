@@ -1957,6 +1957,12 @@ fn trace_clause_statically_proven(
     reachable: &BTreeSet<String>,
     clause: &TraceClause,
 ) -> bool {
+    if reachable.iter().any(|q| {
+        prog.find_op(q)
+            .is_some_and(|o| !matches!(o.body, OpBody::Native(_)))
+    }) {
+        return false;
+    }
     match clause {
         TraceClause::Forbid { target, .. } => {
             if target == "io" {
