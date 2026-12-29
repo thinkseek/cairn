@@ -75,33 +75,234 @@ const RUST_HELPERS: &[&str] = &[
     "_cairn_i64",
 ];
 
-/// Program-wide injective, collision-free Rust type names for all nominal
-/// types, preserving legacy `rust_type_name` spellings when collision-free.
-pub fn rust_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    let mut items: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for td in &u.types {
-            items.push((u.name.clone(), td.name.clone()));
-        }
-    }
+pub(crate) fn program_type_keys(prog: &ResolvedProgram) -> Vec<(String, String)> {
+    prog.units
+        .iter()
+        .flat_map(|u| u.types.iter().map(|td| (u.name.clone(), td.name.clone())))
+        .collect()
+}
+
+pub(crate) fn program_native_op_keys(prog: &ResolvedProgram) -> Vec<(String, String)> {
+    prog.units
+        .iter()
+        .flat_map(|u| {
+            u.ops
+                .iter()
+                .filter(|op| matches!(op.body, OpBody::Native(_)))
+                .map(|op| (u.name.clone(), op.name.clone()))
+        })
+        .collect()
+}
+
+fn alloc_program_names(
+    mut items: Vec<(String, String)>,
+    mut used: BTreeSet<String>,
+    base_fn: impl Fn(&str, &str) -> String,
+    disambig: impl Fn(&str, usize) -> String,
+) -> BTreeMap<(String, String), String> {
     items.sort_unstable();
-    let mut used: BTreeSet<String> = RUST_RESERVED_TYPES
-        .split_ascii_whitespace()
-        .map(str::to_string)
-        .chain(RUST_HELPERS.iter().map(|s| (*s).to_string()))
-        .collect();
     let mut assigned = BTreeMap::new();
-    for (uname, tname) in items {
-        let base = rust_type_name(&uname, &tname);
+    for (uname, item_name) in items {
+        let base = base_fn(&uname, &item_name);
         let mut cand = base.clone();
         let mut n = 2usize;
         while !used.insert(cand.clone()) {
-            cand = rust_disambiguated_type_name(&base, n);
+            cand = disambig(&base, n);
             n += 1;
         }
-        assigned.insert((uname, tname), cand);
+        assigned.insert((uname, item_name), cand);
     }
     assigned
+}
+
+pub(crate) fn alloc_type_name_map(
+    prog: &ResolvedProgram,
+    reserved_words: &str,
+    extra_reserved: &[&str],
+    base_fn: impl Fn(&str, &str) -> String,
+    disambig: impl Fn(&str, usize) -> String,
+) -> BTreeMap<(String, String), String> {
+    let used = reserved_words
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .chain(extra_reserved.iter().map(|s| (*s).to_string()))
+        .collect();
+    alloc_program_names(program_type_keys(prog), used, base_fn, disambig)
+}
+
+pub(crate) fn alloc_op_name_map(
+    prog: &ResolvedProgram,
+    type_names: &BTreeMap<(String, String), String>,
+    helpers: &[&str],
+    type_helper_prefix: Option<&str>,
+) -> BTreeMap<(String, String), String> {
+    let mut used: BTreeSet<String> = helpers.iter().map(|s| (*s).to_string()).collect();
+    for t in type_names.values() {
+        used.insert(t.clone());
+        if let Some(prefix) = type_helper_prefix {
+            used.insert(format!("{prefix}{t}"));
+        }
+    }
+    alloc_program_names(program_native_op_keys(prog), used, rust_op_name, |b, n| {
+        format!("{b}__{n}")
+    })
+}
+
+pub(crate) fn alloc_alpha_name(
+    raw: &str,
+    used: &mut BTreeSet<String>,
+    ident: fn(&str) -> String,
+) -> String {
+    let base = ident(raw);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{base}__{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn alpha_rename_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
+    match expr {
+        Expr::Bool(b) => Expr::Bool(*b),
+        Expr::Int(n) => Expr::Int(*n),
+        Expr::Int64(n) => Expr::Int64(*n),
+        Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(alpha_rename_expr(expr, env)),
+        },
+        Expr::Cast { target, expr } => Expr::Cast {
+            target: *target,
+            expr: Box::new(alpha_rename_expr(expr, env)),
+        },
+        Expr::Binary { op, lhs, rhs } => Expr::Binary {
+            op: *op,
+            lhs: Box::new(alpha_rename_expr(lhs, env)),
+            rhs: Box::new(alpha_rename_expr(rhs, env)),
+        },
+        Expr::Call { callee, args } => Expr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(|a| alpha_rename_expr(a, env)).collect(),
+        },
+        Expr::StructLit { name, fields, .. } => Expr::StructLit {
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), alpha_rename_expr(v, env)))
+                .collect(),
+            spread: None,
+        },
+        Expr::Field { base, field } => {
+            // Preserve unqualified enum type qualifiers when not shadowed by a local.
+            if let Expr::Ident(tname) = base.as_ref()
+                && !env.contains_key(tname)
+            {
+                return Expr::Field {
+                    base: base.clone(),
+                    field: field.clone(),
+                };
+            }
+            Expr::Field {
+                base: Box::new(alpha_rename_expr(base, env)),
+                field: field.clone(),
+            }
+        }
+    }
+}
+
+/// Alpha-rename every `let` binding to a function-unique identifier using
+/// `ident` so languages without same-block shadowing (Go, Python) never
+/// collide and liveness remains exact across shadows.
+pub(crate) fn alpha_rename_stmts(
+    stmts: &[Stmt],
+    env: &mut BTreeMap<String, String>,
+    used: &mut BTreeSet<String>,
+    ident: fn(&str) -> String,
+) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let {
+                name,
+                ty,
+                expr,
+                span,
+            } => {
+                let expr = alpha_rename_expr(expr, env);
+                let fresh = alloc_alpha_name(name, used, ident);
+                env.insert(name.clone(), fresh.clone());
+                out.push(Stmt::Let {
+                    name: fresh,
+                    ty: ty.clone(),
+                    expr,
+                    span: *span,
+                });
+            }
+            Stmt::Assign { name, expr, span } => {
+                let target = env.get(name).cloned().unwrap_or_else(|| ident(name));
+                out.push(Stmt::Assign {
+                    name: target,
+                    expr: alpha_rename_expr(expr, env),
+                    span: *span,
+                });
+            }
+            Stmt::Repeat { count, body, span } => out.push(Stmt::Repeat {
+                count: *count,
+                body: alpha_rename_stmts(body, &mut env.clone(), used, ident),
+                span: *span,
+            }),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => out.push(Stmt::If {
+                cond: alpha_rename_expr(cond, env),
+                then_body: alpha_rename_stmts(then_body, &mut env.clone(), used, ident),
+                else_body: alpha_rename_stmts(else_body, &mut env.clone(), used, ident),
+                span: *span,
+            }),
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => out.push(Stmt::Match {
+                scrutinee: alpha_rename_expr(scrutinee, env),
+                arms: arms
+                    .iter()
+                    .map(|arm| MatchArm {
+                        patterns: arm.patterns.clone(),
+                        body: alpha_rename_stmts(&arm.body, &mut env.clone(), used, ident),
+                        span: arm.span,
+                    })
+                    .collect(),
+                span: *span,
+            }),
+            Stmt::Return { expr, span } => out.push(Stmt::Return {
+                expr: alpha_rename_expr(expr, env),
+                span: *span,
+            }),
+        }
+    }
+    out
+}
+
+/// Program-wide injective, collision-free Rust type names for all nominal
+/// types, preserving legacy `rust_type_name` spellings when collision-free.
+pub fn rust_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+    alloc_type_name_map(
+        prog,
+        RUST_RESERVED_TYPES,
+        RUST_HELPERS,
+        rust_type_name,
+        rust_disambiguated_type_name,
+    )
 }
 
 fn rust_disambiguated_type_name(base: &str, n: usize) -> String {
@@ -137,31 +338,7 @@ pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
 /// Program-wide injective, collision-free Rust function names for all native
 /// ops, keeping legacy `rust_op_name` spellings when collision-free.
 pub fn rust_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    let mut used: BTreeSet<String> = rust_type_name_map(prog).values().cloned().collect();
-    for helper in RUST_HELPERS {
-        used.insert((*helper).to_string());
-    }
-    let mut ops: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for op in &u.ops {
-            if matches!(op.body, OpBody::Native(_)) {
-                ops.push((u.name.clone(), op.name.clone()));
-            }
-        }
-    }
-    ops.sort_unstable();
-    let mut assigned: BTreeMap<(String, String), String> = BTreeMap::new();
-    for (uname, oname) in ops {
-        let base = rust_op_name(&uname, &oname);
-        let mut cand = base.clone();
-        let mut n = 2usize;
-        while !used.insert(cand.clone()) {
-            cand = format!("{base}__{n}");
-            n += 1;
-        }
-        assigned.insert((uname, oname), cand);
-    }
-    assigned
+    alloc_op_name_map(prog, &rust_type_name_map(prog), RUST_HELPERS, None)
 }
 
 /// Injective, collision-free Rust function name for a native op across the
@@ -223,17 +400,17 @@ fn rust_fn_local_name(name: &str, reserved: &BTreeSet<String>) -> String {
     cand
 }
 
-fn format_rust_i32(n: i32) -> String {
-    if n == i32::MIN {
-        return "i32::MIN".to_string();
-    }
-    let abs = n.unsigned_abs();
+fn format_rust_int(neg: bool, abs: u64, ty: &str) -> String {
     if abs < 100_000 {
-        return format!("{n}i32");
+        return if neg {
+            format!("-{abs}{ty}")
+        } else {
+            format!("{abs}{ty}")
+        };
     }
     let digits = abs.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3 + 5);
-    if n < 0 {
+    if neg {
         grouped.push('-');
     }
     for (i, ch) in digits.chars().enumerate() {
@@ -242,30 +419,8 @@ fn format_rust_i32(n: i32) -> String {
         }
         grouped.push(ch);
     }
-    grouped.push_str("_i32");
-    grouped
-}
-
-fn format_rust_i64(n: i64) -> String {
-    if n == i64::MIN {
-        return "i64::MIN".to_string();
-    }
-    let abs = n.unsigned_abs();
-    if abs < 100_000 {
-        return format!("{n}i64");
-    }
-    let digits = abs.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3 + 5);
-    if n < 0 {
-        grouped.push('-');
-    }
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            grouped.push('_');
-        }
-        grouped.push(ch);
-    }
-    grouped.push_str("_i64");
+    grouped.push('_');
+    grouped.push_str(ty);
     grouped
 }
 
@@ -288,25 +443,7 @@ fn rust_type_for_resolved(
 ///
 /// Fails closed if any unit contains an `extern "c"` or `extern "exec"` op.
 pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
-    for u in &prog.units {
-        for op in &u.ops {
-            match &op.body {
-                OpBody::Native(_) => {}
-                OpBody::ExternC { symbol } => {
-                    return Err(format!(
-                        "cannot emit zero-unsafe Rust for `extern \"c\"` op `{}.{}` (symbol `{symbol}`): foreign C bindings require FFI",
-                        u.name, op.name
-                    ));
-                }
-                OpBody::ExternExec { command } => {
-                    return Err(format!(
-                        "cannot emit zero-unsafe Rust for `extern \"exec\"` op `{}.{}` (command `{command}`): process exec bindings are not supported in zero-unsafe Rust emission",
-                        u.name, op.name
-                    ));
-                }
-            }
-        }
-    }
+    ensure_native_only(prog, "Rust")?;
 
     let mut out = String::from("#![forbid(unsafe_code)]\n");
     out.push_str(
@@ -373,7 +510,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
     }
 
     let divrem_flags: Cell<(bool, bool, bool, bool)> = Cell::new((false, false, false, false));
-    let op_names = rust_op_name_map(prog);
+    let op_names = alloc_op_name_map(prog, &type_names, RUST_HELPERS, None);
     let mut reserved: BTreeSet<String> = op_names.values().cloned().collect();
     for helper in RUST_HELPERS {
         reserved.insert((*helper).to_string());
@@ -384,14 +521,13 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
             let OpBody::Native(stmts) = &op.body else {
                 continue;
             };
-            let empty_live = BTreeSet::new();
-            let (live_in, _) = compute_stmts_liveness(stmts, &empty_live);
+            let liveness = analyze_stmts_liveness(stmts);
             let mut locals = BTreeMap::new();
             let mut param_meta = Vec::with_capacity(op.params.len());
             for p in &op.params {
                 let rty = prog.resolve_type(u, &p.ty).expect("checked param type");
-                let live_writes = max_live_writes(&p.name, stmts, &empty_live);
-                let referenced = live_in.contains(&p.name) || live_writes > 0;
+                let live_writes = liveness.live_writes.get(&p.name).copied().unwrap_or(0);
+                let referenced = liveness.live_in.contains(&p.name) || live_writes > 0;
                 let assigned = live_writes > 0;
                 let base = if referenced {
                     rust_fn_local_name(&p.name, &reserved)
@@ -437,7 +573,6 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                 params.join(", "),
                 rust_type_for_resolved(&ret_rty, &type_names)
             );
-            let always_returns = stmts_rust_always_return(stmts);
             RustFnGen {
                 prog,
                 unit: u,
@@ -451,10 +586,10 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                 stmts,
                 &mut locals,
                 1,
-                always_returns,
-                &empty_live,
+                liveness.always_returns,
+                &liveness,
             );
-            if !always_returns {
+            if !liveness.always_returns {
                 ops_out.push_str("    unreachable!()\n");
             }
             ops_out.push_str("}\n\n");
@@ -522,8 +657,8 @@ fn collect_local_rust_names(
     }
 }
 
-pub(crate) fn stmts_rust_always_return(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| match s {
+fn stmt_always_returns(stmt: &Stmt) -> bool {
+    match stmt {
         Stmt::Return { .. } => true,
         Stmt::If {
             then_body,
@@ -531,36 +666,23 @@ pub(crate) fn stmts_rust_always_return(stmts: &[Stmt]) -> bool {
             ..
         } => {
             !else_body.is_empty()
-                && stmts_rust_always_return(then_body)
-                && stmts_rust_always_return(else_body)
+                && then_body.iter().any(stmt_always_returns)
+                && else_body.iter().any(stmt_always_returns)
         }
         Stmt::Match { arms, .. } => {
-            !arms.is_empty() && arms.iter().all(|a| stmts_rust_always_return(&a.body))
+            !arms.is_empty() && arms.iter().all(|a| a.body.iter().any(stmt_always_returns))
         }
         _ => false,
-    })
+    }
 }
 
-pub(crate) fn reachable_prefix(stmts: &[Stmt]) -> &[Stmt] {
+fn reachable_prefix(stmts: &[Stmt]) -> &[Stmt] {
     for (idx, stmt) in stmts.iter().enumerate() {
-        match stmt {
-            Stmt::Return { .. } => return &stmts[..=idx],
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } if !else_body.is_empty()
-                && stmts_rust_always_return(then_body)
-                && stmts_rust_always_return(else_body) =>
-            {
-                return &stmts[..=idx];
-            }
-            Stmt::Match { arms, .. }
-                if !arms.is_empty() && arms.iter().all(|a| stmts_rust_always_return(&a.body)) =>
-            {
-                return &stmts[..=idx];
-            }
-            _ => {}
+        if idx + 1 == stmts.len() {
+            return stmts;
+        }
+        if stmt_always_returns(stmt) {
+            return &stmts[..=idx];
         }
     }
     stmts
@@ -592,16 +714,74 @@ fn collect_expr_uses(expr: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Exact backward liveness over a pure native lexical block.
-/// Returns `(live_in, live_after_each_stmt)` for the reachable prefix.
-///
-/// Any `let` binding declared directly in `stmts` goes out of scope at the end
-/// of `stmts`, so it never kills an outer binding of the same name that is in
-/// `live_out` along a falling-through path.
-pub(crate) fn compute_stmts_liveness(
-    stmts: &[Stmt],
-    live_out: &BTreeSet<String>,
-) -> (BTreeSet<String>, Vec<BTreeSet<String>>) {
+/// Precomputed single-pass backward liveness and live-write-count summary for a
+/// reachable statement prefix, shared by all four zero-FFI emitters.
+pub(crate) struct BlockLiveness {
+    pub(crate) live_in: BTreeSet<String>,
+    /// Maximum live assignments along any path within this block (capped at 2)
+    /// to bindings in scope on entry to the block.
+    pub(crate) live_writes: BTreeMap<String, u8>,
+    /// Per-statement liveness info aligned 1:1 with the reachable prefix.
+    pub(crate) stmts: Vec<StmtLiveness>,
+    pub(crate) always_returns: bool,
+}
+
+pub(crate) enum StmtLiveness {
+    Let {
+        init_live: bool,
+        writes_in_rest: u8,
+    },
+    Assign {
+        live: bool,
+    },
+    Repeat {
+        body: BlockLiveness,
+    },
+    If {
+        then_block: BlockLiveness,
+        else_block: BlockLiveness,
+    },
+    Match {
+        arms: Vec<BlockLiveness>,
+    },
+    Return,
+}
+
+fn merge_branch_writes<'a>(
+    branches: impl IntoIterator<Item = &'a BlockLiveness>,
+    after: &BTreeMap<String, u8>,
+) -> BTreeMap<String, u8> {
+    let mut merged = BTreeMap::new();
+    let mut bump = |v: &String, path: u8| {
+        let entry = merged.entry(v.clone()).or_insert(0);
+        *entry = (*entry).max(path);
+    };
+    for b in branches {
+        if !b.always_returns {
+            for (v, &aw) in after {
+                let bw = b.live_writes.get(v).copied().unwrap_or(0);
+                bump(v, bw.saturating_add(aw).min(2));
+            }
+        }
+        for (v, &bw) in &b.live_writes {
+            let aw = if b.always_returns {
+                0
+            } else {
+                after.get(v).copied().unwrap_or(0)
+            };
+            bump(v, bw.saturating_add(aw).min(2));
+        }
+    }
+    merged
+}
+
+/// Exact single-pass backward liveness and live-write-count analysis over a
+/// pure native function body.
+pub(crate) fn analyze_stmts_liveness(stmts: &[Stmt]) -> BlockLiveness {
+    analyze_block_liveness(stmts, &BTreeSet::new())
+}
+
+fn analyze_block_liveness(stmts: &[Stmt], live_out: &BTreeSet<String>) -> BlockLiveness {
     let prefix = reachable_prefix(stmts);
     let mut first_let: BTreeMap<&str, usize> = BTreeMap::new();
     for (idx, stmt) in prefix.iter().enumerate() {
@@ -609,35 +789,54 @@ pub(crate) fn compute_stmts_liveness(
             first_let.entry(name.as_str()).or_insert(idx);
         }
     }
-    let mut live_after = vec![BTreeSet::new(); prefix.len()];
+    // Any `let` binding declared directly in `prefix` goes out of scope at the
+    // end of `prefix`, so it never inherits an outer binding's `live_out`.
     let mut live: BTreeSet<String> = live_out
         .iter()
         .filter(|name| !first_let.contains_key(name.as_str()))
         .cloned()
         .collect();
+    let mut writes: BTreeMap<String, u8> = BTreeMap::new();
+    let mut stmt_info: Vec<StmtLiveness> = Vec::with_capacity(prefix.len());
+    let mut suffix_returns = false;
     for (idx, stmt) in prefix.iter().enumerate().rev() {
-        live_after[idx] = live.clone();
-        match stmt {
+        let (info, stmt_returns) = match stmt {
             Stmt::Return { expr, .. } => {
                 live.clear();
+                writes.clear();
                 collect_expr_uses(expr, &mut live);
+                (StmtLiveness::Return, true)
             }
             Stmt::Assign { name, expr, .. } => {
-                if live.contains(name) && !matches!(expr, Expr::Ident(rhs) if rhs == name) {
+                let is_live =
+                    live.contains(name) && !matches!(expr, Expr::Ident(rhs) if rhs == name);
+                if is_live {
                     live.remove(name);
                     collect_expr_uses(expr, &mut live);
+                    let entry = writes.entry(name.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1).min(2);
                 }
+                (StmtLiveness::Assign { live: is_live }, false)
             }
             Stmt::Let { name, expr, .. } => {
-                if live.remove(name) {
+                let init_live = live.remove(name);
+                if init_live {
                     collect_expr_uses(expr, &mut live);
                 }
+                let writes_in_rest = writes.remove(name).unwrap_or(0);
                 if first_let.get(name.as_str()) == Some(&idx)
                     && live_out.contains(name)
-                    && !stmts_rust_always_return(&prefix[idx + 1..])
+                    && !suffix_returns
                 {
                     live.insert(name.clone());
                 }
+                (
+                    StmtLiveness::Let {
+                        init_live,
+                        writes_in_rest,
+                    },
+                    false,
+                )
             }
             Stmt::If {
                 cond,
@@ -645,95 +844,70 @@ pub(crate) fn compute_stmts_liveness(
                 else_body,
                 ..
             } => {
-                let (t_in, _) = compute_stmts_liveness(then_body, &live);
-                let (e_in, _) = compute_stmts_liveness(else_body, &live);
-                live = t_in;
-                live.extend(e_in);
+                let then_block = analyze_block_liveness(then_body, &live);
+                let else_block = analyze_block_liveness(else_body, &live);
+                live = then_block.live_in.clone();
+                live.extend(else_block.live_in.iter().cloned());
                 collect_expr_uses(cond, &mut live);
+                let after = std::mem::take(&mut writes);
+                writes = merge_branch_writes([&then_block, &else_block], &after);
+                let returns = then_block.always_returns && else_block.always_returns;
+                (
+                    StmtLiveness::If {
+                        then_block,
+                        else_block,
+                    },
+                    returns,
+                )
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                let mut merged = BTreeSet::new();
+                let mut arm_blocks = Vec::with_capacity(arms.len());
+                let mut merged_live = BTreeSet::new();
                 for arm in arms {
-                    let (a_in, _) = compute_stmts_liveness(&arm.body, &live);
-                    merged.extend(a_in);
+                    let block = analyze_block_liveness(&arm.body, &live);
+                    merged_live.extend(block.live_in.iter().cloned());
+                    arm_blocks.push(block);
                 }
-                live = merged;
+                live = merged_live;
                 collect_expr_uses(scrutinee, &mut live);
+                let after = std::mem::take(&mut writes);
+                writes = merge_branch_writes(arm_blocks.iter(), &after);
+                let returns = !arm_blocks.is_empty() && arm_blocks.iter().all(|b| b.always_returns);
+                (StmtLiveness::Match { arms: arm_blocks }, returns)
             }
             Stmt::Repeat { body, .. } => {
                 let mut loop_live = live.clone();
+                let mut body_block;
                 loop {
-                    let (b_in, _) = compute_stmts_liveness(body, &loop_live);
+                    body_block = analyze_block_liveness(body, &loop_live);
                     let before = loop_live.len();
-                    loop_live.extend(b_in);
+                    loop_live.extend(body_block.live_in.iter().cloned());
                     if loop_live.len() == before {
                         break;
                     }
                 }
                 live = loop_live;
-            }
-        }
-    }
-    (live, live_after)
-}
-
-/// Maximum number of live assignments to `target` along any path (capped at 2).
-/// Matches `rustc`'s `unused_mut` rule so single-init locals omit `mut` while
-/// multi-write or loop-assigned locals keep `mut`.
-pub(crate) fn max_live_writes(target: &str, stmts: &[Stmt], live_out: &BTreeSet<String>) -> u8 {
-    let prefix = reachable_prefix(stmts);
-    let (_, live_after) = compute_stmts_liveness(prefix, live_out);
-    let mut total = 0u8;
-    for (idx, stmt) in prefix.iter().enumerate() {
-        let after = &live_after[idx];
-        match stmt {
-            Stmt::Let { name, .. } if name == target => break,
-            Stmt::Assign { name, expr, .. }
-                if name == target
-                    && after.contains(name)
-                    && !matches!(expr, Expr::Ident(rhs) if rhs == name) =>
-            {
-                total = total.saturating_add(1).min(2);
-            }
-            Stmt::Repeat { body, .. } => {
-                let mut loop_live = after.clone();
-                loop {
-                    let (b_in, _) = compute_stmts_liveness(body, &loop_live);
-                    let before = loop_live.len();
-                    loop_live.extend(b_in);
-                    if loop_live.len() == before {
-                        break;
+                // Any live assignment inside a `for` loop requires `mut` in Rust.
+                for (v, &w) in &body_block.live_writes {
+                    if w > 0 {
+                        writes.insert(v.clone(), 2);
                     }
                 }
-                if max_live_writes(target, body, &loop_live) > 0 {
-                    // Any assignment inside a `for` loop requires `mut` in Rust.
-                    total = 2;
-                }
+                (StmtLiveness::Repeat { body: body_block }, false)
             }
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                let tw = max_live_writes(target, then_body, after);
-                let ew = max_live_writes(target, else_body, after);
-                total = total.saturating_add(tw.max(ew)).min(2);
-            }
-            Stmt::Match { arms, .. } => {
-                let mw = arms
-                    .iter()
-                    .map(|a| max_live_writes(target, &a.body, after))
-                    .max()
-                    .unwrap_or(0);
-                total = total.saturating_add(mw).min(2);
-            }
-            Stmt::Return { .. } => break,
-            _ => {}
-        }
+        };
+        suffix_returns |= stmt_returns;
+        stmt_info.push(info);
     }
-    total
+    stmt_info.reverse();
+    BlockLiveness {
+        live_in: live,
+        live_writes: writes,
+        stmts: stmt_info,
+        always_returns: suffix_returns,
+    }
 }
 
 struct RustFnGen<'a> {
@@ -764,28 +938,22 @@ impl<'a> RustFnGen<'a> {
         locals: &mut BTreeMap<String, ResolvedType>,
         indent: usize,
         is_tail: bool,
-        live_out: &BTreeSet<String>,
+        liveness: &BlockLiveness,
     ) {
         let pad = "    ".repeat(indent);
-        let prefix = reachable_prefix(stmts);
-        let (_, live_after) = compute_stmts_liveness(prefix, live_out);
-        for (idx, stmt) in prefix.iter().enumerate() {
-            let after = &live_after[idx];
-            match stmt {
-                Stmt::Let { name, ty, expr, .. } => {
+        for (stmt, info) in stmts.iter().zip(&liveness.stmts) {
+            match (stmt, info) {
+                (
+                    Stmt::Let { name, ty, expr, .. },
+                    &StmtLiveness::Let {
+                        init_live,
+                        writes_in_rest,
+                    },
+                ) => {
                     let rty = self
                         .prog
                         .resolve_type(self.unit, ty)
                         .expect("checked let type");
-                    let rest = &prefix[idx + 1..];
-                    let init_live = after.contains(name);
-                    // Liveness at the point just after this `let` already
-                    // accounts for same-block shadowing: names bound in this
-                    // block go out of scope here instead of inheriting an outer
-                    // binding's `live_out`. Using it (not raw `live_out`) keeps
-                    // dead assignments to a shadowed local from emitting an
-                    // uninitialized `let`.
-                    let writes_in_rest = max_live_writes(name, rest, after);
                     // Emit the initializer against the PRIOR `locals` map so a
                     // type-changing shadow (`let x: i64 = i64(x);`) still sees
                     // the outer `x` binding instead of the new shadowed type.
@@ -815,47 +983,37 @@ impl<'a> RustFnGen<'a> {
                         );
                     }
                 }
-                Stmt::Assign { name, expr, .. } => {
-                    if !after.contains(name) || matches!(expr, Expr::Ident(rhs) if rhs == name) {
+                (Stmt::Assign { name, expr, .. }, &StmtLiveness::Assign { live }) => {
+                    if !live {
                         continue;
                     }
                     let val = self.emit_expr(expr, locals, PREC_TOP, false);
                     let _ = writeln!(out, "{pad}{} = {val};", self.local_name(name));
                 }
-                Stmt::Repeat { count, body, .. } => {
-                    let mut loop_live = after.clone();
-                    loop {
-                        let (b_in, _) = compute_stmts_liveness(body, &loop_live);
-                        let before = loop_live.len();
-                        loop_live.extend(b_in);
-                        if loop_live.len() == before {
-                            break;
-                        }
-                    }
+                (Stmt::Repeat { count, body, .. }, StmtLiveness::Repeat { body: body_live }) => {
                     let _ = writeln!(out, "{pad}for _ in 0..{count}u32 {{");
-                    self.emit_stmts(
-                        out,
-                        body,
-                        &mut locals.clone(),
-                        indent + 1,
-                        false,
-                        &loop_live,
-                    );
+                    self.emit_stmts(out, body, &mut locals.clone(), indent + 1, false, body_live);
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    let chain_returns = !else_body.is_empty()
-                        && stmts_rust_always_return(then_body)
-                        && stmts_rust_always_return(else_body);
+                (
+                    Stmt::If {
+                        cond,
+                        then_body,
+                        else_body,
+                        ..
+                    },
+                    StmtLiveness::If {
+                        then_block,
+                        else_block,
+                    },
+                ) => {
+                    let chain_returns = then_block.always_returns && else_block.always_returns;
                     let branch_tail = is_tail && chain_returns;
                     let mut cur_cond = cond;
                     let mut cur_then = then_body;
                     let mut cur_else = else_body;
+                    let mut cur_then_live = then_block;
+                    let mut cur_else_live = else_block;
                     let mut first = true;
                     loop {
                         let c = self.emit_expr(cur_cond, locals, PREC_TOP, true);
@@ -871,24 +1029,34 @@ impl<'a> RustFnGen<'a> {
                             &mut locals.clone(),
                             indent + 1,
                             branch_tail,
-                            after,
+                            cur_then_live,
                         );
                         if cur_else.is_empty() {
                             let _ = writeln!(out, "{pad}}}");
                             break;
                         }
-                        if let [
-                            Stmt::If {
-                                cond: nc,
-                                then_body: nt,
-                                else_body: ne,
-                                ..
-                            },
-                        ] = cur_else.as_slice()
+                        if let (
+                            [
+                                Stmt::If {
+                                    cond: nc,
+                                    then_body: nt,
+                                    else_body: ne,
+                                    ..
+                                },
+                            ],
+                            [
+                                StmtLiveness::If {
+                                    then_block: ntl,
+                                    else_block: nel,
+                                },
+                            ],
+                        ) = (cur_else.as_slice(), cur_else_live.stmts.as_slice())
                         {
                             cur_cond = nc;
                             cur_then = nt;
                             cur_else = ne;
+                            cur_then_live = ntl;
+                            cur_else_live = nel;
                             continue;
                         }
                         let _ = writeln!(out, "{pad}}} else {{");
@@ -898,7 +1066,7 @@ impl<'a> RustFnGen<'a> {
                             &mut locals.clone(),
                             indent + 1,
                             branch_tail,
-                            after,
+                            cur_else_live,
                         );
                         let _ = writeln!(out, "{pad}}}");
                         break;
@@ -907,19 +1075,22 @@ impl<'a> RustFnGen<'a> {
                         break;
                     }
                 }
-                Stmt::Match {
-                    scrutinee, arms, ..
-                } => {
+                (
+                    Stmt::Match {
+                        scrutinee, arms, ..
+                    },
+                    StmtLiveness::Match { arms: arm_lives },
+                ) => {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
                             .expect("checked match scrutinee is enum");
                     let r_enum = self.type_name(&enum_unit, &enum_name);
                     let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false);
                     let all_return =
-                        !arms.is_empty() && arms.iter().all(|a| stmts_rust_always_return(&a.body));
+                        !arm_lives.is_empty() && arm_lives.iter().all(|a| a.always_returns);
                     let arm_tail = is_tail && all_return;
                     let _ = writeln!(out, "{pad}match {sc} {{");
-                    for arm in arms {
+                    for (arm, arm_live) in arms.iter().zip(arm_lives) {
                         let pats: Vec<String> =
                             arm.patterns
                                 .iter()
@@ -942,7 +1113,7 @@ impl<'a> RustFnGen<'a> {
                             &mut locals.clone(),
                             indent + 2,
                             arm_tail,
-                            after,
+                            arm_live,
                         );
                         let _ = writeln!(out, "{pad}    }}");
                     }
@@ -951,7 +1122,7 @@ impl<'a> RustFnGen<'a> {
                         break;
                     }
                 }
-                Stmt::Return { expr, .. } => {
+                (Stmt::Return { expr, .. }, StmtLiveness::Return) => {
                     let val = self.emit_expr(expr, locals, PREC_TOP, false);
                     if is_tail {
                         let _ = writeln!(out, "{pad}{val}");
@@ -960,6 +1131,7 @@ impl<'a> RustFnGen<'a> {
                     }
                     break;
                 }
+                _ => unreachable!("liveness info aligns with statements"),
             }
         }
     }
@@ -979,14 +1151,17 @@ impl<'a> RustFnGen<'a> {
             Expr::Bool(b) => if *b { "true" } else { "false" }.to_string(),
             Expr::Int(n) if *n == i32::MIN => "i32::MIN".to_string(),
             Expr::Int(n) if *n < 0 && parent_prec >= PREC_ATOM => {
-                format!("({})", format_rust_i32(*n))
+                format!(
+                    "({})",
+                    format_rust_int(true, u64::from(n.unsigned_abs()), "i32")
+                )
             }
-            Expr::Int(n) => format_rust_i32(*n),
+            Expr::Int(n) => format_rust_int(*n < 0, u64::from(n.unsigned_abs()), "i32"),
             Expr::Int64(n) if *n == i64::MIN => "i64::MIN".to_string(),
             Expr::Int64(n) if *n < 0 && parent_prec >= PREC_ATOM => {
-                format!("({})", format_rust_i64(*n))
+                format!("({})", format_rust_int(true, n.unsigned_abs(), "i64"))
             }
-            Expr::Int64(n) => format_rust_i64(*n),
+            Expr::Int64(n) => format_rust_int(*n < 0, n.unsigned_abs(), "i64"),
             Expr::Ident(name) if locals.contains_key(name) => self.local_name(name),
             Expr::Ident(name) => {
                 let (rty, _) = self

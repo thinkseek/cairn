@@ -635,7 +635,7 @@ impl ResolvedProgram {
                 let qname = format!("{}.{}", unit.name, op.name);
                 let mut edges = BTreeSet::new();
                 if let OpBody::Native(stmts) = &op.body {
-                    collect_stmt_callees(self, unit, stmts, &mut edges);
+                    collect_resolved_stmt_callees(self, unit, stmts, &mut edges);
                 }
                 graph.insert(qname, edges);
             }
@@ -1381,72 +1381,76 @@ fn topo_sort(by_name: &BTreeMap<String, Unit>) -> Result<Vec<String>, String> {
     Ok(order)
 }
 
-fn collect_stmt_callees(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    stmts: &[Stmt],
-    edges: &mut BTreeSet<String>,
-) {
+/// Visit every raw callee identifier invoked inside `stmts`.
+pub(crate) fn visit_stmt_callees(stmts: &[Stmt], f: &mut impl FnMut(&str)) {
     for stmt in stmts {
         match stmt {
             Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                collect_expr_callees(prog, unit, expr, edges);
+                visit_expr_callees(expr, f);
             }
-            Stmt::Repeat { body, .. } => {
-                collect_stmt_callees(prog, unit, body, edges);
-            }
+            Stmt::Repeat { body, .. } => visit_stmt_callees(body, f),
             Stmt::If {
                 cond,
                 then_body,
                 else_body,
                 ..
             } => {
-                collect_expr_callees(prog, unit, cond, edges);
-                collect_stmt_callees(prog, unit, then_body, edges);
-                collect_stmt_callees(prog, unit, else_body, edges);
+                visit_expr_callees(cond, f);
+                visit_stmt_callees(then_body, f);
+                visit_stmt_callees(else_body, f);
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                collect_expr_callees(prog, unit, scrutinee, edges);
+                visit_expr_callees(scrutinee, f);
                 for arm in arms {
-                    collect_stmt_callees(prog, unit, &arm.body, edges);
+                    visit_stmt_callees(&arm.body, f);
                 }
             }
         }
     }
 }
 
-fn collect_expr_callees(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    expr: &Expr,
-    edges: &mut BTreeSet<String>,
-) {
+/// Visit every raw callee identifier invoked inside `expr`.
+pub(crate) fn visit_expr_callees(expr: &Expr, f: &mut impl FnMut(&str)) {
     match expr {
         Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
-            collect_expr_callees(prog, unit, expr, edges)
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            visit_expr_callees(expr, f);
         }
         Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_callees(prog, unit, lhs, edges);
-            collect_expr_callees(prog, unit, rhs, edges);
+            visit_expr_callees(lhs, f);
+            visit_expr_callees(rhs, f);
         }
-        Expr::Field { base, .. } => collect_expr_callees(prog, unit, base, edges),
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { fields, spread, .. } => {
             for (_, value) in fields {
-                collect_expr_callees(prog, unit, value, edges);
+                visit_expr_callees(value, f);
+            }
+            if let Some(base) = spread {
+                visit_expr_callees(base, f);
             }
         }
         Expr::Call { callee, args } => {
-            if let Some(q) = prog.resolve_callee(unit, callee) {
-                edges.insert(q);
-            }
+            f(callee);
             for arg in args {
-                collect_expr_callees(prog, unit, arg, edges);
+                visit_expr_callees(arg, f);
             }
         }
     }
+}
+
+/// Collect resolved qualified callee names invoked inside `stmts`.
+pub(crate) fn collect_resolved_stmt_callees(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    stmts: &[Stmt],
+    edges: &mut BTreeSet<String>,
+) {
+    visit_stmt_callees(stmts, &mut |callee| {
+        if let Some(q) = prog.resolve_callee(unit, callee) {
+            edges.insert(q);
+        }
+    });
 }
 
 fn validate_type_ref(
@@ -2383,7 +2387,7 @@ fn validate_rule_callee(
             ));
         };
         let mut edges = BTreeSet::new();
-        collect_stmt_callees(prog, owner, stmts, &mut edges);
+        collect_resolved_stmt_callees(prog, owner, stmts, &mut edges);
         for e in edges {
             stack.push(e);
         }

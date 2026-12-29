@@ -10,8 +10,8 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::rust_emit::{
-    compute_stmts_liveness, ensure_native_only, max_live_writes, reachable_prefix,
-    rust_unit_prefix, stmts_rust_always_return,
+    BlockLiveness, StmtLiveness, alloc_alpha_name, alloc_op_name_map, alloc_type_name_map,
+    alpha_rename_stmts, analyze_stmts_liveness, ensure_native_only, rust_unit_prefix,
 };
 
 const PREC_TOP: u8 = 0;
@@ -30,33 +30,24 @@ pub fn py_type_name(unit_name: &str, type_name: &str) -> String {
 }
 
 const PY_RESERVED_TYPES: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case int bool str abs min max type id list dict set len range dataclass dataclasses enum IntEnum RuntimeError print object super Exception ValueError Enum tuple float bytes bytearray memoryview complex property staticmethod isinstance issubclass callable getattr setattr hasattr sorted reversed enumerate zip map filter sum any all chr ord hex oct bin divmod pow round slice format repr hash iter next open input vars dir globals locals eval exec compile builtins _cairn_i32 _cairn_i64 _cairn_i32_div _cairn_i32_rem _cairn_i64_div _cairn_i64_rem _cairn_enum _cairn_dataclasses _cairn_builtins";
+const PY_HELPERS: &[&str] = &[
+    "_cairn_i32",
+    "_cairn_i32_div",
+    "_cairn_i32_rem",
+    "_cairn_i64",
+    "_cairn_i64_div",
+    "_cairn_i64_rem",
+    "_cairn_enum",
+    "_cairn_dataclasses",
+    "_cairn_builtins",
+];
 
 /// Program-wide injective, collision-free Python type names for all nominal
 /// types, preserving legacy spellings when collision-free.
 pub fn py_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    let mut items: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for td in &u.types {
-            items.push((u.name.clone(), td.name.clone()));
-        }
-    }
-    items.sort_unstable();
-    let mut used: BTreeSet<String> = PY_RESERVED_TYPES
-        .split_ascii_whitespace()
-        .map(str::to_string)
-        .collect();
-    let mut assigned = BTreeMap::new();
-    for (uname, tname) in items {
-        let base = py_type_name(&uname, &tname);
-        let mut cand = base.clone();
-        let mut n = 2usize;
-        while !used.insert(cand.clone()) {
-            cand = format!("{base}__{n}");
-            n += 1;
-        }
-        assigned.insert((uname, tname), cand);
-    }
-    assigned
+    alloc_type_name_map(prog, PY_RESERVED_TYPES, &[], py_type_name, |base, n| {
+        format!("{base}__{n}")
+    })
 }
 
 /// Deterministic Python function name for a native Cairn op.
@@ -67,44 +58,7 @@ pub fn py_op_name(unit_name: &str, op_name: &str) -> String {
 /// Program-wide injective, collision-free Python function names for all native
 /// ops, preserving legacy spellings when collision-free.
 pub fn py_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    let mut used: BTreeSet<String> = BTreeSet::new();
-    for t in py_type_name_map(prog).values() {
-        used.insert(t.clone());
-    }
-    for helper in [
-        "_cairn_i32",
-        "_cairn_i32_div",
-        "_cairn_i32_rem",
-        "_cairn_i64",
-        "_cairn_i64_div",
-        "_cairn_i64_rem",
-        "_cairn_enum",
-        "_cairn_dataclasses",
-        "_cairn_builtins",
-    ] {
-        used.insert(helper.to_string());
-    }
-    let mut ops: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for op in &u.ops {
-            if matches!(op.body, OpBody::Native(_)) {
-                ops.push((u.name.clone(), op.name.clone()));
-            }
-        }
-    }
-    ops.sort_unstable();
-    let mut assigned: BTreeMap<(String, String), String> = BTreeMap::new();
-    for (uname, oname) in ops {
-        let base = py_op_name(&uname, &oname);
-        let mut cand = base.clone();
-        let mut n = 2usize;
-        while !used.insert(cand.clone()) {
-            cand = format!("{base}__{n}");
-            n += 1;
-        }
-        assigned.insert((uname, oname), cand);
-    }
-    assigned
+    alloc_op_name_map(prog, &py_type_name_map(prog), PY_HELPERS, None)
 }
 
 /// Injective, collision-free Python function name for a native op across the
@@ -150,158 +104,6 @@ fn py_type_for_resolved(
             .cloned()
             .unwrap_or_else(|| py_type_name(unit, name)),
     }
-}
-
-fn alloc_py_name(raw: &str, used: &mut BTreeSet<String>) -> String {
-    let base = py_ident(raw);
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut n = 1usize;
-    loop {
-        let candidate = format!("{base}__{n}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-fn rename_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
-    match expr {
-        Expr::Bool(b) => Expr::Bool(*b),
-        Expr::Int(n) => Expr::Int(*n),
-        Expr::Int64(n) => Expr::Int64(*n),
-        Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
-        Expr::Unary { op, expr } => Expr::Unary {
-            op: *op,
-            expr: Box::new(rename_expr(expr, env)),
-        },
-        Expr::Cast { target, expr } => Expr::Cast {
-            target: *target,
-            expr: Box::new(rename_expr(expr, env)),
-        },
-        Expr::Binary { op, lhs, rhs } => Expr::Binary {
-            op: *op,
-            lhs: Box::new(rename_expr(lhs, env)),
-            rhs: Box::new(rename_expr(rhs, env)),
-        },
-        Expr::Call { callee, args } => Expr::Call {
-            callee: callee.clone(),
-            args: args.iter().map(|a| rename_expr(a, env)).collect(),
-        },
-        Expr::StructLit { name, fields, .. } => Expr::StructLit {
-            name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(k, v)| (k.clone(), rename_expr(v, env)))
-                .collect(),
-            spread: None,
-        },
-        Expr::Field { base, field } => {
-            // Preserve unqualified enum type qualifiers when not shadowed by a local.
-            if let Expr::Ident(tname) = base.as_ref()
-                && !env.contains_key(tname)
-            {
-                return Expr::Field {
-                    base: base.clone(),
-                    field: field.clone(),
-                };
-            }
-            Expr::Field {
-                base: Box::new(rename_expr(base, env)),
-                field: field.clone(),
-            }
-        }
-    }
-}
-
-/// Alpha-rename every `let` binding to a function-unique Python identifier.
-///
-/// Python `if`/`for` blocks share function scope, so shadowing an outer binding
-/// or sibling branch with the same name would clobber it; unique names also keep
-/// `compute_stmts_liveness` and `max_live_writes` exact across shadows.
-fn rename_stmts(
-    stmts: &[Stmt],
-    env: &mut BTreeMap<String, String>,
-    used: &mut BTreeSet<String>,
-) -> Vec<Stmt> {
-    let mut out = Vec::with_capacity(stmts.len());
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let {
-                name,
-                ty,
-                expr,
-                span,
-            } => {
-                // Evaluate RHS in the enclosing env before introducing the new binding.
-                let expr = rename_expr(expr, env);
-                let fresh = alloc_py_name(name, used);
-                env.insert(name.clone(), fresh.clone());
-                out.push(Stmt::Let {
-                    name: fresh,
-                    ty: ty.clone(),
-                    expr,
-                    span: *span,
-                });
-            }
-            Stmt::Assign { name, expr, span } => {
-                let target = env.get(name).cloned().unwrap_or_else(|| py_ident(name));
-                out.push(Stmt::Assign {
-                    name: target,
-                    expr: rename_expr(expr, env),
-                    span: *span,
-                });
-            }
-            Stmt::Repeat { count, body, span } => {
-                out.push(Stmt::Repeat {
-                    count: *count,
-                    body: rename_stmts(body, &mut env.clone(), used),
-                    span: *span,
-                });
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                span,
-            } => {
-                let cond = rename_expr(cond, env);
-                out.push(Stmt::If {
-                    cond,
-                    then_body: rename_stmts(then_body, &mut env.clone(), used),
-                    else_body: rename_stmts(else_body, &mut env.clone(), used),
-                    span: *span,
-                });
-            }
-            Stmt::Match {
-                scrutinee,
-                arms,
-                span,
-            } => {
-                let scrutinee = rename_expr(scrutinee, env);
-                let arms = arms
-                    .iter()
-                    .map(|arm| MatchArm {
-                        patterns: arm.patterns.clone(),
-                        body: rename_stmts(&arm.body, &mut env.clone(), used),
-                        span: arm.span,
-                    })
-                    .collect();
-                out.push(Stmt::Match {
-                    scrutinee,
-                    arms,
-                    span: *span,
-                });
-            }
-            Stmt::Return { expr, span } => out.push(Stmt::Return {
-                expr: rename_expr(expr, env),
-                span: *span,
-            }),
-        }
-    }
-    out
 }
 
 /// Emit a standalone zero-FFI zero-dependency Python 3 (3.9+) module for `prog`.
@@ -362,8 +164,8 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
         out.push_str("def _cairn_i64_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = _cairn_builtins.abs(a) % _cairn_builtins.abs(b)\n    return -r if a < 0 else r\n\n");
     }
 
-    let op_names = py_op_name_map(prog);
     let type_names = py_type_name_map(prog);
+    let op_names = alloc_op_name_map(prog, &type_names, PY_HELPERS, None);
     for u in &prog.units {
         for td in &u.types {
             let pname = type_names
@@ -426,7 +228,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             let mut param_meta = Vec::with_capacity(op.params.len());
             for p in &op.params {
                 let rty = prog.resolve_type(u, &p.ty).expect("checked param type");
-                let pname = alloc_py_name(&p.name, &mut used);
+                let pname = alloc_alpha_name(&p.name, &mut used, py_ident);
                 env.insert(p.name.clone(), pname.clone());
                 in_scope.insert(pname.clone());
                 params.push(format!(
@@ -435,9 +237,8 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                 ));
                 param_meta.push((pname, rty));
             }
-            let stmts = rename_stmts(raw_stmts, &mut env, &mut used);
-            let empty_live = BTreeSet::new();
-            let (live_in, _) = compute_stmts_liveness(&stmts, &empty_live);
+            let stmts = alpha_rename_stmts(raw_stmts, &mut env, &mut used, py_ident);
+            let liveness = analyze_stmts_liveness(&stmts);
             let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
             let fname = op_names
                 .get(&(u.name.clone(), op.name.clone()))
@@ -452,9 +253,9 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             let mut var_types = BTreeMap::new();
             for (pname, rty) in &param_meta {
                 var_types.insert(pname.clone(), rty.clone());
-                if *rty == ResolvedType::I32 && live_in.contains(pname) {
+                if *rty == ResolvedType::I32 && liveness.live_in.contains(pname) {
                     let _ = writeln!(out, "    {pname} = _cairn_i32({pname})");
-                } else if *rty == ResolvedType::I64 && live_in.contains(pname) {
+                } else if *rty == ResolvedType::I64 && liveness.live_in.contains(pname) {
                     let _ = writeln!(out, "    {pname} = _cairn_i64({pname})");
                 }
             }
@@ -471,9 +272,9 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                 &mut in_scope,
                 &mut var_types,
                 1,
-                &empty_live,
+                &liveness,
             );
-            if !stmts_rust_always_return(&stmts) {
+            if !liveness.always_returns {
                 out.push_str("    raise _cairn_builtins.RuntimeError(\"unreachable\")\n");
             }
             out.push('\n');
@@ -504,7 +305,7 @@ impl<'a> PyFnGen<'a> {
         in_scope: &BTreeSet<String>,
         var_types: &BTreeMap<String, ResolvedType>,
         indent: usize,
-        live_out: &BTreeSet<String>,
+        liveness: &BlockLiveness,
     ) {
         let before = out.len();
         self.emit_stmts(
@@ -513,7 +314,7 @@ impl<'a> PyFnGen<'a> {
             &mut in_scope.clone(),
             &mut var_types.clone(),
             indent,
-            live_out,
+            liveness,
         );
         if out.len() == before {
             let _ = writeln!(out, "{}pass", "    ".repeat(indent));
@@ -527,17 +328,18 @@ impl<'a> PyFnGen<'a> {
         in_scope: &mut BTreeSet<String>,
         var_types: &mut BTreeMap<String, ResolvedType>,
         indent: usize,
-        live_out: &BTreeSet<String>,
+        liveness: &BlockLiveness,
     ) {
         let pad = "    ".repeat(indent);
-        let prefix = reachable_prefix(stmts);
-        let (_, live_after) = compute_stmts_liveness(prefix, live_out);
-        for (idx, stmt) in prefix.iter().enumerate() {
-            let after = &live_after[idx];
-            match stmt {
-                Stmt::Let { name, ty, expr, .. } => {
-                    let init_live = after.contains(name);
-                    let writes_in_rest = max_live_writes(name, &prefix[idx + 1..], live_out);
+        for (stmt, info) in stmts.iter().zip(&liveness.stmts) {
+            match (stmt, info) {
+                (
+                    Stmt::Let { name, ty, expr, .. },
+                    &StmtLiveness::Let {
+                        init_live,
+                        writes_in_rest,
+                    },
+                ) => {
                     if init_live {
                         let _ = writeln!(
                             out,
@@ -552,8 +354,8 @@ impl<'a> PyFnGen<'a> {
                         in_scope.insert(name.clone());
                     }
                 }
-                Stmt::Assign { name, expr, .. } => {
-                    if after.contains(name) && !matches!(expr, Expr::Ident(rhs) if rhs == name) {
+                (Stmt::Assign { name, expr, .. }, &StmtLiveness::Assign { live }) => {
+                    if live {
                         let _ = writeln!(
                             out,
                             "{pad}{name} = {}",
@@ -561,28 +363,27 @@ impl<'a> PyFnGen<'a> {
                         );
                     }
                 }
-                Stmt::Repeat { count, body, .. } => {
-                    let mut loop_live = after.clone();
-                    loop {
-                        let (b_in, _) = compute_stmts_liveness(body, &loop_live);
-                        let before = loop_live.len();
-                        loop_live.extend(b_in);
-                        if loop_live.len() == before {
-                            break;
-                        }
-                    }
-                    let counter = alloc_py_name("cairn_tmp_loop", self.used);
+                (Stmt::Repeat { count, body, .. }, StmtLiveness::Repeat { body: body_live }) => {
+                    let counter = alloc_alpha_name("cairn_tmp_loop", self.used, py_ident);
                     let _ = writeln!(out, "{pad}for {counter} in _cairn_builtins.range({count}):");
-                    self.emit_block(out, body, in_scope, var_types, indent + 1, &loop_live);
+                    self.emit_block(out, body, in_scope, var_types, indent + 1, body_live);
                 }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
+                (
+                    Stmt::If {
+                        cond,
+                        then_body,
+                        else_body,
+                        ..
+                    },
+                    StmtLiveness::If {
+                        then_block,
+                        else_block,
+                    },
+                ) => {
+                    let branch_returns = then_block.always_returns && else_block.always_returns;
                     let (mut cur_cond, mut cur_then, mut cur_else) = (cond, then_body, else_body);
-                    let (mut first, mut all_return, mut branch_returns) = (true, true, false);
+                    let (mut cur_then_live, mut cur_else_live) = (then_block, else_block);
+                    let mut first = true;
                     loop {
                         let kw = if first { "if" } else { "elif" };
                         first = false;
@@ -591,46 +392,70 @@ impl<'a> PyFnGen<'a> {
                             "{pad}{kw} {}:",
                             self.emit_expr(cur_cond, in_scope, var_types, PREC_TOP)
                         );
-                        all_return &= stmts_rust_always_return(cur_then);
-                        self.emit_block(out, cur_then, in_scope, var_types, indent + 1, after);
+                        self.emit_block(
+                            out,
+                            cur_then,
+                            in_scope,
+                            var_types,
+                            indent + 1,
+                            cur_then_live,
+                        );
                         if cur_else.is_empty() {
                             break;
                         }
-                        if let [
-                            Stmt::If {
-                                cond: nc,
-                                then_body: nt,
-                                else_body: ne,
-                                ..
-                            },
-                        ] = cur_else.as_slice()
+                        if let (
+                            [
+                                Stmt::If {
+                                    cond: nc,
+                                    then_body: nt,
+                                    else_body: ne,
+                                    ..
+                                },
+                            ],
+                            [
+                                StmtLiveness::If {
+                                    then_block: ntl,
+                                    else_block: nel,
+                                },
+                            ],
+                        ) = (cur_else.as_slice(), cur_else_live.stmts.as_slice())
                         {
                             (cur_cond, cur_then, cur_else) = (nc, nt, ne);
+                            (cur_then_live, cur_else_live) = (ntl, nel);
                             continue;
                         }
                         let _ = writeln!(out, "{pad}else:");
-                        self.emit_block(out, cur_else, in_scope, var_types, indent + 1, after);
-                        branch_returns = all_return && stmts_rust_always_return(cur_else);
+                        self.emit_block(
+                            out,
+                            cur_else,
+                            in_scope,
+                            var_types,
+                            indent + 1,
+                            cur_else_live,
+                        );
                         break;
                     }
                     if branch_returns {
                         break;
                     }
                 }
-                Stmt::Match {
-                    scrutinee, arms, ..
-                } => {
+                (
+                    Stmt::Match {
+                        scrutinee, arms, ..
+                    },
+                    StmtLiveness::Match { arms: arm_lives },
+                ) => {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, var_types)
                             .expect("checked match scrutinee is enum");
                     let py_enum = self.type_name(&enum_unit, &enum_name);
                     let sc = self.emit_expr(scrutinee, in_scope, var_types, PREC_TOP);
-                    let mvar = alloc_py_name("cairn_tmp_match", self.used);
+                    let mvar = alloc_alpha_name("cairn_tmp_match", self.used, py_ident);
                     let _ = writeln!(out, "{pad}{mvar} = {sc}");
                     let last_idx = arms.len().saturating_sub(1);
                     let all_return =
-                        !arms.is_empty() && arms.iter().all(|a| stmts_rust_always_return(&a.body));
-                    for (idx, arm) in arms.iter().enumerate() {
+                        !arm_lives.is_empty() && arm_lives.iter().all(|a| a.always_returns);
+                    for (idx, (arm, arm_live)) in arms.iter().zip(arm_lives).enumerate() {
                         let is_last = idx == last_idx;
                         let is_wild = arm
                             .patterns
@@ -658,13 +483,13 @@ impl<'a> PyFnGen<'a> {
                                 .collect();
                             let _ = writeln!(out, "{pad}{kw} {}:", conds.join(" or "));
                         }
-                        self.emit_block(out, &arm.body, in_scope, var_types, indent + 1, after);
+                        self.emit_block(out, &arm.body, in_scope, var_types, indent + 1, arm_live);
                     }
                     if all_return {
                         break;
                     }
                 }
-                Stmt::Return { expr, .. } => {
+                (Stmt::Return { expr, .. }, StmtLiveness::Return) => {
                     let _ = writeln!(
                         out,
                         "{pad}return {}",
@@ -672,6 +497,7 @@ impl<'a> PyFnGen<'a> {
                     );
                     break;
                 }
+                _ => unreachable!("liveness info aligns with statements"),
             }
         }
     }

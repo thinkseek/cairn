@@ -1871,59 +1871,6 @@ fn build_param_domains_with_reps(
 /// its native body (calls inside `rule` / `trace` predicates are not traced by
 /// the verifier's runtime trace window).
 fn reachable_trace_ops(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> BTreeSet<String> {
-    fn scan_expr(prog: &ResolvedProgram, unit: &Unit, expr: &Expr, out: &mut BTreeSet<String>) {
-        match expr {
-            Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-                scan_expr(prog, unit, expr, out);
-            }
-            Expr::Binary { lhs, rhs, .. } => {
-                scan_expr(prog, unit, lhs, out);
-                scan_expr(prog, unit, rhs, out);
-            }
-            Expr::Call { callee, args } => {
-                if let Some(q) = prog.resolve_callee(unit, callee) {
-                    out.insert(q);
-                }
-                for a in args {
-                    scan_expr(prog, unit, a, out);
-                }
-            }
-            Expr::StructLit { fields, .. } => {
-                for (_, e) in fields {
-                    scan_expr(prog, unit, e, out);
-                }
-            }
-        }
-    }
-    fn scan_stmts(prog: &ResolvedProgram, unit: &Unit, stmts: &[Stmt], out: &mut BTreeSet<String>) {
-        for stmt in stmts {
-            match stmt {
-                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                    scan_expr(prog, unit, expr, out);
-                }
-                Stmt::Repeat { body, .. } => scan_stmts(prog, unit, body, out),
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    scan_expr(prog, unit, cond, out);
-                    scan_stmts(prog, unit, then_body, out);
-                    scan_stmts(prog, unit, else_body, out);
-                }
-                Stmt::Match {
-                    scrutinee, arms, ..
-                } => {
-                    scan_expr(prog, unit, scrutinee, out);
-                    for arm in arms {
-                        scan_stmts(prog, unit, &arm.body, out);
-                    }
-                }
-            }
-        }
-    }
     let mut reachable = BTreeSet::new();
     let mut stack = vec![format!("{}.{}", unit.name, op.name)];
     while let Some(q) = stack.pop() {
@@ -1941,7 +1888,7 @@ fn reachable_trace_ops(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> BTre
         };
         if let OpBody::Native(stmts) = &target.body {
             let mut callees = BTreeSet::new();
-            scan_stmts(prog, owner, stmts, &mut callees);
+            crate::check::collect_resolved_stmt_callees(prog, owner, stmts, &mut callees);
             for callee in callees {
                 if !reachable.contains(&callee) {
                     stack.push(callee);

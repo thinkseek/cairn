@@ -11,8 +11,8 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::rust_emit::{
-    compute_stmts_liveness, ensure_native_only, max_live_writes, reachable_prefix,
-    rust_unit_prefix, stmts_rust_always_return,
+    BlockLiveness, StmtLiveness, alloc_op_name_map, alloc_type_name_map, analyze_stmts_liveness,
+    ensure_native_only, rust_unit_prefix,
 };
 
 const PREC_TOP: u8 = 0;
@@ -33,37 +33,32 @@ pub fn ts_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
+const TS_HELPERS: &[&str] = &[
+    "cairnI32Div",
+    "cairnI32Rem",
+    "cairnI64Div",
+    "cairnI64Rem",
+    "_cairn_i32",
+    "_cairn_i64",
+];
+
 /// Program-wide injective, collision-free TypeScript type names for all
 /// nominal types, preserving legacy spellings when collision-free.
 pub fn ts_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    let mut items: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for td in &u.types {
-            items.push((u.name.clone(), td.name.clone()));
-        }
-    }
-    items.sort_unstable();
-    let mut used: BTreeSet<String> = TS_RESERVED
-        .split_ascii_whitespace()
-        .map(str::to_string)
-        .collect();
-    let mut assigned = BTreeMap::new();
-    for (uname, tname) in items {
-        let base = ts_type_name(&uname, &tname);
-        let base = if base.starts_with("_cairn") || base.starts_with("cairnEq") {
-            format!("cairnT_{base}")
-        } else {
-            base
-        };
-        let mut cand = base.clone();
-        let mut n = 2usize;
-        while !used.insert(cand.clone()) {
-            cand = format!("{base}__{n}");
-            n += 1;
-        }
-        assigned.insert((uname, tname), cand);
-    }
-    assigned
+    alloc_type_name_map(
+        prog,
+        TS_RESERVED,
+        &[],
+        |u, t| {
+            let base = ts_type_name(u, t);
+            if base.starts_with("_cairn") || base.starts_with("cairnEq") {
+                format!("cairnT_{base}")
+            } else {
+                base
+            }
+        },
+        |base, n| format!("{base}__{n}"),
+    )
 }
 
 /// Deterministic TypeScript function name for a native Cairn op.
@@ -74,42 +69,7 @@ pub fn ts_op_name(unit_name: &str, op_name: &str) -> String {
 /// Program-wide injective, collision-free TypeScript function names for all
 /// native ops, preserving legacy spellings when collision-free.
 pub fn ts_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    let mut used: BTreeSet<String> = BTreeSet::new();
-    for t in ts_type_name_map(prog).values() {
-        used.insert(format!("cairnEq{t}"));
-        used.insert(t.clone());
-    }
-    for helper in [
-        "cairnI32Div",
-        "cairnI32Rem",
-        "cairnI64Div",
-        "cairnI64Rem",
-        "_cairn_i32",
-        "_cairn_i64",
-    ] {
-        used.insert(helper.to_string());
-    }
-    let mut ops: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for op in &u.ops {
-            if matches!(op.body, OpBody::Native(_)) {
-                ops.push((u.name.clone(), op.name.clone()));
-            }
-        }
-    }
-    ops.sort_unstable();
-    let mut assigned: BTreeMap<(String, String), String> = BTreeMap::new();
-    for (uname, oname) in ops {
-        let base = ts_op_name(&uname, &oname);
-        let mut cand = base.clone();
-        let mut n = 2usize;
-        while !used.insert(cand.clone()) {
-            cand = format!("{base}__{n}");
-            n += 1;
-        }
-        assigned.insert((uname, oname), cand);
-    }
-    assigned
+    alloc_op_name_map(prog, &ts_type_name_map(prog), TS_HELPERS, Some("cairnEq"))
 }
 
 /// Injective, collision-free TypeScript function name for a native op across
@@ -221,24 +181,19 @@ impl<'a> TsFnGen<'a> {
         stmts: &[Stmt],
         scope: &mut Scope,
         indent: usize,
-        live_out: &BTreeSet<String>,
+        liveness: &BlockLiveness,
     ) {
         let pad = "    ".repeat(indent);
-        let prefix = reachable_prefix(stmts);
-        let (_, live_after) = compute_stmts_liveness(prefix, live_out);
-        let mut block_live_out = live_out.clone();
-        for stmt in prefix {
-            if let Stmt::Let { name, .. } = stmt {
-                block_live_out.remove(name);
-            }
-        }
-        for (idx, stmt) in prefix.iter().enumerate() {
-            let after = &live_after[idx];
-            match stmt {
-                Stmt::Let { name, ty, expr, .. } => {
+        for (stmt, info) in stmts.iter().zip(&liveness.stmts) {
+            match (stmt, info) {
+                (
+                    Stmt::Let { name, ty, expr, .. },
+                    &StmtLiveness::Let {
+                        init_live,
+                        writes_in_rest,
+                    },
+                ) => {
                     let rty = self.resolve(ty);
-                    let init_live = after.contains(name);
-                    let writes_in_rest = max_live_writes(name, &prefix[idx + 1..], &block_live_out);
                     // The initializer still sees the outer binding of a shadowing `let`.
                     let val = init_live.then(|| self.emit_expr(expr, scope, PREC_TOP));
                     let base = self.ts_local(name);
@@ -264,57 +219,70 @@ impl<'a> TsFnGen<'a> {
                         );
                     }
                 }
-                Stmt::Assign { name, expr, .. } => {
-                    if !after.contains(name) || matches!(expr, Expr::Ident(rhs) if rhs == name) {
+                (Stmt::Assign { name, expr, .. }, &StmtLiveness::Assign { live }) => {
+                    if !live {
                         continue;
                     }
                     let val = self.emit_expr(expr, scope, PREC_TOP);
                     let _ = writeln!(out, "{pad}{} = {val};", scope.bindings[name].1);
                 }
-                Stmt::Repeat { count, body, .. } => {
-                    let mut loop_live = after.clone();
-                    loop {
-                        let (b_in, _) = compute_stmts_liveness(body, &loop_live);
-                        let before = loop_live.len();
-                        loop_live.extend(b_in);
-                        if loop_live.len() == before {
-                            break;
-                        }
-                    }
+                (Stmt::Repeat { count, body, .. }, StmtLiveness::Repeat { body: body_live }) => {
                     // Sibling loops in one block each own a fresh per-`for` binding.
                     let counter = format!("_cairnI{indent}");
                     let _ = writeln!(
                         out,
                         "{pad}for (let {counter} = 0; {counter} < {count}; {counter}++) {{"
                     );
-                    self.emit_stmts(out, body, &mut scope.clone(), indent + 1, &loop_live);
+                    self.emit_stmts(out, body, &mut scope.clone(), indent + 1, body_live);
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
+                (
+                    Stmt::If {
+                        cond,
+                        then_body,
+                        else_body,
+                        ..
+                    },
+                    StmtLiveness::If {
+                        then_block,
+                        else_block,
+                    },
+                ) => {
                     let (mut cond, mut then_body, mut else_body) =
                         (cond, then_body.as_slice(), else_body.as_slice());
+                    let (mut cur_then_live, mut cur_else_live) = (then_block, else_block);
                     let mut joint = String::new();
                     loop {
                         let c = self.emit_expr(cond, scope, PREC_TOP);
                         let _ = writeln!(out, "{pad}{joint}if ({c}) {{");
                         joint = "} else ".to_string();
-                        self.emit_stmts(out, then_body, &mut scope.clone(), indent + 1, after);
-                        match else_body {
-                            [] => break,
-                            [
-                                Stmt::If {
-                                    cond: nc,
-                                    then_body: nt,
-                                    else_body: ne,
-                                    ..
-                                },
-                            ] => {
+                        self.emit_stmts(
+                            out,
+                            then_body,
+                            &mut scope.clone(),
+                            indent + 1,
+                            cur_then_live,
+                        );
+                        match (else_body, cur_else_live.stmts.as_slice()) {
+                            ([], _) => break,
+                            (
+                                [
+                                    Stmt::If {
+                                        cond: nc,
+                                        then_body: nt,
+                                        else_body: ne,
+                                        ..
+                                    },
+                                ],
+                                [
+                                    StmtLiveness::If {
+                                        then_block: ntl,
+                                        else_block: nel,
+                                    },
+                                ],
+                            ) => {
                                 (cond, then_body, else_body) = (nc, nt.as_slice(), ne.as_slice());
+                                (cur_then_live, cur_else_live) = (ntl, nel);
                             }
                             _ => {
                                 let _ = writeln!(out, "{pad}}} else {{");
@@ -323,7 +291,7 @@ impl<'a> TsFnGen<'a> {
                                     else_body,
                                     &mut scope.clone(),
                                     indent + 1,
-                                    after,
+                                    cur_else_live,
                                 );
                                 break;
                             }
@@ -331,9 +299,12 @@ impl<'a> TsFnGen<'a> {
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::Match {
-                    scrutinee, arms, ..
-                } => {
+                (
+                    Stmt::Match {
+                        scrutinee, arms, ..
+                    },
+                    StmtLiveness::Match { arms: arm_lives },
+                ) => {
                     let env: BTreeMap<String, ResolvedType> = scope
                         .bindings
                         .iter()
@@ -346,7 +317,7 @@ impl<'a> TsFnGen<'a> {
                     let sc = self.emit_expr(scrutinee, scope, PREC_TOP);
                     let _ = writeln!(out, "{pad}switch ({sc}) {{");
                     let last_idx = arms.len().saturating_sub(1);
-                    for (idx, arm) in arms.iter().enumerate() {
+                    for (idx, (arm, arm_live)) in arms.iter().zip(arm_lives).enumerate() {
                         let is_default = idx == last_idx
                             || arm
                                 .patterns
@@ -366,19 +337,20 @@ impl<'a> TsFnGen<'a> {
                             }
                             let _ = writeln!(out, "{pad}    {{");
                         }
-                        self.emit_stmts(out, &arm.body, &mut scope.clone(), indent + 2, after);
-                        if !stmts_rust_always_return(&arm.body) {
+                        self.emit_stmts(out, &arm.body, &mut scope.clone(), indent + 2, arm_live);
+                        if !arm_live.always_returns {
                             let _ = writeln!(out, "{pad}        break;");
                         }
                         let _ = writeln!(out, "{pad}    }}");
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::Return { expr, .. } => {
+                (Stmt::Return { expr, .. }, StmtLiveness::Return) => {
                     let val = self.emit_expr(expr, scope, PREC_TOP);
                     let _ = writeln!(out, "{pad}return {val};");
                     break;
                 }
+                _ => unreachable!("liveness info aligns with statements"),
             }
         }
     }
@@ -748,14 +720,13 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
 
     let mut body = String::new();
     let mut eq_structs = BTreeSet::new();
-    let op_names = ts_op_name_map(prog);
+    let op_names = alloc_op_name_map(prog, &type_names, TS_HELPERS, Some("cairnEq"));
     for u in &prog.units {
         for op in &u.ops {
             let OpBody::Native(stmts) = &op.body else {
                 continue;
             };
-            let empty_live = BTreeSet::new();
-            let (live_in, _) = compute_stmts_liveness(stmts, &empty_live);
+            let liveness = analyze_stmts_liveness(stmts);
             let mut fn_gen = TsFnGen {
                 prog,
                 unit: u,
@@ -770,8 +741,8 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
             let (mut params, mut norms) = (Vec::new(), String::new());
             for p in &op.params {
                 let rty = fn_gen.resolve(&p.ty);
-                let referenced =
-                    live_in.contains(&p.name) || max_live_writes(&p.name, stmts, &empty_live) > 0;
+                let referenced = liveness.live_in.contains(&p.name)
+                    || liveness.live_writes.get(&p.name).copied().unwrap_or(0) > 0;
                 let ts_name = fn_gen.ts_local(&p.name);
                 let base = if referenced {
                     ts_name
@@ -805,8 +776,8 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                 params.join(", "),
                 ts_type(&fn_gen.resolve(&op.ret), &type_names)
             );
-            fn_gen.emit_stmts(&mut body, stmts, &mut scope, 1, &empty_live);
-            if !stmts_rust_always_return(stmts) {
+            fn_gen.emit_stmts(&mut body, stmts, &mut scope, 1, &liveness);
+            if !liveness.always_returns {
                 body.push_str("    throw new Error(\"unreachable\");\n");
             }
             body.push_str("}\n\n");

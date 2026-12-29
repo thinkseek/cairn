@@ -501,62 +501,6 @@ fn llvm_c_string(s: &str) -> (usize, String) {
     (s.len() + 1, out)
 }
 
-fn collect_expr_llvm_callees(expr: &Expr, out: &mut Vec<String>) {
-    match expr {
-        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-            collect_expr_llvm_callees(expr, out)
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_llvm_callees(lhs, out);
-            collect_expr_llvm_callees(rhs, out);
-        }
-        Expr::Call { callee, args } => {
-            out.push(callee.clone());
-            for a in args {
-                collect_expr_llvm_callees(a, out);
-            }
-        }
-        Expr::StructLit { fields, spread, .. } => {
-            for (_, e) in fields {
-                collect_expr_llvm_callees(e, out);
-            }
-            if let Some(base) = spread {
-                collect_expr_llvm_callees(base, out);
-            }
-        }
-    }
-}
-
-fn collect_stmts_llvm_callees(stmts: &[Stmt], out: &mut Vec<String>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                collect_expr_llvm_callees(expr, out);
-            }
-            Stmt::Repeat { body, .. } => collect_stmts_llvm_callees(body, out),
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_expr_llvm_callees(cond, out);
-                collect_stmts_llvm_callees(then_body, out);
-                collect_stmts_llvm_callees(else_body, out);
-            }
-            Stmt::Match {
-                scrutinee, arms, ..
-            } => {
-                collect_expr_llvm_callees(scrutinee, out);
-                for arm in arms {
-                    collect_stmts_llvm_callees(&arm.body, out);
-                }
-            }
-        }
-    }
-}
-
 fn op_llvm_readnone_eligible(
     prog: &ResolvedProgram,
     unit: &Unit,
@@ -580,12 +524,13 @@ fn op_llvm_readnone_eligible(
     let mut ok = own_ok;
     if ok {
         let mut callees = Vec::new();
+        let mut push = |c: &str| callees.push(c.to_string());
         if let OpBody::Native(stmts) = &op.body {
-            collect_stmts_llvm_callees(stmts, &mut callees);
+            crate::check::visit_stmt_callees(stmts, &mut push);
         }
         for rule in &op.rules {
-            collect_expr_llvm_callees(&rule.when, &mut callees);
-            collect_expr_llvm_callees(&rule.assert, &mut callees);
+            crate::check::visit_expr_callees(&rule.when, &mut push);
+            crate::check::visit_expr_callees(&rule.assert, &mut push);
         }
         for raw in callees {
             let Some(tq) = prog.resolve_callee(unit, &raw) else {
