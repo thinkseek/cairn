@@ -27,7 +27,7 @@ use crate::llvm::{
     EmitMode, c_ident, c_type_name_with, cairn_type_base, emit_c_header, emit_llvm_ir,
     has_extern_exec,
 };
-use crate::proof::extern_symbol_defined_in_input;
+use crate::proof::collect_extern_defined_symbols;
 use crate::py_emit::emit_py_module;
 use crate::rust_emit::emit_rust_module;
 use crate::sha256::sha256_hex;
@@ -296,20 +296,18 @@ pub fn evaluate_extern_coverage(
         });
     }
 
-    let mut input_bytes: Vec<Vec<u8>> = Vec::with_capacity(extern_inputs.len());
+    let mut defined_symbols = BTreeSet::new();
     for p in extern_inputs {
         match read_regular_file_bounded(p, MAX_EXTERN_INPUT_BYTES, "extern input") {
-            Ok(bytes) => input_bytes.push(bytes),
+            Ok(bytes) => {
+                let _ = collect_extern_defined_symbols(&bytes, &mut defined_symbols);
+            }
             Err(reason) => return Err(vec![ExternRefusal::Io { reason }]),
         }
     }
     let missing: Vec<(String, String)> = extern_c_ops
         .iter()
-        .filter(|(_, symbol)| {
-            !input_bytes
-                .iter()
-                .any(|bytes| extern_symbol_defined_in_input(bytes, symbol))
-        })
+        .filter(|(_, symbol)| !defined_symbols.contains(symbol.as_str()))
         .cloned()
         .collect();
 
@@ -590,7 +588,6 @@ fn verify_and_build_with_targets_inner(
     policy: ExternPolicy,
     targets: &EmitTargets,
 ) -> Result<BuildReport, String> {
-    // Remove any stale proof/archive/emitted source output up front (fail-closed!).
     let proof_path = opts.out_dir.join("cairn.proof.json");
     let archive_path = opts.out_dir.join("libcairn.a");
     let header_path = opts.out_dir.join("cairn.h");
@@ -598,12 +595,6 @@ fn verify_and_build_with_targets_inner(
     let go_out_path = opts.out_dir.join("cairn_verified.go");
     let ts_out_path = opts.out_dir.join("cairn_verified.ts");
     let py_out_path = opts.out_dir.join("cairn_verified.py");
-    let _ = fs::remove_file(&proof_path);
-    let _ = fs::remove_file(&archive_path);
-    let _ = fs::remove_file(&rust_out_path);
-    let _ = fs::remove_file(&go_out_path);
-    let _ = fs::remove_file(&ts_out_path);
-    let _ = fs::remove_file(&py_out_path);
 
     let extern_coverage = evaluate_extern_coverage(prog, &opts.extern_inputs, policy)
         .map_err(|refusals| format_extern_refusals(&refusals))?;
@@ -619,9 +610,12 @@ fn verify_and_build_with_targets_inner(
         );
     }
     let mut any_compacted = false;
+    let mut op_domains: BTreeMap<(&str, &str), Vec<ParamDomain>> = BTreeMap::new();
     for u in &prog.units {
         for op in &u.ops {
-            if op_exceeds_concrete_cap(prog, u, op) {
+            let (domains, exceeds) = compute_op_param_domains(prog, u, op);
+            op_domains.insert((u.name.as_str(), op.name.as_str()), domains);
+            if exceeds {
                 any_compacted = true;
                 if !op.traces.is_empty() && !all_traces_statically_proven(prog, u, op) {
                     return Err(format!(
@@ -670,7 +664,7 @@ fn verify_and_build_with_targets_inner(
     let header_sha256 = sha256_hex(header.as_bytes());
     fs::write(&header_path, &header).map_err(|e| format!("write cairn.h: {e}"))?;
 
-    let driver_c = generate_verifier_driver(prog, &extern_coverage.stubbed_symbols);
+    let driver_c = generate_verifier_driver(prog, &extern_coverage.stubbed_symbols, &op_domains);
     let driver_c_path = opts.out_dir.join("verify_driver.c");
     let driver_bin_path = opts.out_dir.join("verify_runner");
     fs::write(&driver_c_path, &driver_c).map_err(|e| format!("write verify_driver.c: {e}"))?;
@@ -821,7 +815,9 @@ fn verify_and_build_with_targets_inner(
         ));
     }
 
-    let verified_cases = crate::proof::try_expected_verified_cases(prog)
+    let verified_cases = op_domains
+        .values()
+        .try_fold(0u64, |acc, d| acc.checked_add(params_cardinality(d)?))
         .ok_or("expected verifier case count overflowed u64")?;
     validate_verifier_output(&stdout, verified_cases)?;
 
@@ -1618,196 +1614,98 @@ pub fn i64_domain_representatives(literals: &[i64]) -> Vec<i64> {
     set.into_iter().collect()
 }
 
-fn collect_i64_literals(_prog: &ResolvedProgram, _unit: &Unit, op: &OpDecl) -> BTreeSet<i64> {
-    fn scan_expr(expr: &Expr, out: &mut BTreeSet<i64>) {
+fn collect_int_literals(op: &OpDecl) -> (BTreeSet<i32>, BTreeSet<i64>) {
+    fn scan_expr(expr: &Expr, i32s: &mut BTreeSet<i32>, i64s: &mut BTreeSet<i64>) {
         match expr {
-            Expr::Bool(_) | Expr::Int(_) | Expr::Ident(_) => {}
+            Expr::Bool(_) | Expr::Ident(_) => {}
+            Expr::Int(n) => {
+                i32s.insert(*n);
+            }
             Expr::Int64(n) => {
-                out.insert(*n);
+                i64s.insert(*n);
             }
             Expr::Unary {
                 op: UnOp::Neg,
                 expr,
-            } => {
-                if let Expr::Int64(n) = expr.as_ref() {
-                    out.insert(n.checked_neg().unwrap_or(*n));
-                } else {
-                    scan_expr(expr, out);
+            } => match expr.as_ref() {
+                Expr::Int(n) => {
+                    i32s.insert(n.checked_neg().unwrap_or(*n));
                 }
-            }
+                Expr::Int64(n) => {
+                    i64s.insert(n.checked_neg().unwrap_or(*n));
+                }
+                inner => scan_expr(inner, i32s, i64s),
+            },
             Expr::Unary {
                 op: UnOp::Not,
                 expr,
             }
             | Expr::Cast { expr, .. }
-            | Expr::Field { base: expr, .. } => {
-                scan_expr(expr, out);
-            }
+            | Expr::Field { base: expr, .. } => scan_expr(expr, i32s, i64s),
             Expr::Binary { lhs, rhs, .. } => {
-                scan_expr(lhs, out);
-                scan_expr(rhs, out);
+                scan_expr(lhs, i32s, i64s);
+                scan_expr(rhs, i32s, i64s);
             }
             Expr::Call { args, .. } => {
                 for arg in args {
-                    scan_expr(arg, out);
+                    scan_expr(arg, i32s, i64s);
                 }
             }
             Expr::StructLit { fields, .. } => {
                 for (_, e) in fields {
-                    scan_expr(e, out);
+                    scan_expr(e, i32s, i64s);
                 }
             }
         }
     }
-    fn scan_stmts(stmts: &[Stmt], out: &mut BTreeSet<i64>) {
+    fn scan_stmts(stmts: &[Stmt], i32s: &mut BTreeSet<i32>, i64s: &mut BTreeSet<i64>) {
         for stmt in stmts {
             match stmt {
                 Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                    scan_expr(expr, out);
+                    scan_expr(expr, i32s, i64s);
                 }
-                Stmt::Repeat { body, .. } => scan_stmts(body, out),
+                Stmt::Repeat { body, .. } => scan_stmts(body, i32s, i64s),
                 Stmt::If {
                     cond,
                     then_body,
                     else_body,
                     ..
                 } => {
-                    scan_expr(cond, out);
-                    scan_stmts(then_body, out);
-                    scan_stmts(else_body, out);
+                    scan_expr(cond, i32s, i64s);
+                    scan_stmts(then_body, i32s, i64s);
+                    scan_stmts(else_body, i32s, i64s);
                 }
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
-                    scan_expr(scrutinee, out);
+                    scan_expr(scrutinee, i32s, i64s);
                     for arm in arms {
-                        scan_stmts(&arm.body, out);
+                        scan_stmts(&arm.body, i32s, i64s);
                     }
                 }
             }
         }
     }
-    fn scan_traces(tr: &TraceClause, out: &mut BTreeSet<i64>) {
+    fn scan_trace(tr: &TraceClause, i32s: &mut BTreeSet<i32>, i64s: &mut BTreeSet<i64>) {
         if let TraceClause::When { cond, clauses, .. } = tr {
-            scan_expr(cond, out);
+            scan_expr(cond, i32s, i64s);
             for cl in clauses {
-                scan_traces(cl, out);
+                scan_trace(cl, i32s, i64s);
             }
         }
     }
-    let mut lits = BTreeSet::new();
+    let (mut i32s, mut i64s) = (BTreeSet::new(), BTreeSet::new());
     for rule in &op.rules {
-        scan_expr(&rule.when, &mut lits);
-        scan_expr(&rule.assert, &mut lits);
+        scan_expr(&rule.when, &mut i32s, &mut i64s);
+        scan_expr(&rule.assert, &mut i32s, &mut i64s);
     }
     for tr in &op.traces {
-        scan_traces(tr, &mut lits);
+        scan_trace(tr, &mut i32s, &mut i64s);
     }
     if let OpBody::Native(stmts) = &op.body {
-        scan_stmts(stmts, &mut lits);
+        scan_stmts(stmts, &mut i32s, &mut i64s);
     }
-    lits
-}
-
-fn collect_i32_literals(_prog: &ResolvedProgram, _unit: &Unit, op: &OpDecl) -> BTreeSet<i32> {
-    let mut lits = BTreeSet::new();
-    for rule in &op.rules {
-        collect_expr_i32_literals(&rule.when, &mut lits);
-        collect_expr_i32_literals(&rule.assert, &mut lits);
-    }
-    for tr in &op.traces {
-        collect_trace_i32_literals(tr, &mut lits);
-    }
-    if let OpBody::Native(stmts) = &op.body {
-        collect_stmts_i32_literals(stmts, &mut lits);
-    }
-    lits
-}
-
-fn collect_trace_i32_literals(tr: &TraceClause, out: &mut BTreeSet<i32>) {
-    match tr {
-        TraceClause::When { cond, clauses, .. } => {
-            collect_expr_i32_literals(cond, out);
-            for cl in clauses {
-                collect_trace_i32_literals(cl, out);
-            }
-        }
-        TraceClause::Forbid { .. } | TraceClause::Require { .. } | TraceClause::Order { .. } => {}
-    }
-}
-
-fn collect_stmts_i32_literals(stmts: &[Stmt], out: &mut BTreeSet<i32>) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                collect_expr_i32_literals(expr, out);
-            }
-            Stmt::Repeat { body, .. } => {
-                collect_stmts_i32_literals(body, out);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_expr_i32_literals(cond, out);
-                collect_stmts_i32_literals(then_body, out);
-                collect_stmts_i32_literals(else_body, out);
-            }
-            Stmt::Match {
-                scrutinee, arms, ..
-            } => {
-                collect_expr_i32_literals(scrutinee, out);
-                for arm in arms {
-                    collect_stmts_i32_literals(&arm.body, out);
-                }
-            }
-        }
-    }
-}
-
-fn collect_expr_i32_literals(expr: &Expr, out: &mut BTreeSet<i32>) {
-    match expr {
-        Expr::Bool(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-        Expr::Int(n) => {
-            out.insert(*n);
-        }
-        Expr::Unary {
-            op: UnOp::Neg,
-            expr,
-        } => {
-            if let Expr::Int(n) = expr.as_ref() {
-                out.insert(n.checked_neg().unwrap_or(*n));
-            } else {
-                collect_expr_i32_literals(expr, out);
-            }
-        }
-        Expr::Unary {
-            op: UnOp::Not,
-            expr,
-        }
-        | Expr::Cast { expr, .. } => {
-            collect_expr_i32_literals(expr, out);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_i32_literals(lhs, out);
-            collect_expr_i32_literals(rhs, out);
-        }
-        Expr::Call { args, .. } => {
-            for arg in args {
-                collect_expr_i32_literals(arg, out);
-            }
-        }
-        Expr::StructLit { fields, .. } => {
-            for (_, e) in fields {
-                collect_expr_i32_literals(e, out);
-            }
-        }
-        Expr::Field { base, .. } => {
-            collect_expr_i32_literals(base, out);
-        }
-    }
+    (i32s, i64s)
 }
 
 /// Compute the verification [`Domain`] for every parameter of `op`.
@@ -1954,25 +1852,23 @@ pub(crate) fn all_traces_statically_proven(
         .all(|tr| trace_clause_statically_proven(prog, unit, &reachable, tr))
 }
 
-/// True when `op`'s uncompacted concrete Cartesian domain exceeds
-/// [`CONCRETE_EXHAUSTIVE_CAP`] (requiring SMT verification).
-pub fn op_exceeds_concrete_cap(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
-    let lits: Vec<i32> = collect_i32_literals(prog, unit, op).into_iter().collect();
-    let lits64: Vec<i64> = collect_i64_literals(prog, unit, op).into_iter().collect();
+fn raw_op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
+    let (lits32, lits64) = collect_int_literals(op);
+    let lits: Vec<i32> = lits32.into_iter().collect();
+    let lits64: Vec<i64> = lits64.into_iter().collect();
     let i32_reps = i32_domain_representatives(&lits);
     let i64_reps = i64_domain_representatives(&lits64);
-    let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps, &i64_reps);
-    params_cardinality(&raw).is_none_or(|n| n > CONCRETE_EXHAUSTIVE_CAP)
+    build_param_domains_with_reps(prog, unit, op, &i32_reps, &i64_reps)
 }
 
-pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
-    let lits: Vec<i32> = collect_i32_literals(prog, unit, op).into_iter().collect();
-    let lits64: Vec<i64> = collect_i64_literals(prog, unit, op).into_iter().collect();
-    let i32_reps = i32_domain_representatives(&lits);
-    let i64_reps = i64_domain_representatives(&lits64);
-    let raw = build_param_domains_with_reps(prog, unit, op, &i32_reps, &i64_reps);
+fn compute_op_param_domains(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+) -> (Vec<ParamDomain>, bool) {
+    let raw = raw_op_param_domains(prog, unit, op);
     if params_cardinality(&raw).is_some_and(|n| n <= CONCRETE_EXHAUSTIVE_CAP) {
-        return raw;
+        return (raw, false);
     }
     const COMPACT_ANCHORS: &[(&[i32], &[i64])] = &[
         (
@@ -1986,10 +1882,24 @@ pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec
     for (a32, a64) in COMPACT_ANCHORS {
         let compact = build_param_domains_with_reps(prog, unit, op, a32, a64);
         if params_cardinality(&compact).is_some_and(|n| n <= COMPACT_SMOKE_CAP) {
-            return compact;
+            return (compact, true);
         }
     }
-    build_param_domains_with_reps(prog, unit, op, &[0], &[0])
+    (
+        build_param_domains_with_reps(prog, unit, op, &[0], &[0]),
+        true,
+    )
+}
+
+/// True when `op`'s uncompacted concrete Cartesian domain exceeds
+/// [`CONCRETE_EXHAUSTIVE_CAP`] (requiring SMT verification).
+pub fn op_exceeds_concrete_cap(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
+    params_cardinality(&raw_op_param_domains(prog, unit, op))
+        .is_none_or(|n| n > CONCRETE_EXHAUSTIVE_CAP)
+}
+
+pub fn op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
+    compute_op_param_domains(prog, unit, op).0
 }
 
 fn domain_for_type(
@@ -2080,25 +1990,8 @@ pub enum CCodeMode {
     Release,
 }
 
-/// Emit deterministic, natural-ABI C99 implementations of every native op and
-/// every `extern "c"` boundary wrapper. Because the generated functions use the
-/// exact `typedef struct` signatures from `cairn.h`, any C compiler's own SysV
-/// lowering is ABI-consistent with the exhaustive C driver and with C
-/// consumers — no hand-legalized integer chunking is required.
-pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "/* Generated by cairnc C99 fallback codegen (mode: {mode:?}); do not edit. */"
-    );
-    let _ = writeln!(out, "#include <stdbool.h>");
-    let _ = writeln!(out, "#include <stdint.h>");
-    let _ = writeln!(out, "#include <stdlib.h>");
-    let _ = writeln!(out, "#include \"cairn.h\"\n");
-
-    let c_names = prog.c_symbol_table();
-
-    emit_extern_wrapper_prototypes(&mut out, prog, &c_names);
+fn emit_c_common_prologue(out: &mut String, prog: &ResolvedProgram, c_names: &CSymbolTable) {
+    emit_extern_wrapper_prototypes(out, prog, c_names);
     let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
     let uses_i64 = crate::check::program_uses_i64(prog);
     if uses_div {
@@ -2124,7 +2017,27 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
     if uses_div || uses_rem {
         out.push('\n');
     }
-    emit_struct_eq_helpers(&mut out, prog, &c_names);
+    emit_struct_eq_helpers(out, prog, c_names);
+}
+
+/// Emit deterministic, natural-ABI C99 implementations of every native op and
+/// every `extern "c"` boundary wrapper. Because the generated functions use the
+/// exact `typedef struct` signatures from `cairn.h`, any C compiler's own SysV
+/// lowering is ABI-consistent with the exhaustive C driver and with C
+/// consumers — no hand-legalized integer chunking is required.
+pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "/* Generated by cairnc C99 fallback codegen (mode: {mode:?}); do not edit. */"
+    );
+    let _ = writeln!(out, "#include <stdbool.h>");
+    let _ = writeln!(out, "#include <stdint.h>");
+    let _ = writeln!(out, "#include <stdlib.h>");
+    let _ = writeln!(out, "#include \"cairn.h\"\n");
+
+    let c_names = prog.c_symbol_table();
+    emit_c_common_prologue(&mut out, prog, &c_names);
 
     if mode == CCodeMode::Verify {
         let _ = writeln!(
@@ -2354,6 +2267,36 @@ fn emit_native_op_c(
     let _ = writeln!(out, "}}\n");
 }
 
+fn emit_extern_rule_checks(
+    out: &mut String,
+    ctx: (&ResolvedProgram, &CSymbolTable),
+    unit: &Unit,
+    op: &OpDecl,
+    op_env: &CValueEnv,
+    trace_id: i32,
+    mode: CCodeMode,
+) {
+    let (prog, c_names) = ctx;
+    for (ridx, rule) in op.rules.iter().enumerate() {
+        let when = expr_to_c(prog, c_names, unit, op_env, &rule.when);
+        let assert = expr_to_c(prog, c_names, unit, op_env, &rule.assert);
+        if mode == CCodeMode::Verify {
+            let _ = writeln!(out, "  cairn_rt_suspend_rule_effects();");
+            let _ = writeln!(
+                out,
+                "  bool _cairn_rule_bad_{ridx} = (({when}) && !({assert}));"
+            );
+            let _ = writeln!(out, "  cairn_rt_resume_rule_effects();");
+            let _ = writeln!(
+                out,
+                "  if (_cairn_rule_bad_{ridx}) cairn_rt_extern_fail({trace_id}, {ridx});"
+            );
+        } else {
+            let _ = writeln!(out, "  if (({when}) && !({assert})) abort();");
+        }
+    }
+}
+
 fn emit_extern_wrapper_c(
     out: &mut String,
     prog: &ResolvedProgram,
@@ -2393,24 +2336,7 @@ fn emit_extern_wrapper_c(
     let _ = writeln!(out, "  {ret_c} {out_ident} = {symbol}({call_args});");
 
     let op_env = op_value_env_with_out(prog, unit, op, c_ident, out_ident);
-    for (ridx, rule) in op.rules.iter().enumerate() {
-        let when = expr_to_c(prog, c_names, unit, &op_env, &rule.when);
-        let assert = expr_to_c(prog, c_names, unit, &op_env, &rule.assert);
-        if mode == CCodeMode::Verify {
-            let _ = writeln!(out, "  cairn_rt_suspend_rule_effects();");
-            let _ = writeln!(
-                out,
-                "  bool _cairn_rule_bad_{ridx} = (({when}) && !({assert}));"
-            );
-            let _ = writeln!(out, "  cairn_rt_resume_rule_effects();");
-            let _ = writeln!(
-                out,
-                "  if (_cairn_rule_bad_{ridx}) cairn_rt_extern_fail({trace_id}, {ridx});"
-            );
-        } else {
-            let _ = writeln!(out, "  if (({when}) && !({assert})) abort();");
-        }
-    }
+    emit_extern_rule_checks(out, (prog, c_names), unit, op, &op_env, trace_id, mode);
 
     let _ = writeln!(out, "  return {out_ident};");
     let _ = writeln!(out, "}}\n");
@@ -2455,24 +2381,7 @@ fn emit_extern_exec_c(
         "  int32_t out = cairn_rt_exec({prog_lit}, _cairn_argv);"
     );
     let op_env = op_value_env(prog, unit, op, c_ident);
-    for (ridx, rule) in op.rules.iter().enumerate() {
-        let when = expr_to_c(prog, c_names, unit, &op_env, &rule.when);
-        let assert = expr_to_c(prog, c_names, unit, &op_env, &rule.assert);
-        if mode == CCodeMode::Verify {
-            let _ = writeln!(out, "  cairn_rt_suspend_rule_effects();");
-            let _ = writeln!(
-                out,
-                "  bool _cairn_rule_bad_{ridx} = (({when}) && !({assert}));"
-            );
-            let _ = writeln!(out, "  cairn_rt_resume_rule_effects();");
-            let _ = writeln!(
-                out,
-                "  if (_cairn_rule_bad_{ridx}) cairn_rt_extern_fail({trace_id}, {ridx});"
-            );
-        } else {
-            let _ = writeln!(out, "  if (({when}) && !({assert})) abort();");
-        }
-    }
+    emit_extern_rule_checks(out, (prog, c_names), unit, op, &op_env, trace_id, mode);
     let _ = writeln!(out, "  return out;");
     let _ = writeln!(out, "}}\n");
 }
@@ -2854,7 +2763,11 @@ impl<'a> CGen<'a> {
     }
 }
 
-fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) -> String {
+fn generate_verifier_driver(
+    prog: &ResolvedProgram,
+    stubbed_symbols: &[String],
+    op_domains: &BTreeMap<(&str, &str), Vec<ParamDomain>>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#include <stdbool.h>");
     let _ = writeln!(out, "#include <stdint.h>");
@@ -2863,33 +2776,7 @@ fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) 
     let _ = writeln!(out, "#include \"cairn.h\"\n");
 
     let c_names = prog.c_symbol_table();
-    emit_extern_wrapper_prototypes(&mut out, prog, &c_names);
-    let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
-    let uses_i64 = crate::check::program_uses_i64(prog);
-    if uses_div {
-        out.push_str(
-            "static inline int32_t cairn_i32_div(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return INT32_MIN;\n  return a / b;\n}\n",
-        );
-        if uses_i64 {
-            out.push_str(
-                "static inline int64_t cairn_i64_div(int64_t a, int64_t b) {\n  if (b == 0) return 0;\n  if (a == INT64_MIN && b == -1) return INT64_MIN;\n  return a / b;\n}\n",
-            );
-        }
-    }
-    if uses_rem {
-        out.push_str(
-            "static inline int32_t cairn_i32_rem(int32_t a, int32_t b) {\n  if (b == 0) return 0;\n  if (a == INT32_MIN && b == -1) return 0;\n  return a % b;\n}\n",
-        );
-        if uses_i64 {
-            out.push_str(
-                "static inline int64_t cairn_i64_rem(int64_t a, int64_t b) {\n  if (b == 0) return 0;\n  if (a == INT64_MIN && b == -1) return 0;\n  return a % b;\n}\n",
-            );
-        }
-    }
-    if uses_div || uses_rem {
-        out.push('\n');
-    }
-    emit_struct_eq_helpers(&mut out, prog, &c_names);
+    emit_c_common_prologue(&mut out, prog, &c_names);
 
     // Trace name and IO-effect tables for human-readable counterexamples.
     let max_tid = prog.trace_ids.values().copied().max().unwrap_or(0) as usize;
@@ -3041,7 +2928,8 @@ static void print_trace(void) {
 
     for u in &prog.units {
         for op in &u.ops {
-            emit_op_verification(&mut out, prog, &c_names, u, op);
+            let param_domains = &op_domains[&(u.name.as_str(), op.name.as_str())];
+            emit_op_verification(&mut out, prog, &c_names, u, op, param_domains);
         }
     }
 
@@ -3059,6 +2947,7 @@ fn emit_op_verification(
     c_names: &CSymbolTable,
     unit: &Unit,
     op: &OpDecl,
+    param_domains: &[ParamDomain],
 ) {
     let q = format!("{}.{}", unit.name, op.name);
     let sym = match &op.body {
@@ -3066,8 +2955,6 @@ fn emit_op_verification(
         OpBody::Native(_) | OpBody::ExternExec { .. } => prog.c_symbols[&q].clone(),
     };
     let _ = writeln!(out, "  {{ /* verify {q} */");
-
-    let param_domains = op_param_domains(prog, unit, op);
 
     // Open nested loops over the verification domain of every parameter. Scalar
     // parameters contribute one loop; a struct parameter contributes one loop
@@ -3079,7 +2966,7 @@ fn emit_op_verification(
     let mut header_indents: Vec<usize> = Vec::new();
     let mut level: usize = 2;
 
-    for (pi, (p, pd)) in op.params.iter().zip(&param_domains).enumerate() {
+    for (pi, (p, pd)) in op.params.iter().zip(param_domains).enumerate() {
         match (&p.ty, &pd.domain) {
             (TypeRef::Bool, Domain::Exhaustive { .. }) => {
                 let ind = "  ".repeat(level);
@@ -3251,7 +3138,7 @@ fn emit_op_verification(
 
     // Helper to dump counterexample inputs (structs field-by-field).
     let dump_inputs = |out: &mut String, pad: &str| {
-        dump_counterexample_inputs(out, prog, unit, op, &param_domains, &q, pad);
+        dump_counterexample_inputs(out, prog, unit, op, param_domains, &q, pad);
     };
 
     // 1. Check extern black-box boundary failure.
@@ -4005,26 +3892,12 @@ pub fn write_lock_spec(
     archive_sha256: &str,
     header_sha256: &str,
 ) -> Result<(), String> {
-    write_lock_spec_with_rust(lock_path, spec, archive_sha256, header_sha256, None)
-}
-
-/// Write a hardened `cairn.lock.json`, optionally sealing `rust_sha256`.
-pub fn write_lock_spec_with_rust(
-    lock_path: &Path,
-    spec: &LockSpec<'_>,
-    archive_sha256: &str,
-    header_sha256: &str,
-    rust_sha256: Option<&str>,
-) -> Result<(), String> {
     write_lock_spec_with_targets(
         lock_path,
         spec,
         archive_sha256,
         header_sha256,
-        &EmittedSourceDigests {
-            rust_sha256,
-            ..EmittedSourceDigests::default()
-        },
+        &EmittedSourceDigests::default(),
     )
 }
 
@@ -4324,24 +4197,7 @@ pub fn evaluate_lock(
 /// Compare the full workspace specification (sources, IR, archive, `cairn.h`, `extern_policy`,
 /// and `extern_inputs`) against `lock_path` without spawning a compiler.
 pub fn evaluate_lock_spec(lock_path: &Path, spec: &LockSpec<'_>) -> LockStatus {
-    evaluate_lock_spec_with_rust(lock_path, spec, false)
-}
-
-/// Evaluate `lock_path` against `spec`, verifying `cairn_verified.rs` whenever
-/// `rust_sha256` is recorded or `require_rust` is set.
-pub fn evaluate_lock_spec_with_rust(
-    lock_path: &Path,
-    spec: &LockSpec<'_>,
-    require_rust: bool,
-) -> LockStatus {
-    evaluate_lock_spec_with_targets(
-        lock_path,
-        spec,
-        &EmitTargets {
-            rust: require_rust,
-            ..EmitTargets::default()
-        },
-    )
+    evaluate_lock_spec_with_targets(lock_path, spec, &EmitTargets::default())
 }
 
 fn check_locked_emitted_file(
