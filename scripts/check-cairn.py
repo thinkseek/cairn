@@ -158,6 +158,7 @@ def run_rust_gates() -> None:
     for args in (
         ["cargo", "test", "--offline"],
         ["cargo", "clippy", "--offline", "--all-targets", "--", "-D", "warnings"],
+        ["cargo", "build", "--offline", "--quiet", "--bin", "cairnc"],
     ):
         proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -165,7 +166,16 @@ def run_rust_gates() -> None:
             sys.stderr.write(proc.stderr)
             fail(f"command failed: {' '.join(args)}")
 
-    sv_args = ["cargo", "run", "--offline", "--quiet", "--bin", "cairnc", "--", "self-verify", "--json"]
+    target_dir = Path(env["CARGO_TARGET_DIR"])
+    if not target_dir.is_absolute():
+        target_dir = ROOT / target_dir
+    build_target = env.get("CARGO_BUILD_TARGET", "").strip()
+    bin_dir = target_dir / build_target / "debug" if build_target else target_dir / "debug"
+    cairnc = bin_dir / f"cairnc{'.exe' if os.name == 'nt' else ''}"
+    if not cairnc.is_file():
+        fail(f"built cairnc binary not found at {cairnc}")
+
+    sv_args = [str(cairnc), "self-verify", "--json"]
     proc = subprocess.run(sv_args, cwd=ROOT, env=env, capture_output=True, text=True)
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)
@@ -187,7 +197,7 @@ def run_rust_gates() -> None:
         or payload.get("command") != "self-verify"
     ):
         fail(f"cairnc self-verify --json unexpected payload: {payload!r}")
-    run_repo_cairn_lint(env)
+    run_repo_cairn_lint(env, cairnc)
 
 
 LINT_UNIT_GROUPS = (
@@ -226,10 +236,10 @@ def check_cairn_lint_groups() -> None:
         fail(f"tracked .ca files missing from LINT_UNIT_GROUPS: {ungrouped}")
 
 
-def run_repo_cairn_lint(env: dict[str, str]) -> None:
+def run_repo_cairn_lint(env: dict[str, str], cairnc: Path) -> None:
     check_cairn_lint_groups()
     for group in LINT_UNIT_GROUPS:
-        args = ["cargo", "run", "--offline", "--quiet", "--bin", "cairnc", "--", "lint", *group, "--json"]
+        args = [str(cairnc), "lint", *group, "--json"]
         proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
         if proc.returncode != 0 or proc.stderr:
             sys.stderr.write(proc.stdout)

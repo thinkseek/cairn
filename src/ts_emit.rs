@@ -210,38 +210,9 @@ impl<'a> TsFnGen<'a> {
     /// Static type of an expression; `None` for anything that is never a
     /// struct (literals, unary/binary ops, unqualified enum variants).
     fn infer_expr_type(&self, expr: &Expr, scope: &Scope) -> Option<ResolvedType> {
-        let prog = self.prog;
-        match expr {
-            Expr::Ident(name) => scope.bindings.get(name).map(|(ty, _)| ty.clone()),
-            Expr::StructLit { name, .. } => prog
-                .resolve_type(self.unit, &TypeRef::Named(name.clone()))
-                .ok(),
-            Expr::Field { base, field } => {
-                let ResolvedType::Struct { unit, name } = self.infer_expr_type(base, scope)? else {
-                    return None;
-                };
-                let owner = prog.units.iter().find(|u| u.name == unit)?;
-                let decl = prog
-                    .structs
-                    .get(&(unit, name))?
-                    .iter()
-                    .find(|f| &f.name == field)?;
-                prog.resolve_type(owner, &decl.ty).ok()
-            }
-            Expr::Call { callee, .. } => {
-                let (owner, idx) = prog
-                    .op_index
-                    .get(&prog.resolve_callee(self.unit, callee)?)?;
-                let owner = prog.units.iter().find(|u| u.name == *owner)?;
-                prog.resolve_type(owner, &owner.ops[*idx].ret).ok()
-            }
-            Expr::Bool(_)
-            | Expr::Int(_)
-            | Expr::Int64(_)
-            | Expr::Unary { .. }
-            | Expr::Cast { .. }
-            | Expr::Binary { .. } => None,
-        }
+        crate::check::resolve_nonscalar_expr_type(self.prog, self.unit, expr, &|name| {
+            scope.bindings.get(name).map(|(ty, _)| ty)
+        })
     }
 
     fn emit_stmts(
@@ -255,13 +226,19 @@ impl<'a> TsFnGen<'a> {
         let pad = "    ".repeat(indent);
         let prefix = reachable_prefix(stmts);
         let (_, live_after) = compute_stmts_liveness(prefix, live_out);
+        let mut block_live_out = live_out.clone();
+        for stmt in prefix {
+            if let Stmt::Let { name, .. } = stmt {
+                block_live_out.remove(name);
+            }
+        }
         for (idx, stmt) in prefix.iter().enumerate() {
             let after = &live_after[idx];
             match stmt {
                 Stmt::Let { name, ty, expr, .. } => {
                     let rty = self.resolve(ty);
                     let init_live = after.contains(name);
-                    let writes_in_rest = max_live_writes(name, &prefix[idx + 1..], live_out);
+                    let writes_in_rest = max_live_writes(name, &prefix[idx + 1..], &block_live_out);
                     // The initializer still sees the outer binding of a shadowing `let`.
                     let val = init_live.then(|| self.emit_expr(expr, scope, PREC_TOP));
                     let base = self.ts_local(name);
@@ -407,12 +384,9 @@ impl<'a> TsFnGen<'a> {
     }
 
     fn is_i64(&self, expr: &Expr, scope: &Scope) -> bool {
-        let env: BTreeMap<String, ResolvedType> = scope
-            .bindings
-            .iter()
-            .map(|(k, (ty, _))| (k.clone(), ty.clone()))
-            .collect();
-        crate::check::expr_is_i64(self.prog, self.unit, expr, &env)
+        crate::check::expr_is_i64_with(self.prog, self.unit, expr, &|name| {
+            scope.bindings.get(name).map(|(ty, _)| ty)
+        })
     }
 
     fn emit_expr(&mut self, expr: &Expr, scope: &Scope, parent_prec: u8) -> String {

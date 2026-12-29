@@ -1135,37 +1135,19 @@ fn is_pure_spread_base(expr: &Expr) -> bool {
 }
 
 fn desugar_program_struct_spreads(prog: &mut ResolvedProgram) {
-    let units_snap = prog.units.clone();
-    let structs_snap = prog.structs.clone();
-    let resolve_fields = |unit: &Unit, name: &str| -> Option<Vec<String>> {
-        if let Some(fs) = structs_snap.get(&(unit.name.clone(), name.to_string())) {
-            return Some(fs.iter().map(|f| f.name.clone()).collect());
-        }
-        for dep in &unit.uses {
-            if let Some(fs) = structs_snap.get(&(dep.clone(), name.to_string())) {
-                return Some(fs.iter().map(|f| f.name.clone()).collect());
-            }
-        }
-        None
-    };
-
-    fn rewrite_expr(
-        unit: &Unit,
-        resolve_fields: &dyn Fn(&Unit, &str) -> Option<Vec<String>>,
-        expr: &mut Expr,
-    ) {
+    fn rewrite_expr(resolve_fields: &dyn Fn(&str) -> Option<Vec<String>>, expr: &mut Expr) {
         match expr {
             Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
             Expr::Unary { expr: inner, .. }
             | Expr::Cast { expr: inner, .. }
-            | Expr::Field { base: inner, .. } => rewrite_expr(unit, resolve_fields, inner),
+            | Expr::Field { base: inner, .. } => rewrite_expr(resolve_fields, inner),
             Expr::Binary { lhs, rhs, .. } => {
-                rewrite_expr(unit, resolve_fields, lhs);
-                rewrite_expr(unit, resolve_fields, rhs);
+                rewrite_expr(resolve_fields, lhs);
+                rewrite_expr(resolve_fields, rhs);
             }
             Expr::Call { args, .. } => {
                 for a in args {
-                    rewrite_expr(unit, resolve_fields, a);
+                    rewrite_expr(resolve_fields, a);
                 }
             }
             Expr::StructLit {
@@ -1174,13 +1156,13 @@ fn desugar_program_struct_spreads(prog: &mut ResolvedProgram) {
                 spread,
             } => {
                 for (_, v) in fields.iter_mut() {
-                    rewrite_expr(unit, resolve_fields, v);
+                    rewrite_expr(resolve_fields, v);
                 }
                 if let Some(base_box) = spread.take() {
                     let mut base_expr = *base_box;
-                    rewrite_expr(unit, resolve_fields, &mut base_expr);
+                    rewrite_expr(resolve_fields, &mut base_expr);
                     let mut by_name: BTreeMap<String, Expr> = fields.drain(..).collect();
-                    if let Some(decl_names) = resolve_fields(unit, name) {
+                    if let Some(decl_names) = resolve_fields(name) {
                         for fname in decl_names {
                             let val = by_name.remove(&fname).unwrap_or_else(|| Expr::Field {
                                 base: Box::new(base_expr.clone()),
@@ -1198,68 +1180,74 @@ fn desugar_program_struct_spreads(prog: &mut ResolvedProgram) {
         }
     }
 
-    fn rewrite_trace(
-        unit: &Unit,
-        resolve_fields: &dyn Fn(&Unit, &str) -> Option<Vec<String>>,
-        tr: &mut TraceClause,
-    ) {
+    fn rewrite_trace(resolve_fields: &dyn Fn(&str) -> Option<Vec<String>>, tr: &mut TraceClause) {
         if let TraceClause::When { cond, clauses, .. } = tr {
-            rewrite_expr(unit, resolve_fields, cond);
+            rewrite_expr(resolve_fields, cond);
             for c in clauses {
-                rewrite_trace(unit, resolve_fields, c);
+                rewrite_trace(resolve_fields, c);
             }
         }
     }
 
-    fn rewrite_stmts(
-        unit: &Unit,
-        resolve_fields: &dyn Fn(&Unit, &str) -> Option<Vec<String>>,
-        stmts: &mut [Stmt],
-    ) {
+    fn rewrite_stmts(resolve_fields: &dyn Fn(&str) -> Option<Vec<String>>, stmts: &mut [Stmt]) {
         for s in stmts {
             match s {
                 Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                    rewrite_expr(unit, resolve_fields, expr);
+                    rewrite_expr(resolve_fields, expr);
                 }
-                Stmt::Repeat { body, .. } => rewrite_stmts(unit, resolve_fields, body),
+                Stmt::Repeat { body, .. } => rewrite_stmts(resolve_fields, body),
                 Stmt::If {
                     cond,
                     then_body,
                     else_body,
                     ..
                 } => {
-                    rewrite_expr(unit, resolve_fields, cond);
-                    rewrite_stmts(unit, resolve_fields, then_body);
-                    rewrite_stmts(unit, resolve_fields, else_body);
+                    rewrite_expr(resolve_fields, cond);
+                    rewrite_stmts(resolve_fields, then_body);
+                    rewrite_stmts(resolve_fields, else_body);
                 }
                 Stmt::Match {
                     scrutinee, arms, ..
                 } => {
-                    rewrite_expr(unit, resolve_fields, scrutinee);
+                    rewrite_expr(resolve_fields, scrutinee);
                     for arm in arms {
-                        rewrite_stmts(unit, resolve_fields, &mut arm.body);
+                        rewrite_stmts(resolve_fields, &mut arm.body);
                     }
                 }
             }
         }
     }
 
-    for (u_mut, u_snap) in prog.units.iter_mut().zip(units_snap.iter()) {
-        for op in &mut u_mut.ops {
+    let structs = &prog.structs;
+    for u in &mut prog.units {
+        let unit_name = u.name.as_str();
+        let uses = u.uses.as_slice();
+        let resolve_fields = |name: &str| -> Option<Vec<String>> {
+            if let Some(fs) = structs.get(&(unit_name.to_string(), name.to_string())) {
+                return Some(fs.iter().map(|f| f.name.clone()).collect());
+            }
+            for dep in uses {
+                if let Some(fs) = structs.get(&(dep.clone(), name.to_string())) {
+                    return Some(fs.iter().map(|f| f.name.clone()).collect());
+                }
+            }
+            None
+        };
+        for op in &mut u.ops {
             if let OpBody::Native(stmts) = &mut op.body {
-                rewrite_stmts(u_snap, &resolve_fields, stmts);
+                rewrite_stmts(&resolve_fields, stmts);
             }
             for r in &mut op.rules {
-                rewrite_expr(u_snap, &resolve_fields, &mut r.when);
-                rewrite_expr(u_snap, &resolve_fields, &mut r.assert);
+                rewrite_expr(&resolve_fields, &mut r.when);
+                rewrite_expr(&resolve_fields, &mut r.assert);
             }
             for tr in &mut op.traces {
-                rewrite_trace(u_snap, &resolve_fields, tr);
+                rewrite_trace(&resolve_fields, tr);
             }
         }
-        for proto in &mut u_mut.protocols {
+        for proto in &mut u.protocols {
             for inv in &mut proto.invariants {
-                rewrite_expr(u_snap, &resolve_fields, &mut inv.expr);
+                rewrite_expr(&resolve_fields, &mut inv.expr);
             }
         }
     }
@@ -1786,8 +1774,9 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
     Ok(())
 }
 
-/// C99/C11 keywords: never valid as an `extern "c"` C symbol name.
-const C_RESERVED_KEYWORDS: &[&str] = &[
+/// C99/C11 keywords: never valid as an `extern "c"` C symbol name, and escaped
+/// in generated C headers/harnesses.
+pub(crate) const C_RESERVED_KEYWORDS: &[&str] = &[
     "auto",
     "break",
     "case",
@@ -2790,12 +2779,49 @@ pub fn expr_enum_type(
     }
 }
 
-/// True when `expr` statically evaluates to `ResolvedType::I64`.
-pub fn expr_is_i64(
+/// Static type of an identifier, struct literal, call, or field projection;
+/// `None` for scalar literals/operators and unqualified enum variants.
+pub(crate) fn resolve_nonscalar_expr_type<'a>(
     prog: &ResolvedProgram,
     unit: &Unit,
     expr: &Expr,
-    env: &BTreeMap<String, ResolvedType>,
+    lookup: &dyn Fn(&str) -> Option<&'a ResolvedType>,
+) -> Option<ResolvedType> {
+    match expr {
+        Expr::Ident(name) => lookup(name).cloned(),
+        Expr::StructLit { name, .. } => prog.resolve_type(unit, &TypeRef::Named(name.clone())).ok(),
+        Expr::Call { callee, .. } => {
+            let (owner, idx) = prog.op_index.get(&prog.resolve_callee(unit, callee)?)?;
+            let ou = prog.units.iter().find(|u| u.name == *owner)?;
+            prog.resolve_type(ou, &ou.ops[*idx].ret).ok()
+        }
+        Expr::Field { base, field } => {
+            let ResolvedType::Struct {
+                unit: sunit,
+                name: sname,
+            } = resolve_nonscalar_expr_type(prog, unit, base, lookup)?
+            else {
+                return None;
+            };
+            let ou = prog.units.iter().find(|u| u.name == sunit)?;
+            let fd = prog
+                .structs
+                .get(&(sunit, sname))?
+                .iter()
+                .find(|f| &f.name == field)?;
+            prog.resolve_type(ou, &fd.ty).ok()
+        }
+        _ => None,
+    }
+}
+
+/// True when `expr` statically evaluates to `ResolvedType::I64`, using a
+/// caller-supplied variable-type lookup closure (avoiding temporary env maps).
+pub fn expr_is_i64_with<'a>(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    expr: &Expr,
+    lookup: &dyn Fn(&str) -> Option<&'a ResolvedType>,
 ) -> bool {
     match expr {
         Expr::Int64(_)
@@ -2809,48 +2835,33 @@ pub fn expr_is_i64(
             target: CastTarget::I32,
             ..
         }
-        | Expr::StructLit { .. } => false,
-        Expr::Ident(name) => env.get(name) == Some(&ResolvedType::I64),
+        | Expr::StructLit { .. }
+        | Expr::Unary { op: UnOp::Not, .. } => false,
+        Expr::Ident(name) => lookup(name) == Some(&ResolvedType::I64),
         Expr::Unary {
             op: UnOp::Neg,
             expr,
-        } => expr_is_i64(prog, unit, expr, env),
-        Expr::Unary { op: UnOp::Not, .. } => false,
+        } => expr_is_i64_with(prog, unit, expr, lookup),
         Expr::Binary { op, lhs, .. } => {
             matches!(
                 op,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
-            ) && expr_is_i64(prog, unit, lhs, env)
+            ) && expr_is_i64_with(prog, unit, lhs, lookup)
         }
-        Expr::Call { callee, .. } => {
-            let Some(q) = prog.resolve_callee(unit, callee) else {
-                return false;
-            };
-            let Some((owner, idx)) = prog.op_index.get(&q) else {
-                return false;
-            };
-            let Some(ou) = prog.units.iter().find(|u| &u.name == owner) else {
-                return false;
-            };
-            prog.resolve_type(ou, &ou.ops[*idx].ret) == Ok(ResolvedType::I64)
-        }
-        Expr::Field { base, field } => {
-            let mut ty_env = env.clone();
-            let base_ty = check_expr_collecting(prog, unit, &ty_env, base, &mut Vec::new()).ok();
-            let _ = &mut ty_env;
-            if let Some(ResolvedType::Struct {
-                unit: sunit,
-                name: sname,
-            }) = base_ty
-                && let Some(ou) = prog.units.iter().find(|u| u.name == sunit)
-                && let Some(fields) = prog.structs.get(&(sunit, sname))
-                && let Some(fd) = fields.iter().find(|f| &f.name == field)
-            {
-                return prog.resolve_type(ou, &fd.ty) == Ok(ResolvedType::I64);
-            }
-            false
+        Expr::Call { .. } | Expr::Field { .. } => {
+            resolve_nonscalar_expr_type(prog, unit, expr, lookup) == Some(ResolvedType::I64)
         }
     }
+}
+
+/// True when `expr` statically evaluates to `ResolvedType::I64`.
+pub fn expr_is_i64(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    expr: &Expr,
+    env: &BTreeMap<String, ResolvedType>,
+) -> bool {
+    expr_is_i64_with(prog, unit, expr, &|name| env.get(name))
 }
 
 /// Returns `(div32, rem32, div64, rem64)` across native op bodies only, so

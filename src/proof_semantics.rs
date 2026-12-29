@@ -1446,29 +1446,18 @@ fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
                 i += 1;
             }
             let suffix = &text[suffix_start..i];
-            let mut suffix_l = false;
-            for ch in suffix.chars() {
-                match ch {
-                    'l' | 'L' => {
-                        if suffix_l {
-                            return Err(format!(
-                                "line {line}: invalid C integer suffix `{suffix}`"
-                            ));
-                        }
-                        suffix_l = true;
-                    }
-                    'u' | 'U' => {
-                        return Err(format!(
-                            "line {line}: unsigned C integer suffix `{suffix}` is not supported"
-                        ));
-                    }
-                    other => {
-                        return Err(format!(
-                            "line {line}: unsupported C integer suffix `{suffix}` (saw `{other}`)"
-                        ));
-                    }
+            let suffix_l = match suffix {
+                "" => false,
+                "l" | "L" | "ll" | "LL" => true,
+                _ if suffix.bytes().any(|b| matches!(b, b'u' | b'U')) => {
+                    return Err(format!(
+                        "line {line}: unsigned C integer suffix `{suffix}` is not supported"
+                    ));
                 }
-            }
+                _ => {
+                    return Err(format!("line {line}: invalid C integer suffix `{suffix}`"));
+                }
+            };
             let radix = if is_hex { 16 } else { 10 };
             let raw_val = u128::from_str_radix(digits, radix)
                 .map_err(|_| format!("line {line}: invalid C integer literal `{digits}`"))?;
@@ -2594,7 +2583,12 @@ fn c_typed_dummy(ty: &CType) -> CVal {
         CType::Bool => CVal::Bool(false),
         CType::I32 => CVal::Int(0, CType::I32),
         CType::I64 => CVal::Int(0, CType::I64),
-        CType::Struct { .. } => CVal::Struct(BTreeMap::new()),
+        CType::Struct { fields, .. } => CVal::Struct(
+            fields
+                .iter()
+                .map(|(name, ft)| (name.clone(), c_typed_dummy(ft)))
+                .collect(),
+        ),
     }
 }
 
@@ -3334,9 +3328,6 @@ impl<'a> Cx<'a> {
             let field = self
                 .take_ident()
                 .ok_or_else(|| "expected field name after `.`".to_string())?;
-            if !self.evaluate {
-                continue;
-            }
             let CVal::Struct(mut fields) = val else {
                 return Err("field projection `.` on non-struct".to_string());
             };

@@ -1603,17 +1603,6 @@ impl<'a> FnCodegen<'a> {
         }
     }
 
-    /// Lower structural equality on a product struct visible from `self.unit`
-    /// by extracting every field in declaration order, comparing with
-    /// `icmp eq <field_ll_ty>`, and folding the `i1` comparisons with `and i1`.
-    fn emit_struct_eq(&mut self, struct_name: &str, lhs: &str, rhs: &str) -> String {
-        let owner = self
-            .prog
-            .struct_owner(self.unit, struct_name)
-            .expect("checked struct owner");
-        self.emit_struct_eq_resolved(owner, struct_name, lhs, rhs)
-    }
-
     /// Lower structural equality on a product struct identified by its nominal
     /// `(owner, struct_name)` pair so shadowed, transitive, and ambiguous
     /// cross-unit values compare against their true aggregate definition.
@@ -1762,12 +1751,7 @@ impl<'a> FnCodegen<'a> {
                         name: struct_name,
                     } = &lty
                 {
-                    let eq =
-                        if self.prog.struct_owner(self.unit, struct_name) == Some(owner.as_str()) {
-                            self.emit_struct_eq(struct_name, &lv, &rv)
-                        } else {
-                            self.emit_struct_eq_resolved(owner, struct_name, &lv, &rv)
-                        };
+                    let eq = self.emit_struct_eq_resolved(owner, struct_name, &lv, &rv);
                     if matches!(op, BinOp::Ne) {
                         let tmp = self.fresh();
                         let _ = writeln!(self.body, "  {tmp} = xor i1 {eq}, true");
@@ -1802,14 +1786,7 @@ impl<'a> FnCodegen<'a> {
                         let _ = writeln!(self.body, "  {tmp} = icmp sge {lt} {lv}, {rv}");
                         (tmp, ResolvedType::Bool)
                     }
-                    BinOp::And => {
-                        let _ = writeln!(self.body, "  {tmp} = and i1 {lv}, {rv}");
-                        (tmp, ResolvedType::Bool)
-                    }
-                    BinOp::Or => {
-                        let _ = writeln!(self.body, "  {tmp} = or i1 {lv}, {rv}");
-                        (tmp, ResolvedType::Bool)
-                    }
+                    BinOp::And | BinOp::Or => unreachable!("short-circuit handled above"),
                     BinOp::Add => {
                         let _ = writeln!(self.body, "  {tmp} = add {lt} {lv}, {rv}");
                         (tmp, lty)
@@ -2022,19 +1999,10 @@ pub(crate) fn c_ident(name: &str) -> String {
     if name.starts_with("cairn_") || name.starts_with("_cairn") {
         return format!("cairn_u_{name}");
     }
-    match name {
-        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double"
-        | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
-        | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
-        | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
-        | "volatile" | "while" | "asm" | "typeof" | "typeof_unqual" | "__attribute__"
-        | "constexpr" | "nullptr" | "static_assert" | "thread_local" | "_Alignas" | "_Alignof"
-        | "_Atomic" | "_BitInt" | "_Bool" | "_Complex" | "_Generic" | "_Imaginary"
-        | "_Noreturn" | "_Static_assert" | "_Thread_local" | "alignas" | "alignof" | "bool"
-        | "true" | "false" | "NULL" => {
-            format!("cairn_k_{name}")
-        }
-        _ => name.to_string(),
+    if crate::check::C_RESERVED_KEYWORDS.contains(&name) {
+        format!("cairn_k_{name}")
+    } else {
+        name.to_string()
     }
 }
 
