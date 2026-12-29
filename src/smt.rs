@@ -2495,7 +2495,11 @@ fn verify_protocol_smt(
         SmtLogic::Nia,
     ) {
         Ok(record) => Ok(record),
-        Err(e) if e.contains("PROTOCOL COUNTEREXAMPLE:") || e.contains("SMT ENCODING ERROR:") => {
+        Err(e)
+            if e.contains("PROTOCOL COUNTEREXAMPLE:")
+                || e.contains("SMT ENCODING ERROR:")
+                || e.contains("TAUTOLOGICAL INVARIANT:") =>
+        {
             Err(e)
         }
         Err(_) => verify_protocol_smt_with_logic(
@@ -2777,6 +2781,14 @@ fn verify_protocol_smt_with_logic(
     let _ = writeln!(batch, "(assert (and {pre_all} (not {post_all})))");
     emit_check_sat(&mut batch, solver, timeout_ms);
     let _ = writeln!(batch, "(pop 1)");
+    // Fresh unconstrained-state tautology probes: an invariant whose negation
+    // is `unsat` over `s_ind` holds for every state and proves nothing.
+    for pre_sym in &pre_syms {
+        let _ = writeln!(batch, "(push 1)");
+        let _ = writeln!(batch, "(assert (not {pre_sym}))");
+        emit_check_sat(&mut batch, solver, timeout_ms);
+        let _ = writeln!(batch, "(pop 1)");
+    }
 
     let raw_out = run_smt_solver_raw(solver, &batch, timeout_ms).map_err(|e| {
         format!(
@@ -2894,6 +2906,40 @@ fn verify_protocol_smt_with_logic(
                     proto.name,
                     inv.name,
                     proto.bound,
+                    inv.span.line
+                ));
+            }
+        }
+    }
+
+    let probe_base = checks.len() + 1;
+    for ii in 0..pre_syms.len() {
+        let st = statuses.get(probe_base + ii).copied().unwrap_or("timeout");
+        match st {
+            "sat" => {}
+            "unsat" => {
+                let inv = &proto.invariants[ii];
+                return Err(format!(
+                    "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+                     TAUTOLOGICAL INVARIANT: protocol `{}.{}` invariant `{}` is tautological (holds for all states independent of reachability; line {}, SMT {} / {})\n  \
+                     reason: the invariant predicate is unconditionally true for every `state`, so it proves nothing",
+                    unit.name,
+                    proto.name,
+                    inv.name,
+                    inv.span.line,
+                    logic.label(),
+                    solver.name
+                ));
+            }
+            other => {
+                let inv = &proto.invariants[ii];
+                return Err(format!(
+                    "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for protocol `{}.{}` invariant `{}` tautology probe (line {}); override via CAIRN_SMT_TIMEOUT_MS",
+                    solver.name,
+                    logic.label(),
+                    unit.name,
+                    proto.name,
+                    inv.name,
                     inv.span.line
                 ));
             }

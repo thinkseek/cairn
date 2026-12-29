@@ -96,6 +96,56 @@ pub(crate) fn ts_member(owner: &str, member: &str) -> String {
     }
 }
 
+fn ts_norm_expr(
+    prog: &ResolvedProgram,
+    rty: &ResolvedType,
+    expr: &str,
+    visiting: &mut BTreeSet<(String, String)>,
+) -> String {
+    match rty {
+        ResolvedType::Bool => format!("Boolean({expr})"),
+        ResolvedType::I32 => format!("{expr} | 0"),
+        ResolvedType::I64 => format!("globalThis.BigInt.asIntN(64, {expr})"),
+        ResolvedType::Enum { .. } => expr.to_string(),
+        ResolvedType::Struct { unit, name } => {
+            let key = (unit.clone(), name.clone());
+            if !visiting.insert(key.clone()) {
+                return expr.to_string();
+            }
+            let owner = prog
+                .units
+                .iter()
+                .find(|u| &u.name == unit)
+                .expect("checked struct owner");
+            let fields = prog.structs.get(&key).expect("checked struct fields");
+            let inits: Vec<String> = fields
+                .iter()
+                .map(|fd| {
+                    let fty = prog
+                        .resolve_type(owner, &fd.ty)
+                        .expect("checked field type");
+                    let (field_key, access) = if fd.name == "__proto__" {
+                        (
+                            "[\"__proto__\"]".to_string(),
+                            format!("{expr}[\"__proto__\"]"),
+                        )
+                    } else {
+                        (fd.name.clone(), format!("{expr}.{}", fd.name))
+                    };
+                    let val = ts_norm_expr(prog, &fty, &access, visiting);
+                    format!("{field_key}: {val}")
+                })
+                .collect();
+            visiting.remove(&key);
+            if inits.is_empty() {
+                "{}".to_string()
+            } else {
+                format!("{{ {} }}", inits.join(", "))
+            }
+        }
+    }
+}
+
 fn ts_eq_fn_name(ty: &ResolvedType, type_names: &BTreeMap<(String, String), String>) -> String {
     match ty {
         ResolvedType::Struct { unit, name } => format!(
@@ -753,14 +803,27 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                     n += 1;
                     pname = format!("{base}_{n}");
                 }
-                if referenced && rty == ResolvedType::I32 {
-                    // Untyped JS callers and `-0` cannot break the 32-bit invariant.
-                    let _ = writeln!(norms, "    {pname} = {pname} | 0;");
-                } else if referenced && rty == ResolvedType::I64 {
-                    let _ = writeln!(
-                        norms,
-                        "    {pname} = globalThis.BigInt.asIntN(64, {pname});"
-                    );
+                if referenced {
+                    match &rty {
+                        ResolvedType::Bool => {
+                            let _ = writeln!(norms, "    {pname} = Boolean({pname});");
+                        }
+                        ResolvedType::I32 => {
+                            // Untyped JS callers and `-0` cannot break the 32-bit invariant.
+                            let _ = writeln!(norms, "    {pname} = {pname} | 0;");
+                        }
+                        ResolvedType::I64 => {
+                            let _ = writeln!(
+                                norms,
+                                "    {pname} = globalThis.BigInt.asIntN(64, {pname});"
+                            );
+                        }
+                        ResolvedType::Struct { .. } => {
+                            let norm = ts_norm_expr(prog, &rty, &pname, &mut BTreeSet::new());
+                            let _ = writeln!(norms, "    {pname} = {norm};");
+                        }
+                        ResolvedType::Enum { .. } => {}
+                    }
                 }
                 params.push(format!("{pname}: {}", ts_type(&rty, &type_names)));
                 scope.bindings.insert(p.name.clone(), (rty, pname));

@@ -1914,6 +1914,14 @@ impl<'a> FnCodegen<'a> {
 }
 
 const C_STD_TYPEDEFS: &[&str] = &[
+    "FILE",
+    "fpos_t",
+    "div_t",
+    "ldiv_t",
+    "lldiv_t",
+    "va_list",
+    "int8_t",
+    "int16_t",
     "int32_t",
     "int64_t",
     "uint8_t",
@@ -1922,11 +1930,29 @@ const C_STD_TYPEDEFS: &[&str] = &[
     "uint64_t",
     "intptr_t",
     "uintptr_t",
+    "intmax_t",
+    "uintmax_t",
     "size_t",
     "ssize_t",
     "ptrdiff_t",
     "wchar_t",
+    "wint_t",
+    "time_t",
+    "clock_t",
+    "mbstate_t",
+    "sig_atomic_t",
+    "max_align_t",
+    "jmp_buf",
+    "sigjmp_buf",
+    "u_char",
+    "u_short",
+    "u_int",
+    "u_long",
 ];
+
+fn c_std_typedef(name: &str) -> bool {
+    C_STD_TYPEDEFS.contains(&name) || name.ends_with("_t")
+}
 
 const C_STD_MACROS: &[&str] = &[
     "INT8_MIN",
@@ -1995,8 +2021,30 @@ const C_STD_MACROS: &[&str] = &[
     "L_tmpnam",
 ];
 
+const C_STD_FUNCTION_MACROS: &[&str] = &[
+    "assert",
+    "offsetof",
+    "va_start",
+    "va_arg",
+    "va_end",
+    "va_copy",
+    "isnan",
+    "isfinite",
+    "isinf",
+    "isnormal",
+    "signbit",
+    "fpclassify",
+    "isgreater",
+    "isless",
+    "isunordered",
+    "isgreaterequal",
+    "islessequal",
+    "islessgreater",
+];
+
 fn c_std_macro(name: &str) -> bool {
     C_STD_MACROS.contains(&name)
+        || C_STD_FUNCTION_MACROS.contains(&name)
         || matches!(
             name,
             "CHAR_MIN"
@@ -2018,7 +2066,7 @@ fn c_std_macro(name: &str) -> bool {
             "UINT_FAST",
             "WCHAR_",
             "WINT_",
-            "SIG_",
+            "SIG",
             "HUGE_VAL",
             "MATH_",
             "FP_",
@@ -2026,6 +2074,8 @@ fn c_std_macro(name: &str) -> bool {
             "DBL_",
             "LDBL_",
             "LC_",
+            "M_",
+            "FE_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -2062,7 +2112,32 @@ const CPLUSPLUS_KEYWORDS: &[&str] = &[
     "thread_local",
     "char16_t",
     "char32_t",
+    "char8_t",
     "wchar_t",
+    "and",
+    "or",
+    "not",
+    "xor",
+    "bitand",
+    "bitor",
+    "compl",
+    "and_eq",
+    "or_eq",
+    "xor_eq",
+    "not_eq",
+    "static_cast",
+    "dynamic_cast",
+    "const_cast",
+    "reinterpret_cast",
+    "typeid",
+    "export",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "concept",
+    "consteval",
+    "constinit",
+    "requires",
 ];
 
 /// Escape C99/C11 keywords, compiler-reserved identifiers, and standard
@@ -2087,7 +2162,7 @@ pub(crate) fn c_ident(name: &str) -> String {
     {
         return format!("cairn_r_{name}");
     }
-    if C_STD_TYPEDEFS.contains(&name) {
+    if c_std_typedef(name) {
         return format!("cairn_t_{name}");
     }
     if c_std_macro(name) {
