@@ -139,10 +139,11 @@ fn eligible_frame<'a>(
     let mut callees = Vec::new();
     if ok {
         let mut names = Vec::new();
-        collect_stmts_callees(stmts, &mut names);
+        let mut push = |c: &str| names.push(c.to_string());
+        crate::check::visit_stmt_callees(stmts, &mut push);
         for r in &op.rules {
-            collect_expr_callees(&r.when, &mut names);
-            collect_expr_callees(&r.assert, &mut names);
+            crate::check::visit_expr_callees(&r.when, &mut push);
+            crate::check::visit_expr_callees(&r.assert, &mut push);
         }
         for name in names {
             let resolved = prog.resolve_callee(unit, &name).and_then(|tq| {
@@ -214,59 +215,6 @@ fn op_eligible<'a>(
         stack.push(eligible_frame(prog, cu, cop, local_ok));
     }
     memo.get(&root_q).copied().unwrap_or(false)
-}
-
-fn collect_stmts_callees(stmts: &[Stmt], out: &mut Vec<String>) {
-    for s in stmts {
-        match s {
-            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                collect_expr_callees(expr, out);
-            }
-            Stmt::Repeat { body, .. } => collect_stmts_callees(body, out),
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_expr_callees(cond, out);
-                collect_stmts_callees(then_body, out);
-                collect_stmts_callees(else_body, out);
-            }
-            Stmt::Match {
-                scrutinee, arms, ..
-            } => {
-                collect_expr_callees(scrutinee, out);
-                for arm in arms {
-                    collect_stmts_callees(&arm.body, out);
-                }
-            }
-        }
-    }
-}
-
-fn collect_expr_callees(expr: &Expr, out: &mut Vec<String>) {
-    match expr {
-        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-            collect_expr_callees(expr, out)
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_expr_callees(lhs, out);
-            collect_expr_callees(rhs, out);
-        }
-        Expr::Call { callee, args } => {
-            out.push(callee.clone());
-            for a in args {
-                collect_expr_callees(a, out);
-            }
-        }
-        Expr::StructLit { fields, .. } => {
-            for (_, e) in fields {
-                collect_expr_callees(e, out);
-            }
-        }
-    }
 }
 
 /// Default per-query Z3 timeout in milliseconds (equivalent to legacy `-T:15`).

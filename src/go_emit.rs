@@ -9,8 +9,9 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::rust_emit::{
-    compute_stmts_liveness, ensure_native_only, max_live_writes, reachable_prefix,
-    rust_unit_prefix, stmts_rust_always_return, to_pascal_case,
+    BlockLiveness, StmtLiveness, alloc_alpha_name, alpha_rename_stmts, analyze_stmts_liveness,
+    ensure_native_only, program_native_op_keys, program_type_keys, rust_unit_prefix,
+    to_pascal_case,
 };
 
 /// Default package clause used by `--emit-go` when no package name is given.
@@ -169,12 +170,7 @@ fn build_go_names(prog: &ResolvedProgram) -> GoNameAlloc {
         let name = alloc_go_suffix(helper, &mut used, "__");
         helper_names.insert((*helper).to_string(), name);
     }
-    let mut items: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for td in &u.types {
-            items.push((u.name.clone(), td.name.clone()));
-        }
-    }
+    let mut items = program_type_keys(prog);
     items.sort_unstable();
     let mut type_names = BTreeMap::new();
     for (uname, tname) in &items {
@@ -198,14 +194,7 @@ fn build_go_names(prog: &ResolvedProgram) -> GoNameAlloc {
         let name = alloc_go_suffix(&format!("{tbase}FromI32"), &mut used, "__");
         enum_from_i32_names.insert(key, name);
     }
-    let mut ops: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for op in &u.ops {
-            if matches!(op.body, OpBody::Native(_)) {
-                ops.push((u.name.clone(), op.name.clone()));
-            }
-        }
-    }
+    let mut ops = program_native_op_keys(prog);
     ops.sort_unstable();
     let mut op_names = BTreeMap::new();
     for (uname, oname) in ops {
@@ -432,157 +421,6 @@ fn go_local_ident(name: &str) -> String {
     }
 }
 
-fn alloc_go_name(raw: &str, used: &mut BTreeSet<String>) -> String {
-    let base = go_local_ident(raw);
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let mut n = 1usize;
-    loop {
-        let candidate = format!("{base}__{n}");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-fn rename_go_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Expr {
-    match expr {
-        Expr::Bool(b) => Expr::Bool(*b),
-        Expr::Int(n) => Expr::Int(*n),
-        Expr::Int64(n) => Expr::Int64(*n),
-        Expr::Ident(name) => Expr::Ident(env.get(name).cloned().unwrap_or_else(|| name.clone())),
-        Expr::Unary { op, expr } => Expr::Unary {
-            op: *op,
-            expr: Box::new(rename_go_expr(expr, env)),
-        },
-        Expr::Cast { target, expr } => Expr::Cast {
-            target: *target,
-            expr: Box::new(rename_go_expr(expr, env)),
-        },
-        Expr::Binary { op, lhs, rhs } => Expr::Binary {
-            op: *op,
-            lhs: Box::new(rename_go_expr(lhs, env)),
-            rhs: Box::new(rename_go_expr(rhs, env)),
-        },
-        Expr::Call { callee, args } => Expr::Call {
-            callee: callee.clone(),
-            args: args.iter().map(|a| rename_go_expr(a, env)).collect(),
-        },
-        Expr::StructLit { name, fields, .. } => Expr::StructLit {
-            name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(k, v)| (k.clone(), rename_go_expr(v, env)))
-                .collect(),
-            spread: None,
-        },
-        Expr::Field { base, field } => {
-            if let Expr::Ident(tname) = base.as_ref()
-                && !env.contains_key(tname)
-            {
-                return Expr::Field {
-                    base: base.clone(),
-                    field: field.clone(),
-                };
-            }
-            Expr::Field {
-                base: Box::new(rename_go_expr(base, env)),
-                field: field.clone(),
-            }
-        }
-    }
-}
-
-/// Alpha-rename every `let` binding to a function-unique Go identifier so
-/// same-block / parameter shadowing never triggers Go `redeclared in this block`
-/// and liveness stays exact across shadows.
-fn rename_go_stmts(
-    stmts: &[Stmt],
-    env: &mut BTreeMap<String, String>,
-    used: &mut BTreeSet<String>,
-) -> Vec<Stmt> {
-    let mut out = Vec::with_capacity(stmts.len());
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let {
-                name,
-                ty,
-                expr,
-                span,
-            } => {
-                let expr = rename_go_expr(expr, env);
-                let fresh = alloc_go_name(name, used);
-                env.insert(name.clone(), fresh.clone());
-                out.push(Stmt::Let {
-                    name: fresh,
-                    ty: ty.clone(),
-                    expr,
-                    span: *span,
-                });
-            }
-            Stmt::Assign { name, expr, span } => {
-                let target = env
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| go_local_ident(name));
-                out.push(Stmt::Assign {
-                    name: target,
-                    expr: rename_go_expr(expr, env),
-                    span: *span,
-                });
-            }
-            Stmt::Repeat { count, body, span } => {
-                out.push(Stmt::Repeat {
-                    count: *count,
-                    body: rename_go_stmts(body, &mut env.clone(), used),
-                    span: *span,
-                });
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                span,
-            } => {
-                let cond = rename_go_expr(cond, env);
-                out.push(Stmt::If {
-                    cond,
-                    then_body: rename_go_stmts(then_body, &mut env.clone(), used),
-                    else_body: rename_go_stmts(else_body, &mut env.clone(), used),
-                    span: *span,
-                });
-            }
-            Stmt::Match {
-                scrutinee,
-                arms,
-                span,
-            } => {
-                let scrutinee = rename_go_expr(scrutinee, env);
-                let arms = arms
-                    .iter()
-                    .map(|arm| MatchArm {
-                        patterns: arm.patterns.clone(),
-                        body: rename_go_stmts(&arm.body, &mut env.clone(), used),
-                        span: arm.span,
-                    })
-                    .collect();
-                out.push(Stmt::Match {
-                    scrutinee,
-                    arms,
-                    span: *span,
-                });
-            }
-            Stmt::Return { expr, span } => out.push(Stmt::Return {
-                expr: rename_go_expr(expr, env),
-                span: *span,
-            }),
-        }
-    }
-    out
-}
-
 pub(crate) fn go_type_for_resolved_in_program(prog: &ResolvedProgram, ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "bool".to_string(),
@@ -772,12 +610,13 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
             let mut params = Vec::with_capacity(op.params.len());
             for p in &op.params {
                 let rty = prog.resolve_type(u, &p.ty).expect("checked param type");
-                let pname = alloc_go_name(&p.name, &mut used);
+                let pname = alloc_alpha_name(&p.name, &mut used, go_local_ident);
                 env.insert(p.name.clone(), pname.clone());
                 params.push(format!("{pname} {}", type_name_resolved(&names, &rty)));
                 locals.insert(pname, rty);
             }
-            let stmts = rename_go_stmts(raw_stmts, &mut env, &mut used);
+            let stmts = alpha_rename_stmts(raw_stmts, &mut env, &mut used, go_local_ident);
+            let liveness = analyze_stmts_liveness(&stmts);
             let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
             let _ = writeln!(
                 out,
@@ -786,14 +625,13 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                 params.join(", "),
                 type_name_resolved(&names, &ret_rty)
             );
-            let empty_live = BTreeSet::new();
             GoFnGen {
                 prog,
                 unit: u,
                 names: &names,
             }
-            .emit_stmts(&mut out, &stmts, &mut locals, 1, &empty_live, 0);
-            if !stmts_rust_always_return(&stmts) {
+            .emit_stmts(&mut out, &stmts, &mut locals, 1, &liveness, 0);
+            if !liveness.always_returns {
                 out.push_str("\tpanic(\"unreachable\")\n");
             }
             out.push_str("}\n\n");
@@ -840,53 +678,47 @@ impl GoFnGen<'_> {
         stmts: &[Stmt],
         locals: &mut BTreeMap<String, ResolvedType>,
         indent: usize,
-        live_out: &BTreeSet<String>,
+        liveness: &BlockLiveness,
         repeat_depth: usize,
     ) {
         let pad = "\t".repeat(indent);
-        let prefix = reachable_prefix(stmts);
-        let (_, live_after) = compute_stmts_liveness(prefix, live_out);
-        for (idx, stmt) in prefix.iter().enumerate() {
-            let after = &live_after[idx];
-            match stmt {
-                Stmt::Let { name, ty, expr, .. } => {
+        for (stmt, info) in stmts.iter().zip(&liveness.stmts) {
+            match (stmt, info) {
+                (
+                    Stmt::Let { name, ty, expr, .. },
+                    &StmtLiveness::Let {
+                        init_live,
+                        writes_in_rest,
+                    },
+                ) => {
                     let rty = self
                         .prog
                         .resolve_type(self.unit, ty)
                         .expect("checked let type");
-                    let rest = &prefix[idx + 1..];
-                    let init_live = after.contains(name);
-                    let writes_in_rest = max_live_writes(name, rest, live_out);
+                    let init_val = if init_live {
+                        Some(self.emit_expr(expr, locals, PREC_TOP, false))
+                    } else {
+                        None
+                    };
                     locals.insert(name.clone(), rty.clone());
                     if !init_live && writes_in_rest == 0 {
                         continue;
                     }
-                    let lname = name;
                     let gotype = self.type_for_resolved(&rty);
-                    if init_live {
-                        let val = self.emit_expr(expr, locals, PREC_TOP, false);
-                        let _ = writeln!(out, "{pad}var {lname} {gotype} = {val}");
+                    if let Some(val) = init_val {
+                        let _ = writeln!(out, "{pad}var {name} {gotype} = {val}");
                     } else {
-                        let _ = writeln!(out, "{pad}var {lname} {gotype}");
+                        let _ = writeln!(out, "{pad}var {name} {gotype}");
                     }
                 }
-                Stmt::Assign { name, expr, .. } => {
-                    if !after.contains(name) || matches!(expr, Expr::Ident(rhs) if rhs == name) {
+                (Stmt::Assign { name, expr, .. }, &StmtLiveness::Assign { live }) => {
+                    if !live {
                         continue;
                     }
                     let val = self.emit_expr(expr, locals, PREC_TOP, false);
                     let _ = writeln!(out, "{pad}{name} = {val}");
                 }
-                Stmt::Repeat { count, body, .. } => {
-                    let mut loop_live = after.clone();
-                    loop {
-                        let (b_in, _) = compute_stmts_liveness(body, &loop_live);
-                        let before = loop_live.len();
-                        loop_live.extend(b_in);
-                        if loop_live.len() == before {
-                            break;
-                        }
-                    }
+                (Stmt::Repeat { count, body, .. }, StmtLiveness::Repeat { body: body_live }) => {
                     let iv = format!("_cairnI{repeat_depth}");
                     let _ = writeln!(out, "{pad}for {iv} := 0; {iv} < {count}; {iv}++ {{");
                     self.emit_stmts(
@@ -894,20 +726,28 @@ impl GoFnGen<'_> {
                         body,
                         &mut locals.clone(),
                         indent + 1,
-                        &loop_live,
+                        body_live,
                         repeat_depth + 1,
                     );
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                    ..
-                } => {
+                (
+                    Stmt::If {
+                        cond,
+                        then_body,
+                        else_body,
+                        ..
+                    },
+                    StmtLiveness::If {
+                        then_block,
+                        else_block,
+                    },
+                ) => {
                     let mut cur_cond = cond;
                     let mut cur_then = then_body;
                     let mut cur_else = else_body;
+                    let mut cur_then_live = then_block;
+                    let mut cur_else_live = else_block;
                     let mut first = true;
                     loop {
                         let c = self.emit_expr(cur_cond, locals, PREC_TOP, true);
@@ -922,25 +762,35 @@ impl GoFnGen<'_> {
                             cur_then,
                             &mut locals.clone(),
                             indent + 1,
-                            after,
+                            cur_then_live,
                             repeat_depth,
                         );
                         if cur_else.is_empty() {
                             let _ = writeln!(out, "{pad}}}");
                             break;
                         }
-                        if let [
-                            Stmt::If {
-                                cond: nc,
-                                then_body: nt,
-                                else_body: ne,
-                                ..
-                            },
-                        ] = cur_else.as_slice()
+                        if let (
+                            [
+                                Stmt::If {
+                                    cond: nc,
+                                    then_body: nt,
+                                    else_body: ne,
+                                    ..
+                                },
+                            ],
+                            [
+                                StmtLiveness::If {
+                                    then_block: ntl,
+                                    else_block: nel,
+                                },
+                            ],
+                        ) = (cur_else.as_slice(), cur_else_live.stmts.as_slice())
                         {
                             cur_cond = nc;
                             cur_then = nt;
                             cur_else = ne;
+                            cur_then_live = ntl;
+                            cur_else_live = nel;
                             continue;
                         }
                         let _ = writeln!(out, "{pad}}} else {{");
@@ -949,23 +799,26 @@ impl GoFnGen<'_> {
                             cur_else,
                             &mut locals.clone(),
                             indent + 1,
-                            after,
+                            cur_else_live,
                             repeat_depth,
                         );
                         let _ = writeln!(out, "{pad}}}");
                         break;
                     }
                 }
-                Stmt::Match {
-                    scrutinee, arms, ..
-                } => {
+                (
+                    Stmt::Match {
+                        scrutinee, arms, ..
+                    },
+                    StmtLiveness::Match { arms: arm_lives },
+                ) => {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
                             .expect("checked match scrutinee is enum");
                     let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false);
                     let _ = writeln!(out, "{pad}switch {sc} {{");
                     let last_idx = arms.len().saturating_sub(1);
-                    for (idx, arm) in arms.iter().enumerate() {
+                    for (idx, (arm, arm_live)) in arms.iter().zip(arm_lives).enumerate() {
                         let is_default = idx == last_idx
                             || arm
                                 .patterns
@@ -995,17 +848,18 @@ impl GoFnGen<'_> {
                             &arm.body,
                             &mut locals.clone(),
                             indent + 1,
-                            after,
+                            arm_live,
                             repeat_depth,
                         );
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
-                Stmt::Return { expr, .. } => {
+                (Stmt::Return { expr, .. }, StmtLiveness::Return) => {
                     let val = self.emit_expr(expr, locals, PREC_TOP, false);
                     let _ = writeln!(out, "{pad}return {val}");
                     break;
                 }
+                _ => unreachable!("liveness info aligns with statements"),
             }
         }
     }

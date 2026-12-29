@@ -17,10 +17,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::time::Instant;
+
 use cairn::check::{ResolvedProgram, check_program};
+use cairn::go_emit::emit_go_module;
 use cairn::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
 use cairn::parser::parse_unit;
 use cairn::proof_semantics::verify_proof_semantics;
+use cairn::py_emit::emit_py_module;
+use cairn::rust_emit::emit_rust_module;
 use cairn::smt::{SmtSolver, verify_program_smt};
 use cairn::ts_emit::emit_ts_module;
 
@@ -433,4 +438,289 @@ op same(a: Kw, b: Kw) -> bool
         ir.contains("extractvalue") && ir.contains("phi i1"),
         "expected struct equality extractvalue and short-circuit phi i1 in LLVM IR:\n{ir}"
     );
+}
+
+#[test]
+fn pr8b_all_four_emitters_shadowing_liveness_and_no_unused_mut() {
+    let src = r#"unit shadow4 v1
+
+op dead_shadow(cond: bool, x: i32) -> i32
+  budget mem <= 0B, steps <= 16
+  rule when true => out == x
+{
+  if cond {
+    let x: i32 = 2;
+    x = 3;
+  }
+  return x;
+}
+
+op live_inner_to_outer(cond: bool, c2: bool) -> i32
+  budget mem <= 0B, steps <= 16
+  rule when cond && c2 => out == 1
+  rule when cond && !c2 => out == 2
+  rule when !cond => out == 9
+{
+  let y: i32 = 9;
+  if cond {
+    let x: i32 = 0;
+    if c2 {
+      x = 1;
+    } else {
+      x = 2;
+    }
+    y = x;
+  }
+  return y;
+}
+
+op outer_write_before_dead_shadow(cond: bool) -> i32
+  budget mem <= 0B, steps <= 16
+  rule when cond => out == 7
+  rule when !cond => out == 5
+{
+  let x: i32 = 5;
+  if cond {
+    x = 7;
+    let x: i32 = 99;
+    x = 100;
+  }
+  return x;
+}
+
+op early_return_branch(cond: bool) -> i32
+  budget mem <= 0B, steps <= 16
+  rule when cond => out == 1
+  rule when !cond => out == 2
+{
+  let x: i32 = 0;
+  if cond {
+    x = 1;
+    return x;
+  }
+  x = 2;
+  return x;
+}
+
+op same_block_shadow(c: bool) -> i32
+  budget mem <= 0B, steps <= 16
+  rule when c => out == 21
+  rule when !c => out == 22
+{
+  let x: i32 = 0;
+  if c {
+    x = 1;
+  } else {
+    x = 2;
+  }
+  let y: i32 = x;
+  let x: i32 = 10;
+  x = 20;
+  return y + x;
+}
+"#;
+    let prog = parse_check(src);
+    let rs = emit_rust_module(&prog).expect("emit_rust_module");
+    let go = emit_go_module(&prog, "shadow4").expect("emit_go_module");
+    let py = emit_py_module(&prog).expect("emit_py_module");
+    let ts = emit_ts_module(&prog).expect("emit_ts_module");
+
+    // `dead_shadow` must elide the dead shadowed local in Rust and Go too.
+    let rs_dead_start = rs
+        .find("pub fn shadow4_dead_shadow")
+        .expect("rust dead_shadow");
+    let rs_live_start = rs
+        .find("pub fn shadow4_live_inner_to_outer")
+        .expect("rust live_inner_to_outer");
+    assert!(
+        !rs[rs_dead_start..rs_live_start].contains("let "),
+        "Rust dead_shadow must elide dead shadowed `let`:\n{}",
+        &rs[rs_dead_start..rs_live_start]
+    );
+    let go_dead_start = go.find("func Shadow4DeadShadow").expect("go dead_shadow");
+    let go_live_start = go
+        .find("func Shadow4LiveInnerToOuter")
+        .expect("go live_inner_to_outer");
+    assert!(
+        !go[go_dead_start..go_live_start].contains("var "),
+        "Go dead_shadow must elide dead shadowed `var`:\n{}",
+        &go[go_dead_start..go_live_start]
+    );
+
+    // Compile and execute Rust under `-D warnings` (proves both soundness of
+    // `live_inner_to_outer` and zero `unused_mut` on `early_return_branch`).
+    let tmp = TempDir::new("shadow4");
+    let rs_mod = tmp.path().join("shadow4.rs");
+    let rs_main = tmp.path().join("main.rs");
+    let rs_bin = tmp.path().join("runner");
+    fs::write(&rs_mod, &rs).expect("write rs mod");
+    fs::write(
+        &rs_main,
+        "mod shadow4;\nfn main() {\n\
+         assert_eq!(shadow4::shadow4_dead_shadow(true, 42), 42);\n\
+         assert_eq!(shadow4::shadow4_live_inner_to_outer(true, true), 1);\n\
+         assert_eq!(shadow4::shadow4_live_inner_to_outer(true, false), 2);\n\
+         assert_eq!(shadow4::shadow4_live_inner_to_outer(false, true), 9);\n\
+         assert_eq!(shadow4::shadow4_outer_write_before_dead_shadow(true), 7);\n\
+         assert_eq!(shadow4::shadow4_outer_write_before_dead_shadow(false), 5);\n\
+         assert_eq!(shadow4::shadow4_early_return_branch(true), 1);\n\
+         assert_eq!(shadow4::shadow4_early_return_branch(false), 2);\n\
+         assert_eq!(shadow4::shadow4_same_block_shadow(true), 21);\n\
+         assert_eq!(shadow4::shadow4_same_block_shadow(false), 22);\n\
+         }\n",
+    )
+    .expect("write rs main");
+    let compile = Command::new("rustc")
+        .args(["--edition=2024", "-D", "warnings", "-o"])
+        .arg(&rs_bin)
+        .arg(&rs_main)
+        .output()
+        .expect("run rustc");
+    assert!(
+        compile.status.success(),
+        "rustc -D warnings failed:\n{}\nRS:\n{rs}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&rs_bin).output().expect("run rs bin");
+    assert!(run.status.success(), "rust runner failed");
+
+    // Compile and execute Go if available.
+    if let Ok(ver) = Command::new("go").arg("version").output()
+        && ver.status.success()
+    {
+        let go_dir = tmp.path().join("gomod");
+        fs::create_dir_all(&go_dir).expect("mkdir go_dir");
+        fs::write(go_dir.join("go.mod"), "module shadow4\n\ngo 1.21\n").expect("write go.mod");
+        fs::write(go_dir.join("shadow4.go"), &go).expect("write shadow4.go");
+        fs::write(
+            go_dir.join("shadow4_test.go"),
+            "package shadow4\nimport \"testing\"\nfunc TestShadow4(t *testing.T) {\n\
+             if Shadow4DeadShadow(true, 42) != 42 { t.Fatal(\"dead\") }\n\
+             if Shadow4LiveInnerToOuter(true, true) != 1 { t.Fatal(\"live_tt\") }\n\
+             if Shadow4LiveInnerToOuter(true, false) != 2 { t.Fatal(\"live_tf\") }\n\
+             if Shadow4LiveInnerToOuter(false, true) != 9 { t.Fatal(\"live_ft\") }\n\
+             if Shadow4OuterWriteBeforeDeadShadow(true) != 7 { t.Fatal(\"ow_t\") }\n\
+             if Shadow4OuterWriteBeforeDeadShadow(false) != 5 { t.Fatal(\"ow_f\") }\n\
+             if Shadow4EarlyReturnBranch(true) != 1 { t.Fatal(\"er_t\") }\n\
+             if Shadow4EarlyReturnBranch(false) != 2 { t.Fatal(\"er_f\") }\n\
+             if Shadow4SameBlockShadow(true) != 21 { t.Fatal(\"sb_t\") }\n\
+             if Shadow4SameBlockShadow(false) != 22 { t.Fatal(\"sb_f\") }\n\
+             }\n",
+        )
+        .expect("write go test");
+        let go_run = Command::new("go")
+            .args(["test", "."])
+            .env("CGO_ENABLED", "0")
+            .current_dir(&go_dir)
+            .output()
+            .expect("run go test");
+        assert!(
+            go_run.status.success(),
+            "go test failed:\nstdout: {}\nstderr: {}\nGO:\n{go}",
+            String::from_utf8_lossy(&go_run.stdout),
+            String::from_utf8_lossy(&go_run.stderr)
+        );
+    }
+
+    // Execute Python if available.
+    if let Ok(ver) = Command::new("python3").arg("--version").output()
+        && ver.status.success()
+    {
+        let py_path = tmp.path().join("shadow4.py");
+        fs::write(&py_path, &py).expect("write py");
+        let py_run = Command::new("python3")
+            .args([
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); import shadow4 as m; \
+                 assert m.shadow4_dead_shadow(True, 42) == 42; \
+                 assert m.shadow4_live_inner_to_outer(True, True) == 1; \
+                 assert m.shadow4_live_inner_to_outer(True, False) == 2; \
+                 assert m.shadow4_live_inner_to_outer(False, True) == 9; \
+                 assert m.shadow4_outer_write_before_dead_shadow(True) == 7; \
+                 assert m.shadow4_outer_write_before_dead_shadow(False) == 5; \
+                 assert m.shadow4_early_return_branch(True) == 1; \
+                 assert m.shadow4_early_return_branch(False) == 2; \
+                 assert m.shadow4_same_block_shadow(True) == 21; \
+                 assert m.shadow4_same_block_shadow(False) == 22",
+            ])
+            .arg(tmp.path())
+            .output()
+            .expect("run python3");
+        assert!(
+            py_run.status.success(),
+            "python3 failed:\n{}\nPY:\n{py}",
+            String::from_utf8_lossy(&py_run.stderr)
+        );
+    }
+
+    // Execute TS if node is available.
+    if let Ok(ver) = Command::new("node").arg("--version").output()
+        && ver.status.success()
+    {
+        let ts_path = tmp.path().join("shadow4.ts");
+        let js_path = tmp.path().join("check.mjs");
+        fs::write(&ts_path, &ts).expect("write ts");
+        fs::write(
+            &js_path,
+            "import * as m from './shadow4.ts';\n\
+             const eq = (a, b, k) => { if (a !== b) throw new Error(`${k}: ${a} !== ${b}`); };\n\
+             eq(m.shadow4_dead_shadow(true, 42), 42, 'dead');\n\
+             eq(m.shadow4_live_inner_to_outer(true, true), 1, 'live_tt');\n\
+             eq(m.shadow4_live_inner_to_outer(true, false), 2, 'live_tf');\n\
+             eq(m.shadow4_live_inner_to_outer(false, true), 9, 'live_ft');\n\
+             eq(m.shadow4_outer_write_before_dead_shadow(true), 7, 'ow_t');\n\
+             eq(m.shadow4_outer_write_before_dead_shadow(false), 5, 'ow_f');\n\
+             eq(m.shadow4_early_return_branch(true), 1, 'er_t');\n\
+             eq(m.shadow4_early_return_branch(false), 2, 'er_f');\n\
+             eq(m.shadow4_same_block_shadow(true), 21, 'sb_t');\n\
+             eq(m.shadow4_same_block_shadow(false), 22, 'sb_f');\n",
+        )
+        .expect("write ts runner");
+        let ts_run = Command::new("node")
+            .arg(&js_path)
+            .output()
+            .expect("run node");
+        assert!(
+            ts_run.status.success(),
+            "node failed:\n{}\nTS:\n{ts}",
+            String::from_utf8_lossy(&ts_run.stderr)
+        );
+    }
+}
+
+#[test]
+fn pr8b_deep_nested_if_liveness_is_linear_across_all_emitters() {
+    // Depth-20 nested `if`/`else` with `let` bindings at every level:
+    // under the old O(K^2 * 2^D) `compute_stmts_liveness` + `max_live_writes`,
+    // this would blow up into millions of redundant AST traversals.
+    let mut src = String::from(
+        "unit deep_live v1\nop nested(x: i32) -> i32\n  budget mem <= 0B, steps <= 1000\n  rule when x == 0 => out == 20\n{\n  let acc: i32 = 0;\n",
+    );
+    let depth = 20usize;
+    for d in 0..depth {
+        src.push_str(&format!(
+            "  let t{d}: i32 = x + {d};\n  if t{d} >= 0 {{\n    acc = acc + 1;\n"
+        ));
+    }
+    src.push_str("    return acc;\n");
+    for _ in 0..depth {
+        src.push_str("  } else {\n    acc = acc + 2;\n  }\n");
+    }
+    src.push_str("  return acc;\n}\n");
+
+    let prog = parse_check(&src);
+    let start = Instant::now();
+    let rs = emit_rust_module(&prog).expect("emit rust");
+    let go = emit_go_module(&prog, "deeplive").expect("emit go");
+    let py = emit_py_module(&prog).expect("emit py");
+    let ts = emit_ts_module(&prog).expect("emit ts");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs() < 2,
+        "all 4 emitters on depth-{depth} nested if must stay linear (took {elapsed:?})"
+    );
+    assert!(rs.contains("deep_live_nested"));
+    assert!(go.contains("DeepLiveNested"));
+    assert!(py.contains("deep_live_nested"));
+    assert!(ts.contains("deep_live_nested"));
 }
