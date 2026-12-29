@@ -1710,7 +1710,14 @@ fn verify_op_smt(
     }
     match verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Nia) {
         Ok(()) => Ok(()),
-        Err(e) if e.contains("COUNTEREXAMPLE:") || e.contains("VACUOUS RULE:") => Err(e),
+        Err(e)
+            if e.contains("COUNTEREXAMPLE:")
+                || e.contains("VACUOUS RULE:")
+                || e.contains("TAUTOLOGICAL RULE:")
+                || e.contains("SMT ENCODING ERROR:") =>
+        {
+            Err(e)
+        }
         Err(_) => verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv),
     }
 }
@@ -2249,26 +2256,7 @@ fn format_witness(
     params: &[ParamLeaf],
     outs: &[TypedLeaf],
 ) -> String {
-    let mut vals: BTreeMap<String, String> = BTreeMap::new();
-    for line in stdout.lines().skip(1) {
-        let mut s = line.trim();
-        while s.starts_with("((") {
-            s = &s[1..];
-        }
-        if let Some(inner) = s.strip_prefix('(') {
-            let inner = inner.trim_end_matches(')');
-            // Re-attach one `)` if the value was a parenthesized unary neg like `(- 42)`.
-            if let Some((k, rest)) = inner.split_once(char::is_whitespace) {
-                let raw_val = rest.trim();
-                let decoded = if let Some(neg) = raw_val.strip_prefix("(- ") {
-                    format!("-{}", neg.trim().trim_end_matches(')'))
-                } else {
-                    decode_smt_atom(raw_val)
-                };
-                vals.insert(k.to_string(), decoded);
-            }
-        }
-    }
+    let vals = parse_smt_values(stdout);
     let mut s = String::new();
     for (label, sym, ty) in params {
         let v = vals.get(sym).map_or("?", String::as_str);
@@ -2469,7 +2457,9 @@ fn verify_protocol_smt(
         SmtLogic::Nia,
     ) {
         Ok(record) => Ok(record),
-        Err(e) if e.contains("PROTOCOL COUNTEREXAMPLE:") => Err(e),
+        Err(e) if e.contains("PROTOCOL COUNTEREXAMPLE:") || e.contains("SMT ENCODING ERROR:") => {
+            Err(e)
+        }
         Err(_) => verify_protocol_smt_with_logic(
             prog,
             unit,
