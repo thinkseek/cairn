@@ -230,8 +230,8 @@ fn bmc_catches_all_three_prefixed_spawn_hot_path_protocol_bugs() {
     // Bug #1 (spawn-node/result/submit.go): Abandon leaves lease in FinishedPending
     // so subsequent heartbeats extend PG grace_until_ms for 210s.
     let bug1 = base.replacen(
-        "            node: NodeState.Idle,\n            pg_epoch: s.pg_epoch,\n            node_epoch: s.node_epoch,\n            grant_confirmed: s.grant_confirmed,\n            grace_expired: s.grace_expired,\n            attempts: s.attempts,\n            confirmed_runs: s.confirmed_runs,\n            split_brain: s.split_brain,\n            grace_extended_after_abandon: s.grace_extended_after_abandon,\n            blind_completed_held: s.blind_completed_held,\n            abandoned_local: true",
-        "            node: NodeState.FinishedPending,\n            pg_epoch: s.pg_epoch,\n            node_epoch: s.node_epoch,\n            grant_confirmed: s.grant_confirmed,\n            grace_expired: s.grace_expired,\n            attempts: s.attempts,\n            confirmed_runs: s.confirmed_runs,\n            split_brain: s.split_brain,\n            grace_extended_after_abandon: s.grace_extended_after_abandon,\n            blind_completed_held: s.blind_completed_held,\n            abandoned_local: true",
+        "if abandon {\n        return LeaseProtoState { node: NodeState.Idle,",
+        "if abandon {\n        return LeaseProtoState { node: NodeState.FinishedPending,",
         1,
     );
     assert_ne!(bug1, base, "bug1 patch must apply");
@@ -249,8 +249,8 @@ fn bmc_catches_all_three_prefixed_spawn_hot_path_protocol_bugs() {
     // Bug #2 (Spawn/schema.sql): `grant_lost` refunds `attempts - 1` even for a
     // previously confirmed lease (`grant_confirmed == true`) dropped after self-fence.
     let bug2 = base.replacen(
-        "        let next_attempts: i32 = s.attempts;\n        if !s.grant_confirmed {\n            next_attempts = s.attempts - 1;\n        }",
-        "        let next_attempts: i32 = s.attempts - 1;",
+        "if !s.grant_confirmed { attempts = attempts - 1; }",
+        "attempts = attempts - 1;",
         1,
     );
     assert_ne!(bug2, base, "bug2 patch must apply");
