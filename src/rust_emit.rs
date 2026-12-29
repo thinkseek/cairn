@@ -65,6 +65,43 @@ pub fn rust_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
+/// Program-wide injective, collision-free Rust type names for all nominal
+/// types, preserving legacy `rust_type_name` spellings when collision-free.
+pub fn rust_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+    let mut items: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for td in &u.types {
+            items.push((u.name.clone(), td.name.clone()));
+        }
+    }
+    items.sort_unstable();
+    let mut used = BTreeSet::new();
+    let mut assigned = BTreeMap::new();
+    for (uname, tname) in items {
+        let base = rust_type_name(&uname, &tname);
+        let mut cand = base.clone();
+        let mut n = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{base}__{n}");
+            n += 1;
+        }
+        assigned.insert((uname, tname), cand);
+    }
+    assigned
+}
+
+/// Injective, collision-free Rust type name across the whole program.
+pub fn rust_type_name_in_program(
+    prog: &ResolvedProgram,
+    unit_name: &str,
+    type_name: &str,
+) -> String {
+    rust_type_name_map(prog)
+        .get(&(unit_name.to_string(), type_name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| rust_type_name(unit_name, type_name))
+}
+
 /// Deterministic Rust function name for a native Cairn op.
 pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
@@ -74,10 +111,8 @@ pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
 /// ops, keeping legacy `rust_op_name` spellings when collision-free.
 pub fn rust_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
     let mut used: BTreeSet<String> = BTreeSet::new();
-    for u in &prog.units {
-        for td in &u.types {
-            used.insert(rust_type_name(&u.name, &td.name));
-        }
+    for t in rust_type_name_map(prog).values() {
+        used.insert(t.clone());
     }
     for helper in [
         "cairn_i32_div",
@@ -127,6 +162,9 @@ pub(crate) fn rust_ident(name: &str) -> String {
     // user identifiers already starting with `cairn_` are prefixed with
     // `cairn_u_` first. That keeps `self`/`cairn_self` and `type`/`cairn_u_...`
     // distinct instead of colliding on the escape prefix.
+    if name == "_" {
+        return "cairn_u__".to_string();
+    }
     if name.starts_with("cairn_") {
         return format!("cairn_u_{name}");
     }
@@ -148,6 +186,24 @@ fn rust_unused_ident(name: &str) -> String {
     } else {
         format!("_{name}")
     }
+}
+
+/// Allocate a Rust local/parameter spelling that never shadows an emitted
+/// op/helper function name. Renamed spellings live under the dedicated
+/// `cairn_l_` prefix, which `rust_ident` can never produce from any raw name,
+/// keeping the mapping injective.
+fn rust_fn_local_name(name: &str, reserved: &BTreeSet<String>) -> String {
+    let base = rust_ident(name);
+    if !reserved.contains(&base) {
+        return base;
+    }
+    let mut cand = format!("cairn_l_{base}");
+    let mut n = 1usize;
+    while reserved.contains(&cand) {
+        cand = format!("cairn_l_{base}_{n}");
+        n += 1;
+    }
+    cand
 }
 
 fn format_rust_i32(n: i32) -> String {
@@ -196,14 +252,18 @@ fn format_rust_i64(n: i64) -> String {
     grouped
 }
 
-fn rust_type_for_resolved(ty: &ResolvedType) -> String {
+fn rust_type_for_resolved(
+    ty: &ResolvedType,
+    type_names: &BTreeMap<(String, String), String>,
+) -> String {
     match ty {
         ResolvedType::Bool => "bool".to_string(),
         ResolvedType::I32 => "i32".to_string(),
         ResolvedType::I64 => "i64".to_string(),
-        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
-            rust_type_name(unit, name)
-        }
+        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => type_names
+            .get(&(unit.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_else(|| rust_type_name(unit, name)),
     }
 }
 
@@ -242,10 +302,14 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
         .collect();
     let _ = writeln!(out, "// Canonical units: {}\n", units.join(", "));
 
+    let type_names = rust_type_name_map(prog);
     let mut types_out = String::new();
     for u in &prog.units {
         for td in &u.types {
-            let rname = rust_type_name(&u.name, &td.name);
+            let rname = type_names
+                .get(&(u.name.clone(), td.name.clone()))
+                .cloned()
+                .unwrap_or_else(|| rust_type_name(&u.name, &td.name));
             match &td.kind {
                 TypeKind::Enum { variants } => {
                     let _ = writeln!(
@@ -282,7 +346,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                             types_out,
                             "    pub {}: {},",
                             rust_ident(&f.name),
-                            rust_type_for_resolved(&rty)
+                            rust_type_for_resolved(&rty, &type_names)
                         );
                     }
                     let _ = writeln!(types_out, "}}\n");
@@ -293,6 +357,17 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
 
     let divrem_flags: Cell<(bool, bool, bool, bool)> = Cell::new((false, false, false, false));
     let op_names = rust_op_name_map(prog);
+    let mut reserved: BTreeSet<String> = op_names.values().cloned().collect();
+    for helper in [
+        "cairn_i32_div",
+        "cairn_i32_rem",
+        "cairn_i64_div",
+        "cairn_i64_rem",
+        "_cairn_i32",
+        "_cairn_i64",
+    ] {
+        reserved.insert(helper.to_string());
+    }
     let mut ops_out = String::new();
     for u in &prog.units {
         for op in &u.ops {
@@ -309,19 +384,20 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                 let referenced = live_in.contains(&p.name) || live_writes > 0;
                 let assigned = live_writes > 0;
                 let base = if referenced {
-                    rust_ident(&p.name)
+                    rust_fn_local_name(&p.name, &reserved)
                 } else {
-                    rust_unused_ident(&p.name)
+                    rust_unused_ident(&rust_ident(&p.name))
                 };
                 locals.insert(p.name.clone(), rty.clone());
                 param_meta.push((referenced, assigned, base, rty));
             }
-            let mut used_names: BTreeSet<String> = param_meta
-                .iter()
-                .filter(|(referenced, _, _, _)| *referenced)
-                .map(|(_, _, base, _)| base.clone())
-                .collect();
-            collect_local_rust_names(stmts, &mut used_names);
+            let mut used_names: BTreeSet<String> = reserved.clone();
+            for (referenced, _, base, _) in &param_meta {
+                if *referenced {
+                    used_names.insert(base.clone());
+                }
+            }
+            collect_local_rust_names(stmts, &mut used_names, &reserved);
             let params: Vec<String> = param_meta
                 .into_iter()
                 .map(|(referenced, assigned, base, rty)| {
@@ -337,7 +413,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                         candidate
                     };
                     let kw = if assigned { "mut " } else { "" };
-                    format!("{kw}{pname}: {}", rust_type_for_resolved(&rty))
+                    format!("{kw}{pname}: {}", rust_type_for_resolved(&rty, &type_names))
                 })
                 .collect();
             let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
@@ -349,13 +425,15 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                 ops_out,
                 "pub fn {fname}({}) -> {} {{",
                 params.join(", "),
-                rust_type_for_resolved(&ret_rty)
+                rust_type_for_resolved(&ret_rty, &type_names)
             );
             let always_returns = stmts_rust_always_return(stmts);
             RustFnGen {
                 prog,
                 unit: u,
                 op_names: &op_names,
+                type_names: &type_names,
+                reserved: &reserved,
                 divrem: &divrem_flags,
             }
             .emit_stmts(
@@ -402,27 +480,31 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
     Ok(out)
 }
 
-fn collect_local_rust_names(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+fn collect_local_rust_names(
+    stmts: &[Stmt],
+    out: &mut BTreeSet<String>,
+    reserved: &BTreeSet<String>,
+) {
     for stmt in stmts {
         match stmt {
             Stmt::Let { name, .. } => {
-                out.insert(rust_ident(name));
+                out.insert(rust_fn_local_name(name, reserved));
             }
             Stmt::Assign { name, .. } => {
-                out.insert(rust_ident(name));
+                out.insert(rust_fn_local_name(name, reserved));
             }
-            Stmt::Repeat { body, .. } => collect_local_rust_names(body, out),
+            Stmt::Repeat { body, .. } => collect_local_rust_names(body, out, reserved),
             Stmt::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                collect_local_rust_names(then_body, out);
-                collect_local_rust_names(else_body, out);
+                collect_local_rust_names(then_body, out, reserved);
+                collect_local_rust_names(else_body, out, reserved);
             }
             Stmt::Match { arms, .. } => {
                 for arm in arms {
-                    collect_local_rust_names(&arm.body, out);
+                    collect_local_rust_names(&arm.body, out, reserved);
                 }
             }
             Stmt::Return { .. } => {}
@@ -648,10 +730,23 @@ struct RustFnGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
     op_names: &'a BTreeMap<(String, String), String>,
+    type_names: &'a BTreeMap<(String, String), String>,
+    reserved: &'a BTreeSet<String>,
     divrem: &'a Cell<(bool, bool, bool, bool)>,
 }
 
 impl<'a> RustFnGen<'a> {
+    fn local_name(&self, raw: &str) -> String {
+        rust_fn_local_name(raw, self.reserved)
+    }
+
+    fn type_name(&self, unit: &str, name: &str) -> String {
+        self.type_names
+            .get(&(unit.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| rust_type_name(unit, name))
+    }
+
     fn emit_stmts(
         &self,
         out: &mut String,
@@ -693,20 +788,20 @@ impl<'a> RustFnGen<'a> {
                     if !init_live && writes_in_rest == 0 {
                         continue;
                     }
-                    let lname = rust_ident(name);
+                    let lname = self.local_name(name);
                     let needs_mut = (u8::from(init_live) + writes_in_rest) >= 2;
                     let kw = if needs_mut { "mut " } else { "" };
                     if let Some(val) = init_val {
                         let _ = writeln!(
                             out,
                             "{pad}let {kw}{lname}: {} = {val};",
-                            rust_type_for_resolved(&rty)
+                            rust_type_for_resolved(&rty, self.type_names)
                         );
                     } else {
                         let _ = writeln!(
                             out,
                             "{pad}let {kw}{lname}: {};",
-                            rust_type_for_resolved(&rty)
+                            rust_type_for_resolved(&rty, self.type_names)
                         );
                     }
                 }
@@ -715,7 +810,7 @@ impl<'a> RustFnGen<'a> {
                         continue;
                     }
                     let val = self.emit_expr(expr, locals, PREC_TOP, false);
-                    let _ = writeln!(out, "{pad}{} = {val};", rust_ident(name));
+                    let _ = writeln!(out, "{pad}{} = {val};", self.local_name(name));
                 }
                 Stmt::Repeat { count, body, .. } => {
                     let mut loop_live = after.clone();
@@ -808,7 +903,7 @@ impl<'a> RustFnGen<'a> {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
                             .expect("checked match scrutinee is enum");
-                    let r_enum = rust_type_name(&enum_unit, &enum_name);
+                    let r_enum = self.type_name(&enum_unit, &enum_name);
                     let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false);
                     let all_return =
                         !arms.is_empty() && arms.iter().all(|a| stmts_rust_always_return(&a.body));
@@ -860,7 +955,7 @@ impl<'a> RustFnGen<'a> {
     }
 
     fn emit_enum_variant(&self, unit: &str, name: &str, variant: &str) -> String {
-        format!("{}::{}", rust_type_name(unit, name), rust_ident(variant))
+        format!("{}::{}", self.type_name(unit, name), rust_ident(variant))
     }
 
     fn emit_expr(
@@ -882,7 +977,7 @@ impl<'a> RustFnGen<'a> {
                 format!("({})", format_rust_i64(*n))
             }
             Expr::Int64(n) => format_rust_i64(*n),
-            Expr::Ident(name) if locals.contains_key(name) => rust_ident(name),
+            Expr::Ident(name) if locals.contains_key(name) => self.local_name(name),
             Expr::Ident(name) => {
                 let (rty, _) = self
                     .prog
@@ -1107,7 +1202,7 @@ impl<'a> RustFnGen<'a> {
                         )
                     })
                     .collect();
-                let lit = format!("{} {{ {} }}", rust_type_name(owner, name), inits.join(", "));
+                let lit = format!("{} {{ {} }}", self.type_name(owner, name), inits.join(", "));
                 if in_if_cond || parent_prec >= PREC_ATOM {
                     format!("({lit})")
                 } else {

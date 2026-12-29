@@ -196,6 +196,7 @@
         "src/ts_emit.rs",
         "src/verified_kernel.rs",
         "src/verify.rs",
+        "tests/audit64_hardening.rs",
         "tests/budget_semantics.rs",
         "tests/canonical_ir.rs",
         "tests/casts_and_match.rs",
@@ -235,6 +236,7 @@
         "agents": [],
         "commits": [],
         "tests": [
+          "tests/audit64_hardening.rs",
           "tests/budget_semantics.rs",
           "tests/canonical_ir.rs",
           "tests/casts_and_match.rs",

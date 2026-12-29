@@ -686,7 +686,14 @@ op eq_counted_calls(flag: bool) -> bool
     }
 
     let ext_c_src = r#"
-#include "cairn.h"
+#include <stdbool.h>
+#include <stdint.h>
+enum { CAIRN_STRUCT_EQ_OK_MODE_IDLE = 0, CAIRN_STRUCT_EQ_OK_MODE_RUN = 1 };
+typedef struct cairn_struct_eq_ok_Pair {
+  bool flag;
+  int32_t val;
+  int32_t mode;
+} cairn_struct_eq_ok_Pair;
 static int32_t g_eval_calls = 0;
 cairn_struct_eq_ok_Pair c_ext_pair(bool flag) {
   if (flag) {
@@ -827,7 +834,12 @@ op run(flag: bool) -> Pair
 "#,
             Some(
                 r#"
-#include "cairn.h"
+#include <stdbool.h>
+#include <stdint.h>
+typedef struct cairn_seq_bad_ext_Pair {
+  bool flag;
+  int32_t val;
+} cairn_seq_bad_ext_Pair;
 cairn_seq_bad_ext_Pair c_bad_make(bool flag) {
   return (cairn_seq_bad_ext_Pair){ .flag = flag, .val = 99 };
 }
@@ -965,7 +977,7 @@ op proj_local_box(Box: Box) -> bool
 // ---------------------------------------------------------------------------
 
 #[test]
-fn extern_c_outside_out_dir_can_include_generated_cairn_h_under_require_real() {
+fn extern_c_outside_out_dir_compiles_under_require_real() {
     let src = r#"
 unit ext_hdr v1
 type Verdict = { allowed: bool, code: i32 }
@@ -983,7 +995,12 @@ op check(allowed: bool) -> Verdict
 "#;
 
     let good_c = r#"
-#include "cairn.h"
+#include <stdbool.h>
+#include <stdint.h>
+typedef struct cairn_ext_hdr_Verdict {
+  bool allowed;
+  int32_t code;
+} cairn_ext_hdr_Verdict;
 
 cairn_ext_hdr_Verdict c_eval_verdict(cairn_ext_hdr_Verdict v) {
   if (!v.allowed) {
@@ -995,7 +1012,12 @@ cairn_ext_hdr_Verdict c_eval_verdict(cairn_ext_hdr_Verdict v) {
 "#;
 
     let bad_c = r#"
-#include "cairn.h"
+#include <stdbool.h>
+#include <stdint.h>
+typedef struct cairn_ext_hdr_Verdict {
+  bool allowed;
+  int32_t code;
+} cairn_ext_hdr_Verdict;
 
 cairn_ext_hdr_Verdict c_eval_verdict(cairn_ext_hdr_Verdict v) {
   cairn_ext_hdr_Verdict out = { .allowed = true, .code = v.code };
@@ -1018,7 +1040,7 @@ cairn_ext_hdr_Verdict c_eval_verdict(cairn_ext_hdr_Verdict v) {
         let ok_ctx = format!("ext_hdr good ({})", mode.label());
         assert!(
             ok_out.status.success(),
-            "{ok_ctx}: expected RequireReal build with external #include \"cairn.h\" to pass:\n{}",
+            "{ok_ctx}: expected RequireReal build with external implementation to pass:\n{}",
             combined_output(&ok_out)
         );
         let proof = assert_proof_backend(&out_dir, mode, &ok_ctx);

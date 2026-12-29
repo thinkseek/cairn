@@ -441,9 +441,15 @@ fn c_preprocessor_directives_fail_closed() {
             "preprocessor case #{idx} must fail closed, got {res:?}"
         );
     }
-    // Benign #include directives remain accepted.
-    let ok = "#include <stdint.h>\n#include \"stdint.h\"\nint32_t ext_f(int32_t x) { return 0; }\n";
-    semantic_check_source(ok, rule0).expect("benign includes must be accepted");
+    // Quoted includes are always rejected (they could rename macros/symbols).
+    let quoted = "#include \"stdint.h\"\nint32_t ext_f(int32_t x) { return 0; }\n";
+    assert!(
+        semantic_check_source(quoted, rule0).is_err(),
+        "quoted #include must fail closed"
+    );
+    // Only pure standard system allowlist headers are accepted.
+    let ok = "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <limits.h>\nint32_t ext_f(int32_t x) { return 0; }\n";
+    semantic_check_source(ok, rule0).expect("benign standard includes must be accepted");
 }
 
 #[test]
@@ -452,24 +458,24 @@ fn c_static_linkage_and_duplicate_definitions() {
 
 op extern "c" f as "ext_f"(x: i32) -> i32
   budget mem <= 64B, steps <= 8
-  rule when true => out == x + 1
+  rule when true => out == 0
 "#;
     let prog = parse_check(ca);
     let global = r#"#include <stdint.h>
-int32_t ext_f(int32_t x) { return x + 1; }
+int32_t ext_f(int32_t x) { return 0; }
 "#;
     let local_shadow = r#"#include <stdint.h>
-static int32_t ext_f(int32_t x) { return x + 99; }
+static int32_t ext_f(int32_t x) { return x == 0 ? 1 : 0; }
 "#;
     let with_static_helper = r#"#include <stdint.h>
-static int32_t helper(int32_t x) { return x + 1; }
+static int32_t helper(int32_t x) { return 0; }
 int32_t ext_f(int32_t x) { return helper(x); }
 "#;
     let static_only = r#"#include <stdint.h>
-static int32_t ext_f(int32_t x) { return x + 1; }
+static int32_t ext_f(int32_t x) { return 0; }
 "#;
     let duplicate = r#"#include <stdint.h>
-int32_t ext_f(int32_t x) { return x + 1; }
+int32_t ext_f(int32_t x) { return 0; }
 "#;
 
     // Global definition always wins over a same-named static definition in

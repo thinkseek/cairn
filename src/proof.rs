@@ -21,7 +21,7 @@ use crate::verified_kernel::{
     CairnKernelPolicyMode, CairnKernelProofStatus, cairn_kernel_check_extern_policy,
     cairn_kernel_decide_proof_verdict, embedded_kernel_sha256, verify_kernel_invariants,
 };
-use crate::verify::{Domain, ExternPolicy, op_param_domains};
+use crate::verify::{Domain, ExternPolicy, nofollow_nonblock_flags, op_param_domains};
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
 pub const PROOF_SUMMARY_SCHEMA: &str = "cairn.proof-summary.v1";
@@ -616,7 +616,17 @@ fn read_regular_bytes(path: &Path, max_bytes: u64) -> Result<Result<Vec<u8>, Pro
             ),
         }));
     }
-    let file = match fs::File::open(path) {
+    #[cfg(unix)]
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow_nonblock_flags())
+            .open(path)
+    };
+    #[cfg(not(unix))]
+    let opened = fs::File::open(path);
+    let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return Ok(Err(ProofStatus::MissingArtifact {
@@ -1285,6 +1295,126 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
     Some(false)
 }
 
+/// Only pure standard system headers are accepted in proof-bound C sources;
+/// quoted includes and arbitrary headers could rename macros/symbols or
+/// override constants and are rejected fail-closed.
+pub(crate) fn c_source_include_error(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut line_start = true;
+    let mut in_block = false;
+    let mut line = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_block {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block = false;
+                i += 2;
+            } else {
+                if b == b'\n' {
+                    line += 1;
+                    line_start = true;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\n' {
+            line += 1;
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if line_start && matches!(b, b' ' | b'\t' | b'\r') {
+            i += 1;
+            continue;
+        }
+        if line_start && b == b'#' {
+            let mut j = i + 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                j += 1;
+            }
+            let dstart = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let directive = &text[dstart..j];
+            let mut k = j;
+            while k < bytes.len() && bytes[k] != b'\n' {
+                k += 1;
+            }
+            let rest = text[j..k].trim();
+            if directive == "include" {
+                if rest.starts_with('"') {
+                    return Some(format!(
+                        "line {line}: quoted C `#include \"...\"` directive `{rest}` is not supported"
+                    ));
+                }
+                let Some(after) = rest.strip_prefix('<') else {
+                    return Some(format!(
+                        "line {line}: malformed C `#include` directive `{rest}`"
+                    ));
+                };
+                let Some(pos) = after.find('>') else {
+                    return Some(format!(
+                        "line {line}: malformed C `#include` directive `{rest}`"
+                    ));
+                };
+                let header = &after[..pos];
+                let tail = after[pos + 1..].trim_start();
+                if !(tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")) {
+                    return Some(format!(
+                        "line {line}: malformed C `#include` directive `{rest}`"
+                    ));
+                }
+                if !matches!(header, "stdint.h" | "stdbool.h" | "stddef.h" | "limits.h") {
+                    return Some(format!(
+                        "line {line}: unsupported C system header `#include <{header}>`"
+                    ));
+                }
+            }
+            line_start = false;
+            i = k;
+            continue;
+        }
+        line_start = false;
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    line_start = true;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn extern_symbol_defined_in_input(bytes: &[u8], sym: &str) -> bool {
     if sym.is_empty() {
         return false;
@@ -1295,6 +1425,9 @@ pub fn extern_symbol_defined_in_input(bytes: &[u8], sym: &str) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
+    if c_source_include_error(text).is_some() {
+        return false;
+    }
     let stripped = strip_c_comments_and_strings(text);
     text_defines_symbol(&stripped, sym)
 }
@@ -1688,6 +1821,17 @@ fn verify_chain(
             });
         }
         resolved_inputs.push(bytes);
+    }
+    // Fail closed on any bound C source with quoted/non-allowlisted includes
+    // before symbol/coverage or semantic checks can ignore them.
+    for bytes in &resolved_inputs {
+        if let Ok(text) = std::str::from_utf8(bytes)
+            && let Some(err) = c_source_include_error(text)
+        {
+            return Ok(ProofStatus::Malformed {
+                reason: format!("unsupported C preprocessor include in extern input: {err}"),
+            });
+        }
     }
     if require_real_chain && !declared_externs.is_empty() {
         if chain.extern_inputs.is_empty() {

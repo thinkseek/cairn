@@ -29,6 +29,39 @@ pub fn py_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
+/// Program-wide injective, collision-free Python type names for all nominal
+/// types, preserving legacy spellings when collision-free.
+pub fn py_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+    let mut items: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for td in &u.types {
+            items.push((u.name.clone(), td.name.clone()));
+        }
+    }
+    items.sort_unstable();
+    let mut used = BTreeSet::new();
+    let mut assigned = BTreeMap::new();
+    for (uname, tname) in items {
+        let base = py_type_name(&uname, &tname);
+        let mut cand = base.clone();
+        let mut n = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{base}__{n}");
+            n += 1;
+        }
+        assigned.insert((uname, tname), cand);
+    }
+    assigned
+}
+
+/// Injective, collision-free Python type name across the whole program.
+pub fn py_type_name_in_program(prog: &ResolvedProgram, unit_name: &str, type_name: &str) -> String {
+    py_type_name_map(prog)
+        .get(&(unit_name.to_string(), type_name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| py_type_name(unit_name, type_name))
+}
+
 /// Deterministic Python function name for a native Cairn op.
 pub fn py_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
@@ -38,10 +71,8 @@ pub fn py_op_name(unit_name: &str, op_name: &str) -> String {
 /// ops, preserving legacy spellings when collision-free.
 pub fn py_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
     let mut used: BTreeSet<String> = BTreeSet::new();
-    for u in &prog.units {
-        for td in &u.types {
-            used.insert(py_type_name(&u.name, &td.name));
-        }
+    for t in py_type_name_map(prog).values() {
+        used.insert(t.clone());
     }
     for helper in [
         "_cairn_i32",
@@ -107,13 +138,17 @@ fn py_ident(name: &str) -> String {
     }
 }
 
-fn py_type_for_resolved(ty: &ResolvedType) -> String {
+fn py_type_for_resolved(
+    ty: &ResolvedType,
+    type_names: &BTreeMap<(String, String), String>,
+) -> String {
     match ty {
         ResolvedType::Bool => "bool".to_string(),
         ResolvedType::I32 | ResolvedType::I64 => "int".to_string(),
-        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
-            py_type_name(unit, name)
-        }
+        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => type_names
+            .get(&(unit.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_else(|| py_type_name(unit, name)),
     }
 }
 
@@ -328,9 +363,13 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
     }
 
     let op_names = py_op_name_map(prog);
+    let type_names = py_type_name_map(prog);
     for u in &prog.units {
         for td in &u.types {
-            let pname = py_type_name(&u.name, &td.name);
+            let pname = type_names
+                .get(&(u.name.clone(), td.name.clone()))
+                .cloned()
+                .unwrap_or_else(|| py_type_name(&u.name, &td.name));
             global_names.insert(pname.clone());
             match &td.kind {
                 TypeKind::Enum { variants } => {
@@ -355,7 +394,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                                 out,
                                 "    {}: {}",
                                 py_ident(&f.name),
-                                py_type_for_resolved(&rty)
+                                py_type_for_resolved(&rty, &type_names)
                             );
                         }
                     }
@@ -387,7 +426,10 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                 let pname = alloc_py_name(&p.name, &mut used);
                 env.insert(p.name.clone(), pname.clone());
                 in_scope.insert(pname.clone());
-                params.push(format!("{pname}: {}", py_type_for_resolved(&rty)));
+                params.push(format!(
+                    "{pname}: {}",
+                    py_type_for_resolved(&rty, &type_names)
+                ));
                 param_meta.push((pname, rty));
             }
             let stmts = rename_stmts(raw_stmts, &mut env, &mut used);
@@ -402,7 +444,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                 out,
                 "def {fname}({}) -> {}:",
                 params.join(", "),
-                py_type_for_resolved(&ret_rty)
+                py_type_for_resolved(&ret_rty, &type_names)
             );
             let mut var_types = BTreeMap::new();
             for (pname, rty) in &param_meta {
@@ -417,6 +459,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                 prog,
                 unit: u,
                 op_names: &op_names,
+                type_names: &type_names,
                 used: &mut used,
             };
             py_gen.emit_stmts(
@@ -440,10 +483,17 @@ struct PyFnGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
     op_names: &'a BTreeMap<(String, String), String>,
+    type_names: &'a BTreeMap<(String, String), String>,
     used: &'a mut BTreeSet<String>,
 }
 
 impl<'a> PyFnGen<'a> {
+    fn type_name(&self, unit: &str, name: &str) -> String {
+        self.type_names
+            .get(&(unit.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| py_type_name(unit, name))
+    }
     fn emit_block(
         &mut self,
         out: &mut String,
@@ -570,7 +620,7 @@ impl<'a> PyFnGen<'a> {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, var_types)
                             .expect("checked match scrutinee is enum");
-                    let py_enum = py_type_name(&enum_unit, &enum_name);
+                    let py_enum = self.type_name(&enum_unit, &enum_name);
                     let sc = self.emit_expr(scrutinee, in_scope, var_types, PREC_TOP);
                     let mvar = alloc_py_name("cairn_tmp_match", self.used);
                     let _ = writeln!(out, "{pad}{mvar} = {sc}");
@@ -624,7 +674,7 @@ impl<'a> PyFnGen<'a> {
     }
 
     fn emit_enum_variant(&self, unit: &str, name: &str, variant: &str) -> String {
-        format!("{}.{}", py_type_name(unit, name), py_ident(variant))
+        format!("{}.{}", self.type_name(unit, name), py_ident(variant))
     }
 
     fn emit_expr(
@@ -829,7 +879,7 @@ impl<'a> PyFnGen<'a> {
                         )
                     })
                     .collect();
-                format!("{}({})", py_type_name(owner, name), inits.join(", "))
+                format!("{}({})", self.type_name(owner, name), inits.join(", "))
             }
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
