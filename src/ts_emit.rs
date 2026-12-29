@@ -721,6 +721,12 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
     let mut body = String::new();
     let mut eq_structs = BTreeSet::new();
     let op_names = alloc_op_name_map(prog, &type_names, TS_HELPERS, Some("cairnEq"));
+    let mut module_taken: BTreeSet<String> = TS_HELPERS.iter().map(|s| (*s).to_string()).collect();
+    for t in type_names.values() {
+        module_taken.insert(t.clone());
+        module_taken.insert(format!("cairnEq{t}"));
+    }
+    module_taken.extend(op_names.values().cloned());
     for u in &prog.units {
         for op in &u.ops {
             let OpBody::Native(stmts) = &op.body else {
@@ -736,7 +742,7 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
             };
             let mut scope = Scope {
                 bindings: BTreeMap::new(),
-                taken: BTreeSet::new(),
+                taken: module_taken.clone(),
             };
             let (mut params, mut norms) = (Vec::new(), String::new());
             for p in &op.params {

@@ -953,7 +953,8 @@ impl GoFnGen<'_> {
                 let tight = !wrap
                     && ((matches!(op, BinOp::Mul) && parent_prec > 0)
                         || (matches!(op, BinOp::Add | BinOp::Sub)
-                            && matches!(parent_prec, PREC_CMP | PREC_CMP_RHS)));
+                            && matches!(parent_prec, PREC_CMP | PREC_CMP_RHS)))
+                    && !(sym == "-" && rhs_s.starts_with('-'));
                 let s = if tight {
                     format!("{lhs_s}{sym}{rhs_s}")
                 } else {

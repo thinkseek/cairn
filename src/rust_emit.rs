@@ -375,11 +375,51 @@ pub(crate) fn rust_ident(name: &str) -> String {
 }
 
 fn rust_unused_ident(name: &str) -> String {
-    if name.starts_with('_') {
+    if let Some(raw) = name.strip_prefix("r#") {
+        format!("cairn_u_{raw}")
+    } else if name.starts_with('_') {
         name.to_string()
     } else {
         format!("_{name}")
     }
+}
+
+fn rust_variant_base(variant: &str) -> String {
+    let base = rust_ident(variant);
+    let upper_camel = base.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && base.chars().all(|c| c.is_ascii_alphanumeric());
+    if upper_camel {
+        base
+    } else {
+        let pascal = to_pascal_case(variant);
+        if pascal.is_empty() {
+            "CairnV".to_string()
+        } else {
+            pascal
+        }
+    }
+}
+
+pub(crate) fn rust_variant_name_map(variants: &[String]) -> BTreeMap<String, String> {
+    let mut used: BTreeSet<String> = BTreeSet::from(["from_i32".to_string(), "as_i32".to_string()]);
+    let mut out = BTreeMap::new();
+    for v in variants {
+        let base = rust_variant_base(v);
+        let mut cand = base.clone();
+        let mut n = 2usize;
+        while !used.insert(cand.clone()) {
+            cand = format!("{base}Cairn{n}");
+            n += 1;
+        }
+        out.insert(v.clone(), cand);
+    }
+    out
+}
+
+pub(crate) fn rust_variant_name(variants: &[String], variant: &str) -> String {
+    rust_variant_name_map(variants)
+        .remove(variant)
+        .unwrap_or_else(|| rust_variant_base(variant))
 }
 
 /// Allocate a Rust local/parameter spelling that never shadows an emitted
@@ -466,12 +506,17 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                 .unwrap_or_else(|| rust_type_name(&u.name, &td.name));
             match &td.kind {
                 TypeKind::Enum { variants } => {
+                    let vnames = rust_variant_name_map(variants);
                     let _ = writeln!(
                         types_out,
                         "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n#[repr(i32)]\npub enum {rname} {{"
                     );
                     for (idx, v) in variants.iter().enumerate() {
-                        let _ = writeln!(types_out, "    {} = {idx},", rust_ident(v));
+                        let _ = writeln!(
+                            types_out,
+                            "    {} = {idx},",
+                            vnames.get(v).expect("variant name")
+                        );
                     }
                     let _ = writeln!(
                         types_out,
@@ -481,7 +526,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                         let _ = writeln!(
                             types_out,
                             "            {idx} => ::core::option::Option::Some(Self::{}),",
-                            rust_ident(v)
+                            vnames.get(v).expect("variant name")
                         );
                     }
                     let _ = writeln!(
@@ -524,43 +569,65 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
             let liveness = analyze_stmts_liveness(stmts);
             let mut locals = BTreeMap::new();
             let mut param_meta = Vec::with_capacity(op.params.len());
+            let mut prepend = String::new();
             for p in &op.params {
                 let rty = prog.resolve_type(u, &p.ty).expect("checked param type");
+                let live_in = liveness.live_in.contains(&p.name);
                 let live_writes = liveness.live_writes.get(&p.name).copied().unwrap_or(0);
-                let referenced = liveness.live_in.contains(&p.name) || live_writes > 0;
+                let referenced = live_in || live_writes > 0;
                 let assigned = live_writes > 0;
-                let base = if referenced {
-                    rust_fn_local_name(&p.name, &reserved)
+                let overwritten = !live_in && live_writes > 0;
+                let local_base = rust_fn_local_name(&p.name, &reserved);
+                let base = if referenced && !overwritten {
+                    local_base.clone()
                 } else {
                     rust_unused_ident(&rust_ident(&p.name))
                 };
                 locals.insert(p.name.clone(), rty.clone());
-                param_meta.push((referenced, assigned, base, rty));
+                param_meta.push((
+                    referenced,
+                    assigned,
+                    overwritten,
+                    base,
+                    local_base,
+                    rty,
+                    live_writes,
+                ));
             }
             let mut used_names: BTreeSet<String> = reserved.clone();
-            for (referenced, _, base, _) in &param_meta {
-                if *referenced {
+            for (referenced, _, overwritten, base, _, _, _) in &param_meta {
+                if *referenced && !*overwritten {
                     used_names.insert(base.clone());
                 }
             }
             collect_local_rust_names(stmts, &mut used_names, &reserved);
             let params: Vec<String> = param_meta
                 .into_iter()
-                .map(|(referenced, assigned, base, rty)| {
-                    let pname = if referenced {
-                        base
-                    } else {
-                        let mut candidate = base.clone();
-                        let mut n = 1usize;
-                        while !used_names.insert(candidate.clone()) {
-                            candidate = format!("{base}_{n}");
-                            n += 1;
+                .map(
+                    |(referenced, assigned, overwritten, base, local_base, rty, live_writes)| {
+                        let pname = if referenced && !overwritten {
+                            base
+                        } else {
+                            let mut candidate = base.clone();
+                            let mut n = 1usize;
+                            while !used_names.insert(candidate.clone()) {
+                                candidate = format!("{base}_{n}");
+                                n += 1;
+                            }
+                            candidate
+                        };
+                        if overwritten {
+                            let kw = if live_writes >= 2 { "mut " } else { "" };
+                            let _ = writeln!(
+                                prepend,
+                                "    let {kw}{local_base}: {};",
+                                rust_type_for_resolved(&rty, &type_names)
+                            );
                         }
-                        candidate
-                    };
-                    let kw = if assigned { "mut " } else { "" };
-                    format!("{kw}{pname}: {}", rust_type_for_resolved(&rty, &type_names))
-                })
+                        let kw = if assigned && !overwritten { "mut " } else { "" };
+                        format!("{kw}{pname}: {}", rust_type_for_resolved(&rty, &type_names))
+                    },
+                )
                 .collect();
             let ret_rty = prog.resolve_type(u, &op.ret).expect("checked ret type");
             let fname = op_names
@@ -573,6 +640,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                 params.join(", "),
                 rust_type_for_resolved(&ret_rty, &type_names)
             );
+            ops_out.push_str(&prepend);
             RustFnGen {
                 prog,
                 unit: u,
@@ -931,6 +999,14 @@ impl<'a> RustFnGen<'a> {
             .unwrap_or_else(|| rust_type_name(unit, name))
     }
 
+    fn variant_name(&self, unit: &str, name: &str, variant: &str) -> String {
+        self.prog
+            .enums
+            .get(&(unit.to_string(), name.to_string()))
+            .map(|vs| rust_variant_name(vs, variant))
+            .unwrap_or_else(|| rust_variant_base(variant))
+    }
+
     fn emit_stmts(
         &self,
         out: &mut String,
@@ -1100,7 +1176,10 @@ impl<'a> RustFnGen<'a> {
                                     ) {
                                         Ok(None) => "_".to_string(),
                                         Ok(Some((_, vname))) => {
-                                            format!("{r_enum}::{}", rust_ident(&vname))
+                                            format!(
+                                                "{r_enum}::{}",
+                                                self.variant_name(&enum_unit, &enum_name, &vname)
+                                            )
                                         }
                                         Err(_) => panic!("checked match pattern"),
                                     }
@@ -1137,7 +1216,11 @@ impl<'a> RustFnGen<'a> {
     }
 
     fn emit_enum_variant(&self, unit: &str, name: &str, variant: &str) -> String {
-        format!("{}::{}", self.type_name(unit, name), rust_ident(variant))
+        format!(
+            "{}::{}",
+            self.type_name(unit, name),
+            self.variant_name(unit, name, variant)
+        )
     }
 
     fn emit_expr(

@@ -638,11 +638,44 @@ fn call_target<'b>(prog: &'b ResolvedProgram, unit: &Unit, callee: &str) -> (&'b
     (owner, op)
 }
 
+#[derive(Default)]
+struct SmtCaps {
+    decls: usize,
+}
+
+struct SmtWriter<'a> {
+    buf: &'a mut String,
+    caps: &'a mut SmtCaps,
+}
+
+impl<'a> SmtWriter<'a> {
+    fn new(buf: &'a mut String, caps: &'a mut SmtCaps) -> Self {
+        Self { buf, caps }
+    }
+
+    fn line(&mut self, text: &str) -> Result<(), String> {
+        if text.starts_with("(declare-const") || text.starts_with("(define-fun") {
+            self.caps.decls += 1;
+        }
+        if self.caps.decls > MAX_SMT_FRESH_VARS
+            || self.buf.len() + text.len() + 1 > MAX_SMT_DECLS_BYTES
+        {
+            return Err(format!(
+                "SMT encoding exceeded hard cap ({MAX_SMT_FRESH_VARS} fresh vars / {MAX_SMT_DECLS_BYTES} decl bytes)"
+            ));
+        }
+        self.buf.push_str(text);
+        self.buf.push('\n');
+        Ok(())
+    }
+}
+
 struct SmtBuilder<'a> {
     prog: &'a ResolvedProgram,
     logic: SmtLogic,
     decls: String,
     next_id: usize,
+    caps: SmtCaps,
     repeat_budget: u32,
     call_cache: BTreeMap<(String, String), SmtVal>,
     error: Option<String>,
@@ -655,6 +688,7 @@ impl<'a> SmtBuilder<'a> {
             logic,
             decls: String::new(),
             next_id: 0,
+            caps: SmtCaps::default(),
             repeat_budget: MAX_SMT_TOTAL_UNROLL,
             call_cache: BTreeMap::new(),
             error: None,
@@ -674,7 +708,8 @@ impl<'a> SmtBuilder<'a> {
     fn fresh(&mut self, prefix: &str) -> String {
         let id = self.next_id;
         self.next_id += 1;
-        if self.next_id > MAX_SMT_FRESH_VARS || self.decls.len() > MAX_SMT_DECLS_BYTES {
+        self.caps.decls += 1;
+        if self.caps.decls > MAX_SMT_FRESH_VARS || self.decls.len() > MAX_SMT_DECLS_BYTES {
             self.set_error(format!(
                 "SMT encoding exceeded hard cap ({MAX_SMT_FRESH_VARS} fresh vars / {MAX_SMT_DECLS_BYTES} decl bytes)"
             ));
@@ -1544,6 +1579,25 @@ fn push_param_leaf(
     }
 }
 
+fn count_smt_leaves(prog: &ResolvedProgram, unit: &Unit, ty: &ResolvedType) -> usize {
+    match ty {
+        ResolvedType::Struct { unit: su, name } => {
+            let u = prog.units.iter().find(|u| &u.name == su).unwrap_or(unit);
+            prog.struct_fields(u, name)
+                .map(|fds| {
+                    fds.iter()
+                        .map(|fd| {
+                            let fty = prog.resolve_type(u, &fd.ty).expect("field ty");
+                            count_smt_leaves(prog, u, &fty)
+                        })
+                        .sum()
+                })
+                .unwrap_or(1)
+        }
+        _ => 1,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn declare_param(
     prog: &ResolvedProgram,
@@ -1552,35 +1606,35 @@ fn declare_param(
     sym_path: &[String],
     ty: &ResolvedType,
     logic: SmtLogic,
-    decls: &mut String,
+    w: &mut SmtWriter<'_>,
     mut leaves: Option<&mut Vec<ParamLeaf>>,
-) -> SmtVal {
+) -> Result<SmtVal, String> {
     let sym = smt_symbol_for_path(sym_path);
     match ty {
         ResolvedType::Bool => {
-            let _ = writeln!(decls, "(declare-const {sym} Bool)");
+            w.line(&format!("(declare-const {sym} Bool)"))?;
             push_param_leaf(&mut leaves, label_prefix, &sym, &ResolvedType::Bool);
-            SmtVal::Bool(sym)
+            Ok(SmtVal::Bool(sym))
         }
         ResolvedType::I32 => {
             if logic.is_int() {
-                let _ = writeln!(decls, "(declare-const {sym} Int)");
-                let _ = writeln!(decls, "(assert (_in32 {sym}))");
+                w.line(&format!("(declare-const {sym} Int)"))?;
+                w.line(&format!("(assert (_in32 {sym}))"))?;
             } else {
-                let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 32))");
+                w.line(&format!("(declare-const {sym} (_ BitVec 32))"))?;
             }
             push_param_leaf(&mut leaves, label_prefix, &sym, &ResolvedType::I32);
-            SmtVal::I32(sym)
+            Ok(SmtVal::I32(sym))
         }
         ResolvedType::I64 => {
             if logic.is_int() {
-                let _ = writeln!(decls, "(declare-const {sym} Int)");
-                let _ = writeln!(decls, "(assert (_in64 {sym}))");
+                w.line(&format!("(declare-const {sym} Int)"))?;
+                w.line(&format!("(assert (_in64 {sym}))"))?;
             } else {
-                let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 64))");
+                w.line(&format!("(declare-const {sym} (_ BitVec 64))"))?;
             }
             push_param_leaf(&mut leaves, label_prefix, &sym, &ResolvedType::I64);
-            SmtVal::I64(sym)
+            Ok(SmtVal::I64(sym))
         }
         ResolvedType::Enum {
             unit: eunit,
@@ -1589,22 +1643,24 @@ fn declare_param(
             let u = prog.units.iter().find(|u| &u.name == eunit).unwrap_or(unit);
             let vs = prog.enum_variants(u, ename).expect("enum variants");
             if logic.is_int() {
-                let _ = writeln!(decls, "(declare-const {sym} Int)");
-                let _ = writeln!(decls, "(assert (and (>= {sym} 0) (< {sym} {})))", vs.len());
+                w.line(&format!("(declare-const {sym} Int)"))?;
+                w.line(&format!(
+                    "(assert (and (>= {sym} 0) (< {sym} {})))",
+                    vs.len()
+                ))?;
             } else {
-                let _ = writeln!(decls, "(declare-const {sym} (_ BitVec 32))");
-                let _ = writeln!(
-                    decls,
+                w.line(&format!("(declare-const {sym} (_ BitVec 32))"))?;
+                w.line(&format!(
                     "(assert (and (bvsge {sym} #x00000000) (bvslt {sym} #x{:08x})))",
                     vs.len() as u32
-                );
+                ))?;
             }
             push_param_leaf(&mut leaves, label_prefix, &sym, ty);
-            SmtVal::Enum {
+            Ok(SmtVal::Enum {
                 unit: eunit.clone(),
                 name: ename.clone(),
                 sym,
-            }
+            })
         }
         ResolvedType::Struct {
             unit: sunit,
@@ -1629,16 +1685,16 @@ fn declare_param(
                     &child_path,
                     &fty,
                     logic,
-                    decls,
+                    w,
                     leaves.as_deref_mut(),
-                );
+                )?;
                 fields.insert(fd.name.clone(), fv);
             }
-            SmtVal::Struct {
+            Ok(SmtVal::Struct {
                 unit: sunit.clone(),
                 name: sname.clone(),
                 fields,
-            }
+            })
         }
     }
 }
@@ -1720,21 +1776,32 @@ fn verify_op_smt_with_logic(
     let mut header = smt_header_for_logic(logic);
     let mut param_leaves = Vec::new();
     let mut env = BTreeMap::new();
-    for p in &op.params {
-        let pty = prog.resolve_type(unit, &p.ty).expect("param ty");
-        let pval = declare_param(
-            prog,
-            unit,
-            &p.name,
-            std::slice::from_ref(&p.name),
-            &pty,
-            logic,
-            &mut header,
-            Some(&mut param_leaves),
-        );
-        env.insert(p.name.clone(), pval);
-    }
     let mut builder = SmtBuilder::new(prog, logic);
+    let op_label = format!("`{}.{}`", unit.name, op.name);
+    let op_err = |e: String| {
+        format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+             SMT ENCODING ERROR: {e} (while verifying {op_label})"
+        )
+    };
+    {
+        let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+        for p in &op.params {
+            let pty = prog.resolve_type(unit, &p.ty).expect("param ty");
+            let pval = declare_param(
+                prog,
+                unit,
+                &p.name,
+                std::slice::from_ref(&p.name),
+                &pty,
+                logic,
+                &mut w,
+                Some(&mut param_leaves),
+            )
+            .map_err(&op_err)?;
+            env.insert(p.name.clone(), pval);
+        }
+    }
     let out_val = builder.eval_op_body(unit, op, env.clone());
     if let Some(err) = builder.take_error() {
         return Err(format!(
@@ -1759,16 +1826,20 @@ fn verify_op_smt_with_logic(
         // Tautology probe: evaluate the assertion with a fresh, unconstrained
         // `out` value so postconditions like `out == out + 0` are detected even
         // though the real output satisfies them.
-        let fresh_out = declare_param(
-            prog,
-            unit,
-            &format!("taut{idx}_out"),
-            &[format!("$taut{idx}$out")],
-            &out_ty,
-            logic,
-            &mut builder.decls,
-            None,
-        );
+        let fresh_out = {
+            let mut w = SmtWriter::new(&mut builder.decls, &mut builder.caps);
+            declare_param(
+                prog,
+                unit,
+                &format!("taut{idx}_out"),
+                &[format!("$taut{idx}$out")],
+                &out_ty,
+                logic,
+                &mut w,
+                None,
+            )
+            .map_err(&op_err)?
+        };
         let mut fresh_env = env.clone();
         fresh_env.insert("out".to_string(), fresh_out);
         let fresh_when_sym = builder
@@ -2340,19 +2411,25 @@ fn format_typed_atom(
     raw.to_string()
 }
 
-fn declare_action_sym(name: &str, n_steps: usize, logic: SmtLogic, header: &mut String) -> String {
+fn declare_action_sym(
+    name: &str,
+    n_steps: usize,
+    logic: SmtLogic,
+    w: &mut SmtWriter<'_>,
+) -> Result<String, String> {
     if logic.is_int() {
-        let _ = writeln!(header, "(declare-const {name} Int)");
-        let _ = writeln!(header, "(assert (and (>= {name} 0) (< {name} {n_steps})))");
+        w.line(&format!("(declare-const {name} Int)"))?;
+        w.line(&format!(
+            "(assert (and (>= {name} 0) (< {name} {n_steps})))"
+        ))?;
     } else {
-        let _ = writeln!(header, "(declare-const {name} (_ BitVec 32))");
-        let _ = writeln!(
-            header,
+        w.line(&format!("(declare-const {name} (_ BitVec 32))"))?;
+        w.line(&format!(
             "(assert (and (bvsge {name} #x00000000) (bvslt {name} #x{:08x})))",
             n_steps as u32
-        );
+        ))?;
     }
-    name.to_string()
+    Ok(name.to_string())
 }
 
 fn verify_protocol_smt(
@@ -2429,6 +2506,54 @@ fn verify_protocol_smt_with_logic(
     solver: &SmtSolver,
     logic: SmtLogic,
 ) -> Result<ProtocolProofRecord, String> {
+    let proto_label = format!("protocol `{}.{}`", unit.name, proto.name);
+    let proto_err = |e: String| {
+        format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+             SMT ENCODING ERROR: {e} (while verifying {proto_label})"
+        )
+    };
+    let state_ty = prog.resolve_type(unit, &proto.state_ty).expect("state ty");
+    let init_leaf_count: u128 = init
+        .1
+        .params
+        .iter()
+        .map(|p| {
+            let pty = prog.resolve_type(init.0, &p.ty).expect("init param ty");
+            count_smt_leaves(prog, init.0, &pty) as u128
+        })
+        .sum::<u128>()
+        + count_smt_leaves(prog, unit, &state_ty) as u128;
+    let step_leaves: u128 = steps
+        .iter()
+        .map(|(su, so)| {
+            so.params
+                .iter()
+                .map(|p| {
+                    let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
+                    count_smt_leaves(prog, su, &pty) as u128
+                })
+                .sum::<u128>()
+        })
+        .sum();
+    let bound = proto.bound as u128;
+    let n_steps = steps.len() as u128;
+    let projected = init_leaf_count
+        .saturating_add(
+            bound
+                .saturating_mul(n_steps)
+                .saturating_mul(step_leaves.max(1)),
+        )
+        .saturating_add(bound.saturating_mul(n_steps))
+        .saturating_add(step_leaves)
+        .saturating_add(count_smt_leaves(prog, unit, &state_ty) as u128);
+    if projected > MAX_SMT_FRESH_VARS as u128
+        || projected.saturating_mul(32) > MAX_SMT_DECLS_BYTES as u128
+    {
+        return Err(proto_err(format!(
+            "protocol unroll needs ~{projected} declarations (hard cap {MAX_SMT_FRESH_VARS} fresh vars / {MAX_SMT_DECLS_BYTES} decl bytes)"
+        )));
+    }
     let mut header = smt_header_for_logic(logic);
     let mut builder = SmtBuilder::new(prog, logic);
 
@@ -2437,16 +2562,20 @@ fn verify_protocol_smt_with_logic(
     let mut init_env = BTreeMap::new();
     for p in &init.1.params {
         let pty = prog.resolve_type(init.0, &p.ty).expect("init param ty");
-        let pv = declare_param(
-            prog,
-            init.0,
-            &format!("init_{}", p.name),
-            &["$init".to_string(), p.name.clone()],
-            &pty,
-            logic,
-            &mut header,
-            Some(&mut init_leaves),
-        );
+        let pv = {
+            let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+            declare_param(
+                prog,
+                init.0,
+                &format!("init_{}", p.name),
+                &["$init".to_string(), p.name.clone()],
+                &pty,
+                logic,
+                &mut w,
+                Some(&mut init_leaves),
+            )
+            .map_err(&proto_err)?
+        };
         init_env.insert(p.name.clone(), pv);
     }
     let mut states: Vec<SmtVal> = Vec::with_capacity(proto.bound as usize + 1);
@@ -2465,7 +2594,11 @@ fn verify_protocol_smt_with_logic(
         Vec::with_capacity(proto.bound as usize);
 
     for t in 0..proto.bound as usize {
-        let act_sym = declare_action_sym(&format!("_act_{t}"), steps.len(), logic, &mut header);
+        let act_sym = {
+            let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+            declare_action_sym(&format!("_act_{t}"), steps.len(), logic, &mut w)
+                .map_err(&proto_err)?
+        };
         let mut cands: Vec<SmtVal> = Vec::with_capacity(steps.len());
         let mut per_step_leaves = Vec::with_capacity(steps.len());
 
@@ -2475,16 +2608,20 @@ fn verify_protocol_smt_with_logic(
             let mut sleaves = Vec::new();
             for p in so.params.iter().skip(1) {
                 let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
-                let pv = declare_param(
-                    prog,
-                    su,
-                    &format!("t{t}_s{si}_{}", p.name),
-                    &[format!("$step$t{t}$s{si}"), p.name.clone()],
-                    &pty,
-                    logic,
-                    &mut header,
-                    Some(&mut sleaves),
-                );
+                let pv = {
+                    let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+                    declare_param(
+                        prog,
+                        su,
+                        &format!("t{t}_s{si}_{}", p.name),
+                        &[format!("$step$t{t}$s{si}"), p.name.clone()],
+                        &pty,
+                        logic,
+                        &mut w,
+                        Some(&mut sleaves),
+                    )
+                    .map_err(&proto_err)?
+                };
                 senv.insert(p.name.clone(), pv);
             }
             cands.push(builder.eval_op_body(su, so, senv));
@@ -2526,35 +2663,45 @@ fn verify_protocol_smt_with_logic(
     // Optional 1-step induction check on an arbitrary state `s_ind`:
     // If all invariants on `s_ind` imply all invariants on `step(s_ind)`, then
     // the protocol is proved unboundedly for ALL t >= 0!
-    let state_ty = prog.resolve_type(unit, &proto.state_ty).expect("state ty");
     let mut ind_leaves = Vec::new();
-    let s_ind = declare_param(
-        prog,
-        unit,
-        "ind_state",
-        &["$ind$state".to_string()],
-        &state_ty,
-        logic,
-        &mut header,
-        Some(&mut ind_leaves),
-    );
-    let act_ind = declare_action_sym("_act_ind", steps.len(), logic, &mut header);
+    let s_ind = {
+        let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+        declare_param(
+            prog,
+            unit,
+            "ind_state",
+            &["$ind$state".to_string()],
+            &state_ty,
+            logic,
+            &mut w,
+            Some(&mut ind_leaves),
+        )
+        .map_err(&proto_err)?
+    };
+    let act_ind = {
+        let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+        declare_action_sym("_act_ind", steps.len(), logic, &mut w).map_err(&proto_err)?
+    };
     let mut ind_cands = Vec::with_capacity(steps.len());
     for (si, (su, so)) in steps.iter().enumerate() {
         let mut senv = BTreeMap::new();
         senv.insert(so.params[0].name.clone(), s_ind.clone());
         for p in so.params.iter().skip(1) {
             let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
-            let pv = declare_param(
-                prog,
-                su,
-                &format!("ind_s{si}_{}", p.name),
-                &[format!("$ind$s{si}"), p.name.clone()],
-                &pty,
-                logic,
-                &mut header,
-                Some(&mut ind_leaves),
-            );
+            let pv = {
+                let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+                declare_param(
+                    prog,
+                    su,
+                    &format!("ind_s{si}_{}", p.name),
+                    &[format!("$ind$s{si}"), p.name.clone()],
+                    &pty,
+                    logic,
+                    &mut w,
+                    Some(&mut ind_leaves),
+                )
+                .map_err(&proto_err)?
+            };
             senv.insert(p.name.clone(), pv);
         }
         ind_cands.push(builder.eval_op_body(su, so, senv));
