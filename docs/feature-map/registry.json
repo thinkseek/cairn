@@ -200,6 +200,7 @@
         "src/verify.rs",
         "tests/audit64_hardening.rs",
         "tests/audit82_hardening.rs",
+        "tests/audit126_smt_cli.rs",
         "tests/budget_semantics.rs",
         "tests/canonical_ir.rs",
         "tests/casts_and_match.rs",
@@ -241,6 +242,7 @@
         "tests": [
           "tests/audit64_hardening.rs",
           "tests/audit82_hardening.rs",
+          "tests/audit126_smt_cli.rs",
           "tests/budget_semantics.rs",
           "tests/canonical_ir.rs",
           "tests/casts_and_match.rs",

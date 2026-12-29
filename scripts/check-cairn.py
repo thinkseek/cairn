@@ -38,14 +38,44 @@ def iter_repo_files():
             yield base / name
 
 
+RM_INVOCATION_RE = re.compile(r"\brm\b[^\n;|&]*")
+SECRET_SUFFIXES = {
+    ".rs", ".ca", ".c", ".swift", ".json", ".md", ".toml",
+    ".py", ".sh", ".yml", ".ts", ".go", ".mjs", ".js", ".kt", ".h",
+}
+
+
+def _rm_invocation_is_rf(segment: str) -> bool:
+    tokens = [t.strip("'\"") for t in re.findall(r"[^\s'\",;|&()\[\]]+", segment)]
+    recursive = force = False
+    for tok in tokens[1:]:
+        if tok == "--":
+            break
+        if tok == "--recursive":
+            recursive = True
+        elif tok == "--force":
+            force = True
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            flags = tok[1:]
+            if "r" in flags or "R" in flags:
+                recursive = True
+            if "f" in flags:
+                force = True
+    return recursive and force
+
+
+def contains_rm_rf(text: str) -> bool:
+    return any(_rm_invocation_is_rf(m.group(0)) for m in RM_INVOCATION_RE.finditer(text))
+
+
 def check_hygiene() -> None:
     for path in iter_repo_files():
         rel = path.relative_to(ROOT).as_posix()
         if path.suffix in {".sh", ".py"} and rel != "scripts/check-cairn.py":
             text = path.read_text(encoding="utf-8", errors="replace")
-            if re.search(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r\b", text):
+            if contains_rm_rf(text):
                 fail(f"forbidden rm -rf in {rel}")
-        if path.suffix in {".rs", ".ca", ".c", ".swift", ".json", ".md", ".toml"}:
+        if path.suffix in SECRET_SUFFIXES:
             text = path.read_text(encoding="utf-8", errors="replace")
             for pat in SECRET_PATTERNS:
                 if pat.search(text):
@@ -181,7 +211,23 @@ LINT_UNIT_GROUPS = (
 )
 
 
+def check_cairn_lint_groups() -> None:
+    grouped = {rel for group in LINT_UNIT_GROUPS for rel in group}
+    for rel in sorted(grouped):
+        if not (ROOT / rel).is_file():
+            fail(f"LINT_UNIT_GROUPS references missing .ca file: {rel}")
+    all_ca = {
+        path.relative_to(ROOT).as_posix()
+        for path in iter_repo_files()
+        if path.suffix == ".ca"
+    }
+    ungrouped = sorted(all_ca - grouped)
+    if ungrouped:
+        fail(f"tracked .ca files missing from LINT_UNIT_GROUPS: {ungrouped}")
+
+
 def run_repo_cairn_lint(env: dict[str, str]) -> None:
+    check_cairn_lint_groups()
     for group in LINT_UNIT_GROUPS:
         args = ["cargo", "run", "--offline", "--quiet", "--bin", "cairnc", "--", "lint", *group, "--json"]
         proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
