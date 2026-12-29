@@ -336,15 +336,6 @@ pub fn go_op_name(unit_name: &str, op_name: &str) -> String {
     )
 }
 
-/// Collision-safe exported Go function name for a native Cairn op in `prog`.
-///
-/// Go shares one package namespace across types, constants, and functions.
-/// If `go_op_name(unit, op)` collides with any emitted Go type or enum variant
-/// (for example `op place_cost` vs `type PlaceCost`), suffix with `Op` until unique.
-pub fn go_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &str) -> String {
-    build_go_names(prog).op_name(unit_name, op_name)
-}
-
 /// Exported Go struct field name for a Cairn product field.
 pub fn go_field_name(field_name: &str) -> String {
     go_pascal_ident(field_name)

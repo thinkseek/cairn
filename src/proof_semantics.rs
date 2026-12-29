@@ -21,7 +21,7 @@ use std::rc::Rc;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::llvm::c_ident;
-use crate::proof::validate_c_source_preprocessor;
+use crate::proof::validate_c_source_preprocessor as validate_c_source_preprocessor_base;
 use crate::smt::op_is_smt_eligible;
 use crate::verify::{
     Domain, TRACE_CAPACITY, all_traces_statically_proven, op_exceeds_concrete_cap, op_is_io_source,
@@ -1273,6 +1273,21 @@ impl CTok {
             _ => None,
         }
     }
+}
+
+fn validate_c_source_preprocessor(text: &str) -> Result<(), String> {
+    let b = text.as_bytes();
+    if b.windows(3).any(|w| {
+        w[0] == b'?'
+            && w[1] == b'?'
+            && matches!(
+                w[2],
+                b'=' | b'/' | b'\'' | b'(' | b')' | b'!' | b'<' | b'>' | b'-'
+            )
+    }) {
+        return Err("C trigraph sequence is not supported".to_string());
+    }
+    validate_c_source_preprocessor_base(text)
 }
 
 fn lex_c(text: &str) -> Result<Vec<CTok>, String> {
@@ -3304,7 +3319,10 @@ impl<'a> Cx<'a> {
                 let inner = self.parse_unary(sem, depth)?;
                 if !self.evaluate {
                     let ty = match op.as_str() {
-                        "!" => CType::Bool,
+                        "!" => {
+                            cval_truthy(&inner)?;
+                            CType::Bool
+                        }
                         _ => match cval_promoted_type(&inner)? {
                             Some(ty) => ty,
                             None => CType::I32,

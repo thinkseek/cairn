@@ -318,18 +318,6 @@ fn rust_disambiguated_type_name(base: &str, n: usize) -> String {
     out
 }
 
-/// Injective, collision-free Rust type name across the whole program.
-pub fn rust_type_name_in_program(
-    prog: &ResolvedProgram,
-    unit_name: &str,
-    type_name: &str,
-) -> String {
-    rust_type_name_map(prog)
-        .get(&(unit_name.to_string(), type_name.to_string()))
-        .cloned()
-        .unwrap_or_else(|| rust_type_name(unit_name, type_name))
-}
-
 /// Deterministic Rust function name for a native Cairn op.
 pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
@@ -376,7 +364,7 @@ pub(crate) fn rust_ident(name: &str) -> String {
 
 fn rust_unused_ident(name: &str) -> String {
     if let Some(raw) = name.strip_prefix("r#") {
-        format!("cairn_u_{raw}")
+        format!("_{raw}")
     } else if name.starts_with('_') {
         name.to_string()
     } else {
@@ -394,6 +382,8 @@ fn rust_variant_base(variant: &str) -> String {
         let pascal = to_pascal_case(variant);
         if pascal.is_empty() {
             "CairnV".to_string()
+        } else if pascal == "Self" {
+            "SelfCairn".to_string()
         } else {
             pascal
         }

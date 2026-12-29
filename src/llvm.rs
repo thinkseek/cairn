@@ -27,15 +27,6 @@ pub fn cairn_type_base(unit_name: &str, type_name: &str) -> String {
     format!("cairn_{}_{}", unit_name.replace('.', "_"), type_name)
 }
 
-/// Program-wide injective C typedef / struct-tag base for a type owned by `owner_unit`.
-pub fn cairn_type_base_in_program(
-    prog: &ResolvedProgram,
-    unit_name: &str,
-    type_name: &str,
-) -> String {
-    prog.c_symbol_table().type_name(unit_name, type_name)
-}
-
 pub(crate) fn c_type_name_with(
     prog: &ResolvedProgram,
     c_names: &CSymbolTable,
@@ -62,11 +53,6 @@ pub fn c_type_name(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String 
     c_type_name_with(prog, &c_names, unit, ty)
 }
 
-/// LLVM IR aggregate type token for a product struct owned by `owner_unit`.
-pub fn llvm_struct_type(unit_name: &str, type_name: &str) -> String {
-    format!("%struct.{}", cairn_type_base(unit_name, type_name))
-}
-
 fn llvm_struct_type_with(c_names: &CSymbolTable, unit_name: &str, type_name: &str) -> String {
     format!("%struct.{}", c_names.type_name(unit_name, type_name))
 }
@@ -86,14 +72,6 @@ fn llvm_value_ty_with(
             None => "i32".to_string(),
         },
     }
-}
-
-/// LLVM IR value type for a [`TypeRef`] visible from `unit`.
-/// Product structs are named LLVM aggregates; every other type is scalar
-/// (`i1` for `bool`, `i32` for `i32` and closed-enum discriminants).
-pub fn llvm_value_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String {
-    let c_names = prog.c_symbol_table();
-    llvm_value_ty_with(prog, &c_names, unit, ty)
 }
 
 /// LLVM IR value type for a canonically resolved type, preserving nominal
@@ -1975,6 +1953,46 @@ const C_STD_MACROS: &[&str] = &[
     "SEEK_SET",
     "SEEK_CUR",
     "SEEK_END",
+    "linux",
+    "unix",
+    "errno",
+    "NAN",
+    "INFINITY",
+    "HUGE_VAL",
+    "BIG_ENDIAN",
+    "LITTLE_ENDIAN",
+    "BYTE_ORDER",
+    "CAIRN_GENERATED_H",
+    "SIZE_MAX",
+    "PTRDIFF_MIN",
+    "PTRDIFF_MAX",
+    "INTPTR_MIN",
+    "INTPTR_MAX",
+    "UINTPTR_MAX",
+    "INTMAX_MIN",
+    "INTMAX_MAX",
+    "UINTMAX_MAX",
+    "CHAR_BIT",
+    "SCHAR_MIN",
+    "SCHAR_MAX",
+    "UCHAR_MAX",
+    "SHRT_MIN",
+    "SHRT_MAX",
+    "USHRT_MAX",
+    "INT_MIN",
+    "INT_MAX",
+    "UINT_MAX",
+    "LONG_MIN",
+    "LONG_MAX",
+    "ULONG_MAX",
+    "LLONG_MIN",
+    "LLONG_MAX",
+    "ULLONG_MAX",
+    "MB_CUR_MAX",
+    "MB_LEN_MAX",
+    "FOPEN_MAX",
+    "TMP_MAX",
+    "L_tmpnam",
 ];
 
 /// Escape C99/C11 keywords, compiler-reserved identifiers, and standard
