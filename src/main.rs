@@ -24,7 +24,9 @@ use cairn::proof::{
     verify_proof_with_pin, verify_self_bootstrap,
 };
 use cairn::sha256::sha256_hex;
-use cairn::smt::ProtocolProofRecord;
+use cairn::smt::{
+    ProtocolProofRecord, check_op_rule_totality, find_smt_solver, op_is_smt_eligible,
+};
 use cairn::verify::{
     BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
     LockStatus, evaluate_lock_spec, evaluate_lock_spec_with_targets, hash_extern_inputs,
@@ -109,6 +111,7 @@ pub enum Command {
     Lint {
         files: Vec<PathBuf>,
         json: bool,
+        check_total_rules: bool,
     },
     Check {
         files: Vec<PathBuf>,
@@ -617,6 +620,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let (mut out_dir, mut lock_path) = (None, None);
     let mut extern_policy = ExternPolicy::RequireReal;
     let mut emit_targets = EmitTargets::default();
+    let mut check_total_rules = false;
     let build_flags = matches!(cmd, "build" | "verify");
     let mut i = 0;
     while i < args.len() {
@@ -663,6 +667,13 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             emit_targets.go = true;
             emit_targets.ts = true;
             emit_targets.py = true;
+        } else if cmd == "lint"
+            && matches!(
+                arg,
+                "--check-total-rules" | "--require-total-rules" | "--smt"
+            )
+        {
+            check_total_rules = true;
         } else if arg.starts_with('-') {
             return Err(unknown_flag_error(arg));
         } else {
@@ -680,7 +691,11 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     }
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
     Ok(match cmd {
-        "lint" => Command::Lint { files, json },
+        "lint" => Command::Lint {
+            files,
+            json,
+            check_total_rules,
+        },
         "check" => Command::Check { files, json },
         "build" => Command::Build {
             files,
@@ -874,7 +889,7 @@ fn load_and_check(files: &[PathBuf]) -> Result<CheckedProgram, CliError> {
 struct LintWarning {
     op: String,
     code: &'static str,
-    message: &'static str,
+    message: String,
 }
 
 type LintSink<'a> = dyn FnMut(&'static str, &'static str) + 'a;
@@ -1007,7 +1022,7 @@ fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
                 Json::Object(vec![
                     ("op".into(), Json::String(w.op)),
                     ("code".into(), Json::String(w.code.into())),
-                    ("message".into(), Json::String(w.message.into())),
+                    ("message".into(), Json::String(w.message)),
                 ])
             })
             .collect();
@@ -1032,7 +1047,7 @@ fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
     }
 }
 
-fn lint(files: &[PathBuf]) -> Result<Vec<LintWarning>, CliError> {
+fn lint(files: &[PathBuf], check_total_rules: bool) -> Result<Vec<LintWarning>, CliError> {
     let (mut units, _) =
         load_units_from_paths(files).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
     // Retain source literals: `check_program` desugars `..base` into field copies.
@@ -1050,11 +1065,11 @@ fn lint(files: &[PathBuf]) -> Result<Vec<LintWarning>, CliError> {
                 continue;
             };
             let name = format!("{}.{}", unit.name, op.name);
-            let mut warn = |code, message| {
+            let mut warn = |code: &'static str, message: &'static str| {
                 warnings.push(LintWarning {
                     op: name.clone(),
                     code,
-                    message,
+                    message: message.to_string(),
                 })
             };
             if op.budget.steps > 64 {
@@ -1075,6 +1090,35 @@ fn lint(files: &[PathBuf]) -> Result<Vec<LintWarning>, CliError> {
                 .map(|p| (p.name.as_str(), resolve_struct(&prog, unit, &p.ty)))
                 .collect();
             lint_block(&prog, unit, body, &mut vars, &mut warn);
+        }
+    }
+    if check_total_rules {
+        let solver = find_smt_solver().ok_or_else(|| {
+            CliError::new(
+                CliErrorKind::Check,
+                "SMT solver (`z3` or `bitwuzla`) is required for --check-total-rules but none was found on PATH".to_string(),
+            )
+        })?;
+        let mut prog_units: Vec<&Unit> = prog.units.iter().collect();
+        prog_units.sort_by(|a, b| a.name.cmp(&b.name));
+        for unit in prog_units {
+            for op in &unit.ops {
+                if op.rules.len() < 2 || !op_is_smt_eligible(&prog, unit, op) {
+                    continue;
+                }
+                match check_op_rule_totality(&prog, unit, op, &solver) {
+                    Ok(Some(witness)) => warnings.push(LintWarning {
+                        op: format!("{}.{}", unit.name, op.name),
+                        code: "uncovered_rule",
+                        message: format!(
+                            "rule clauses do not cover all inputs; uncovered witness:\n{}",
+                            witness.trim_end()
+                        ),
+                    }),
+                    Ok(None) => {}
+                    Err(e) => return Err(CliError::new(CliErrorKind::Check, e)),
+                }
+            }
         }
     }
     Ok(warnings)
@@ -1234,7 +1278,11 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             None,
             None,
         ))),
-        Command::Lint { files, .. } => lint(&files).map(ExecOutcome::Lint),
+        Command::Lint {
+            files,
+            check_total_rules,
+            ..
+        } => lint(&files, check_total_rules).map(ExecOutcome::Lint),
         Command::Check { files, .. } => {
             let (prog, _, ir_sha256) = load_and_check(&files)?;
             let line = format!(
@@ -1518,7 +1566,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint <file.ca...> [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc lint <file.ca...> [--check-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -1563,14 +1611,16 @@ mod tests {
             parse_args(&args(&["lint", "a.ca", "b.ca"])).unwrap(),
             Command::Lint {
                 files: vec!["a.ca".into(), "b.ca".into()],
-                json: false
+                json: false,
+                check_total_rules: false
             }
         );
         assert_eq!(
             parse_args(&args(&["--json", "lint", "a.ca"])).unwrap(),
             Command::Lint {
                 files: vec!["a.ca".into()],
-                json: true
+                json: true,
+                check_total_rules: false
             }
         );
         assert_eq!(

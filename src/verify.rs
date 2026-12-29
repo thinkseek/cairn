@@ -638,11 +638,6 @@ fn verify_and_build_with_targets_inner(
             }
         }
     }
-    let mut smt_report: Option<crate::smt::SmtReport> = None;
-    if any_compacted && let Some(solver) = &smt_solver {
-        smt_report = Some(crate::smt::verify_program_smt(prog, solver)?);
-    }
-
     fs::create_dir_all(&opts.out_dir)
         .map_err(|e| format!("failed to create out dir `{}`: {e}", opts.out_dir.display()))?;
 
@@ -669,163 +664,181 @@ fn verify_and_build_with_targets_inner(
     let driver_bin_path = opts.out_dir.join("verify_runner");
     fs::write(&driver_c_path, &driver_c).map_err(|e| format!("write verify_driver.c: {e}"))?;
 
-    // Backend selection. A present `clang` (even one that later fails) always
-    // takes the LLVM path so compiler shims and hard compile errors are never
-    // masked; only a host with neither clang nor zig (or explicit
-    // CAIRN_FORCE_C99_FALLBACK=1 for dual-path testing) uses the gcc/cc C99
-    // fallback, which lowers the same checked program through natural C ABI.
-    let require_llvm = env_flag_enabled("CAIRN_REQUIRE_LLVM");
-    let force_c99 = env_flag_enabled("CAIRN_FORCE_C99_FALLBACK");
-    let (backend, c_compiler, compiler_version) = if !force_c99 && find_on_path("clang").is_some() {
-        (
-            CompileBackend::ClangLlvm,
-            None,
-            probe_compiler_version(Path::new("clang"), &["--version"]),
-        )
-    } else if !force_c99 && let Some(zig) = find_zig() {
-        (
-            CompileBackend::ZigCcLlvm,
-            None,
-            probe_compiler_version(&zig, &["version"]),
-        )
-    } else if require_llvm {
-        return Err(format!("CAIRN_REQUIRE_LLVM=1: {NO_LLVM_DRIVER_ERR}"));
-    } else {
-        let cc = find_c_compiler().ok_or_else(|| NO_LLVM_DRIVER_ERR.to_string())?;
-        let ver = probe_compiler_version(&cc, &["--version"]);
-        (CompileBackend::C99Fallback, Some(cc), ver)
-    };
-
     let has_exec = has_extern_exec(prog);
     let exec_rt_c_path = opts.out_dir.join("cairn_exec_rt.c");
-    if has_exec {
-        fs::write(&exec_rt_c_path, emit_exec_runtime_c())
-            .map_err(|e| format!("write cairn_exec_rt.c: {e}"))?;
-    }
-
-    if let Some(cc) = &c_compiler {
-        let native_c = emit_native_c(prog, CCodeMode::Verify);
-        let native_c_path = opts.out_dir.join("cairn_native_verify.c");
-        let native_obj_path = opts.out_dir.join("cairn_native_verify.o");
-        fs::write(&native_c_path, &native_c)
-            .map_err(|e| format!("write cairn_native_verify.c: {e}"))?;
-        run_c(
-            cc,
-            &opts.out_dir,
-            &[
-                "-O1".to_string(),
-                "-fwrapv".to_string(),
-                "-c".to_string(),
-                tool_path_arg(&native_c_path),
-                "-o".to_string(),
-                tool_path_arg(&native_obj_path),
-            ],
-        )?;
-
-        let mut link_args: Vec<String> = vec![
-            "-O1".to_string(),
-            "-I".to_string(),
-            tool_path_arg(&opts.out_dir),
-            tool_path_arg(&driver_c_path),
-            tool_path_arg(&native_obj_path),
-        ];
-        if has_exec {
-            let rt_obj = opts.out_dir.join("cairn_exec_rt_verify.o");
-            run_c(
-                cc,
-                &opts.out_dir,
-                &[
-                    "-O1".to_string(),
-                    "-DCAIRN_VERIFY_EXEC".to_string(),
-                    "-c".to_string(),
-                    tool_path_arg(&exec_rt_c_path),
-                    "-o".to_string(),
-                    tool_path_arg(&rt_obj),
-                ],
-            )?;
-            link_args.push(tool_path_arg(&rt_obj));
-        }
-        for ext in &opts.extern_inputs {
-            link_args.push(tool_path_arg(ext));
-        }
-        link_args.push("-o".to_string());
-        link_args.push(tool_path_arg(&driver_bin_path));
-        run_c(cc, &opts.out_dir, &link_args)?;
-    } else {
-        let verify_obj_path = opts.out_dir.join("verify.o");
-        run_cc(
-            &opts.out_dir,
-            &[
-                "-x",
-                "ir",
-                "-O1",
-                "-Wno-override-module",
-                "-c",
-                &tool_path_arg(&verify_ll_path),
-                "-o",
-                &tool_path_arg(&verify_obj_path),
-            ],
-        )?;
-
-        let mut link_args: Vec<String> = vec![
-            "-O1".to_string(),
-            "-I".to_string(),
-            tool_path_arg(&opts.out_dir),
-            tool_path_arg(&driver_c_path),
-            verify_obj_path.to_string_lossy().into_owned(),
-        ];
-        if has_exec {
-            let rt_obj = opts.out_dir.join("cairn_exec_rt_verify.o");
-            run_cc(
-                &opts.out_dir,
-                &[
-                    "-O1",
-                    "-DCAIRN_VERIFY_EXEC",
-                    "-c",
-                    &tool_path_arg(&exec_rt_c_path),
-                    "-o",
-                    &tool_path_arg(&rt_obj),
-                ],
-            )?;
-            link_args.push(tool_path_arg(&rt_obj));
-        }
-        for ext in &opts.extern_inputs {
-            link_args.push(tool_path_arg(ext));
-        }
-        link_args.push("-o".to_string());
-        link_args.push(tool_path_arg(&driver_bin_path));
-        let link_refs: Vec<&str> = link_args.iter().map(|s| s.as_str()).collect();
-        run_cc(&opts.out_dir, &link_refs)?;
-    }
-
-    let run_out = Command::new(&driver_bin_path)
-        .output()
-        .map_err(|e| format!("failed to run verifier binary: {e}"))?;
-    let stdout = String::from_utf8_lossy(&run_out.stdout);
-    let stderr = String::from_utf8_lossy(&run_out.stderr);
-    if !run_out.status.success() {
-        return Err(format!(
-            "VERIFICATION FAILED (no artifact or proof emitted):\n{}{}",
-            stdout.trim(),
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!("\n{}", stderr.trim())
-            }
-        ));
-    }
-
     let verified_cases = op_domains
         .values()
         .try_fold(0u64, |acc, d| acc.checked_add(params_cardinality(d)?))
         .ok_or("expected verifier case count overflowed u64")?;
-    validate_verifier_output(&stdout, verified_cases)?;
+    let (stage3_res, smt_res) = std::thread::scope(|scope| {
+        let stage3_handle = scope.spawn(
+            || -> Result<(CompileBackend, String, Option<PathBuf>), String> {
+                // Backend selection. A present `clang` (even one that later fails) always
+                // takes the LLVM path so compiler shims and hard compile errors are never
+                // masked; only a host with neither clang nor zig (or explicit
+                // CAIRN_FORCE_C99_FALLBACK=1 for dual-path testing) uses the gcc/cc C99
+                // fallback, which lowers the same checked program through natural C ABI.
+                let require_llvm = env_flag_enabled("CAIRN_REQUIRE_LLVM");
+                let force_c99 = env_flag_enabled("CAIRN_FORCE_C99_FALLBACK");
+                let (backend, c_compiler, compiler_version) =
+                    if !force_c99 && find_on_path("clang").is_some() {
+                        (
+                            CompileBackend::ClangLlvm,
+                            None,
+                            probe_compiler_version(Path::new("clang"), &["--version"]),
+                        )
+                    } else if !force_c99 && let Some(zig) = find_zig() {
+                        (
+                            CompileBackend::ZigCcLlvm,
+                            None,
+                            probe_compiler_version(&zig, &["version"]),
+                        )
+                    } else if require_llvm {
+                        return Err(format!("CAIRN_REQUIRE_LLVM=1: {NO_LLVM_DRIVER_ERR}"));
+                    } else {
+                        let cc = find_c_compiler().ok_or_else(|| NO_LLVM_DRIVER_ERR.to_string())?;
+                        let ver = probe_compiler_version(&cc, &["--version"]);
+                        (CompileBackend::C99Fallback, Some(cc), ver)
+                    };
 
-    // Stage 3b: Full 2^32 QF_BV SMT proof for non-compacted programs (catches
-    // relational counterexamples missed by representative grids before Stage 4).
-    if !any_compacted && let Some(solver) = &smt_solver {
-        smt_report = Some(crate::smt::verify_program_smt(prog, solver)?);
-    }
+                if has_exec {
+                    fs::write(&exec_rt_c_path, emit_exec_runtime_c())
+                        .map_err(|e| format!("write cairn_exec_rt.c: {e}"))?;
+                }
+
+                if let Some(cc) = &c_compiler {
+                    let native_c = emit_native_c(prog, CCodeMode::Verify);
+                    let native_c_path = opts.out_dir.join("cairn_native_verify.c");
+                    let native_obj_path = opts.out_dir.join("cairn_native_verify.o");
+                    fs::write(&native_c_path, &native_c)
+                        .map_err(|e| format!("write cairn_native_verify.c: {e}"))?;
+                    run_c(
+                        cc,
+                        &opts.out_dir,
+                        &[
+                            "-O1".to_string(),
+                            "-fwrapv".to_string(),
+                            "-c".to_string(),
+                            tool_path_arg(&native_c_path),
+                            "-o".to_string(),
+                            tool_path_arg(&native_obj_path),
+                        ],
+                    )?;
+
+                    let mut link_args: Vec<String> = vec![
+                        "-O0".to_string(),
+                        "-I".to_string(),
+                        tool_path_arg(&opts.out_dir),
+                        tool_path_arg(&driver_c_path),
+                        tool_path_arg(&native_obj_path),
+                    ];
+                    if has_exec {
+                        let rt_obj = opts.out_dir.join("cairn_exec_rt_verify.o");
+                        run_c(
+                            cc,
+                            &opts.out_dir,
+                            &[
+                                "-O1".to_string(),
+                                "-DCAIRN_VERIFY_EXEC".to_string(),
+                                "-c".to_string(),
+                                tool_path_arg(&exec_rt_c_path),
+                                "-o".to_string(),
+                                tool_path_arg(&rt_obj),
+                            ],
+                        )?;
+                        link_args.push(tool_path_arg(&rt_obj));
+                    }
+                    for ext in &opts.extern_inputs {
+                        link_args.push(tool_path_arg(ext));
+                    }
+                    link_args.push("-o".to_string());
+                    link_args.push(tool_path_arg(&driver_bin_path));
+                    run_c(cc, &opts.out_dir, &link_args)?;
+                } else {
+                    let verify_obj_path = opts.out_dir.join("verify.o");
+                    run_cc(
+                        &opts.out_dir,
+                        &[
+                            "-x",
+                            "ir",
+                            "-O1",
+                            "-Wno-override-module",
+                            "-c",
+                            &tool_path_arg(&verify_ll_path),
+                            "-o",
+                            &tool_path_arg(&verify_obj_path),
+                        ],
+                    )?;
+
+                    let mut link_args: Vec<String> = vec![
+                        "-O0".to_string(),
+                        "-I".to_string(),
+                        tool_path_arg(&opts.out_dir),
+                        tool_path_arg(&driver_c_path),
+                        verify_obj_path.to_string_lossy().into_owned(),
+                    ];
+                    if has_exec {
+                        let rt_obj = opts.out_dir.join("cairn_exec_rt_verify.o");
+                        run_cc(
+                            &opts.out_dir,
+                            &[
+                                "-O1",
+                                "-DCAIRN_VERIFY_EXEC",
+                                "-c",
+                                &tool_path_arg(&exec_rt_c_path),
+                                "-o",
+                                &tool_path_arg(&rt_obj),
+                            ],
+                        )?;
+                        link_args.push(tool_path_arg(&rt_obj));
+                    }
+                    for ext in &opts.extern_inputs {
+                        link_args.push(tool_path_arg(ext));
+                    }
+                    link_args.push("-o".to_string());
+                    link_args.push(tool_path_arg(&driver_bin_path));
+                    let link_refs: Vec<&str> = link_args.iter().map(|s| s.as_str()).collect();
+                    run_cc(&opts.out_dir, &link_refs)?;
+                }
+
+                let run_out = Command::new(&driver_bin_path)
+                    .output()
+                    .map_err(|e| format!("failed to run verifier binary: {e}"))?;
+                let stdout = String::from_utf8_lossy(&run_out.stdout);
+                let stderr = String::from_utf8_lossy(&run_out.stderr);
+                if !run_out.status.success() {
+                    return Err(format!(
+                        "VERIFICATION FAILED (no artifact or proof emitted):\n{}{}",
+                        stdout.trim(),
+                        if stderr.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{}", stderr.trim())
+                        }
+                    ));
+                }
+                validate_verifier_output(&stdout, verified_cases)?;
+                Ok((backend, compiler_version, c_compiler))
+            },
+        );
+        let smt_handle = scope.spawn(|| match &smt_solver {
+            Some(solver) => crate::smt::verify_program_smt(prog, solver).map(Some),
+            None => Ok(None),
+        });
+        (
+            stage3_handle.join().expect("verify stage thread panicked"),
+            smt_handle.join().expect("SMT stage thread panicked"),
+        )
+    });
+    let smt_report: Option<crate::smt::SmtReport>;
+    let (backend, compiler_version, c_compiler) = if any_compacted {
+        smt_report = smt_res?;
+        stage3_res?
+    } else {
+        let built = stage3_res?;
+        smt_report = smt_res?;
+        built
+    };
 
     // Stage 4: Only AFTER 100% verification pass -> emit release -O2 LLVM IR + static lib + proof!
     let rust_artifact = if targets.rust {
