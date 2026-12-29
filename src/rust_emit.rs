@@ -28,6 +28,9 @@ pub(crate) fn to_pascal_case(raw: &str) -> String {
             out.extend(chars);
         }
     }
+    if out.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        out.insert_str(0, "Cairn");
+    }
     out
 }
 

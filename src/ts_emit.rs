@@ -22,7 +22,7 @@ const PREC_CMP: u8 = 3;
 const PREC_UNARY: u8 = 4;
 
 /// JS/TS reserved words, ambient globals, and emitter helpers.
-const TS_RESERVED: &str = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public arguments eval await async number boolean string symbol object undefined NaN Infinity Math Number BigInt bigint globalThis Error Object String Array Boolean Function Symbol JSON console Promise Date RegExp Map Set WeakMap WeakSet Uint8Array Int32Array cairnI32Div cairnI32Rem cairnI64Div cairnI64Rem _cairn_i32 _cairn_i64 any unknown never";
+const TS_RESERVED: &str = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public arguments eval await async number boolean string symbol object undefined NaN Infinity Math Number BigInt bigint globalThis Error Object String Array Boolean Function Symbol JSON console Promise Date RegExp Map Set WeakMap WeakSet Uint8Array Int32Array cairnI32Div cairnI32Rem cairnI64Div cairnI64Rem any unknown never";
 
 fn ts_reserved(name: &str) -> bool {
     TS_RESERVED.split_ascii_whitespace().any(|r| r == name)
@@ -33,14 +33,7 @@ pub fn ts_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
-const TS_HELPERS: &[&str] = &[
-    "cairnI32Div",
-    "cairnI32Rem",
-    "cairnI64Div",
-    "cairnI64Rem",
-    "_cairn_i32",
-    "_cairn_i64",
-];
+const TS_HELPERS: &[&str] = &["cairnI32Div", "cairnI32Rem", "cairnI64Div", "cairnI64Rem"];
 
 /// Program-wide injective, collision-free TypeScript type names for all
 /// nominal types, preserving legacy spellings when collision-free.

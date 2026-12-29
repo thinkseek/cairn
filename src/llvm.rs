@@ -1999,7 +1999,17 @@ fn c_std_macro(name: &str) -> bool {
     C_STD_MACROS.contains(&name)
         || matches!(
             name,
-            "CHAR_MIN" | "CHAR_MAX" | "EDOM" | "ERANGE" | "EILSEQ" | "sun"
+            "CHAR_MIN"
+                | "CHAR_MAX"
+                | "EDOM"
+                | "ERANGE"
+                | "EILSEQ"
+                | "sun"
+                | "math_errhandling"
+                | "CLOCKS_PER_SEC"
+                | "TIME_UTC"
+                | "WEOF"
+                | "DECIMAL_DIG"
         )
         || [
             "INT_LEAST",
@@ -2008,11 +2018,52 @@ fn c_std_macro(name: &str) -> bool {
             "UINT_FAST",
             "WCHAR_",
             "WINT_",
-            "SIG_ATOMIC_",
+            "SIG_",
+            "HUGE_VAL",
+            "MATH_",
+            "FP_",
+            "FLT_",
+            "DBL_",
+            "LDBL_",
+            "LC_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
 }
+
+/// C++ keywords that must not leak into generated `extern "C"` headers when
+/// a C++ consumer includes `cairn.h`.
+const CPLUSPLUS_KEYWORDS: &[&str] = &[
+    "class",
+    "template",
+    "new",
+    "delete",
+    "operator",
+    "namespace",
+    "virtual",
+    "public",
+    "private",
+    "protected",
+    "typename",
+    "friend",
+    "mutable",
+    "explicit",
+    "using",
+    "try",
+    "catch",
+    "throw",
+    "this",
+    "nullptr",
+    "noexcept",
+    "constexpr",
+    "decltype",
+    "alignas",
+    "alignof",
+    "thread_local",
+    "char16_t",
+    "char32_t",
+    "wchar_t",
+];
 
 /// Escape C99/C11 keywords, compiler-reserved identifiers, and standard
 /// typedef/macro names so generated `cairn.h` and C harnesses stay valid C99.
@@ -2024,7 +2075,7 @@ pub(crate) fn c_ident(name: &str) -> String {
     if name.starts_with("cairn_") || name.starts_with("_cairn") {
         return format!("cairn_u_{name}");
     }
-    if crate::check::C_RESERVED_KEYWORDS.contains(&name) {
+    if crate::check::C_RESERVED_KEYWORDS.contains(&name) || CPLUSPLUS_KEYWORDS.contains(&name) {
         return format!("cairn_k_{name}");
     }
     if name.starts_with("__")

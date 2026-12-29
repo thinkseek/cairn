@@ -515,8 +515,10 @@ op neg(a: i32) -> i32
     let header = emit_c_header(&prog);
     let native = emit_native_c(&prog, CCodeMode::Release);
     assert!(
-        native.contains("((int32_t)((uint32_t)") && native.contains("((int32_t)(0U - (uint32_t)"),
-        "C99 fallback must wrap i32 add/sub/neg via unsigned casts:\n{native}"
+        native.contains("cairn_u32_to_i32((uint32_t)(a) + (uint32_t)(b))")
+            && native.contains("cairn_u32_to_i32(0U - (uint32_t)(a))")
+            && native.contains("static inline int32_t cairn_u32_to_i32(uint32_t u)"),
+        "C99 fallback must wrap i32 add/sub/neg via range-safe helpers:\n{native}"
     );
     let add_sym = &prog.c_symbols["cwrap169.add"];
     let sub_sym = &prog.c_symbols["cwrap169.sub"];
