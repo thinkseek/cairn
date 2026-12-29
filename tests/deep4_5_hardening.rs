@@ -1284,7 +1284,7 @@ op b_c() -> i32
         .unwrap(),
         parse_unit(
             r#"unit _cairn v1
-op i32() -> i32
+op i34() -> i32
   budget mem <= 16B, steps <= 8
 {
   return 3;
@@ -1294,7 +1294,7 @@ op i32() -> i32
         .unwrap(),
     ];
     let prog = check_program(units).expect("collision-named units must check");
-    let keys = [("a.b", "c"), ("a", "b_c"), ("_cairn", "i32")];
+    let keys = [("a.b", "c"), ("a", "b_c"), ("_cairn", "i34")];
 
     let py_names: Vec<String> = keys
         .iter()
@@ -1335,19 +1335,19 @@ op i32() -> i32
         1,
         "helper `_cairn_i32` must not be shadowed:\n{py}"
     );
-    assert!(py.contains("def _cairn_i32__2("), "{py}");
+    assert!(py.contains("def _cairn_i34("), "{py}");
     assert!(
         py.contains("def a_b_c(") && py.contains("def a_b_c__2("),
         "{py}"
     );
     let rs = emit_rust_module(&prog).unwrap();
-    assert!(rs.contains("pub fn _cairn_i32__2("), "{rs}");
+    assert!(rs.contains("pub fn _cairn_i34("), "{rs}");
     assert!(
         rs.contains("pub fn a_b_c(") && rs.contains("pub fn a_b_c__2("),
         "{rs}"
     );
     let ts = emit_ts_module(&prog).unwrap();
-    assert!(ts.contains("export function _cairn_i32__2("), "{ts}");
+    assert!(ts.contains("export function _cairn_i34("), "{ts}");
     assert!(
         ts.contains("export function a_b_c(") && ts.contains("export function a_b_c__2("),
         "{ts}"

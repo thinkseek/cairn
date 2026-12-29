@@ -459,7 +459,9 @@ op sum5() -> i32
         "for:\n{verify_c}"
     );
     assert!(
-        verify_c.contains("_cairn_l0 = ((_cairn_l0) + (((int32_t)1)));"),
+        verify_c.contains(
+            "_cairn_l0 = ((int32_t)((uint32_t)(_cairn_l0) + (uint32_t)(((int32_t)1))));",
+        ),
         "assign:\n{verify_c}"
     );
     assert_eq!(verify_c.matches("cairn_rt_step(1);").count(), 4);
@@ -485,5 +487,8 @@ op bump(x: i32) -> i32
     .unwrap();
     let c = emit_native_c(&prog, CCodeMode::Release);
     assert!(c.contains("cairn_cfassign__bump(int32_t x)"), "sig:\n{c}");
-    assert!(c.contains("x = ((x) + (((int32_t)1)));"), "assign:\n{c}");
+    assert!(
+        c.contains("x = ((int32_t)((uint32_t)(x) + (uint32_t)(((int32_t)1))));"),
+        "assign:\n{c}"
+    );
 }

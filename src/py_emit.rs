@@ -10,7 +10,7 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
 use crate::rust_emit::{
-    BlockLiveness, StmtLiveness, alloc_alpha_name, alloc_op_name_map, alloc_type_name_map,
+    BlockLiveness, StmtLiveness, alloc_alpha_name, alloc_op_name_map_with, alloc_type_name_map,
     alpha_rename_stmts, analyze_stmts_liveness, ensure_native_only, rust_unit_prefix,
 };
 
@@ -24,12 +24,38 @@ const PREC_MUL: u8 = 6;
 const PREC_UNARY: u8 = 7;
 const PREC_ATOM: u8 = 8;
 
-/// Deterministic Python enum/struct class name for a nominal Cairn type.
-pub fn py_type_name(unit_name: &str, type_name: &str) -> String {
-    format!("{}{}", rust_unit_prefix(unit_name), type_name)
+const PY_MODULE_SPECIALS: &[&str] = &[
+    "__debug__",
+    "__name__",
+    "__doc__",
+    "__builtins__",
+    "__annotations__",
+    "__file__",
+    "__spec__",
+    "__loader__",
+    "__package__",
+    "__cached__",
+    "__path__",
+    "__all__",
+    "__getattr__",
+];
+
+fn py_module_name(name: String) -> String {
+    if (name.starts_with("__") && name.ends_with("__"))
+        || PY_MODULE_SPECIALS.contains(&name.as_str())
+    {
+        format!("cairn_d_{name}")
+    } else {
+        name
+    }
 }
 
-const PY_RESERVED_TYPES: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case int bool str abs min max type id list dict set len range dataclass dataclasses enum IntEnum RuntimeError print object super Exception ValueError Enum tuple float bytes bytearray memoryview complex property staticmethod isinstance issubclass callable getattr setattr hasattr sorted reversed enumerate zip map filter sum any all chr ord hex oct bin divmod pow round slice format repr hash iter next open input vars dir globals locals eval exec compile builtins _cairn_i32 _cairn_i64 _cairn_i32_div _cairn_i32_rem _cairn_i64_div _cairn_i64_rem _cairn_enum _cairn_dataclasses _cairn_builtins";
+/// Deterministic Python enum/struct class name for a nominal Cairn type.
+pub fn py_type_name(unit_name: &str, type_name: &str) -> String {
+    py_module_name(format!("{}{}", rust_unit_prefix(unit_name), type_name))
+}
+
+const PY_RESERVED_TYPES: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case int bool str abs min max type id list dict set len range dataclass dataclasses enum IntEnum RuntimeError print object super Exception ValueError Enum tuple float bytes bytearray memoryview complex property staticmethod isinstance issubclass callable getattr setattr hasattr sorted reversed enumerate zip map filter sum any all chr ord hex oct bin divmod pow round slice format repr hash iter next open input vars dir globals locals eval exec compile builtins _cairn_i32 _cairn_i64 _cairn_i32_div _cairn_i32_rem _cairn_i64_div _cairn_i64_rem _cairn_enum _cairn_dataclasses _cairn_builtins mro";
 const PY_HELPERS: &[&str] = &[
     "_cairn_i32",
     "_cairn_i32_div",
@@ -52,13 +78,13 @@ pub fn py_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), St
 
 /// Deterministic Python function name for a native Cairn op.
 pub fn py_op_name(unit_name: &str, op_name: &str) -> String {
-    format!("{}_{}", unit_name.replace('.', "_"), op_name)
+    py_module_name(format!("{}_{}", unit_name.replace('.', "_"), op_name))
 }
 
 /// Program-wide injective, collision-free Python function names for all native
 /// ops, preserving legacy spellings when collision-free.
 pub fn py_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    alloc_op_name_map(prog, &py_type_name_map(prog), PY_HELPERS, None)
+    alloc_op_name_map_with(prog, &py_type_name_map(prog), PY_HELPERS, None, py_op_name)
 }
 
 /// Injective, collision-free Python function name for a native op across the
@@ -79,79 +105,15 @@ pub(crate) fn py_ident(name: &str) -> String {
     if name == "_" || name.starts_with("_cairn") || name.starts_with("cairn_") {
         return format!("cairn_u_{name}");
     }
-    if name.starts_with("__") || (name.len() >= 3 && name.starts_with('_') && name.ends_with('_')) {
+    if name.starts_with("__")
+        || (name.len() >= 3 && name.starts_with('_') && name.ends_with('_'))
+        || PY_RESERVED_TYPES
+            .split_ascii_whitespace()
+            .any(|k| k == name)
+    {
         return format!("cairn_{name}");
     }
-    match name {
-        "False"
-        | "None"
-        | "True"
-        | "and"
-        | "as"
-        | "assert"
-        | "async"
-        | "await"
-        | "break"
-        | "class"
-        | "continue"
-        | "def"
-        | "del"
-        | "elif"
-        | "else"
-        | "except"
-        | "finally"
-        | "for"
-        | "from"
-        | "global"
-        | "if"
-        | "import"
-        | "in"
-        | "is"
-        | "lambda"
-        | "nonlocal"
-        | "not"
-        | "or"
-        | "pass"
-        | "raise"
-        | "return"
-        | "try"
-        | "while"
-        | "with"
-        | "yield"
-        | "int"
-        | "bool"
-        | "str"
-        | "abs"
-        | "min"
-        | "max"
-        | "type"
-        | "id"
-        | "list"
-        | "dict"
-        | "set"
-        | "len"
-        | "range"
-        | "match"
-        | "case"
-        | "dataclass"
-        | "IntEnum"
-        | "_ignore_"
-        | "_missing_"
-        | "_order_"
-        | "_generate_next_value_"
-        | "mro"
-        | "__new__"
-        | "__init__"
-        | "__eq__"
-        | "__hash__"
-        | "__repr__"
-        | "__post_init__"
-        | "__match_args__"
-        | "__dataclass_fields__" => {
-            format!("cairn_{name}")
-        }
-        _ => name.to_string(),
-    }
+    name.to_string()
 }
 
 fn py_type_for_resolved(
@@ -227,7 +189,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
     }
 
     let type_names = py_type_name_map(prog);
-    let op_names = alloc_op_name_map(prog, &type_names, PY_HELPERS, None);
+    let op_names = alloc_op_name_map_with(prog, &type_names, PY_HELPERS, None, py_op_name);
     for u in &prog.units {
         for td in &u.types {
             let pname = type_names

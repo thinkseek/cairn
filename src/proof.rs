@@ -886,6 +886,8 @@ fn protocol_semantics_match(
             a.unit == b.unit
                 && a.name == b.name
                 && a.bound == b.bound
+                && a.solver == b.solver
+                && a.logic == b.logic
                 && a.inductive == b.inductive
                 && a.invariants.len() == b.invariants.len()
                 && a.invariants
