@@ -10,11 +10,11 @@ pub enum CairnKernelPolicyMode {
 }
 
 impl CairnKernelPolicyMode {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::RequireReal),
-            1 => Some(Self::AllowStubs),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::RequireReal),
+            1 => ::core::option::Option::Some(Self::AllowStubs),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -34,14 +34,14 @@ pub enum CairnKernelProofStatus {
 }
 
 impl CairnKernelProofStatus {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Verified),
-            1 => Some(Self::TamperedHash),
-            2 => Some(Self::MissingArtifact),
-            3 => Some(Self::ExternPolicyViolation),
-            4 => Some(Self::CaseCountMismatch),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Verified),
+            1 => ::core::option::Option::Some(Self::TamperedHash),
+            2 => ::core::option::Option::Some(Self::MissingArtifact),
+            3 => ::core::option::Option::Some(Self::ExternPolicyViolation),
+            4 => ::core::option::Option::Some(Self::CaseCountMismatch),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -60,13 +60,13 @@ pub enum CairnKernelBudgetVerdict {
 }
 
 impl CairnKernelBudgetVerdict {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::WithinBudget),
-            1 => Some(Self::MemExceeded),
-            2 => Some(Self::StepsExceeded),
-            3 => Some(Self::Overflow),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::WithinBudget),
+            1 => ::core::option::Option::Some(Self::MemExceeded),
+            2 => ::core::option::Option::Some(Self::StepsExceeded),
+            3 => ::core::option::Option::Some(Self::Overflow),
+            _ => ::core::option::Option::None,
         }
     }
 

@@ -65,6 +65,16 @@ pub fn rust_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
+const RUST_RESERVED_TYPES: &str = "as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while abstract become box do final macro override priv try typeof unsized virtual yield bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize Option Some None Result Ok Err Box String Vec Copy Clone Debug PartialEq Eq Default Iterator Into From AsRef Drop Send Sync Sized Fn FnMut FnOnce std core alloc println vec format write writeln panic assert matches todo unreachable dbg HashMap HashSet Rc Arc Cell RefCell Mutex Cow Path PathBuf OsString OsStr";
+const RUST_HELPERS: &[&str] = &[
+    "cairn_i32_div",
+    "cairn_i32_rem",
+    "cairn_i64_div",
+    "cairn_i64_rem",
+    "_cairn_i32",
+    "_cairn_i64",
+];
+
 /// Program-wide injective, collision-free Rust type names for all nominal
 /// types, preserving legacy `rust_type_name` spellings when collision-free.
 pub fn rust_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
@@ -75,19 +85,36 @@ pub fn rust_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), 
         }
     }
     items.sort_unstable();
-    let mut used = BTreeSet::new();
+    let mut used: BTreeSet<String> = RUST_RESERVED_TYPES
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .chain(RUST_HELPERS.iter().map(|s| (*s).to_string()))
+        .collect();
     let mut assigned = BTreeMap::new();
     for (uname, tname) in items {
         let base = rust_type_name(&uname, &tname);
         let mut cand = base.clone();
         let mut n = 2usize;
         while !used.insert(cand.clone()) {
-            cand = format!("{base}__{n}");
+            cand = rust_disambiguated_type_name(&base, n);
             n += 1;
         }
         assigned.insert((uname, tname), cand);
     }
     assigned
+}
+
+fn rust_disambiguated_type_name(base: &str, n: usize) -> String {
+    let mut out = String::with_capacity(base.len() + 7);
+    let mut chars = base.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() => out.push(c.to_ascii_uppercase()),
+        Some(c) => out.push(c),
+        None => {}
+    }
+    out.extend(chars);
+    let _ = write!(out, "Cairn{n}");
+    out
 }
 
 /// Injective, collision-free Rust type name across the whole program.
@@ -110,19 +137,9 @@ pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
 /// Program-wide injective, collision-free Rust function names for all native
 /// ops, keeping legacy `rust_op_name` spellings when collision-free.
 pub fn rust_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    let mut used: BTreeSet<String> = BTreeSet::new();
-    for t in rust_type_name_map(prog).values() {
-        used.insert(t.clone());
-    }
-    for helper in [
-        "cairn_i32_div",
-        "cairn_i32_rem",
-        "cairn_i64_div",
-        "cairn_i64_rem",
-        "_cairn_i32",
-        "_cairn_i64",
-    ] {
-        used.insert(helper.to_string());
+    let mut used: BTreeSet<String> = rust_type_name_map(prog).values().cloned().collect();
+    for helper in RUST_HELPERS {
+        used.insert((*helper).to_string());
     }
     let mut ops: Vec<(String, String)> = Vec::new();
     for u in &prog.units {
@@ -321,18 +338,18 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                     }
                     let _ = writeln!(
                         types_out,
-                        "}}\n\nimpl {rname} {{\n    pub const fn from_i32(v: i32) -> Option<Self> {{\n        match v {{"
+                        "}}\n\nimpl {rname} {{\n    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {{\n        match v {{"
                     );
                     for (idx, v) in variants.iter().enumerate() {
                         let _ = writeln!(
                             types_out,
-                            "            {idx} => Some(Self::{}),",
+                            "            {idx} => ::core::option::Option::Some(Self::{}),",
                             rust_ident(v)
                         );
                     }
                     let _ = writeln!(
                         types_out,
-                        "            _ => None,\n        }}\n    }}\n\n    pub const fn as_i32(self) -> i32 {{\n        self as i32\n    }}\n}}\n"
+                        "            _ => ::core::option::Option::None,\n        }}\n    }}\n\n    pub const fn as_i32(self) -> i32 {{\n        self as i32\n    }}\n}}\n"
                     );
                 }
                 TypeKind::Struct { fields } => {
@@ -358,15 +375,8 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
     let divrem_flags: Cell<(bool, bool, bool, bool)> = Cell::new((false, false, false, false));
     let op_names = rust_op_name_map(prog);
     let mut reserved: BTreeSet<String> = op_names.values().cloned().collect();
-    for helper in [
-        "cairn_i32_div",
-        "cairn_i32_rem",
-        "cairn_i64_div",
-        "cairn_i64_rem",
-        "_cairn_i32",
-        "_cairn_i64",
-    ] {
-        reserved.insert(helper.to_string());
+    for helper in RUST_HELPERS {
+        reserved.insert((*helper).to_string());
     }
     let mut ops_out = String::new();
     for u in &prog.units {

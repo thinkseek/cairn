@@ -21,70 +21,12 @@ const PREC_AND: u8 = 2;
 const PREC_CMP: u8 = 3;
 const PREC_UNARY: u8 = 4;
 
-/// JS/TS reserved words and ambient globals that a local must never shadow.
-const TS_RESERVED: &[&str] = &[
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "enum",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "import",
-    "in",
-    "instanceof",
-    "new",
-    "null",
-    "return",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "var",
-    "void",
-    "while",
-    "with",
-    "yield",
-    "let",
-    "static",
-    "implements",
-    "interface",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "arguments",
-    "eval",
-    "await",
-    "async",
-    "number",
-    "boolean",
-    "string",
-    "symbol",
-    "object",
-    "undefined",
-    "NaN",
-    "Infinity",
-    "Math",
-    "Number",
-    "BigInt",
-    "bigint",
-];
+/// JS/TS reserved words, ambient globals, and emitter helpers.
+const TS_RESERVED: &str = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public arguments eval await async number boolean string symbol object undefined NaN Infinity Math Number BigInt bigint globalThis Error Object String Array Boolean Function Symbol JSON console Promise Date RegExp Map Set WeakMap WeakSet Uint8Array Int32Array cairnI32Div cairnI32Rem cairnI64Div cairnI64Rem _cairn_i32 _cairn_i64";
+
+fn ts_reserved(name: &str) -> bool {
+    TS_RESERVED.split_ascii_whitespace().any(|r| r == name)
+}
 
 /// Deterministic TypeScript enum/struct name for a nominal Cairn type.
 pub fn ts_type_name(unit_name: &str, type_name: &str) -> String {
@@ -101,10 +43,18 @@ pub fn ts_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), St
         }
     }
     items.sort_unstable();
-    let mut used = BTreeSet::new();
+    let mut used: BTreeSet<String> = TS_RESERVED
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .collect();
     let mut assigned = BTreeMap::new();
     for (uname, tname) in items {
         let base = ts_type_name(&uname, &tname);
+        let base = if base.starts_with("_cairn") || base.starts_with("cairnEq") {
+            format!("cairnT_{base}")
+        } else {
+            base
+        };
         let mut cand = base.clone();
         let mut n = 2usize;
         while !used.insert(cand.clone()) {
@@ -114,14 +64,6 @@ pub fn ts_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), St
         assigned.insert((uname, tname), cand);
     }
     assigned
-}
-
-/// Injective, collision-free TypeScript type name across the whole program.
-pub fn ts_type_name_in_program(prog: &ResolvedProgram, unit_name: &str, type_name: &str) -> String {
-    ts_type_name_map(prog)
-        .get(&(unit_name.to_string(), type_name.to_string()))
-        .cloned()
-        .unwrap_or_else(|| ts_type_name(unit_name, type_name))
 }
 
 /// Deterministic TypeScript function name for a native Cairn op.
@@ -191,6 +133,16 @@ fn ts_type(ty: &ResolvedType, type_names: &BTreeMap<(String, String), String>) -
     }
 }
 
+/// Member access for a generated TypeScript enum value; `__proto__` must use
+/// bracket access so it reads the own data property instead of the prototype.
+pub(crate) fn ts_member(owner: &str, member: &str) -> String {
+    if member == "__proto__" {
+        format!("{owner}[\"__proto__\"]")
+    } else {
+        format!("{owner}.{member}")
+    }
+}
+
 fn ts_eq_fn_name(ty: &ResolvedType, type_names: &BTreeMap<(String, String), String>) -> String {
     match ty {
         ResolvedType::Struct { unit, name } => format!(
@@ -241,7 +193,7 @@ impl<'a> TsFnGen<'a> {
         let escape = name.trim_start_matches('_').starts_with("cairn")
             || shadows_type
             || shadows_op
-            || TS_RESERVED.contains(&name);
+            || ts_reserved(name);
         if escape {
             format!("cairn_{name}")
         } else {
@@ -431,7 +383,8 @@ impl<'a> TsFnGen<'a> {
                                     .prog
                                     .resolve_match_pattern(self.unit, &enum_unit, &enum_name, pat)
                                 {
-                                    let _ = writeln!(out, "{pad}    case {ts_enum}.{vname}:");
+                                    let member = ts_member(&ts_enum, &vname);
+                                    let _ = writeln!(out, "{pad}    case {member}:");
                                 }
                             }
                             let _ = writeln!(out, "{pad}    {{");
@@ -476,7 +429,7 @@ impl<'a> TsFnGen<'a> {
                         .expect("checked variant");
                     match rty {
                         ResolvedType::Enum { unit, name: tname } => {
-                            format!("{}.{}", self.type_name(&unit, &tname), name)
+                            ts_member(&self.type_name(&unit, &tname), name)
                         }
                         _ => panic!("checked enum variant `{name}`"),
                     }
@@ -494,7 +447,7 @@ impl<'a> TsFnGen<'a> {
             } => {
                 let inner = self.emit_expr(expr, scope, PREC_TOP);
                 if self.is_i64(expr, scope) {
-                    format!("BigInt.asIntN(64, -({inner}))")
+                    format!("globalThis.BigInt.asIntN(64, -({inner}))")
                 } else {
                     format!("((-({inner})) | 0)")
                 }
@@ -503,8 +456,10 @@ impl<'a> TsFnGen<'a> {
                 let src_i64 = self.is_i64(expr, scope);
                 let inner = self.emit_expr(expr, scope, PREC_TOP);
                 match (target, src_i64) {
-                    (CastTarget::I64, false) => format!("BigInt({inner})"),
-                    (CastTarget::I32, true) => format!("Number(BigInt.asIntN(32, {inner}))"),
+                    (CastTarget::I64, false) => format!("globalThis.BigInt({inner})"),
+                    (CastTarget::I32, true) => {
+                        format!("globalThis.Number(globalThis.BigInt.asIntN(32, {inner}))")
+                    }
                     _ => inner,
                 }
             }
@@ -517,7 +472,7 @@ impl<'a> TsFnGen<'a> {
                 let l = self.emit_expr(lhs, scope, PREC_TOP);
                 let r = self.emit_expr(rhs, scope, PREC_TOP);
                 if self.is_i64(lhs, scope) {
-                    format!("BigInt.asIntN(64, ({l}) {sym} ({r}))")
+                    format!("globalThis.BigInt.asIntN(64, ({l}) {sym} ({r}))")
                 } else {
                     format!("(({l} {sym} {r}) | 0)")
                 }
@@ -530,9 +485,9 @@ impl<'a> TsFnGen<'a> {
                 let l = self.emit_expr(lhs, scope, PREC_TOP);
                 let r = self.emit_expr(rhs, scope, PREC_TOP);
                 if self.is_i64(lhs, scope) {
-                    format!("BigInt.asIntN(64, ({l}) * ({r}))")
+                    format!("globalThis.BigInt.asIntN(64, ({l}) * ({r}))")
                 } else {
-                    format!("Math.imul({l}, {r})")
+                    format!("globalThis.Math.imul({l}, {r})")
                 }
             }
             Expr::Binary {
@@ -650,7 +605,7 @@ impl<'a> TsFnGen<'a> {
                         .prog
                         .resolve_type(self.unit, &TypeRef::Named(tname.clone()))
                 {
-                    return format!("{}.{}", self.type_name(&unit, &name), field);
+                    return ts_member(&self.type_name(&unit, &name), field);
                 }
                 let base_s = self.emit_expr(base, scope, PREC_TOP);
                 if field == "__proto__" {
@@ -754,7 +709,7 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
     for (used, helper) in [
         (
             div32,
-            "function cairnI32Div(a: number, b: number): number {\n    return b === 0 ? 0 : (Math.trunc(a / b) | 0);\n}\n\n",
+            "function cairnI32Div(a: number, b: number): number {\n    return b === 0 ? 0 : (globalThis.Math.trunc(a / b) | 0);\n}\n\n",
         ),
         (
             rem32,
@@ -762,11 +717,11 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
         ),
         (
             div64,
-            "function cairnI64Div(a: bigint, b: bigint): bigint {\n    if (b === 0n) return 0n;\n    if (a === -9223372036854775808n && b === -1n) return -9223372036854775808n;\n    return BigInt.asIntN(64, a / b);\n}\n\n",
+            "function cairnI64Div(a: bigint, b: bigint): bigint {\n    if (b === 0n) return 0n;\n    if (a === -9223372036854775808n && b === -1n) return -9223372036854775808n;\n    return globalThis.BigInt.asIntN(64, a / b);\n}\n\n",
         ),
         (
             rem64,
-            "function cairnI64Rem(a: bigint, b: bigint): bigint {\n    if (b === 0n || (a === -9223372036854775808n && b === -1n)) return 0n;\n    return BigInt.asIntN(64, a % b);\n}\n\n",
+            "function cairnI64Rem(a: bigint, b: bigint): bigint {\n    if (b === 0n || (a === -9223372036854775808n && b === -1n)) return 0n;\n    return globalThis.BigInt.asIntN(64, a % b);\n}\n\n",
         ),
     ] {
         if used {
@@ -858,7 +813,10 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
                     // Untyped JS callers and `-0` cannot break the 32-bit invariant.
                     let _ = writeln!(norms, "    {pname} = {pname} | 0;");
                 } else if referenced && rty == ResolvedType::I64 {
-                    let _ = writeln!(norms, "    {pname} = BigInt.asIntN(64, {pname});");
+                    let _ = writeln!(
+                        norms,
+                        "    {pname} = globalThis.BigInt.asIntN(64, {pname});"
+                    );
                 }
                 params.push(format!("{pname}: {}", ts_type(&rty, &type_names)));
                 scope.bindings.insert(p.name.clone(), (rty, pname));

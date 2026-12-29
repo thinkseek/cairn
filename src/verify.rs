@@ -937,15 +937,20 @@ fn verify_and_build_with_targets_inner(
     create_deterministic_archive(&archive_path, &ar_objects)?;
 
     if verify_emitted_requested(targets) {
-        let diff_res = crate::diff_oracle::verify_emitted_parity(
+        let sources = crate::diff_oracle::EmittedSources {
+            rust: rust_artifact.as_ref().map(|(s, _)| s.as_str()),
+            go: go_artifact
+                .as_ref()
+                .map(|(p, s, _)| (p.as_str(), s.as_str())),
+            ts: ts_artifact.as_ref().map(|(s, _)| s.as_str()),
+            py: py_artifact.as_ref().map(|(s, _)| s.as_str()),
+        };
+        let diff_res = crate::diff_oracle::verify_emitted_parity_with_sources(
             prog,
             &opts.out_dir,
             &archive_path,
             &header_path,
-            rust_artifact.as_ref().map(|(s, _)| s.as_str()),
-            go_artifact
-                .as_ref()
-                .map(|(p, s, _)| (p.as_str(), s.as_str())),
+            &sources,
         );
         if let Err(e) = diff_res {
             let _ = fs::remove_file(&archive_path);

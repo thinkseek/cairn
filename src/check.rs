@@ -1764,6 +1764,7 @@ fn check_stmts(
                 expr,
                 span,
             } => {
+                reject_dotted_decl_name("local", name, *span)?;
                 let declared = validate_type_ref(prog, unit, ty, *span)?;
                 let et = check_expr_collecting(prog, unit, env, expr, callees)?;
                 if et != declared {
@@ -1778,6 +1779,7 @@ fn check_stmts(
                 env.insert(name.clone(), declared);
             }
             Stmt::Assign { name, expr, span } => {
+                reject_dotted_decl_name("local", name, *span)?;
                 // Reassignment targets an already-declared local or parameter;
                 // its type is fixed by the original binding.
                 let expected = env.get(name).ok_or_else(|| {
