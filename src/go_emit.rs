@@ -333,6 +333,13 @@ fn go_pascal_ident(raw: &str) -> String {
     if canonical {
         return to_pascal_case(raw);
     }
+    go_pascal_ident_escaped(raw)
+}
+
+/// Hex-tagged PascalCase spelling that can never collide with canonical
+/// PascalCase names (which never contain `_`), keeping the mapping injective.
+fn go_pascal_ident_escaped(raw: &str) -> String {
+    let bytes = raw.as_bytes();
     let base = to_pascal_case(raw);
     let mut out = String::new();
     if base.starts_with(|c: char| c.is_ascii_uppercase()) {
@@ -410,7 +417,7 @@ fn go_variant_component(variant: &str) -> String {
     if clean_pascal {
         variant.to_string()
     } else {
-        go_pascal_ident(variant)
+        go_pascal_ident_escaped(variant)
     }
 }
 

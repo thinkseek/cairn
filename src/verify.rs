@@ -1614,7 +1614,7 @@ pub fn i64_domain_representatives(literals: &[i64]) -> Vec<i64> {
     set.into_iter().collect()
 }
 
-fn collect_int_literals(op: &OpDecl) -> (BTreeSet<i32>, BTreeSet<i64>) {
+pub(crate) fn collect_op_int_literals(op: &OpDecl) -> (BTreeSet<i32>, BTreeSet<i64>) {
     fn scan_expr(expr: &Expr, i32s: &mut BTreeSet<i32>, i64s: &mut BTreeSet<i64>) {
         match expr {
             Expr::Bool(_) | Expr::Ident(_) => {}
@@ -1651,9 +1651,12 @@ fn collect_int_literals(op: &OpDecl) -> (BTreeSet<i32>, BTreeSet<i64>) {
                     scan_expr(arg, i32s, i64s);
                 }
             }
-            Expr::StructLit { fields, .. } => {
+            Expr::StructLit { fields, spread, .. } => {
                 for (_, e) in fields {
                     scan_expr(e, i32s, i64s);
+                }
+                if let Some(base) = spread {
+                    scan_expr(base, i32s, i64s);
                 }
             }
         }
@@ -1853,7 +1856,7 @@ pub(crate) fn all_traces_statically_proven(
 }
 
 fn raw_op_param_domains(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<ParamDomain> {
-    let (lits32, lits64) = collect_int_literals(op);
+    let (lits32, lits64) = collect_op_int_literals(op);
     let lits: Vec<i32> = lits32.into_iter().collect();
     let lits64: Vec<i64> = lits64.into_iter().collect();
     let i32_reps = i32_domain_representatives(&lits);
@@ -1992,6 +1995,11 @@ pub enum CCodeMode {
 
 fn emit_c_common_prologue(out: &mut String, prog: &ResolvedProgram, c_names: &CSymbolTable) {
     emit_extern_wrapper_prototypes(out, prog, c_names);
+    // Strictly portable C99 unsigned -> signed reinterpretation helpers: no
+    // implementation-defined out-of-range conversion, no `-fwrapv` needed.
+    out.push_str(
+        "static inline int32_t cairn_u32_to_i32(uint32_t u) {\n  return u <= 0x7fffffffU ? (int32_t)u : (int32_t)(u - 0x80000000U) + INT32_MIN;\n}\nstatic inline int64_t cairn_u64_to_i64(uint64_t u) {\n  return u <= 0x7fffffffffffffffULL ? (int64_t)u : (int64_t)(u - 0x8000000000000000ULL) + INT64_MIN;\n}\n",
+    );
     let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
     let uses_i64 = crate::check::program_uses_i64(prog);
     if uses_div {
@@ -2310,7 +2318,23 @@ fn emit_extern_wrapper_c(
     let trace_id = prog.trace_ids[&q];
     let wrap = c_names.extern_wrapper(&unit.name, &op.name);
     let ret_c = c_type_name_with(prog, c_names, unit, &op.ret);
-    let sig = c_signature(&c_param_decls(prog, c_names, unit, op));
+    // Protected `cairn_` parameter/local names cannot shadow `abort()`, the
+    // extern symbol itself, or the `out` rule binding.
+    let sig = if op.params.is_empty() {
+        "void".to_string()
+    } else {
+        op.params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                format!(
+                    "{} cairn_p{i}",
+                    c_type_name_with(prog, c_names, unit, &p.ty)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
 
     let _ = writeln!(out, "{ret_c} {wrap}({sig}) {{");
     if mode == CCodeMode::Verify {
@@ -2322,20 +2346,24 @@ fn emit_extern_wrapper_c(
         );
     }
 
-    let call_args = op
-        .params
-        .iter()
-        .map(|p| c_ident(&p.name))
+    let call_args = (0..op.params.len())
+        .map(|i| format!("cairn_p{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let out_ident = if op.params.iter().any(|p| c_ident(&p.name) == "out") {
-        "_cairn_out"
-    } else {
-        "out"
-    };
+    let out_ident = "cairn_out";
     let _ = writeln!(out, "  {ret_c} {out_ident} = {symbol}({call_args});");
 
-    let op_env = op_value_env_with_out(prog, unit, op, c_ident, out_ident);
+    let mut op_env: CValueEnv = op
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let rty = prog.resolve_type(unit, &p.ty).expect("checked param type");
+            (p.name.clone(), (format!("cairn_p{i}"), rty))
+        })
+        .collect();
+    let ret_rty = prog.resolve_type(unit, &op.ret).expect("checked ret type");
+    op_env.insert("out".to_string(), (out_ident.to_string(), ret_rty));
     emit_extern_rule_checks(out, (prog, c_names), unit, op, &op_env, trace_id, mode);
 
     let _ = writeln!(out, "  return {out_ident};");
@@ -2561,9 +2589,9 @@ impl<'a> CGen<'a> {
                 match op {
                     UnOp::Not => (format!("(!({inner}))"), ResolvedType::Bool),
                     UnOp::Neg if ty == ResolvedType::I64 => {
-                        (format!("((int64_t)(0ULL - (uint64_t)({inner})))"), ty)
+                        (format!("cairn_u64_to_i64(0ULL - (uint64_t)({inner}))"), ty)
                     }
-                    UnOp::Neg => (format!("((int32_t)(0U - (uint32_t)({inner})))"), ty),
+                    UnOp::Neg => (format!("cairn_u32_to_i32(0U - (uint32_t)({inner}))"), ty),
                 }
             }
             Expr::Cast { target, expr } => {
@@ -2571,7 +2599,7 @@ impl<'a> CGen<'a> {
                 match target {
                     CastTarget::I64 => (format!("((int64_t)({inner}))"), ResolvedType::I64),
                     CastTarget::I32 => (
-                        format!("((int32_t)(uint32_t)(uint64_t)({inner}))"),
+                        format!("cairn_u32_to_i32((uint32_t)(uint64_t)({inner}))"),
                         ResolvedType::I32,
                     ),
                 }
@@ -2621,37 +2649,37 @@ impl<'a> CGen<'a> {
                 }
                 if matches!(op, BinOp::Add) && lty == ResolvedType::I64 {
                     return (
-                        format!("((int64_t)((uint64_t)({l}) + (uint64_t)({r})))"),
+                        format!("cairn_u64_to_i64((uint64_t)({l}) + (uint64_t)({r}))"),
                         ResolvedType::I64,
                     );
                 }
                 if matches!(op, BinOp::Add) && lty == ResolvedType::I32 {
                     return (
-                        format!("((int32_t)((uint32_t)({l}) + (uint32_t)({r})))"),
+                        format!("cairn_u32_to_i32((uint32_t)({l}) + (uint32_t)({r}))"),
                         ResolvedType::I32,
                     );
                 }
                 if matches!(op, BinOp::Sub) && lty == ResolvedType::I64 {
                     return (
-                        format!("((int64_t)((uint64_t)({l}) - (uint64_t)({r})))"),
+                        format!("cairn_u64_to_i64((uint64_t)({l}) - (uint64_t)({r}))"),
                         ResolvedType::I64,
                     );
                 }
                 if matches!(op, BinOp::Sub) && lty == ResolvedType::I32 {
                     return (
-                        format!("((int32_t)((uint32_t)({l}) - (uint32_t)({r})))"),
+                        format!("cairn_u32_to_i32((uint32_t)({l}) - (uint32_t)({r}))"),
                         ResolvedType::I32,
                     );
                 }
                 if matches!(op, BinOp::Mul) {
                     if lty == ResolvedType::I64 {
                         return (
-                            format!("((int64_t)((uint64_t)({l}) * (uint64_t)({r})))"),
+                            format!("cairn_u64_to_i64((uint64_t)({l}) * (uint64_t)({r}))"),
                             ResolvedType::I64,
                         );
                     }
                     return (
-                        format!("((int32_t)((uint32_t)({l}) * (uint32_t)({r})))"),
+                        format!("cairn_u32_to_i32((uint32_t)({l}) * (uint32_t)({r}))"),
                         ResolvedType::I32,
                     );
                 }
@@ -3415,9 +3443,9 @@ fn expr_to_c_typed(
             match op {
                 UnOp::Not => (format!("(!({inner}))"), ResolvedType::Bool),
                 UnOp::Neg if ty == ResolvedType::I64 => {
-                    (format!("((int64_t)(0ULL - (uint64_t)({inner})))"), ty)
+                    (format!("cairn_u64_to_i64(0ULL - (uint64_t)({inner}))"), ty)
                 }
-                UnOp::Neg => (format!("((int32_t)(0U - (uint32_t)({inner})))"), ty),
+                UnOp::Neg => (format!("cairn_u32_to_i32(0U - (uint32_t)({inner}))"), ty),
             }
         }
         Expr::Cast { target, expr } => {
@@ -3425,7 +3453,7 @@ fn expr_to_c_typed(
             match target {
                 CastTarget::I64 => (format!("((int64_t)({inner}))"), ResolvedType::I64),
                 CastTarget::I32 => (
-                    format!("((int32_t)(uint32_t)(uint64_t)({inner}))"),
+                    format!("cairn_u32_to_i32((uint32_t)(uint64_t)({inner}))"),
                     ResolvedType::I32,
                 ),
             }
@@ -3437,36 +3465,36 @@ fn expr_to_c_typed(
                 BinOp::Add => {
                     if lty == ResolvedType::I64 {
                         return (
-                            format!("((int64_t)((uint64_t)({l}) + (uint64_t)({r})))"),
+                            format!("cairn_u64_to_i64((uint64_t)({l}) + (uint64_t)({r}))"),
                             ResolvedType::I64,
                         );
                     }
                     return (
-                        format!("((int32_t)((uint32_t)({l}) + (uint32_t)({r})))"),
+                        format!("cairn_u32_to_i32((uint32_t)({l}) + (uint32_t)({r}))"),
                         ResolvedType::I32,
                     );
                 }
                 BinOp::Sub => {
                     if lty == ResolvedType::I64 {
                         return (
-                            format!("((int64_t)((uint64_t)({l}) - (uint64_t)({r})))"),
+                            format!("cairn_u64_to_i64((uint64_t)({l}) - (uint64_t)({r}))"),
                             ResolvedType::I64,
                         );
                     }
                     return (
-                        format!("((int32_t)((uint32_t)({l}) - (uint32_t)({r})))"),
+                        format!("cairn_u32_to_i32((uint32_t)({l}) - (uint32_t)({r}))"),
                         ResolvedType::I32,
                     );
                 }
                 BinOp::Mul => {
                     if lty == ResolvedType::I64 {
                         return (
-                            format!("((int64_t)((uint64_t)({l}) * (uint64_t)({r})))"),
+                            format!("cairn_u64_to_i64((uint64_t)({l}) * (uint64_t)({r}))"),
                             ResolvedType::I64,
                         );
                     }
                     return (
-                        format!("((int32_t)((uint32_t)({l}) * (uint32_t)({r})))"),
+                        format!("cairn_u32_to_i32((uint32_t)({l}) * (uint32_t)({r}))"),
                         ResolvedType::I32,
                     );
                 }
@@ -4474,7 +4502,7 @@ op run(x: i32) -> i32
         // The call into the foreign op goes through the boundary wrapper.
         assert!(c.contains("cairn_extwrap_cfbcalls__ext("));
         // The wrapper invokes the raw foreign symbol and reports rule failures.
-        assert!(c.contains("int32_t out = ext("));
+        assert!(c.contains("int32_t cairn_out = ext(cairn_p0);"));
         assert!(c.contains("cairn_rt_extern_fail("));
 
         let release = emit_native_c(&prog, CCodeMode::Release);

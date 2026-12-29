@@ -1065,8 +1065,9 @@ int32_t outcol_ext(int32_t out) { return out >= 0 ? out : 0; }
     let c99_release =
         fs::read_to_string(out_tmp.path().join("out_c99/cairn_native_release.c")).unwrap();
     assert!(
-        c99_release.contains("_cairn_out") && c99_release.contains("outcol_ext(out)"),
-        "C99 extern wrapper must separate param `out` from result:\n{c99_release}"
+        c99_release.contains("int32_t cairn_out = outcol_ext(cairn_p0);")
+            && c99_release.contains("int32_t cairn_p0"),
+        "C99 extern wrapper must use protected cairn_ param/result names:\n{c99_release}"
     );
 }
 

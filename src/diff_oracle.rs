@@ -225,88 +225,6 @@ fn compare_outputs(
     Ok(())
 }
 
-fn collect_literals_expr(e: &Expr, i32s: &mut BTreeSet<i32>, i64s: &mut BTreeSet<i64>) {
-    match e {
-        Expr::Int(value) => {
-            i32s.insert(*value);
-            i32s.insert(value.wrapping_sub(1));
-            i32s.insert(value.wrapping_add(1));
-        }
-        Expr::Int64(value) => {
-            i64s.insert(*value);
-            i64s.insert(value.wrapping_sub(1));
-            i64s.insert(value.wrapping_add(1));
-        }
-        Expr::Unary {
-            op: UnOp::Neg,
-            expr,
-        } if matches!(expr.as_ref(), Expr::Int(_) | Expr::Int64(_)) => match expr.as_ref() {
-            Expr::Int(value) => {
-                let value = value.wrapping_neg();
-                i32s.insert(value);
-                i32s.insert(value.wrapping_sub(1));
-                i32s.insert(value.wrapping_add(1));
-            }
-            Expr::Int64(value) => {
-                let value = value.wrapping_neg();
-                i64s.insert(value);
-                i64s.insert(value.wrapping_sub(1));
-                i64s.insert(value.wrapping_add(1));
-            }
-            _ => unreachable!("guarded literal negation"),
-        },
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-            collect_literals_expr(expr, i32s, i64s);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
-            collect_literals_expr(lhs, i32s, i64s);
-            collect_literals_expr(rhs, i32s, i64s);
-        }
-        Expr::Call { args, .. } => {
-            for a in args {
-                collect_literals_expr(a, i32s, i64s);
-            }
-        }
-        Expr::StructLit { fields, .. } => {
-            for (_, v) in fields {
-                collect_literals_expr(v, i32s, i64s);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_literals_stmts(stmts: &[Stmt], i32s: &mut BTreeSet<i32>, i64s: &mut BTreeSet<i64>) {
-    for s in stmts {
-        match s {
-            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                collect_literals_expr(expr, i32s, i64s);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_literals_expr(cond, i32s, i64s);
-                collect_literals_stmts(then_body, i32s, i64s);
-                collect_literals_stmts(else_body, i32s, i64s);
-            }
-            Stmt::Repeat { body, .. } => {
-                collect_literals_stmts(body, i32s, i64s);
-            }
-            Stmt::Match {
-                scrutinee, arms, ..
-            } => {
-                collect_literals_expr(scrutinee, i32s, i64s);
-                for arm in arms {
-                    collect_literals_stmts(&arm.body, i32s, i64s);
-                }
-            }
-        }
-    }
-}
-
 fn generate_vectors_for_op(
     prog: &ResolvedProgram,
     enums: &EnumVariantMap<'_>,
@@ -319,12 +237,16 @@ fn generate_vectors_for_op(
     let mut i64_pool: BTreeSet<i64> = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX]
         .into_iter()
         .collect();
-    if let OpBody::Native(stmts) = &op.body {
-        collect_literals_stmts(stmts, &mut i32_pool, &mut i64_pool);
+    let (i32_lits, i64_lits) = crate::verify::collect_op_int_literals(op);
+    for value in i32_lits {
+        i32_pool.insert(value);
+        i32_pool.insert(value.wrapping_sub(1));
+        i32_pool.insert(value.wrapping_add(1));
     }
-    for r in &op.rules {
-        collect_literals_expr(&r.when, &mut i32_pool, &mut i64_pool);
-        collect_literals_expr(&r.assert, &mut i32_pool, &mut i64_pool);
+    for value in i64_lits {
+        i64_pool.insert(value);
+        i64_pool.insert(value.wrapping_sub(1));
+        i64_pool.insert(value.wrapping_add(1));
     }
     let i32s: Vec<i32> = i32_pool.into_iter().collect();
     let i64s: Vec<i64> = i64_pool.into_iter().collect();

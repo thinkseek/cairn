@@ -1109,6 +1109,36 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         }
     }
 
+    // 2b-bis. Duplicate `extern "c"` declarations sharing one C symbol must
+    // agree on their exact resolved C ABI signature (return + parameter types).
+    let mut extern_c_abi: BTreeMap<String, (ResolvedType, Vec<ResolvedType>)> = BTreeMap::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            let OpBody::ExternC { symbol } = &op.body else {
+                continue;
+            };
+            let ret = prog
+                .resolve_type(u, &op.ret)
+                .map_err(|err| format!("{}:{}: {}", op.span.line, op.span.col, err.message()))?;
+            let mut params = Vec::with_capacity(op.params.len());
+            for p in &op.params {
+                params.push(prog.resolve_type(u, &p.ty).map_err(|err| {
+                    format!("{}:{}: {}", op.span.line, op.span.col, err.message())
+                })?);
+            }
+            if let Some((prev_ret, prev_params)) = extern_c_abi.get(symbol) {
+                if *prev_ret != ret || *prev_params != params {
+                    return Err(format!(
+                        "{}:{}: extern \"c\" op `{}.{}` conflicts with an earlier declaration of C symbol `{symbol}` (return/parameter ABI types differ)",
+                        op.span.line, op.span.col, u.name, op.name
+                    ));
+                }
+            } else {
+                extern_c_abi.insert(symbol.clone(), (ret, params));
+            }
+        }
+    }
+
     // 2c. Reject intra-unit/cross-unit op call cycles (including inside `repeat 0`)
     // before budget checks can mask recursion as an under-declared budget.
     prog.check_call_graph_dag()
@@ -1350,6 +1380,12 @@ fn check_protocol(prog: &ResolvedProgram, unit: &Unit, proto: &ProtocolDecl) -> 
             return Err(format!(
                 "{}:{}: protocol `{}` invariant `{}` must evaluate to `bool`, got `{:?}`",
                 inv.span.line, inv.span.col, proto.name, inv.name, it
+            ));
+        }
+        if expr_is_trivially_true(&inv.expr) {
+            return Err(format!(
+                "{}:{}: tautological protocol `{}`: invariant `{}` is trivially true (TAUTOLOGICAL INVARIANT: holds for all states independent of reachability)",
+                inv.span.line, inv.span.col, proto.name, inv.name
             ));
         }
     }
@@ -1854,12 +1890,20 @@ pub(crate) const C_RESERVED_KEYWORDS: &[&str] = &[
     "NULL",
 ];
 
+/// Fixed-include C stdlib/stdio functions that generated C99 fallback/driver
+/// translation units declare or include; extern symbols must not shadow them.
+const FIXED_INCLUDE_C_FUNCS: &[&str] = &[
+    "abort", "printf", "fprintf", "sprintf", "snprintf", "malloc", "calloc", "realloc", "free",
+    "exit", "_Exit", "puts", "getchar", "putchar", "memcpy", "memmove", "memset", "strlen",
+    "strcmp",
+];
+
 /// Validate an `extern "c"` symbol name so it can be spliced verbatim into
 /// generated LLVM IR / C99 declarations without injection or collisions.
 ///
-/// Accepts only `^[A-Za-z_][A-Za-z0-9_]*$`, rejects C keywords, compiler-reserved
-/// `__`-prefixed names, and the generator-owned `cairn_` prefix (used for
-/// synthesized native op symbols, wrappers, and runtime helpers).
+/// Accepts only `^[A-Za-z_][A-Za-z0-9_]*$`, rejects C/C++ keywords, compiler-
+/// reserved `__`/`_cairn` names, `main`, fixed-include stdlib/stdio functions,
+/// any name `c_ident` would escape, and the generator-owned `cairn_` prefix.
 pub fn validate_extern_c_symbol(symbol: &str) -> Result<(), String> {
     if symbol.is_empty() {
         return Err("C symbol name must not be empty".to_string());
@@ -1885,6 +1929,27 @@ pub fn validate_extern_c_symbol(symbol: &str) -> Result<(), String> {
     if symbol.starts_with("cairn_") {
         return Err(format!(
             "C symbol `{symbol}` collides with the generated `cairn_` symbol namespace"
+        ));
+    }
+    if symbol.starts_with("_cairn") {
+        return Err(format!(
+            "C symbol `{symbol}` collides with the compiler-reserved `_cairn` namespace"
+        ));
+    }
+    if symbol == "main" {
+        return Err(format!(
+            "C symbol `{symbol}` is reserved for the C `main` entry point"
+        ));
+    }
+    if FIXED_INCLUDE_C_FUNCS.contains(&symbol) {
+        return Err(format!(
+            "C symbol `{symbol}` collides with a fixed-include C stdlib/stdio function"
+        ));
+    }
+    let escaped = crate::llvm::c_ident(symbol);
+    if escaped != symbol {
+        return Err(format!(
+            "C symbol `{symbol}` collides with a reserved C/C++ keyword, macro, typedef, or namespace (escaped as `{escaped}`)"
         ));
     }
     Ok(())
