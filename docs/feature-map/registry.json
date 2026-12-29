@@ -132,7 +132,8 @@
         "docs/feature-map/registry.json",
         "gate.toml",
         "scripts/check-cairn.py",
-        "scripts/check-pr-bloat.py"
+        "scripts/check-pr-bloat.py",
+        "scripts/release-cairn.sh"
       ],
       "relations": [],
       "provenance": {
