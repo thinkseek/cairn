@@ -131,7 +131,8 @@
         "docs/feature-map/backlog/cairn/024.json",
         "docs/feature-map/registry.json",
         "gate.toml",
-        "scripts/check-cairn.py"
+        "scripts/check-cairn.py",
+        "scripts/check-pr-bloat.py"
       ],
       "relations": [],
       "provenance": {
@@ -140,7 +141,8 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "scripts/check-cairn.py"
+          "scripts/check-cairn.py",
+          "scripts/check-pr-bloat.py"
         ],
         "deploys": [],
         "artifacts": [
