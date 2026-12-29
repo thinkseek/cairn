@@ -114,9 +114,9 @@ pub fn validate_go_package_name(pkg: &str) -> Result<(), String> {
             "invalid Go package name `{pkg}`: must match [a-zA-Z_][a-zA-Z0-9_]*"
         ));
     }
-    if pkg == "_" || GO_KEYWORDS.contains(&pkg) {
+    if pkg == "_" || pkg == "main" || GO_KEYWORDS.contains(&pkg) {
         return Err(format!(
-            "invalid Go package name `{pkg}`: reserved Go keyword or blank identifier"
+            "invalid Go package name `{pkg}`: reserved Go keyword, `main`, or blank identifier"
         ));
     }
     Ok(())
@@ -124,7 +124,17 @@ pub fn validate_go_package_name(pkg: &str) -> Result<(), String> {
 
 /// Deterministic Go enum/struct type name for a nominal Cairn type.
 pub fn go_type_name(unit_name: &str, type_name: &str) -> String {
-    format!("{}{}", rust_unit_prefix(unit_name), type_name)
+    let prefix = rust_unit_prefix(unit_name);
+    if prefix.is_empty() {
+        let pascal = to_pascal_case(type_name);
+        if pascal.is_empty() {
+            "CairnType".to_string()
+        } else {
+            pascal
+        }
+    } else {
+        format!("{prefix}{type_name}")
+    }
 }
 
 const GO_HELPERS: &[&str] = &["cairnI32Div", "cairnI32Rem", "cairnI64Div", "cairnI64Rem"];
@@ -140,8 +150,19 @@ pub(crate) struct GoNameAlloc {
     helper_names: BTreeMap<String, String>,
 }
 
+const GO_ORACLE_PREFIX: &str = "_cairnOracle_";
+
+fn go_pkg_base(base: &str) -> String {
+    if base.starts_with(GO_ORACLE_PREFIX) {
+        format!("X{base}")
+    } else {
+        base.to_string()
+    }
+}
+
 fn alloc_go_suffix(base: &str, used: &mut BTreeSet<String>, sep: &str) -> String {
-    let mut cand = base.to_string();
+    let base = go_pkg_base(base);
+    let mut cand = base.clone();
     let mut n = 2usize;
     while !used.insert(cand.clone()) {
         cand = format!("{base}{sep}{n}");
@@ -151,7 +172,7 @@ fn alloc_go_suffix(base: &str, used: &mut BTreeSet<String>, sep: &str) -> String
 }
 
 fn alloc_go_op(base: &str, used: &mut BTreeSet<String>) -> String {
-    let mut cand = base.to_string();
+    let mut cand = go_pkg_base(base);
     while !used.insert(cand.clone()) {
         cand.push_str("Op");
     }
@@ -163,7 +184,7 @@ pub(crate) fn build_go_names(prog: &ResolvedProgram) -> GoNameAlloc {
         .iter()
         .chain(GO_PREDECLARED.iter())
         .map(|s| (*s).to_string())
-        .chain(["main", "_"].iter().map(|s| (*s).to_string()))
+        .chain(["main", "_", "init"].iter().map(|s| (*s).to_string()))
         .collect();
     let mut helper_names = BTreeMap::new();
     for helper in GO_HELPERS {

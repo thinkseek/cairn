@@ -926,6 +926,16 @@ fn reject_dotted_decl_name(kind: &str, name: &str, span: Span) -> Result<(), Str
     Ok(())
 }
 
+fn reject_builtin_decl_name(kind: &str, name: &str, span: Span) -> Result<(), String> {
+    if matches!(name, "i32" | "i64" | "bool" | "true" | "false") {
+        return Err(format!(
+            "{}:{}: invalid {kind} name `{name}`: collides with built-in primitive/cast keyword",
+            span.line, span.col
+        ));
+    }
+    Ok(())
+}
+
 pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
     let mut by_name: BTreeMap<String, Unit> = BTreeMap::new();
     for u in units {
@@ -967,6 +977,7 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
     for u in &ordered {
         for td in &u.types {
             reject_dotted_decl_name("type", &td.name, td.span)?;
+            reject_builtin_decl_name("type", &td.name, td.span)?;
             match &td.kind {
                 TypeKind::Enum { variants } => {
                     for v in variants {
@@ -1027,6 +1038,7 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         }
         for (idx, op) in u.ops.iter().enumerate() {
             reject_dotted_decl_name("op", &op.name, op.span)?;
+            reject_builtin_decl_name("op", &op.name, op.span)?;
             for p in &op.params {
                 reject_dotted_decl_name("parameter", &p.name, op.span)?;
             }

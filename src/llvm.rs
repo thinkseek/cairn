@@ -1995,6 +1995,25 @@ const C_STD_MACROS: &[&str] = &[
     "L_tmpnam",
 ];
 
+fn c_std_macro(name: &str) -> bool {
+    C_STD_MACROS.contains(&name)
+        || matches!(
+            name,
+            "CHAR_MIN" | "CHAR_MAX" | "EDOM" | "ERANGE" | "EILSEQ" | "sun"
+        )
+        || [
+            "INT_LEAST",
+            "INT_FAST",
+            "UINT_LEAST",
+            "UINT_FAST",
+            "WCHAR_",
+            "WINT_",
+            "SIG_ATOMIC_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// Escape C99/C11 keywords, compiler-reserved identifiers, and standard
 /// typedef/macro names so generated `cairn.h` and C harnesses stay valid C99.
 pub(crate) fn c_ident(name: &str) -> String {
@@ -2020,7 +2039,7 @@ pub(crate) fn c_ident(name: &str) -> String {
     if C_STD_TYPEDEFS.contains(&name) {
         return format!("cairn_t_{name}");
     }
-    if C_STD_MACROS.contains(&name) {
+    if c_std_macro(name) {
         return format!("cairn_m_{name}");
     }
     name.to_string()

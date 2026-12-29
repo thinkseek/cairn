@@ -2563,7 +2563,7 @@ impl<'a> CGen<'a> {
                     UnOp::Neg if ty == ResolvedType::I64 => {
                         (format!("((int64_t)(0ULL - (uint64_t)({inner})))"), ty)
                     }
-                    UnOp::Neg => (format!("(-({inner}))"), ty),
+                    UnOp::Neg => (format!("((int32_t)(0U - (uint32_t)({inner})))"), ty),
                 }
             }
             Expr::Cast { target, expr } => {
@@ -2625,10 +2625,22 @@ impl<'a> CGen<'a> {
                         ResolvedType::I64,
                     );
                 }
+                if matches!(op, BinOp::Add) && lty == ResolvedType::I32 {
+                    return (
+                        format!("((int32_t)((uint32_t)({l}) + (uint32_t)({r})))"),
+                        ResolvedType::I32,
+                    );
+                }
                 if matches!(op, BinOp::Sub) && lty == ResolvedType::I64 {
                     return (
                         format!("((int64_t)((uint64_t)({l}) - (uint64_t)({r})))"),
                         ResolvedType::I64,
+                    );
+                }
+                if matches!(op, BinOp::Sub) && lty == ResolvedType::I32 {
+                    return (
+                        format!("((int32_t)((uint32_t)({l}) - (uint32_t)({r})))"),
+                        ResolvedType::I32,
                     );
                 }
                 if matches!(op, BinOp::Mul) {

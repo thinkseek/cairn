@@ -237,6 +237,24 @@ fn collect_literals_expr(e: &Expr, i32s: &mut BTreeSet<i32>, i64s: &mut BTreeSet
             i64s.insert(value.wrapping_sub(1));
             i64s.insert(value.wrapping_add(1));
         }
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+        } if matches!(expr.as_ref(), Expr::Int(_) | Expr::Int64(_)) => match expr.as_ref() {
+            Expr::Int(value) => {
+                let value = value.wrapping_neg();
+                i32s.insert(value);
+                i32s.insert(value.wrapping_sub(1));
+                i32s.insert(value.wrapping_add(1));
+            }
+            Expr::Int64(value) => {
+                let value = value.wrapping_neg();
+                i64s.insert(value);
+                i64s.insert(value.wrapping_sub(1));
+                i64s.insert(value.wrapping_add(1));
+            }
+            _ => unreachable!("guarded literal negation"),
+        },
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
             collect_literals_expr(expr, i32s, i64s);
         }
@@ -959,21 +977,27 @@ fn go_literal(
 fn emit_go_print(out: &mut String, expr: &str, ty: &ResolvedType, names: &GoNameAlloc) {
     match ty {
         ResolvedType::I32 | ResolvedType::I64 => {
-            let _ = writeln!(out, "\t\tfmt.Fprintf(buf, \"%d\", {expr})");
+            let _ = writeln!(
+                out,
+                "\t\t_cairnOracle_fmt.Fprintf(_cairnOracle_buf, \"%d\", {expr})"
+            );
         }
         ResolvedType::Bool => {
             let _ = writeln!(
                 out,
-                "\t\tfmt.Fprintf(buf, \"%d\", _cairnOracle_b2i({expr}))"
+                "\t\t_cairnOracle_fmt.Fprintf(_cairnOracle_buf, \"%d\", _cairnOracle_b2i({expr}))"
             );
         }
         ResolvedType::Enum { .. } => {
-            let _ = writeln!(out, "\t\tfmt.Fprintf(buf, \"%d\", int32({expr}))");
+            let _ = writeln!(
+                out,
+                "\t\t_cairnOracle_fmt.Fprintf(_cairnOracle_buf, \"%d\", int32({expr}))"
+            );
         }
         ResolvedType::Struct { unit, name } => {
             let _ = writeln!(
                 out,
-                "    _cairnOracle_printStruct_{}(buf, {expr})",
+                "    _cairnOracle_printStruct_{}(_cairnOracle_buf, {expr})",
                 names.type_name(unit, name)
             );
         }
@@ -1005,39 +1029,52 @@ fn run_go_target(
         .map_err(|e| format!("diff-oracle write cairn_verified.go: {e}"))?;
 
     let mut src = String::from(
-        "package main\n\nimport (\n\t\"bytes\"\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc _cairnOracle_b2i(b bool) int { if b { return 1 }; return 0 }\n\n",
+        "package main\n\nimport (\n\t_cairnOracle_bytes \"bytes\"\n\t_cairnOracle_fmt \"fmt\"\n\t_cairnOracle_os \"os\"\n)\n\nfunc _cairnOracle_b2i(_cairnOracle_b bool) int { if _cairnOracle_b { return 1 }; return 0 }\n\n",
     );
     for (unit, name) in struct_types(prog) {
         let ty = names.type_name(unit, name);
         let _ = writeln!(
             src,
-            "func _cairnOracle_printStruct_{ty}(buf *bytes.Buffer, v {ty}) {{"
+            "func _cairnOracle_printStruct_{ty}(_cairnOracle_buf *_cairnOracle_bytes.Buffer, _cairnOracle_v {ty}) {{"
         );
-        src.push_str("\tbuf.WriteByte('{')\n");
+        src.push_str("\t_cairnOracle_buf.WriteByte('{')\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
             if i > 0 {
-                src.push_str("\tbuf.WriteByte(',')\n");
+                src.push_str("\t_cairnOracle_buf.WriteByte(',')\n");
             }
             emit_go_print(
                 &mut src,
-                &format!("v.{}", go_field_lookup(&field_maps, unit, name, field)),
+                &format!(
+                    "_cairnOracle_v.{}",
+                    go_field_lookup(&field_maps, unit, name, field)
+                ),
                 ty,
                 &names,
             );
         }
-        src.push_str("\tbuf.WriteByte('}')\n}\n");
+        src.push_str("\t_cairnOracle_buf.WriteByte('}')\n}\n");
     }
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
         let fn_name = names.op_name(&u.name, &op.name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
-        let _ = writeln!(src, "func _cairnOracle_runOp_{oi}(buf *bytes.Buffer) {{");
+        let _ = writeln!(
+            src,
+            "func _cairnOracle_runOp_{oi}(_cairnOracle_buf *_cairnOracle_bytes.Buffer) {{"
+        );
         if op.params.is_empty() {
-            let _ = writeln!(src, "\tr := {fn_name}()\n\tbuf.WriteString(\"{oi}:0:\")");
+            let _ = writeln!(
+                src,
+                "\t_cairnOracle_r := {fn_name}()\n\t_cairnOracle_buf.WriteString(\"{oi}:0:\")"
+            );
         } else {
-            src.push_str("\tvecs := []struct {\n");
+            src.push_str("\t_cairnOracle_vecs := []struct {\n");
             for (i, p) in op.params.iter().enumerate() {
                 let ty = prog.resolve_type(u, &p.ty).expect("param ty");
-                let _ = writeln!(src, "\t\tp{i} {}", names.type_for_resolved(&ty));
+                let _ = writeln!(
+                    src,
+                    "\t\t_cairnOracle_p{i} {}",
+                    names.type_for_resolved(&ty)
+                );
             }
             src.push_str("\t}{\n");
             for args in vecs {
@@ -1048,22 +1085,31 @@ fn run_go_target(
                     .join(", ");
                 let _ = writeln!(src, "\t\t{{{row}}},");
             }
-            src.push_str("\t}\n\tfor vi, a := range vecs {\n");
-            let _ = writeln!(src, "\t\tr := {fn_name}({})", call_args(op, "a"));
-            let _ = writeln!(src, "\t\tfmt.Fprintf(buf, \"{oi}:%d:\", vi)");
+            let call = (0..op.params.len())
+                .map(|i| format!("_cairnOracle_a._cairnOracle_p{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            src.push_str(
+                "\t}\n\tfor _cairnOracle_vi, _cairnOracle_a := range _cairnOracle_vecs {\n",
+            );
+            let _ = writeln!(src, "\t\t_cairnOracle_r := {fn_name}({call})");
+            let _ = writeln!(
+                src,
+                "\t\t_cairnOracle_fmt.Fprintf(_cairnOracle_buf, \"{oi}:%d:\", _cairnOracle_vi)"
+            );
         }
-        emit_go_print(&mut src, "r", &ret_ty, &names);
-        src.push_str("\t\tbuf.WriteByte('\\n')\n");
+        emit_go_print(&mut src, "_cairnOracle_r", &ret_ty, &names);
+        src.push_str("\t\t_cairnOracle_buf.WriteByte('\\n')\n");
         if !op.params.is_empty() {
             src.push_str("\t}\n");
         }
         src.push_str("}\n");
     }
-    src.push_str("func main() {\n\tvar buf bytes.Buffer\n");
+    src.push_str("func main() {\n\tvar _cairnOracle_buf _cairnOracle_bytes.Buffer\n");
     for oi in 0..op_vectors.len() {
-        let _ = writeln!(src, "\t_cairnOracle_runOp_{oi}(&buf)");
+        let _ = writeln!(src, "\t_cairnOracle_runOp_{oi}(&_cairnOracle_buf)");
     }
-    src.push_str("\t_, _ = os.Stdout.Write(buf.Bytes())\n}\n");
+    src.push_str("\t_, _ = _cairnOracle_os.Stdout.Write(_cairnOracle_buf.Bytes())\n}\n");
     fs::write(go_dir.join("main.go"), src)
         .map_err(|e| format!("diff-oracle write main.go: {e}"))?;
 

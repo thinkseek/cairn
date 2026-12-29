@@ -60,20 +60,63 @@ pub fn rust_unit_prefix(unit_name: &str) -> String {
     to_pascal_case(unit_name)
 }
 
+fn rust_type_component(type_name: &str) -> String {
+    let pascal = to_pascal_case(type_name);
+    if pascal.is_empty() {
+        "CairnType".to_string()
+    } else {
+        pascal
+    }
+}
+
 /// Deterministic Rust enum/struct name for a nominal Cairn type.
 pub fn rust_type_name(unit_name: &str, type_name: &str) -> String {
-    format!("{}{}", rust_unit_prefix(unit_name), type_name)
+    format!(
+        "{}{}",
+        rust_unit_prefix(unit_name),
+        rust_type_component(type_name)
+    )
 }
 
 const RUST_RESERVED_TYPES: &str = "as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while abstract become box do final macro override priv try typeof unsized virtual yield bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize Option Some None Result Ok Err Box String Vec Copy Clone Debug PartialEq Eq Default Iterator Into From AsRef Drop Send Sync Sized Fn FnMut FnOnce std core alloc println vec format write writeln panic assert matches todo unreachable dbg HashMap HashSet Rc Arc Cell RefCell Mutex Cow Path PathBuf OsString OsStr";
+const RUST_KEYWORDS: &str = "as async await break const continue crate dyn else enum extern false fn for gen if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while abstract become box do final macro override priv try typeof unsized virtual yield";
 const RUST_HELPERS: &[&str] = &[
     "cairn_i32_div",
     "cairn_i32_rem",
     "cairn_i64_div",
     "cairn_i64_rem",
-    "_cairn_i32",
-    "_cairn_i64",
 ];
+
+fn rust_reserved(name: &str) -> bool {
+    RUST_RESERVED_TYPES
+        .split_ascii_whitespace()
+        .any(|word| word == name)
+}
+
+fn rust_is_snake_case(name: &str) -> bool {
+    let body = name.trim_start_matches('_');
+    if body.is_empty() {
+        return false;
+    }
+    let mut prev_underscore = false;
+    for b in body.bytes() {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' => prev_underscore = false,
+            b'_' if !prev_underscore => prev_underscore = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn rust_escape_ident(name: &str) -> String {
+    let mut out = String::with_capacity(8 + name.len() * 2);
+    out.push_str("cairn_v_");
+    for b in name.bytes() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
 
 pub(crate) fn program_type_keys(prog: &ResolvedProgram) -> Vec<(String, String)> {
     prog.units
@@ -130,11 +173,12 @@ pub(crate) fn alloc_type_name_map(
     alloc_program_names(program_type_keys(prog), used, base_fn, disambig)
 }
 
-pub(crate) fn alloc_op_name_map(
+pub(crate) fn alloc_op_name_map_with(
     prog: &ResolvedProgram,
     type_names: &BTreeMap<(String, String), String>,
     helpers: &[&str],
     type_helper_prefix: Option<&str>,
+    base_fn: fn(&str, &str) -> String,
 ) -> BTreeMap<(String, String), String> {
     let mut used: BTreeSet<String> = helpers.iter().map(|s| (*s).to_string()).collect();
     for t in type_names.values() {
@@ -143,9 +187,24 @@ pub(crate) fn alloc_op_name_map(
             used.insert(format!("{prefix}{t}"));
         }
     }
-    alloc_program_names(program_native_op_keys(prog), used, rust_op_name, |b, n| {
+    alloc_program_names(program_native_op_keys(prog), used, base_fn, |b, n| {
         format!("{b}__{n}")
     })
+}
+
+pub(crate) fn alloc_op_name_map(
+    prog: &ResolvedProgram,
+    type_names: &BTreeMap<(String, String), String>,
+    helpers: &[&str],
+    type_helper_prefix: Option<&str>,
+) -> BTreeMap<(String, String), String> {
+    alloc_op_name_map_with(
+        prog,
+        type_names,
+        helpers,
+        type_helper_prefix,
+        rust_raw_op_name,
+    )
 }
 
 pub(crate) fn alloc_alpha_name(
@@ -318,15 +377,30 @@ fn rust_disambiguated_type_name(base: &str, n: usize) -> String {
     out
 }
 
-/// Deterministic Rust function name for a native Cairn op.
-pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
+fn rust_raw_op_name(unit_name: &str, op_name: &str) -> String {
     format!("{}_{}", unit_name.replace('.', "_"), op_name)
+}
+
+/// Deterministic snake_case Rust function name for a native Cairn op.
+pub fn rust_op_name(unit_name: &str, op_name: &str) -> String {
+    let raw = rust_raw_op_name(unit_name, op_name);
+    if rust_is_snake_case(&raw) && !rust_reserved(&raw) {
+        raw
+    } else {
+        rust_escape_ident(&raw)
+    }
 }
 
 /// Program-wide injective, collision-free Rust function names for all native
 /// ops, keeping legacy `rust_op_name` spellings when collision-free.
 pub fn rust_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
-    alloc_op_name_map(prog, &rust_type_name_map(prog), RUST_HELPERS, None)
+    alloc_op_name_map_with(
+        prog,
+        &rust_type_name_map(prog),
+        RUST_HELPERS,
+        None,
+        rust_op_name,
+    )
 }
 
 /// Injective, collision-free Rust function name for a native op across the
@@ -342,23 +416,37 @@ pub fn rust_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name:
 pub(crate) fn rust_ident(name: &str) -> String {
     // Injective escaping: every escaped spelling starts with `cairn_`, so
     // user identifiers already starting with `cairn_` are prefixed with
-    // `cairn_u_` first. That keeps `self`/`cairn_self` and `type`/`cairn_u_...`
-    // distinct instead of colliding on the escape prefix.
+    // `cairn_u_` first. Reserved words/prelude names and non-snake-case
+    // identifiers receive lint-safe lower-case spellings.
     if name == "_" {
         return "cairn_u__".to_string();
     }
     if name.starts_with("cairn_") {
-        return format!("cairn_u_{name}");
+        let escaped = format!("cairn_u_{name}");
+        return if rust_is_snake_case(&escaped) {
+            escaped
+        } else {
+            rust_escape_ident(name)
+        };
     }
-    match name {
-        "self" | "Self" | "super" | "crate" => format!("cairn_{name}"),
-        "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum"
-        | "extern" | "false" | "fn" | "for" | "gen" | "if" | "impl" | "in" | "let" | "loop"
-        | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static" | "struct"
-        | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "abstract"
-        | "become" | "box" | "do" | "final" | "macro" | "override" | "priv" | "try" | "typeof"
-        | "unsized" | "virtual" | "yield" => format!("r#{name}"),
-        _ => name.to_string(),
+    if rust_reserved(name) {
+        if RUST_KEYWORDS.split_ascii_whitespace().any(|k| k == name) {
+            return match name {
+                "self" | "super" | "crate" => format!("cairn_{name}"),
+                "Self" => rust_escape_ident(name),
+                _ => format!("r#{name}"),
+            };
+        }
+        return if rust_is_snake_case(name) {
+            format!("cairn_r_{name}")
+        } else {
+            rust_escape_ident(name)
+        };
+    }
+    if rust_is_snake_case(name) {
+        name.to_string()
+    } else {
+        rust_escape_ident(name)
     }
 }
 
@@ -382,8 +470,8 @@ fn rust_variant_base(variant: &str) -> String {
         let pascal = to_pascal_case(variant);
         if pascal.is_empty() {
             "CairnV".to_string()
-        } else if pascal == "Self" {
-            "SelfCairn".to_string()
+        } else if rust_reserved(&pascal) {
+            format!("{pascal}Cairn")
         } else {
             pascal
         }
@@ -545,7 +633,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
     }
 
     let divrem_flags: Cell<(bool, bool, bool, bool)> = Cell::new((false, false, false, false));
-    let op_names = alloc_op_name_map(prog, &type_names, RUST_HELPERS, None);
+    let op_names = alloc_op_name_map_with(prog, &type_names, RUST_HELPERS, None, rust_op_name);
     let mut reserved: BTreeSet<String> = op_names.values().cloned().collect();
     for helper in RUST_HELPERS {
         reserved.insert((*helper).to_string());
