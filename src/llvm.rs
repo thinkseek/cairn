@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::check::{ResolvedProgram, ResolvedType};
+use crate::check::{CSymbolTable, ResolvedProgram, ResolvedType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitMode {
@@ -27,20 +27,39 @@ pub fn cairn_type_base(unit_name: &str, type_name: &str) -> String {
     format!("cairn_{}_{}", unit_name.replace('.', "_"), type_name)
 }
 
-/// C99 type spelling for a [`TypeRef`] visible from `unit`. Product structs
-/// lower to their emitted `typedef struct` name; `bool`/`i32`/closed enums
-/// lower to the primitive C ABI spellings.
-pub fn c_type_name(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String {
+/// Program-wide injective C typedef / struct-tag base for a type owned by `owner_unit`.
+pub fn cairn_type_base_in_program(
+    prog: &ResolvedProgram,
+    unit_name: &str,
+    type_name: &str,
+) -> String {
+    prog.c_symbol_table().type_name(unit_name, type_name)
+}
+
+pub(crate) fn c_type_name_with(
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    unit: &Unit,
+    ty: &TypeRef,
+) -> String {
     match ty {
         TypeRef::Bool => "bool".to_string(),
         TypeRef::I32 => "int32_t".to_string(),
         TypeRef::I64 => "int64_t".to_string(),
         TypeRef::Named(n) => match prog.struct_owner(unit, n) {
-            Some(owner) => cairn_type_base(owner, n),
+            Some(owner) => c_names.type_name(owner, n),
             // A closed enum is represented by its `int32_t` discriminant.
             None => "int32_t".to_string(),
         },
     }
+}
+
+/// C99 type spelling for a [`TypeRef`] visible from `unit`. Product structs
+/// lower to their emitted `typedef struct` name; `bool`/`i32`/closed enums
+/// lower to the primitive C ABI spellings.
+pub fn c_type_name(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String {
+    let c_names = prog.c_symbol_table();
+    c_type_name_with(prog, &c_names, unit, ty)
 }
 
 /// LLVM IR aggregate type token for a product struct owned by `owner_unit`.
@@ -48,29 +67,43 @@ pub fn llvm_struct_type(unit_name: &str, type_name: &str) -> String {
     format!("%struct.{}", cairn_type_base(unit_name, type_name))
 }
 
-/// LLVM IR value type for a [`TypeRef`] visible from `unit`.
-/// Product structs are named LLVM aggregates; every other type is scalar
-/// (`i1` for `bool`, `i32` for `i32` and closed-enum discriminants).
-pub fn llvm_value_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String {
+fn llvm_struct_type_with(c_names: &CSymbolTable, unit_name: &str, type_name: &str) -> String {
+    format!("%struct.{}", c_names.type_name(unit_name, type_name))
+}
+
+fn llvm_value_ty_with(
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    unit: &Unit,
+    ty: &TypeRef,
+) -> String {
     match ty {
         TypeRef::Bool => "i1".to_string(),
         TypeRef::I32 => "i32".to_string(),
         TypeRef::I64 => "i64".to_string(),
         TypeRef::Named(n) => match prog.struct_owner(unit, n) {
-            Some(owner) => llvm_struct_type(owner, n),
+            Some(owner) => llvm_struct_type_with(c_names, owner, n),
             None => "i32".to_string(),
         },
     }
 }
 
+/// LLVM IR value type for a [`TypeRef`] visible from `unit`.
+/// Product structs are named LLVM aggregates; every other type is scalar
+/// (`i1` for `bool`, `i32` for `i32` and closed-enum discriminants).
+pub fn llvm_value_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> String {
+    let c_names = prog.c_symbol_table();
+    llvm_value_ty_with(prog, &c_names, unit, ty)
+}
+
 /// LLVM IR value type for a canonically resolved type, preserving nominal
 /// ownership across shadowed, transitive, and ambiguous multi-unit boundaries.
-fn llvm_value_ty_resolved(ty: &ResolvedType) -> String {
+fn llvm_value_ty_resolved(c_names: &CSymbolTable, ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "i1".to_string(),
         ResolvedType::I32 | ResolvedType::Enum { .. } => "i32".to_string(),
         ResolvedType::I64 => "i64".to_string(),
-        ResolvedType::Struct { unit, name } => llvm_struct_type(unit, name),
+        ResolvedType::Struct { unit, name } => llvm_struct_type_with(c_names, unit, name),
     }
 }
 
@@ -142,9 +175,14 @@ pub struct StructAbi {
     pub chunks: Vec<ChunkAbi>,
 }
 
-fn struct_abi_by_owner(prog: &ResolvedProgram, owner: &str, type_name: &str) -> Option<StructAbi> {
+fn struct_abi_by_owner(
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    owner: &str,
+    type_name: &str,
+) -> Option<StructAbi> {
     let layout = struct_layout_by_owner(prog, owner, type_name)?;
-    let ll_ty = llvm_struct_type(owner, type_name);
+    let ll_ty = llvm_struct_type_with(c_names, owner, type_name);
     let indirect = layout.size > 16;
     let mut chunks = Vec::new();
     if !indirect {
@@ -178,13 +216,22 @@ fn struct_abi_by_owner(prog: &ResolvedProgram, owner: &str, type_name: &str) -> 
 }
 
 pub fn struct_abi(prog: &ResolvedProgram, unit: &Unit, type_name: &str) -> Option<StructAbi> {
+    let c_names = prog.c_symbol_table();
     let owner = prog.struct_owner(unit, type_name)?;
-    struct_abi_by_owner(prog, owner, type_name)
+    struct_abi_by_owner(prog, &c_names, owner, type_name)
 }
 
-fn struct_abi_for_ty(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Option<StructAbi> {
+fn struct_abi_for_ty(
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    unit: &Unit,
+    ty: &TypeRef,
+) -> Option<StructAbi> {
     match ty {
-        TypeRef::Named(n) => struct_abi(prog, unit, n),
+        TypeRef::Named(n) => {
+            let owner = prog.struct_owner(unit, n)?;
+            struct_abi_by_owner(prog, c_names, owner, n)
+        }
         _ => None,
     }
 }
@@ -221,8 +268,8 @@ fn indirect_param_decl(abi: &StructAbi) -> String {
     }
 }
 
-fn ret_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> RetAbi {
-    if let Some(abi) = struct_abi_for_ty(prog, unit, ty) {
+fn ret_abi(prog: &ResolvedProgram, c_names: &CSymbolTable, unit: &Unit, ty: &TypeRef) -> RetAbi {
+    if let Some(abi) = struct_abi_for_ty(prog, c_names, unit, ty) {
         if abi.indirect {
             return RetAbi::Sret(abi);
         }
@@ -245,8 +292,13 @@ enum ParamAbi {
     ByValStruct(StructAbi),
 }
 
-fn param_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> ParamAbi {
-    if let Some(abi) = struct_abi_for_ty(prog, unit, ty) {
+fn param_abi(
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    unit: &Unit,
+    ty: &TypeRef,
+) -> ParamAbi {
+    if let Some(abi) = struct_abi_for_ty(prog, c_names, unit, ty) {
         return if abi.indirect {
             ParamAbi::ByValStruct(abi)
         } else {
@@ -263,23 +315,27 @@ fn param_abi(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> ParamAbi {
 /// True when `op` crosses the C/LLVM ABI with an indirect (`>16B`) product
 /// struct — either an `sret` return or at least one `byval` parameter.
 pub fn op_has_indirect_struct_abi(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
-    matches!(ret_abi(prog, unit, &op.ret), RetAbi::Sret(_))
-        || op
-            .params
-            .iter()
-            .any(|p| matches!(param_abi(prog, unit, &p.ty), ParamAbi::ByValStruct(_)))
+    let c_names = prog.c_symbol_table();
+    matches!(ret_abi(prog, &c_names, unit, &op.ret), RetAbi::Sret(_))
+        || op.params.iter().any(|p| {
+            matches!(
+                param_abi(prog, &c_names, unit, &p.ty),
+                ParamAbi::ByValStruct(_)
+            )
+        })
 }
 
 /// Type-only LLVM parameter tokens for an `declare` (no SSA names), including the
 /// leading `sret` token for an indirect-struct return.
 fn declare_abi(
     prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
     unit: &Unit,
     ret: &TypeRef,
     params: &[Param],
 ) -> (String, Vec<String>) {
     let mut decls = Vec::new();
-    let ret_token = match ret_abi(prog, unit, ret) {
+    let ret_token = match ret_abi(prog, c_names, unit, ret) {
         RetAbi::Direct(t) => t,
         RetAbi::Sret(abi) => {
             decls.push(format!(
@@ -290,7 +346,7 @@ fn declare_abi(
         }
     };
     for p in params {
-        match param_abi(prog, unit, &p.ty) {
+        match param_abi(prog, c_names, unit, &p.ty) {
             ParamAbi::Scalar(t) => decls.push(t),
             ParamAbi::DirectStruct(abi) => {
                 if IS_AAPCS64 {
@@ -350,12 +406,17 @@ fn alloc_llvm_arg_names(wanted: &[String], used: &mut BTreeSet<String>) -> Vec<S
     }
 }
 
-fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
+fn plan_signature(
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    unit: &Unit,
+    op: &OpDecl,
+) -> SigPlan {
     let mut decls = Vec::new();
     let mut args = Vec::new();
     let mut sret = None;
     let mut used_names: BTreeSet<String> = BTreeSet::new();
-    let ret_token = match ret_abi(prog, unit, &op.ret) {
+    let ret_token = match ret_abi(prog, c_names, unit, &op.ret) {
         RetAbi::Direct(t) => t,
         RetAbi::Sret(abi) => {
             let name = "%__cairn_sret".to_string();
@@ -370,7 +431,7 @@ fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
     };
     for p in &op.params {
         let base = format!("p_{}", p.name);
-        match param_abi(prog, unit, &p.ty) {
+        match param_abi(prog, c_names, unit, &p.ty) {
             ParamAbi::Scalar(tok) => {
                 let name = alloc_llvm_arg_names(&[format!("%{base}")], &mut used_names);
                 let name = name[0].clone();
@@ -414,13 +475,6 @@ fn plan_signature(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> SigPlan {
         sret,
         ret_token,
     }
-}
-
-/// C symbol of the verify/release wrapper emitted for an `extern "c"` op. The
-/// portable C fallback codegen in `verify.rs` must emit the identical name so
-/// native bodies calling a foreign op resolve to the boundary-checked wrapper.
-pub(crate) fn extern_wrapper_name(unit_name: &str, op_name: &str) -> String {
-    format!("cairn_extwrap_{}__{}", unit_name.replace('.', "_"), op_name)
 }
 
 /// True when any op in the resolved program is an `extern "exec"` binding.
@@ -684,16 +738,18 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
     }
     let _ = writeln!(out);
 
+    let c_names = prog.c_symbol_table();
+
     // 0. Named product-struct layout types, one deterministic definition per
     //    struct in declaration order. Field types are bool/i32/closed-enum, so
     //    every member is a scalar and the LLVM layout matches the C99 header.
     for u in &prog.units {
         for td in &u.types {
             let Some(fields) = td.fields() else { continue };
-            let struct_ty = llvm_struct_type(&u.name, &td.name);
+            let struct_ty = llvm_struct_type_with(&c_names, &u.name, &td.name);
             let field_tys: Vec<String> = fields
                 .iter()
-                .map(|f| llvm_value_ty(prog, u, &f.ty))
+                .map(|f| llvm_value_ty_with(prog, &c_names, u, &f.ty))
                 .collect();
             let _ = writeln!(out, "{struct_ty} = type {{ {} }}", field_tys.join(", "));
         }
@@ -706,7 +762,8 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
         for op in &u.ops {
             if let OpBody::ExternC { symbol } = &op.body {
                 declared_externs.entry(symbol.clone()).or_insert_with(|| {
-                    let (ret_token, param_decls) = declare_abi(prog, u, &op.ret, &op.params);
+                    let (ret_token, param_decls) =
+                        declare_abi(prog, &c_names, u, &op.ret, &op.params);
                     format!(
                         "declare {} @{}({})",
                         ret_token,
@@ -726,7 +783,7 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
     for u in &prog.units {
         for op in &u.ops {
             if let OpBody::ExternC { symbol } = &op.body {
-                emit_extern_wrapper(&mut out, prog, u, op, symbol, mode);
+                emit_extern_wrapper(&mut out, prog, &c_names, u, op, symbol, mode);
             }
         }
     }
@@ -735,7 +792,7 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
     for u in &prog.units {
         for op in &u.ops {
             if let OpBody::ExternExec { command } = &op.body {
-                emit_extern_exec_op(&mut out, prog, u, op, command, mode);
+                emit_extern_exec_op(&mut out, prog, &c_names, u, op, command, mode);
             }
         }
     }
@@ -748,8 +805,17 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
     };
     for u in &prog.units {
         for op in &u.ops {
-            if let OpBody::Native(stmts) = &op.body {
-                emit_native_op(&mut out, prog, u, op, stmts, mode, &readnone_ops);
+            if matches!(op.body, OpBody::Native(_)) {
+                let qname = format!("{}.{}", u.name, op.name);
+                emit_native_op(
+                    &mut out,
+                    prog,
+                    &c_names,
+                    u,
+                    op,
+                    mode,
+                    readnone_ops.contains(&qname),
+                );
             }
         }
     }
@@ -760,6 +826,7 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
 fn emit_extern_wrapper(
     out: &mut String,
     prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
     unit: &Unit,
     op: &OpDecl,
     symbol: &str,
@@ -767,9 +834,9 @@ fn emit_extern_wrapper(
 ) {
     let qname = format!("{}.{}", unit.name, op.name);
     let trace_id = prog.trace_ids[&qname];
-    let wrap_name = extern_wrapper_name(&unit.name, &op.name);
-    let sig = plan_signature(prog, unit, op);
-    let is_sret = matches!(ret_abi(prog, unit, &op.ret), RetAbi::Sret(_));
+    let wrap_name = c_names.extern_wrapper(&unit.name, &op.name);
+    let sig = plan_signature(prog, c_names, unit, op);
+    let is_sret = matches!(ret_abi(prog, c_names, unit, &op.ret), RetAbi::Sret(_));
 
     let linkage = if mode == EmitMode::Verify {
         ""
@@ -785,7 +852,7 @@ fn emit_extern_wrapper(
     );
     let _ = writeln!(out, "entry:");
 
-    let mut cg = FnCodegen::new(prog, unit, mode);
+    let mut cg = FnCodegen::new(prog, c_names, unit, mode);
     cg.sret = sig.sret.clone();
     // Materialize every ABI parameter into its named slot so rule expressions
     // can read `p.field` uniformly.
@@ -812,7 +879,7 @@ fn emit_extern_wrapper(
     // Call the raw foreign symbol. Direct returns are unpacked to the named
     // aggregate; indirect returns are written through the forwarded `sret`.
     let mut out_value: Option<String> = None;
-    match ret_abi(prog, unit, &op.ret) {
+    match ret_abi(prog, c_names, unit, &op.ret) {
         RetAbi::Direct(token) => {
             let raw_ret = cg.fresh();
             let _ = writeln!(
@@ -821,7 +888,7 @@ fn emit_extern_wrapper(
                 symbol,
                 call_args.join(", ")
             );
-            let value = if struct_abi_for_ty(prog, unit, &op.ret).is_some() {
+            let value = if struct_abi_for_ty(prog, c_names, unit, &op.ret).is_some() {
                 cg.unpack_direct_result(unit, &op.ret, &raw_ret)
             } else {
                 raw_ret
@@ -841,7 +908,7 @@ fn emit_extern_wrapper(
 
     let out_rty = prog.resolve_type(unit, &op.ret).expect("checked ret type");
     if !op.rules.is_empty() {
-        let rty = llvm_value_ty_resolved(&out_rty);
+        let rty = llvm_value_ty_resolved(c_names, &out_rty);
         if is_sret {
             // The foreign call wrote directly into the forwarded sret slot.
             cg.locals.insert(
@@ -925,6 +992,7 @@ fn emit_boundary_rules(cg: &mut FnCodegen<'_>, op: &OpDecl, trace_id: i32, mode:
 fn emit_extern_exec_op(
     out: &mut String,
     prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
     unit: &Unit,
     op: &OpDecl,
     command: &str,
@@ -956,7 +1024,7 @@ fn emit_extern_exec_op(
 
     let _ = writeln!(out, "define i32 @{c_sym}() {{");
     let _ = writeln!(out, "entry:");
-    let mut cg = FnCodegen::new(prog, unit, mode);
+    let mut cg = FnCodegen::new(prog, c_names, unit, mode);
     if mode == EmitMode::Verify {
         let _ = writeln!(cg.body, "  call void @cairn_rt_trace(i32 {trace_id})");
         let _ = writeln!(
@@ -986,18 +1054,21 @@ fn emit_extern_exec_op(
 fn emit_native_op(
     out: &mut String,
     prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
     unit: &Unit,
     op: &OpDecl,
-    stmts: &[Stmt],
     mode: EmitMode,
-    readnone_ops: &BTreeSet<String>,
+    is_readnone: bool,
 ) {
+    let OpBody::Native(stmts) = &op.body else {
+        return;
+    };
     let qname = format!("{}.{}", unit.name, op.name);
     let c_sym = &prog.c_symbols[&qname];
     let trace_id = prog.trace_ids[&qname];
 
-    let sig = plan_signature(prog, unit, op);
-    let pure_attr = if mode == EmitMode::Release && readnone_ops.contains(&qname) {
+    let sig = plan_signature(prog, c_names, unit, op);
+    let pure_attr = if mode == EmitMode::Release && is_readnone {
         " nounwind readnone"
     } else {
         " nounwind"
@@ -1012,7 +1083,7 @@ fn emit_native_op(
     );
     let _ = writeln!(out, "entry:");
 
-    let mut cg = FnCodegen::new(prog, unit, mode);
+    let mut cg = FnCodegen::new(prog, c_names, unit, mode);
     cg.sret = sig.sret;
     for (i, p) in op.params.iter().enumerate() {
         cg.spill_param(p, &sig.args[i]);
@@ -1033,6 +1104,7 @@ fn emit_native_op(
 
 struct FnCodegen<'a> {
     prog: &'a ResolvedProgram,
+    c_names: &'a CSymbolTable,
     unit: &'a Unit,
     mode: EmitMode,
     body: String,
@@ -1046,9 +1118,15 @@ struct FnCodegen<'a> {
 }
 
 impl<'a> FnCodegen<'a> {
-    fn new(prog: &'a ResolvedProgram, unit: &'a Unit, mode: EmitMode) -> Self {
+    fn new(
+        prog: &'a ResolvedProgram,
+        c_names: &'a CSymbolTable,
+        unit: &'a Unit,
+        mode: EmitMode,
+    ) -> Self {
         Self {
             prog,
+            c_names,
             unit,
             mode,
             body: String::new(),
@@ -1090,9 +1168,9 @@ impl<'a> FnCodegen<'a> {
     /// their integer chunks; indirect structs are copied from the `byval` ptr.
     fn spill_param(&mut self, p: &Param, incoming: &[String]) {
         let slot = self.fresh_slot(&p.name);
-        let lty = llvm_value_ty(self.prog, self.unit, &p.ty);
+        let lty = llvm_value_ty_with(self.prog, self.c_names, self.unit, &p.ty);
         let _ = writeln!(self.body, "  {slot} = alloca {lty}");
-        if let Some(abi) = struct_abi_for_ty(self.prog, self.unit, &p.ty) {
+        if let Some(abi) = struct_abi_for_ty(self.prog, self.c_names, self.unit, &p.ty) {
             if abi.indirect {
                 let tmp = self.fresh();
                 let ptr = &incoming[0];
@@ -1151,7 +1229,8 @@ impl<'a> FnCodegen<'a> {
     /// performing struct chunk packing or `sret` storage as required.
     fn emit_return_value(&mut self, val: &str, ty: &ResolvedType) {
         if let ResolvedType::Struct { unit, name } = ty {
-            let abi = struct_abi_by_owner(self.prog, unit, name).expect("checked struct abi");
+            let abi = struct_abi_by_owner(self.prog, self.c_names, unit, name)
+                .expect("checked struct abi");
             if abi.indirect {
                 let sret = self
                     .sret
@@ -1212,7 +1291,7 @@ impl<'a> FnCodegen<'a> {
             }
             return;
         }
-        let rt = llvm_value_ty_resolved(ty);
+        let rt = llvm_value_ty_resolved(self.c_names, ty);
         let _ = writeln!(self.body, "  ret {rt} {val}");
     }
 
@@ -1225,7 +1304,7 @@ impl<'a> FnCodegen<'a> {
         val: &str,
         args: &mut Vec<String>,
     ) {
-        match param_abi(self.prog, callee_unit, ty) {
+        match param_abi(self.prog, self.c_names, callee_unit, ty) {
             ParamAbi::Scalar(tok) => args.push(format!("{tok} {val}")),
             ParamAbi::DirectStruct(abi) => {
                 if IS_AAPCS64 {
@@ -1276,7 +1355,8 @@ impl<'a> FnCodegen<'a> {
     /// Unpack a direct-struct call result (scalar or chunk tuple) into a named
     /// aggregate SSA value.
     fn unpack_direct_result(&mut self, callee_unit: &Unit, ty: &TypeRef, raw: &str) -> String {
-        let abi = struct_abi_for_ty(self.prog, callee_unit, ty).expect("struct result");
+        let abi =
+            struct_abi_for_ty(self.prog, self.c_names, callee_unit, ty).expect("struct result");
         if IS_AAPCS64 && abi.chunks.len() == 2 {
             let buf = self.fresh();
             let agg = self.fresh();
@@ -1337,7 +1417,7 @@ impl<'a> FnCodegen<'a> {
                         .prog
                         .resolve_type(self.unit, ty)
                         .expect("checked let type");
-                    let lty = llvm_value_ty_resolved(&rty);
+                    let lty = llvm_value_ty_resolved(self.c_names, &rty);
                     let slot = self.fresh();
                     let _ = writeln!(self.body, "  {slot} = alloca {lty}");
                     let _ = writeln!(self.body, "  store {lty} {val}, ptr {slot}");
@@ -1352,7 +1432,7 @@ impl<'a> FnCodegen<'a> {
                         .get(name)
                         .cloned()
                         .expect("checked assignment target is a known local");
-                    let lty = llvm_value_ty_resolved(&local_ty);
+                    let lty = llvm_value_ty_resolved(self.c_names, &local_ty);
                     let _ = writeln!(self.body, "  store {lty} {val}, ptr {slot}");
                 }
                 Stmt::Repeat { count, body, .. } => {
@@ -1554,10 +1634,10 @@ impl<'a> FnCodegen<'a> {
             .structs
             .get(&(owner.to_string(), struct_name.to_string()))
             .expect("checked struct fields");
-        let struct_ty = llvm_struct_type(owner, struct_name);
+        let struct_ty = llvm_struct_type_with(self.c_names, owner, struct_name);
         let mut acc: Option<String> = None;
         for (idx, field) in fields.iter().enumerate() {
-            let fty = llvm_value_ty(prog, owner_unit, &field.ty);
+            let fty = llvm_value_ty_with(prog, self.c_names, owner_unit, &field.ty);
             let lf = self.fresh();
             let rf = self.fresh();
             let cmp = self.fresh();
@@ -1590,7 +1670,7 @@ impl<'a> FnCodegen<'a> {
                     let _ = writeln!(
                         self.body,
                         "  {tmp} = load {}, ptr {slot}",
-                        llvm_value_ty_resolved(&ty)
+                        llvm_value_ty_resolved(self.c_names, &ty)
                     );
                     return (tmp, ty);
                 }
@@ -1609,7 +1689,7 @@ impl<'a> FnCodegen<'a> {
                         (tmp, ResolvedType::Bool)
                     }
                     UnOp::Neg => {
-                        let lt = llvm_value_ty_resolved(&ty);
+                        let lt = llvm_value_ty_resolved(self.c_names, &ty);
                         let _ = writeln!(self.body, "  {tmp} = sub {lt} 0, {v}");
                         (tmp, ty)
                     }
@@ -1696,7 +1776,7 @@ impl<'a> FnCodegen<'a> {
                     return (eq, ResolvedType::Bool);
                 }
                 let tmp = self.fresh();
-                let lt = llvm_value_ty_resolved(&lty);
+                let lt = llvm_value_ty_resolved(self.c_names, &lty);
                 match op {
                     BinOp::Eq => {
                         let _ = writeln!(self.body, "  {tmp} = icmp eq {lt} {lv}, {rv}");
@@ -1796,10 +1876,12 @@ impl<'a> FnCodegen<'a> {
                     OpBody::Native(_) | OpBody::ExternExec { .. } => {
                         self.prog.c_symbols[&q].clone()
                     }
-                    OpBody::ExternC { .. } => extern_wrapper_name(owner_name, &target_op.name),
+                    OpBody::ExternC { .. } => {
+                        self.c_names.extern_wrapper(owner_name, &target_op.name)
+                    }
                 };
 
-                match ret_abi(self.prog, owner_unit, &target_op.ret) {
+                match ret_abi(self.prog, self.c_names, owner_unit, &target_op.ret) {
                     RetAbi::Direct(token) => {
                         let tmp = self.fresh();
                         let _ = writeln!(
@@ -1808,7 +1890,9 @@ impl<'a> FnCodegen<'a> {
                             sym,
                             eval_args.join(", ")
                         );
-                        if struct_abi_for_ty(self.prog, owner_unit, &target_op.ret).is_some() {
+                        if struct_abi_for_ty(self.prog, self.c_names, owner_unit, &target_op.ret)
+                            .is_some()
+                        {
                             let agg = self.unpack_direct_result(owner_unit, &target_op.ret, &tmp);
                             (agg, ret_rty)
                         } else {
@@ -1845,7 +1929,7 @@ impl<'a> FnCodegen<'a> {
                     .prog
                     .struct_fields(self.unit, name)
                     .expect("checked struct fields");
-                let struct_ty = llvm_struct_type(owner, name);
+                let struct_ty = llvm_struct_type_with(self.c_names, owner, name);
                 // Evaluate field expressions in canonical declaration order,
                 // matching C99 designated initializers and the Rust/Go/TS/Py
                 // emitters, so side effects never depend on field source order.
@@ -1863,7 +1947,7 @@ impl<'a> FnCodegen<'a> {
                         .map(|(_, e)| e)
                         .expect("checked struct field");
                     let (fv, fty) = self.emit_expr(fexpr);
-                    emitted.push((idx, fv, llvm_value_ty_resolved(&fty)));
+                    emitted.push((idx, fv, llvm_value_ty_resolved(self.c_names, &fty)));
                 }
                 let mut agg = "undef".to_string();
                 for (idx, fv, fty) in emitted {
@@ -1920,7 +2004,7 @@ impl<'a> FnCodegen<'a> {
                     .prog
                     .resolve_type(owner_unit, &field_decls[idx].ty)
                     .expect("checked field type");
-                let struct_ty = llvm_struct_type(&owner, &struct_name);
+                let struct_ty = llvm_struct_type_with(self.c_names, &owner, &struct_name);
                 let tmp = self.fresh();
                 let _ = writeln!(self.body, "  {tmp} = extractvalue {struct_ty} {bv}, {idx}");
                 (tmp, fty)
@@ -1964,17 +2048,17 @@ pub fn emit_c_header(prog: &ResolvedProgram) -> String {
     let _ = writeln!(out, "#include <stdint.h>\n");
     let _ = writeln!(out, "#ifdef __cplusplus\nextern \"C\" {{\n#endif\n");
 
+    let c_names = prog.c_symbol_table();
     for u in &prog.units {
-        let uprefix = u.name.replace('.', "_").to_uppercase();
         for td in &u.types {
-            let tbase = cairn_type_base(&u.name, &td.name);
+            let tbase = c_names.type_name(&u.name, &td.name);
             if let Some(fields) = td.fields() {
                 // Deterministic C99 product layout. Every field is a scalar
                 // (bool / int32_t / closed-enum discriminant), matching the
                 // textual LLVM aggregate declaration field-for-field.
                 let _ = writeln!(out, "typedef struct {tbase} {{");
                 for f in fields {
-                    let fty = c_type_name(prog, u, &f.ty);
+                    let fty = c_type_name_with(prog, &c_names, u, &f.ty);
                     let _ = writeln!(out, "    {fty} {name};", name = c_ident(&f.name));
                 }
                 let _ = writeln!(out, "}} {tbase};");
@@ -1984,23 +2068,25 @@ pub fn emit_c_header(prog: &ResolvedProgram) -> String {
             // Closed enum: represented by its int32_t discriminant ABI.
             let _ = writeln!(out, "typedef int32_t {tbase};");
             for (idx, v) in td.variants.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "#define CAIRN_{uprefix}_{}_{} ((int32_t){idx})",
-                    td.name.to_uppercase(),
-                    v.to_uppercase()
-                );
+                let macro_name = c_names.enum_macro(&u.name, &td.name, v);
+                let _ = writeln!(out, "#define {macro_name} ((int32_t){idx})");
             }
             let _ = writeln!(out);
         }
         for op in &u.ops {
             let q = format!("{}.{}", u.name, op.name);
             let sym = &prog.c_symbols[&q];
-            let ret_c = c_type_name(prog, u, &op.ret);
+            let ret_c = c_type_name_with(prog, &c_names, u, &op.ret);
             let params_c: Vec<String> = op
                 .params
                 .iter()
-                .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), c_ident(&p.name)))
+                .map(|p| {
+                    format!(
+                        "{} {}",
+                        c_type_name_with(prog, &c_names, u, &p.ty),
+                        c_ident(&p.name)
+                    )
+                })
                 .collect();
             let sig = if params_c.is_empty() {
                 "void".to_string()

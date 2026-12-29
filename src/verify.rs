@@ -19,13 +19,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::*;
-use crate::check::{ResolvedProgram, ResolvedType};
+use crate::check::{CSymbolTable, ResolvedProgram, ResolvedType};
 use crate::go_emit::{DEFAULT_GO_PACKAGE, emit_go_module};
 use crate::ir::{emit_canonical_ir, esc};
 use crate::json::{Json, parse as parse_json};
 use crate::llvm::{
-    EmitMode, c_ident, c_type_name, cairn_type_base, emit_c_header, emit_llvm_ir,
-    extern_wrapper_name, has_extern_exec,
+    EmitMode, c_ident, c_type_name_with, cairn_type_base, emit_c_header, emit_llvm_ir,
+    has_extern_exec,
 };
 use crate::proof::extern_symbol_defined_in_input;
 use crate::py_emit::emit_py_module;
@@ -2149,33 +2149,9 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
     let _ = writeln!(out, "#include <stdlib.h>");
     let _ = writeln!(out, "#include \"cairn.h\"\n");
 
-    // Prototypes for exported `extern "c"` boundary-rule wrappers invoked as
-    // part of the verifier driver (keeps `cairn.h` public ABI unchanged).
-    let mut emitted_wrappers: BTreeSet<String> = BTreeSet::new();
-    for u in &prog.units {
-        for op in &u.ops {
-            if matches!(op.body, OpBody::ExternC { .. }) {
-                let wrap = extern_wrapper_name(&u.name, &op.name);
-                if emitted_wrappers.insert(wrap.clone()) {
-                    let ret_c = c_type_name(prog, u, &op.ret);
-                    let params_c: Vec<String> = op
-                        .params
-                        .iter()
-                        .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), c_ident(&p.name)))
-                        .collect();
-                    let sig = if params_c.is_empty() {
-                        "void".to_string()
-                    } else {
-                        params_c.join(", ")
-                    };
-                    let _ = writeln!(out, "{ret_c} {wrap}({sig});");
-                }
-            }
-        }
-    }
-    if !emitted_wrappers.is_empty() {
-        out.push('\n');
-    }
+    let c_names = prog.c_symbol_table();
+
+    emit_extern_wrapper_prototypes(&mut out, prog, &c_names);
     let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
     let uses_i64 = crate::check::program_uses_i64(prog);
     if uses_div {
@@ -2201,7 +2177,7 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
     if uses_div || uses_rem {
         out.push('\n');
     }
-    emit_struct_eq_helpers(&mut out, prog);
+    emit_struct_eq_helpers(&mut out, prog, &c_names);
 
     if mode == CCodeMode::Verify {
         let _ = writeln!(
@@ -2232,13 +2208,13 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
         for op in &u.ops {
             match &op.body {
                 OpBody::ExternC { symbol } => {
-                    emit_extern_wrapper_c(&mut out, prog, u, op, symbol, mode);
+                    emit_extern_wrapper_c(&mut out, prog, &c_names, u, op, symbol, mode);
                 }
                 OpBody::ExternExec { command } => {
-                    emit_extern_exec_c(&mut out, prog, u, op, command, mode);
+                    emit_extern_exec_c(&mut out, prog, &c_names, u, op, command, mode);
                 }
                 OpBody::Native(stmts) => {
-                    emit_native_op_c(&mut out, prog, u, op, stmts, mode);
+                    emit_native_op_c(&mut out, prog, &c_names, u, op, stmts, mode);
                 }
             }
         }
@@ -2246,10 +2222,44 @@ pub fn emit_native_c(prog: &ResolvedProgram, mode: CCodeMode) -> String {
     out
 }
 
-fn c_param_decls(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Vec<String> {
+fn emit_extern_wrapper_prototypes(
+    out: &mut String,
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+) {
+    let mut emitted_wrappers: BTreeSet<String> = BTreeSet::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            if matches!(op.body, OpBody::ExternC { .. }) {
+                let wrap = c_names.extern_wrapper(&u.name, &op.name);
+                if emitted_wrappers.insert(wrap.clone()) {
+                    let ret_c = c_type_name_with(prog, c_names, u, &op.ret);
+                    let sig = c_signature(&c_param_decls(prog, c_names, u, op));
+                    let _ = writeln!(out, "{ret_c} {wrap}({sig});");
+                }
+            }
+        }
+    }
+    if !emitted_wrappers.is_empty() {
+        out.push('\n');
+    }
+}
+
+fn c_param_decls(
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    unit: &Unit,
+    op: &OpDecl,
+) -> Vec<String> {
     op.params
         .iter()
-        .map(|p| format!("{} {}", c_type_name(prog, unit, &p.ty), c_ident(&p.name)))
+        .map(|p| {
+            format!(
+                "{} {}",
+                c_type_name_with(prog, c_names, unit, &p.ty),
+                c_ident(&p.name)
+            )
+        })
         .collect()
 }
 
@@ -2261,15 +2271,15 @@ fn c_signature(params: &[String]) -> String {
     }
 }
 
-fn emit_struct_eq_helpers(out: &mut String, prog: &ResolvedProgram) {
+fn emit_struct_eq_helpers(out: &mut String, prog: &ResolvedProgram, c_names: &CSymbolTable) {
     let mut emitted_any = false;
     for u in &prog.units {
         for td in &u.types {
             let Some(fields) = td.fields() else {
                 continue;
             };
-            let cty = c_type_name(prog, u, &TypeRef::Named(td.name.clone()));
-            let helper = struct_eq_helper_name(&u.name, &td.name);
+            let cty = c_names.type_name(&u.name, &td.name);
+            let helper = c_names.struct_eq_helper(&u.name, &td.name);
             let expr = if fields.is_empty() {
                 "true".to_string()
             } else {
@@ -2355,18 +2365,19 @@ fn field_resolved_type(
         .expect("checked field type")
 }
 
-fn c_type_for_resolved(ty: &ResolvedType) -> String {
+fn c_type_for_resolved(c_names: &CSymbolTable, ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "bool".to_string(),
         ResolvedType::I32 | ResolvedType::Enum { .. } => "int32_t".to_string(),
         ResolvedType::I64 => "int64_t".to_string(),
-        ResolvedType::Struct { unit, name } => cairn_type_base(unit, name),
+        ResolvedType::Struct { unit, name } => c_names.type_name(unit, name),
     }
 }
 
 fn emit_native_op_c(
     out: &mut String,
     prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
     unit: &Unit,
     op: &OpDecl,
     stmts: &[Stmt],
@@ -2374,15 +2385,15 @@ fn emit_native_op_c(
 ) {
     let q = format!("{}.{}", unit.name, op.name);
     let sym = &prog.c_symbols[&q];
-    let ret_c = c_type_name(prog, unit, &op.ret);
-    let sig = c_signature(&c_param_decls(prog, unit, op));
+    let ret_c = c_type_name_with(prog, c_names, unit, &op.ret);
+    let sig = c_signature(&c_param_decls(prog, c_names, unit, op));
 
     let _ = writeln!(out, "{ret_c} {sym}({sig}) {{");
     if mode == CCodeMode::Verify {
         let _ = writeln!(out, "  cairn_rt_trace({});", prog.trace_ids[&q]);
     }
 
-    let mut cg = CGen::new(prog, unit);
+    let mut cg = CGen::new(prog, c_names, unit);
     let mut env: BTreeMap<String, (String, ResolvedType)> = op
         .params
         .iter()
@@ -2399,6 +2410,7 @@ fn emit_native_op_c(
 fn emit_extern_wrapper_c(
     out: &mut String,
     prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
     unit: &Unit,
     op: &OpDecl,
     symbol: &str,
@@ -2406,9 +2418,9 @@ fn emit_extern_wrapper_c(
 ) {
     let q = format!("{}.{}", unit.name, op.name);
     let trace_id = prog.trace_ids[&q];
-    let wrap = extern_wrapper_name(&unit.name, &op.name);
-    let ret_c = c_type_name(prog, unit, &op.ret);
-    let sig = c_signature(&c_param_decls(prog, unit, op));
+    let wrap = c_names.extern_wrapper(&unit.name, &op.name);
+    let ret_c = c_type_name_with(prog, c_names, unit, &op.ret);
+    let sig = c_signature(&c_param_decls(prog, c_names, unit, op));
 
     let _ = writeln!(out, "{ret_c} {wrap}({sig}) {{");
     if mode == CCodeMode::Verify {
@@ -2435,8 +2447,8 @@ fn emit_extern_wrapper_c(
 
     let op_env = op_value_env_with_out(prog, unit, op, c_ident, out_ident);
     for (ridx, rule) in op.rules.iter().enumerate() {
-        let when = expr_to_c(prog, unit, &op_env, &rule.when);
-        let assert = expr_to_c(prog, unit, &op_env, &rule.assert);
+        let when = expr_to_c(prog, c_names, unit, &op_env, &rule.when);
+        let assert = expr_to_c(prog, c_names, unit, &op_env, &rule.assert);
         if mode == CCodeMode::Verify {
             let _ = writeln!(out, "  cairn_rt_suspend_rule_effects();");
             let _ = writeln!(
@@ -2460,6 +2472,7 @@ fn emit_extern_wrapper_c(
 fn emit_extern_exec_c(
     out: &mut String,
     prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
     unit: &Unit,
     op: &OpDecl,
     command: &str,
@@ -2496,8 +2509,8 @@ fn emit_extern_exec_c(
     );
     let op_env = op_value_env(prog, unit, op, c_ident);
     for (ridx, rule) in op.rules.iter().enumerate() {
-        let when = expr_to_c(prog, unit, &op_env, &rule.when);
-        let assert = expr_to_c(prog, unit, &op_env, &rule.assert);
+        let when = expr_to_c(prog, c_names, unit, &op_env, &rule.when);
+        let assert = expr_to_c(prog, c_names, unit, &op_env, &rule.assert);
         if mode == CCodeMode::Verify {
             let _ = writeln!(out, "  cairn_rt_suspend_rule_effects();");
             let _ = writeln!(
@@ -2523,14 +2536,16 @@ fn emit_extern_exec_c(
 /// currently visible C identifier paired with its canonical [`ResolvedType`].
 struct CGen<'a> {
     prog: &'a ResolvedProgram,
+    c_names: &'a CSymbolTable,
     unit: &'a Unit,
     next_tmp: usize,
 }
 
 impl<'a> CGen<'a> {
-    fn new(prog: &'a ResolvedProgram, unit: &'a Unit) -> Self {
+    fn new(prog: &'a ResolvedProgram, c_names: &'a CSymbolTable, unit: &'a Unit) -> Self {
         Self {
             prog,
+            c_names,
             unit,
             next_tmp: 0,
         }
@@ -2562,7 +2577,7 @@ impl<'a> CGen<'a> {
                         .prog
                         .resolve_type(self.unit, ty)
                         .expect("checked let type");
-                    let cty = c_type_name(self.prog, self.unit, ty);
+                    let cty = c_type_name_with(self.prog, self.c_names, self.unit, ty);
                     let cname = self.fresh_local();
                     let _ = writeln!(out, "{pad}{cty} {cname} = {value};");
                     env.insert(name.clone(), (cname, rty));
@@ -2737,7 +2752,7 @@ impl<'a> CGen<'a> {
                 if matches!(op, BinOp::Eq | BinOp::Ne)
                     && let ResolvedType::Struct { unit: owner, name } = &lty
                 {
-                    let helper = struct_eq_helper_name(owner, name);
+                    let helper = self.c_names.struct_eq_helper(owner, name);
                     let call = format!("{helper}({l}, {r})");
                     return (
                         if matches!(op, BinOp::Ne) {
@@ -2825,7 +2840,7 @@ impl<'a> CGen<'a> {
                     OpBody::Native(_) | OpBody::ExternExec { .. } => {
                         self.prog.c_symbols[&q].clone()
                     }
-                    OpBody::ExternC { .. } => extern_wrapper_name(owner_name, &target.name),
+                    OpBody::ExternC { .. } => self.c_names.extern_wrapper(owner_name, &target.name),
                 };
                 let mut arg_exprs = Vec::with_capacity(args.len());
                 let multi_arg = args.len() > 1;
@@ -2833,7 +2848,7 @@ impl<'a> CGen<'a> {
                     let (av, aty) = self.lower_expr(out, pad, a, env);
                     if multi_arg {
                         let tmp = self.fresh_local();
-                        let cty = c_type_for_resolved(&aty);
+                        let cty = c_type_for_resolved(self.c_names, &aty);
                         let _ = writeln!(out, "{pad}{cty} {tmp} = {av};");
                         arg_exprs.push(tmp);
                     } else {
@@ -2841,7 +2856,7 @@ impl<'a> CGen<'a> {
                     }
                 }
                 let rtmp = self.fresh_local();
-                let rcty = c_type_for_resolved(&ret_rty);
+                let rcty = c_type_for_resolved(self.c_names, &ret_rty);
                 let _ = writeln!(out, "{pad}{rcty} {rtmp} = {sym}({});", arg_exprs.join(", "));
                 (rtmp, ret_rty)
             }
@@ -2863,7 +2878,7 @@ impl<'a> CGen<'a> {
                     .prog
                     .struct_owner(self.unit, name)
                     .expect("checked struct literal");
-                let cty = cairn_type_base(owner, name);
+                let cty = self.c_names.type_name(owner, name);
                 let decls = self
                     .prog
                     .struct_fields(self.unit, name)
@@ -2900,33 +2915,8 @@ fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) 
     let _ = writeln!(out, "#include <stdlib.h>");
     let _ = writeln!(out, "#include \"cairn.h\"\n");
 
-    // Prototypes for exported `extern "c"` boundary-rule wrappers invoked as
-    // part of the verifier driver (keeps `cairn.h` public ABI unchanged).
-    let mut emitted_wrappers: BTreeSet<String> = BTreeSet::new();
-    for u in &prog.units {
-        for op in &u.ops {
-            if matches!(op.body, OpBody::ExternC { .. }) {
-                let wrap = extern_wrapper_name(&u.name, &op.name);
-                if emitted_wrappers.insert(wrap.clone()) {
-                    let ret_c = c_type_name(prog, u, &op.ret);
-                    let params_c: Vec<String> = op
-                        .params
-                        .iter()
-                        .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), c_ident(&p.name)))
-                        .collect();
-                    let sig = if params_c.is_empty() {
-                        "void".to_string()
-                    } else {
-                        params_c.join(", ")
-                    };
-                    let _ = writeln!(out, "{ret_c} {wrap}({sig});");
-                }
-            }
-        }
-    }
-    if !emitted_wrappers.is_empty() {
-        out.push('\n');
-    }
+    let c_names = prog.c_symbol_table();
+    emit_extern_wrapper_prototypes(&mut out, prog, &c_names);
     let (uses_div, uses_rem) = crate::check::program_uses_div_rem(prog);
     let uses_i64 = crate::check::program_uses_i64(prog);
     if uses_div {
@@ -2952,7 +2942,7 @@ fn generate_verifier_driver(prog: &ResolvedProgram, stubbed_symbols: &[String]) 
     if uses_div || uses_rem {
         out.push('\n');
     }
-    emit_struct_eq_helpers(&mut out, prog);
+    emit_struct_eq_helpers(&mut out, prog, &c_names);
 
     // Trace name and IO-effect tables for human-readable counterexamples.
     let max_tid = prog.trace_ids.values().copied().max().unwrap_or(0) as usize;
@@ -3060,11 +3050,17 @@ static void print_trace(void) {
                     && requested.contains(symbol.as_str())
                     && emitted.insert(symbol.as_str())
                 {
-                    let ret_c = c_type_name(prog, u, &op.ret);
+                    let ret_c = c_type_name_with(prog, &c_names, u, &op.ret);
                     let params_c: Vec<String> = op
                         .params
                         .iter()
-                        .map(|p| format!("{} {}", c_type_name(prog, u, &p.ty), driver_arg(&p.name)))
+                        .map(|p| {
+                            format!(
+                                "{} {}",
+                                c_type_name_with(prog, &c_names, u, &p.ty),
+                                driver_arg(&p.name)
+                            )
+                        })
                         .collect();
                     let sig = if params_c.is_empty() {
                         "void".to_string()
@@ -3098,7 +3094,7 @@ static void print_trace(void) {
 
     for u in &prog.units {
         for op in &u.ops {
-            emit_op_verification(&mut out, prog, u, op);
+            emit_op_verification(&mut out, prog, &c_names, u, op);
         }
     }
 
@@ -3110,10 +3106,16 @@ static void print_trace(void) {
     out
 }
 
-fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) {
+fn emit_op_verification(
+    out: &mut String,
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    unit: &Unit,
+    op: &OpDecl,
+) {
     let q = format!("{}.{}", unit.name, op.name);
     let sym = match &op.body {
-        OpBody::ExternC { .. } => extern_wrapper_name(&unit.name, &op.name),
+        OpBody::ExternC { .. } => c_names.extern_wrapper(&unit.name, &op.name),
         OpBody::Native(_) | OpBody::ExternExec { .. } => prog.c_symbols[&q].clone(),
     };
     let _ = writeln!(out, "  {{ /* verify {q} */");
@@ -3230,7 +3232,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
                 }
                 // Assemble the struct at the innermost field-loop leaf.
                 let pad = "  ".repeat(level);
-                let cty = c_type_name(prog, unit, &p.ty);
+                let cty = c_type_name_with(prog, c_names, unit, &p.ty);
                 let cname = driver_arg(&p.name);
                 let _ = writeln!(out, "{pad}{cty} {cname};");
                 for (fname, fval) in &field_values {
@@ -3295,7 +3297,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
 
     let pad = "  ".repeat(level);
     let _ = writeln!(out, "{pad}cairn_rt_reset();");
-    let ret_c = c_type_name(prog, unit, &op.ret);
+    let ret_c = c_type_name_with(prog, c_names, unit, &op.ret);
     let call_args: Vec<String> = op.params.iter().map(|p| driver_arg(&p.name)).collect();
     let _ = writeln!(out, "{pad}{ret_c} out = {sym}({});", call_args.join(", "));
     let _ = writeln!(out, "{pad}total_cases++;");
@@ -3340,7 +3342,7 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
 
     // 3. Check every `trace` BEFORE running `rule` predicates (which may call pure helper ops).
     for tr in &op.traces {
-        emit_trace_check(out, prog, unit, &op_env, tr, &pad, &dump_inputs);
+        emit_trace_check(out, (prog, c_names), unit, &op_env, tr, &pad, &dump_inputs);
     }
 
     // 4. Check every `rule` (resetting runtime counters first so pure rule helpers never trip trace cap).
@@ -3348,8 +3350,8 @@ fn emit_op_verification(out: &mut String, prog: &ResolvedProgram, unit: &Unit, o
         let _ = writeln!(out, "{pad}cairn_rt_reset();");
     }
     for (ridx, rule) in op.rules.iter().enumerate() {
-        let w = expr_to_c(prog, unit, &op_env, &rule.when);
-        let a = expr_to_c(prog, unit, &op_env, &rule.assert);
+        let w = expr_to_c(prog, c_names, unit, &op_env, &rule.when);
+        let a = expr_to_c(prog, c_names, unit, &op_env, &rule.assert);
         let _ = writeln!(out, "{pad}if (({w}) && !({a})) {{");
         let _ = writeln!(
             out,
@@ -3444,7 +3446,7 @@ fn dump_counterexample_inputs(
 
 fn emit_trace_check<F>(
     out: &mut String,
-    prog: &ResolvedProgram,
+    ctx: (&ResolvedProgram, &CSymbolTable),
     unit: &Unit,
     env: &CValueEnv,
     tr: &TraceClause,
@@ -3453,6 +3455,7 @@ fn emit_trace_check<F>(
 ) where
     F: Fn(&mut String, &str),
 {
+    let (prog, c_names) = ctx;
     match tr {
         TraceClause::Forbid { target, span } => {
             if target == "io" {
@@ -3511,23 +3514,30 @@ fn emit_trace_check<F>(
             let _ = writeln!(out, "{pad}  return 1;\n{pad}}}");
         }
         TraceClause::When { cond, clauses, .. } => {
-            let c = expr_to_c(prog, unit, env, cond);
+            let c = expr_to_c(prog, c_names, unit, env, cond);
             let _ = writeln!(out, "{pad}if ({c}) {{");
             let inner = format!("{pad}  ");
             for cl in clauses {
-                emit_trace_check(out, prog, unit, env, cl, &inner, dump_inputs);
+                emit_trace_check(out, ctx, unit, env, cl, &inner, dump_inputs);
             }
             let _ = writeln!(out, "{pad}}}");
         }
     }
 }
 
-fn expr_to_c(prog: &ResolvedProgram, unit: &Unit, env: &CValueEnv, expr: &Expr) -> String {
-    expr_to_c_typed(prog, unit, env, expr).0
+fn expr_to_c(
+    prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
+    unit: &Unit,
+    env: &CValueEnv,
+    expr: &Expr,
+) -> String {
+    expr_to_c_typed(prog, c_names, unit, env, expr).0
 }
 
 fn expr_to_c_typed(
     prog: &ResolvedProgram,
+    c_names: &CSymbolTable,
     unit: &Unit,
     env: &CValueEnv,
     expr: &Expr,
@@ -3555,7 +3565,7 @@ fn expr_to_c_typed(
             (name.clone(), ResolvedType::I32)
         }
         Expr::Unary { op, expr } => {
-            let (inner, ty) = expr_to_c_typed(prog, unit, env, expr);
+            let (inner, ty) = expr_to_c_typed(prog, c_names, unit, env, expr);
             match op {
                 UnOp::Not => (format!("(!({inner}))"), ResolvedType::Bool),
                 UnOp::Neg if ty == ResolvedType::I64 => {
@@ -3565,7 +3575,7 @@ fn expr_to_c_typed(
             }
         }
         Expr::Cast { target, expr } => {
-            let (inner, _) = expr_to_c_typed(prog, unit, env, expr);
+            let (inner, _) = expr_to_c_typed(prog, c_names, unit, env, expr);
             match target {
                 CastTarget::I64 => (format!("((int64_t)({inner}))"), ResolvedType::I64),
                 CastTarget::I32 => (
@@ -3575,8 +3585,8 @@ fn expr_to_c_typed(
             }
         }
         Expr::Binary { op, lhs, rhs } => {
-            let (l, lty) = expr_to_c_typed(prog, unit, env, lhs);
-            let (r, _) = expr_to_c_typed(prog, unit, env, rhs);
+            let (l, lty) = expr_to_c_typed(prog, c_names, unit, env, lhs);
+            let (r, _) = expr_to_c_typed(prog, c_names, unit, env, rhs);
             match op {
                 BinOp::Add => {
                     if lty == ResolvedType::I64 {
@@ -3628,7 +3638,7 @@ fn expr_to_c_typed(
                 }
                 BinOp::Eq | BinOp::Ne => {
                     if let ResolvedType::Struct { unit: owner, name } = &lty {
-                        let helper = struct_eq_helper_name(owner, name);
+                        let helper = c_names.struct_eq_helper(owner, name);
                         let call = format!("{helper}({l}, {r})");
                         return (
                             if matches!(op, BinOp::Ne) {
@@ -3672,7 +3682,10 @@ fn expr_to_c_typed(
                 .resolve_type(owner_unit, &target.ret)
                 .expect("checked rule callee ret");
             let sym = &prog.c_symbols[&q];
-            let c_args: Vec<String> = args.iter().map(|a| expr_to_c(prog, unit, env, a)).collect();
+            let c_args: Vec<String> = args
+                .iter()
+                .map(|a| expr_to_c(prog, c_names, unit, env, a))
+                .collect();
             (format!("{sym}({})", c_args.join(", ")), ret_rty)
         }
         Expr::Field { base, field } => {
@@ -3685,7 +3698,7 @@ fn expr_to_c_typed(
                 return (format!("((int32_t){disc})"), rty);
             }
             // Struct field projection; `out.field` / `param.field` are valid C.
-            let (base_c, base_ty) = expr_to_c_typed(prog, unit, env, base);
+            let (base_c, base_ty) = expr_to_c_typed(prog, c_names, unit, env, base);
             let fty = field_resolved_type(prog, &base_ty, field);
             (format!("({base_c}).{}", c_ident(field)), fty)
         }
@@ -3693,7 +3706,7 @@ fn expr_to_c_typed(
             let owner = prog
                 .struct_owner(unit, name)
                 .expect("checked struct literal");
-            let cty = cairn_type_base(owner, name);
+            let cty = c_names.type_name(owner, name);
             let decls = prog
                 .struct_fields(unit, name)
                 .expect("checked struct literal");
@@ -3707,7 +3720,7 @@ fn expr_to_c_typed(
                 inits.push(format!(
                     ".{} = {}",
                     c_ident(&fd.name),
-                    expr_to_c(prog, unit, env, expr)
+                    expr_to_c(prog, c_names, unit, env, expr)
                 ));
             }
             (
