@@ -14,8 +14,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cairn::ast::{BinOp, Expr, OpBody, Stmt};
-use cairn::check::{ResolvedProgram, check_op_budget, check_program};
+use cairn::ast::{BinOp, Expr, OpBody, Stmt, TypeRef, Unit};
+use cairn::check::{ResolvedProgram, ResolvedType, check_op_budget, check_program};
 use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
@@ -1069,14 +1069,31 @@ fn lint(files: &[PathBuf]) -> Result<Vec<LintWarning>, CliError> {
                     warn("lazy_budget", "Tighten the declared step budget");
                 }
             }
-            let mut vars = op.params.iter().map(|p| p.name.as_str()).collect();
-            lint_block(body, &mut vars, &mut warn);
+            let mut vars: Vec<(&str, Option<ResolvedType>)> = op
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), resolve_struct(&prog, unit, &p.ty)))
+                .collect();
+            lint_block(&prog, unit, body, &mut vars, &mut warn);
         }
     }
     Ok(warnings)
 }
 
-fn lint_block<'a>(body: &'a [Stmt], vars: &mut Vec<&'a str>, warn: &mut LintSink) -> bool {
+fn resolve_struct(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Option<ResolvedType> {
+    match prog.resolve_type(unit, ty) {
+        Ok(ty @ ResolvedType::Struct { .. }) => Some(ty),
+        _ => None,
+    }
+}
+
+fn lint_block<'a>(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    body: &'a [Stmt],
+    vars: &mut Vec<(&'a str, Option<ResolvedType>)>,
+    warn: &mut LintSink,
+) -> bool {
     let scope = vars.len();
     let mut returns = false;
     for stmt in body {
@@ -1087,33 +1104,33 @@ fn lint_block<'a>(body: &'a [Stmt], vars: &mut Vec<&'a str>, warn: &mut LintSink
                 else_body,
                 ..
             } => {
-                lint_expr(cond, vars, warn);
-                let then_returns = lint_block(then_body, vars, warn);
+                lint_expr(prog, unit, cond, vars, warn);
+                let then_returns = lint_block(prog, unit, then_body, vars, warn);
                 if then_returns && !else_body.is_empty() {
                     warn("redundant_else", "Drop the else after a returning branch");
                 }
-                let else_returns = lint_block(else_body, vars, warn);
+                let else_returns = lint_block(prog, unit, else_body, vars, warn);
                 returns |= then_returns && else_returns;
             }
             Stmt::Repeat { count, body, .. } => {
-                returns |= lint_block(body, vars, warn) && *count > 0;
+                returns |= lint_block(prog, unit, body, vars, warn) && *count > 0;
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                lint_expr(scrutinee, vars, warn);
+                lint_expr(prog, unit, scrutinee, vars, warn);
                 let mut all = !arms.is_empty();
                 for arm in arms {
-                    all &= lint_block(&arm.body, vars, warn);
+                    all &= lint_block(prog, unit, &arm.body, vars, warn);
                 }
                 returns |= all;
             }
-            Stmt::Let { expr, name, .. } => {
-                lint_expr(expr, vars, warn);
-                vars.push(name);
+            Stmt::Let { expr, name, ty, .. } => {
+                lint_expr(prog, unit, expr, vars, warn);
+                vars.push((name.as_str(), resolve_struct(prog, unit, ty)));
             }
             Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
-                lint_expr(expr, vars, warn);
+                lint_expr(prog, unit, expr, vars, warn);
                 returns |= matches!(stmt, Stmt::Return { .. });
             }
         }
@@ -1122,7 +1139,13 @@ fn lint_block<'a>(body: &'a [Stmt], vars: &mut Vec<&'a str>, warn: &mut LintSink
     returns
 }
 
-fn lint_expr(expr: &Expr, vars: &[&str], warn: &mut LintSink) {
+fn lint_expr(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    expr: &Expr,
+    vars: &[(&str, Option<ResolvedType>)],
+    warn: &mut LintSink,
+) {
     match expr {
         Expr::Binary { op, lhs, rhs } => {
             if matches!(op, BinOp::Eq | BinOp::Ne)
@@ -1130,35 +1153,46 @@ fn lint_expr(expr: &Expr, vars: &[&str], warn: &mut LintSink) {
             {
                 warn("bool_verbosity", "Avoid comparing a boolean to a literal");
             }
-            lint_expr(lhs, vars, warn);
-            lint_expr(rhs, vars, warn);
+            lint_expr(prog, unit, lhs, vars, warn);
+            lint_expr(prog, unit, rhs, vars, warn);
         }
-        Expr::StructLit { fields, spread, .. } => {
+        Expr::StructLit {
+            name,
+            fields,
+            spread,
+        } => {
+            let target = resolve_struct(prog, unit, &TypeRef::Named(name.clone()));
             let mut copies = BTreeMap::new();
-            for (name, value) in fields {
+            for (field_name, value) in fields {
                 if spread.is_none()
+                    && let Some(target) = &target
                     && let Expr::Field { base, field } = value
-                    && name == field
+                    && field_name == field
                     && let Expr::Ident(id) = &**base
-                    && vars.contains(&id.as_str())
+                    && vars
+                        .iter()
+                        .rev()
+                        .find(|(v, _)| *v == id.as_str())
+                        .and_then(|(_, ty)| ty.as_ref())
+                        == Some(target)
                 {
                     *copies.entry(id).or_insert(0usize) += 1;
                 }
-                lint_expr(value, vars, warn);
+                lint_expr(prog, unit, value, vars, warn);
             }
             if copies.values().any(|&n| n >= 3) {
                 warn("struct_copy_bloat", "Use ..base for unchanged fields");
             }
             if let Some(base) = spread {
-                lint_expr(base, vars, warn);
+                lint_expr(prog, unit, base, vars, warn);
             }
         }
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-            lint_expr(expr, vars, warn)
+            lint_expr(prog, unit, expr, vars, warn)
         }
         Expr::Call { args, .. } => {
             for arg in args {
-                lint_expr(arg, vars, warn);
+                lint_expr(prog, unit, arg, vars, warn);
             }
         }
         Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
