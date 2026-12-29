@@ -749,8 +749,14 @@ op pick() -> E
     let p2 = &py_map[&("a_b".to_string(), "E".to_string())];
     assert_ne!(p1, p2, "Python type names must not collide");
     let py = emit_py_module(&prog).unwrap();
-    assert!(py.contains(&format!("class {p1}(IntEnum):")), "{py}");
-    assert!(py.contains(&format!("class {p2}(IntEnum):")), "{py}");
+    assert!(
+        py.contains(&format!("class {p1}(_cairn_enum.IntEnum):")),
+        "{py}"
+    );
+    assert!(
+        py.contains(&format!("class {p2}(_cairn_enum.IntEnum):")),
+        "{py}"
+    );
     assert!(py.contains(&format!("-> {p1}:")), "{py}");
     assert!(py.contains(&format!("-> {p2}:")), "{py}");
     if let Some(python) = find_tool("python3") {

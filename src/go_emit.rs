@@ -126,9 +126,49 @@ pub fn go_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
-/// Program-wide injective, collision-free Go type names for all nominal
-/// types, preserving legacy spellings when collision-free.
-pub fn go_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+const GO_HELPERS: &[&str] = &["cairnI32Div", "cairnI32Rem", "cairnI64Div", "cairnI64Rem"];
+
+/// Program-wide deterministic allocator for every Go package-level name
+/// (helpers, types, enum constants, FromI32 funcs, and ops), reserving Go
+/// keywords and predeclared identifiers.
+struct GoNameAlloc {
+    type_names: BTreeMap<(String, String), String>,
+    variant_names: BTreeMap<(String, String, String), String>,
+    enum_from_i32_names: BTreeMap<(String, String), String>,
+    op_names: BTreeMap<(String, String), String>,
+    helper_names: BTreeMap<String, String>,
+}
+
+fn alloc_go_suffix(base: &str, used: &mut BTreeSet<String>, sep: &str) -> String {
+    let mut cand = base.to_string();
+    let mut n = 2usize;
+    while !used.insert(cand.clone()) {
+        cand = format!("{base}{sep}{n}");
+        n += 1;
+    }
+    cand
+}
+
+fn alloc_go_op(base: &str, used: &mut BTreeSet<String>) -> String {
+    let mut cand = base.to_string();
+    while !used.insert(cand.clone()) {
+        cand.push_str("Op");
+    }
+    cand
+}
+
+fn build_go_names(prog: &ResolvedProgram) -> GoNameAlloc {
+    let mut used: BTreeSet<String> = GO_KEYWORDS
+        .iter()
+        .chain(GO_PREDECLARED.iter())
+        .map(|s| (*s).to_string())
+        .chain(["main", "_"].iter().map(|s| (*s).to_string()))
+        .collect();
+    let mut helper_names = BTreeMap::new();
+    for helper in GO_HELPERS {
+        let name = alloc_go_suffix(helper, &mut used, "__");
+        helper_names.insert((*helper).to_string(), name);
+    }
     let mut items: Vec<(String, String)> = Vec::new();
     for u in &prog.units {
         for td in &u.types {
@@ -136,27 +176,114 @@ pub fn go_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), St
         }
     }
     items.sort_unstable();
-    let mut used = BTreeSet::new();
-    let mut assigned = BTreeMap::new();
-    for (uname, tname) in items {
-        let base = go_type_name(&uname, &tname);
-        let mut cand = base.clone();
-        let mut n = 2usize;
-        while !used.insert(cand.clone()) {
-            cand = format!("{base}__{n}");
-            n += 1;
-        }
-        assigned.insert((uname, tname), cand);
+    let mut type_names = BTreeMap::new();
+    for (uname, tname) in &items {
+        let base = go_type_name(uname, tname);
+        let name = alloc_go_suffix(&base, &mut used, "__");
+        type_names.insert((uname.clone(), tname.clone()), name);
     }
-    assigned
+    let mut variant_names = BTreeMap::new();
+    let mut enum_from_i32_names = BTreeMap::new();
+    for (uname, tname) in &items {
+        let key = (uname.clone(), tname.clone());
+        let Some(variants) = prog.enums.get(&key) else {
+            continue;
+        };
+        let tbase = &type_names[&key];
+        for v in variants {
+            let base = format!("{tbase}{}", go_variant_component(v));
+            let name = alloc_go_suffix(&base, &mut used, "_");
+            variant_names.insert((uname.clone(), tname.clone(), v.clone()), name);
+        }
+        let name = alloc_go_suffix(&format!("{tbase}FromI32"), &mut used, "__");
+        enum_from_i32_names.insert(key, name);
+    }
+    let mut ops: Vec<(String, String)> = Vec::new();
+    for u in &prog.units {
+        for op in &u.ops {
+            if matches!(op.body, OpBody::Native(_)) {
+                ops.push((u.name.clone(), op.name.clone()));
+            }
+        }
+    }
+    ops.sort_unstable();
+    let mut op_names = BTreeMap::new();
+    for (uname, oname) in ops {
+        let name = alloc_go_op(&go_op_name(&uname, &oname), &mut used);
+        op_names.insert((uname, oname), name);
+    }
+    GoNameAlloc {
+        type_names,
+        variant_names,
+        enum_from_i32_names,
+        op_names,
+        helper_names,
+    }
+}
+
+impl GoNameAlloc {
+    fn type_name(&self, unit: &str, name: &str) -> String {
+        self.type_names
+            .get(&(unit.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| go_type_name(unit, name))
+    }
+
+    fn variant_name(&self, unit: &str, name: &str, variant: &str) -> String {
+        self.variant_names
+            .get(&(unit.to_string(), name.to_string(), variant.to_string()))
+            .cloned()
+            .unwrap_or_else(|| {
+                format!(
+                    "{}{}",
+                    self.type_name(unit, name),
+                    go_variant_component(variant)
+                )
+            })
+    }
+
+    fn enum_from_i32_name(&self, unit: &str, name: &str) -> String {
+        self.enum_from_i32_names
+            .get(&(unit.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_else(|| format!("{}FromI32", self.type_name(unit, name)))
+    }
+
+    fn op_name(&self, unit: &str, op: &str) -> String {
+        self.op_names
+            .get(&(unit.to_string(), op.to_string()))
+            .cloned()
+            .unwrap_or_else(|| go_op_name(unit, op))
+    }
+
+    fn helper_name(&self, base: &str) -> String {
+        self.helper_names
+            .get(base)
+            .cloned()
+            .unwrap_or_else(|| base.to_string())
+    }
+
+    fn all_names(&self) -> BTreeSet<String> {
+        self.type_names
+            .values()
+            .chain(self.variant_names.values())
+            .chain(self.enum_from_i32_names.values())
+            .chain(self.op_names.values())
+            .chain(self.helper_names.values())
+            .cloned()
+            .collect()
+    }
+}
+
+/// Program-wide injective, collision-free Go type names for all nominal
+/// types, preserving legacy spellings when collision-free.
+pub fn go_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
+    build_go_names(prog).type_names
 }
 
 /// Injective, collision-free Go type name across the whole program.
 pub fn go_type_name_in_program(prog: &ResolvedProgram, unit_name: &str, type_name: &str) -> String {
-    go_type_name_map(prog)
-        .get(&(unit_name.to_string(), type_name.to_string()))
-        .cloned()
-        .unwrap_or_else(|| go_type_name(unit_name, type_name))
+    build_go_names(prog).type_name(unit_name, type_name)
 }
 
 /// Deterministic, collision-free PascalCase for Go exported field/op
@@ -215,48 +342,7 @@ pub fn go_op_name(unit_name: &str, op_name: &str) -> String {
 /// If `go_op_name(unit, op)` collides with any emitted Go type or enum variant
 /// (for example `op place_cost` vs `type PlaceCost`), suffix with `Op` until unique.
 pub fn go_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &str) -> String {
-    let type_names = go_type_name_map(prog);
-    let mut reserved = BTreeSet::new();
-    for u in &prog.units {
-        for td in &u.types {
-            let tname = type_names
-                .get(&(u.name.clone(), td.name.clone()))
-                .cloned()
-                .unwrap_or_else(|| go_type_name(&u.name, &td.name));
-            reserved.insert(tname.clone());
-            if let TypeKind::Enum { variants } = &td.kind {
-                reserved.insert(format!("{tname}FromI32"));
-                for vname in go_variant_names_with_base(&tname, variants).values() {
-                    reserved.insert(vname.clone());
-                }
-            }
-        }
-    }
-    // Assign every op a package-unique exported name in deterministic
-    // `(unit, op)` order so PascalCase collisions (`a_b` vs `aB`) and
-    // type/op collisions are both resolved consistently at every call site.
-    let mut ops: Vec<(String, String)> = Vec::new();
-    for u in &prog.units {
-        for op in &u.ops {
-            if matches!(op.body, OpBody::Native(_)) {
-                ops.push((u.name.clone(), op.name.clone()));
-            }
-        }
-    }
-    ops.sort_unstable();
-    let mut used = reserved;
-    let mut assigned: BTreeMap<(String, String), String> = BTreeMap::new();
-    for (uname, oname) in ops {
-        let mut cand = go_op_name(&uname, &oname);
-        while !used.insert(cand.clone()) {
-            cand.push_str("Op");
-        }
-        assigned.insert((uname, oname), cand);
-    }
-    assigned
-        .get(&(unit_name.to_string(), op_name.to_string()))
-        .cloned()
-        .unwrap_or_else(|| go_op_name(unit_name, op_name))
+    build_go_names(prog).op_name(unit_name, op_name)
 }
 
 /// Exported Go struct field name for a Cairn product field.
@@ -316,38 +402,12 @@ fn go_variant_component(variant: &str) -> String {
     }
 }
 
-fn go_variant_names_with_base(type_base: &str, variants: &[String]) -> BTreeMap<String, String> {
-    let mut used = BTreeSet::new();
-    let mut assigned = BTreeMap::new();
-    for v in variants {
-        let base = format!("{type_base}{}", go_variant_component(v));
-        let mut cand = base.clone();
-        let mut n = 2usize;
-        while !used.insert(cand.clone()) {
-            cand = format!("{base}_{n}");
-            n += 1;
-        }
-        assigned.insert(v.clone(), cand);
-    }
-    assigned
-}
-
 pub fn go_variant_name(unit_name: &str, type_name: &str, variant: &str) -> String {
     format!(
         "{}{}",
         go_type_name(unit_name, type_name),
         go_variant_component(variant)
     )
-}
-
-/// Collision-safe exported Go enum constant names for one enum declaration in
-/// declaration order (so a per-enum allocator resolves any base collision).
-pub fn go_variant_names_in_decl(
-    unit_name: &str,
-    type_name: &str,
-    variants: &[String],
-) -> BTreeMap<String, String> {
-    go_variant_names_with_base(&go_type_name(unit_name, type_name), variants)
 }
 
 /// Context-aware Go enum constant name for a variant of `unit_name.type_name`.
@@ -357,17 +417,7 @@ pub fn go_variant_name_for(
     type_name: &str,
     variant: &str,
 ) -> String {
-    let tbase = go_type_name_in_program(prog, unit_name, type_name);
-    if let Some(variants) = prog
-        .enums
-        .get(&(unit_name.to_string(), type_name.to_string()))
-    {
-        return go_variant_names_with_base(&tbase, variants)
-            .get(variant)
-            .cloned()
-            .unwrap_or_else(|| format!("{tbase}{}", go_variant_component(variant)));
-    }
-    format!("{tbase}{}", go_variant_component(variant))
+    build_go_names(prog).variant_name(unit_name, type_name, variant)
 }
 
 fn go_local_ident(name: &str) -> String {
@@ -625,51 +675,61 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
         units.join(", ")
     );
 
-    let mut global_names = BTreeSet::new();
-    let type_names = go_type_name_map(prog);
+    let names = build_go_names(prog);
+    let global_names = names.all_names();
     let (div32, rem32, div64, rem64) = crate::check::program_bodies_use_div_rem_by_width(prog);
+    let helper = |base: &str| names.helper_name(base);
     if div32 {
-        global_names.insert("cairnI32Div".to_string());
-        out.push_str("func cairnI32Div(a, b int32) int32 {\n\tif b == 0 {\n\t\treturn 0\n\t}\n\tif a == -2147483648 && b == -1 {\n\t\treturn -2147483648\n\t}\n\treturn a / b\n}\n\n");
+        let h = helper("cairnI32Div");
+        let _ = writeln!(
+            out,
+            "func {h}(a, b int32) int32 {{\n\tif b == 0 {{\n\t\treturn 0\n\t}}\n\tif a == -2147483648 && b == -1 {{\n\t\treturn -2147483648\n\t}}\n\treturn a / b\n}}\n"
+        );
     }
     if rem32 {
-        global_names.insert("cairnI32Rem".to_string());
-        out.push_str("func cairnI32Rem(a, b int32) int32 {\n\tif b == 0 || (a == -2147483648 && b == -1) {\n\t\treturn 0\n\t}\n\treturn a % b\n}\n\n");
+        let h = helper("cairnI32Rem");
+        let _ = writeln!(
+            out,
+            "func {h}(a, b int32) int32 {{\n\tif b == 0 || (a == -2147483648 && b == -1) {{\n\t\treturn 0\n\t}}\n\treturn a % b\n}}\n"
+        );
     }
     if div64 {
-        global_names.insert("cairnI64Div".to_string());
-        out.push_str("func cairnI64Div(a, b int64) int64 {\n\tif b == 0 {\n\t\treturn 0\n\t}\n\tif a == -9223372036854775808 && b == -1 {\n\t\treturn -9223372036854775808\n\t}\n\treturn a / b\n}\n\n");
+        let h = helper("cairnI64Div");
+        let _ = writeln!(
+            out,
+            "func {h}(a, b int64) int64 {{\n\tif b == 0 {{\n\t\treturn 0\n\t}}\n\tif a == -9223372036854775808 && b == -1 {{\n\t\treturn -9223372036854775808\n\t}}\n\treturn a / b\n}}\n"
+        );
     }
     if rem64 {
-        global_names.insert("cairnI64Rem".to_string());
-        out.push_str("func cairnI64Rem(a, b int64) int64 {\n\tif b == 0 || (a == -9223372036854775808 && b == -1) {\n\t\treturn 0\n\t}\n\treturn a % b\n}\n\n");
+        let h = helper("cairnI64Rem");
+        let _ = writeln!(
+            out,
+            "func {h}(a, b int64) int64 {{\n\tif b == 0 || (a == -9223372036854775808 && b == -1) {{\n\t\treturn 0\n\t}}\n\treturn a % b\n}}\n"
+        );
     }
 
     for u in &prog.units {
         for td in &u.types {
-            let tname = type_names
-                .get(&(u.name.clone(), td.name.clone()))
-                .cloned()
-                .unwrap_or_else(|| go_type_name(&u.name, &td.name));
-            global_names.insert(tname.clone());
+            let tname = names.type_name(&u.name, &td.name);
             match &td.kind {
                 TypeKind::Enum { variants } => {
-                    let vnames = go_variant_names_with_base(&tname, variants);
-                    let max_vlen = variants.iter().map(|v| vnames[v].len()).max().unwrap_or(0);
+                    let vnames: Vec<String> = variants
+                        .iter()
+                        .map(|v| names.variant_name(&u.name, &td.name, v))
+                        .collect();
+                    let max_vlen = vnames.iter().map(String::len).max().unwrap_or(0);
                     let _ = writeln!(out, "type {tname} int32\n\nconst (");
-                    for (idx, v) in variants.iter().enumerate() {
-                        let vname = &vnames[v];
-                        global_names.insert(vname.clone());
+                    for (idx, vname) in vnames.iter().enumerate() {
                         let _ =
                             writeln!(out, "\t{vname:<width$} {tname} = {idx}", width = max_vlen);
                     }
-                    global_names.insert(format!("{tname}FromI32"));
+                    let fname = names.enum_from_i32_name(&u.name, &td.name);
                     let _ = writeln!(
                         out,
-                        ")\n\nfunc {tname}FromI32(v int32) ({tname}, bool) {{\n\tswitch v {{"
+                        ")\n\nfunc {fname}(v int32) ({tname}, bool) {{\n\tswitch v {{"
                     );
-                    for (idx, v) in variants.iter().enumerate() {
-                        let _ = writeln!(out, "\tcase {idx}:\n\t\treturn {}, true", vnames[v]);
+                    for (idx, vname) in vnames.iter().enumerate() {
+                        let _ = writeln!(out, "\tcase {idx}:\n\t\treturn {vname}, true");
                     }
                     let _ = writeln!(out, "\tdefault:\n\t\treturn 0, false\n\t}}\n}}\n");
                 }
@@ -691,17 +751,12 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                         let _ = writeln!(
                             out,
                             "\t{fname:<width$} {}",
-                            go_type_for_resolved_in_program(prog, &rty),
+                            type_name_resolved(&names, &rty),
                             width = max_len
                         );
                     }
                     let _ = writeln!(out, "}}\n");
                 }
-            }
-        }
-        for op in &u.ops {
-            if matches!(op.body, OpBody::Native(_)) {
-                global_names.insert(go_op_name_in_program(prog, &u.name, &op.name));
             }
         }
     }
@@ -719,10 +774,7 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                 let rty = prog.resolve_type(u, &p.ty).expect("checked param type");
                 let pname = alloc_go_name(&p.name, &mut used);
                 env.insert(p.name.clone(), pname.clone());
-                params.push(format!(
-                    "{pname} {}",
-                    go_type_for_resolved_in_program(prog, &rty)
-                ));
+                params.push(format!("{pname} {}", type_name_resolved(&names, &rty)));
                 locals.insert(pname, rty);
             }
             let stmts = rename_go_stmts(raw_stmts, &mut env, &mut used);
@@ -730,15 +782,15 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
             let _ = writeln!(
                 out,
                 "func {}({}) {} {{",
-                go_op_name_in_program(prog, &u.name, &op.name),
+                names.op_name(&u.name, &op.name),
                 params.join(", "),
-                go_type_for_resolved_in_program(prog, &ret_rty)
+                type_name_resolved(&names, &ret_rty)
             );
             let empty_live = BTreeSet::new();
             GoFnGen {
                 prog,
                 unit: u,
-                type_names: &type_names,
+                names: &names,
             }
             .emit_stmts(&mut out, &stmts, &mut locals, 1, &empty_live, 0);
             if !stmts_rust_always_return(&stmts) {
@@ -753,40 +805,34 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
     Ok(out)
 }
 
+fn type_name_resolved(names: &GoNameAlloc, ty: &ResolvedType) -> String {
+    match ty {
+        ResolvedType::Bool => "bool".to_string(),
+        ResolvedType::I32 => "int32".to_string(),
+        ResolvedType::I64 => "int64".to_string(),
+        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
+            names.type_name(unit, name)
+        }
+    }
+}
+
 struct GoFnGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
-    type_names: &'a BTreeMap<(String, String), String>,
+    names: &'a GoNameAlloc,
 }
 
 impl GoFnGen<'_> {
     fn type_name(&self, unit: &str, name: &str) -> String {
-        self.type_names
-            .get(&(unit.to_string(), name.to_string()))
-            .cloned()
-            .unwrap_or_else(|| go_type_name(unit, name))
+        self.names.type_name(unit, name)
     }
 
     fn type_for_resolved(&self, ty: &ResolvedType) -> String {
-        match ty {
-            ResolvedType::Bool => "bool".to_string(),
-            ResolvedType::I32 => "int32".to_string(),
-            ResolvedType::I64 => "int64".to_string(),
-            ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
-                self.type_name(unit, name)
-            }
-        }
+        type_name_resolved(self.names, ty)
     }
 
     fn variant_name(&self, unit: &str, name: &str, variant: &str) -> String {
-        let tbase = self.type_name(unit, name);
-        if let Some(variants) = self.prog.enums.get(&(unit.to_string(), name.to_string())) {
-            return go_variant_names_with_base(&tbase, variants)
-                .get(variant)
-                .cloned()
-                .unwrap_or_else(|| format!("{tbase}{}", go_variant_component(variant)));
-        }
-        format!("{tbase}{}", go_variant_component(variant))
+        self.names.variant_name(unit, name, variant)
     }
     fn emit_stmts(
         &self,
@@ -1030,10 +1076,10 @@ impl GoFnGen<'_> {
             } => {
                 let is64 = crate::check::expr_is_i64(self.prog, self.unit, lhs, locals);
                 let f = match (*op, is64) {
-                    (BinOp::Div, true) => "cairnI64Div",
-                    (BinOp::Rem, true) => "cairnI64Rem",
-                    (BinOp::Div, false) => "cairnI32Div",
-                    (BinOp::Rem, false) => "cairnI32Rem",
+                    (BinOp::Div, true) => self.names.helper_name("cairnI64Div"),
+                    (BinOp::Rem, true) => self.names.helper_name("cairnI64Rem"),
+                    (BinOp::Div, false) => self.names.helper_name("cairnI32Div"),
+                    (BinOp::Rem, false) => self.names.helper_name("cairnI32Rem"),
                     _ => unreachable!(),
                 };
                 format!(
@@ -1091,7 +1137,7 @@ impl GoFnGen<'_> {
                     .collect();
                 format!(
                     "{}({})",
-                    go_op_name_in_program(self.prog, owner, &target.name),
+                    self.names.op_name(owner, &target.name),
                     rendered.join(", ")
                 )
             }

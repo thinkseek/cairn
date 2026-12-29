@@ -21,7 +21,9 @@ use crate::go_emit::{
     go_type_name_in_program, go_variant_name_for,
 };
 use crate::llvm::{c_ident, cairn_type_base};
+use crate::py_emit::{py_ident, py_op_name_in_program, py_type_name, py_type_name_map};
 use crate::rust_emit::{rust_ident, rust_op_name_in_program, rust_type_name_in_program};
+use crate::ts_emit::{ts_member, ts_op_name_in_program, ts_type_name, ts_type_name_map};
 
 const MAX_BOUNDARY_VECTORS_PER_OP: usize = 96;
 const PRNG_VECTORS_PER_OP: usize = 128;
@@ -69,6 +71,16 @@ pub struct DiffOracleReport {
     pub vectors_per_backend: usize,
     pub checked_rust: bool,
     pub checked_go: bool,
+    pub checked_ts: bool,
+    pub checked_py: bool,
+}
+
+/// Emitted zero-FFI sources to check against the LLVM/C oracle.
+pub struct EmittedSources<'a> {
+    pub rust: Option<&'a str>,
+    pub go: Option<(&'a str, &'a str)>,
+    pub ts: Option<&'a str>,
+    pub py: Option<&'a str>,
 }
 
 /// Run bit-exact differential verification comparing `libcairn.a` (LLVM/C)
@@ -81,13 +93,26 @@ pub fn verify_emitted_parity(
     rust_src: Option<&str>,
     go_src: Option<(&str, &str)>,
 ) -> Result<DiffOracleReport, String> {
-    if rust_src.is_none() && go_src.is_none() {
-        return Ok(DiffOracleReport {
-            ops_checked: 0,
-            vectors_per_backend: 0,
-            checked_rust: false,
-            checked_go: false,
-        });
+    let sources = EmittedSources {
+        rust: rust_src,
+        go: go_src,
+        ts: None,
+        py: None,
+    };
+    verify_emitted_parity_with_sources(prog, out_dir, archive_path, header_path, &sources)
+}
+
+/// Run bit-exact differential verification for all requested emitted targets.
+pub fn verify_emitted_parity_with_sources(
+    prog: &ResolvedProgram,
+    out_dir: &Path,
+    archive_path: &Path,
+    header_path: &Path,
+    sources: &EmittedSources<'_>,
+) -> Result<DiffOracleReport, String> {
+    let (rust_src, go_src, ts_src, py_src) = (sources.rust, sources.go, sources.ts, sources.py);
+    if rust_src.is_none() && go_src.is_none() && ts_src.is_none() && py_src.is_none() {
+        return Err("diff-oracle: `--verify-emitted` requires at least one emitted target (`--emit-rust`, `--emit-go`, `--emit-ts`, or `--emit-py`)".to_string());
     }
 
     let mut op_vectors: Vec<(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)> = Vec::new();
@@ -108,6 +133,8 @@ pub fn verify_emitted_parity(
             vectors_per_backend: 0,
             checked_rust: rust_src.is_some(),
             checked_go: go_src.is_some(),
+            checked_ts: ts_src.is_some(),
+            checked_py: py_src.is_some(),
         });
     }
 
@@ -127,11 +154,23 @@ pub fn verify_emitted_parity(
         compare_outputs("go", &op_vectors, &c_lines, &go_lines)?;
     }
 
+    if let Some(src) = ts_src {
+        let ts_lines = run_ts_target(prog, &op_vectors, &scratch.0, src)?;
+        compare_outputs("ts", &op_vectors, &c_lines, &ts_lines)?;
+    }
+
+    if let Some(src) = py_src {
+        let py_lines = run_py_target(prog, &op_vectors, &scratch.0, src)?;
+        compare_outputs("py", &op_vectors, &c_lines, &py_lines)?;
+    }
+
     Ok(DiffOracleReport {
         ops_checked: op_vectors.len(),
         vectors_per_backend: total_vectors,
         checked_rust: rust_src.is_some(),
         checked_go: go_src.is_some(),
+        checked_ts: ts_src.is_some(),
+        checked_py: py_src.is_some(),
     })
 }
 
@@ -1013,6 +1052,259 @@ fn run_go_target(
     if !run.status.success() {
         return Err(format!(
             "diff-oracle go run failed ({}):\n{}",
+            format_exit_status(run.status),
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+fn ts_name(prog: &ResolvedProgram, unit: &str, name: &str) -> String {
+    ts_type_name_map(prog)
+        .get(&(unit.to_string(), name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| ts_type_name(unit, name))
+}
+
+fn ts_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
+    match val {
+        ConcreteVal::I32(v) => format!("{v}"),
+        ConcreteVal::I64(v) => format!("{v}n"),
+        ConcreteVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        ConcreteVal::Enum { unit, name, idx } => {
+            let v = enum_variant_name(prog, unit, name, *idx);
+            ts_member(&format!("k.{}", ts_name(prog, unit, name)), &v)
+        }
+        ConcreteVal::Struct { fields, .. } => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| {
+                    let key = if k == "__proto__" {
+                        "[\"__proto__\"]".to_string()
+                    } else {
+                        k.clone()
+                    };
+                    format!("{key}: {}", ts_literal(prog, v))
+                })
+                .collect();
+            format!("{{ {} }}", inner.join(", "))
+        }
+    }
+}
+
+fn ts_fmt_expr(expr: &str, ty: &ResolvedType) -> String {
+    match ty {
+        ResolvedType::I32 | ResolvedType::I64 | ResolvedType::Enum { .. } => {
+            format!("String({expr})")
+        }
+        ResolvedType::Bool => format!("(({expr}) ? \"1\" : \"0\")"),
+        ResolvedType::Struct { unit, name } => {
+            format!("fmt_{}({expr})", cairn_type_base(unit, name))
+        }
+    }
+}
+
+fn call_args_index(op: &OpDecl, row: &str) -> String {
+    (0..op.params.len())
+        .map(|i| format!("{row}[{i}]"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn run_ts_target(
+    prog: &ResolvedProgram,
+    op_vectors: &[(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)],
+    scratch: &Path,
+    ts_src: &str,
+) -> Result<Vec<String>, String> {
+    let dir = scratch.join("ts_oracle");
+    fs::create_dir_all(&dir).map_err(|e| format!("diff-oracle mkdir ts_oracle: {e}"))?;
+    fs::write(dir.join("cairn_verified.ts"), ts_src)
+        .map_err(|e| format!("diff-oracle write cairn_verified.ts: {e}"))?;
+    let mut src = String::from("import * as k from \"./cairn_verified.ts\";\n\n");
+    for (unit, name) in struct_types(prog) {
+        let id = cairn_type_base(unit, name);
+        let parts: Vec<String> = struct_fields_by_unit(prog, unit, name)
+            .iter()
+            .map(|(field, ty)| ts_fmt_expr(&format!("v[{field:?}]"), ty))
+            .collect();
+        let body = if parts.is_empty() {
+            "\"{}\"".to_string()
+        } else {
+            format!("\"{{\" + {} + \"}}\"", parts.join(" + \",\" + "))
+        };
+        let _ = writeln!(
+            src,
+            "function fmt_{id}(v: any): string {{\n    return {body};\n}}\n"
+        );
+    }
+    src.push_str("const out: string[] = [];\n");
+    for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
+        let fn_name = ts_op_name_in_program(prog, &u.name, &op.name);
+        let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
+        let fmt = ts_fmt_expr("r", &ret_ty);
+        src.push_str("{\n");
+        if op.params.is_empty() {
+            let _ = writeln!(
+                src,
+                "let r = k.{fn_name}();\nout.push(\"{oi}:0:\" + {fmt});"
+            );
+        } else {
+            src.push_str("const vecs = [\n");
+            for args in vecs {
+                let row = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| format!("p{i}: {}", ts_literal(prog, v)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(src, "    {{ {row} }},");
+            }
+            src.push_str("];\n");
+            let _ = writeln!(
+                src,
+                "for (let vi = 0; vi < vecs.length; vi++) {{\n    const a = vecs[vi];\n    const r = k.{fn_name}({});\n    out.push(\"{oi}:\" + vi + \":\" + {fmt});\n}}",
+                call_args(op, "a")
+            );
+        }
+        src.push_str("}\n");
+    }
+    src.push_str("process.stdout.write(out.join(\"\\n\") + \"\\n\");\n");
+    let main_path = dir.join("main.ts");
+    fs::write(&main_path, src).map_err(|e| format!("diff-oracle write main.ts: {e}"))?;
+    let node = find_tool("node", &[]).ok_or_else(|| {
+        "diff-oracle: `--verify-emitted` with `--emit-ts` requires `node` on PATH".to_string()
+    })?;
+    let run = Command::new(&node)
+        .arg(&main_path)
+        .output()
+        .map_err(|e| format!("diff-oracle spawn node: {e}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "diff-oracle node run failed ({}):\n{}",
+            format_exit_status(run.status),
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+fn py_name(prog: &ResolvedProgram, unit: &str, name: &str) -> String {
+    py_type_name_map(prog)
+        .get(&(unit.to_string(), name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| py_type_name(unit, name))
+}
+
+fn py_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
+    match val {
+        ConcreteVal::I32(v) => format!("{v}"),
+        ConcreteVal::I64(v) => format!("{v}"),
+        ConcreteVal::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        ConcreteVal::Enum { unit, name, idx } => {
+            let v = enum_variant_name(prog, unit, name, *idx);
+            format!("k.{}.{}", py_name(prog, unit, name), py_ident(&v))
+        }
+        ConcreteVal::Struct { unit, name, fields } => {
+            let args: Vec<String> = fields.iter().map(|(_, v)| py_literal(prog, v)).collect();
+            format!("k.{}({})", py_name(prog, unit, name), args.join(", "))
+        }
+    }
+}
+
+fn py_fmt_expr(expr: &str, ty: &ResolvedType) -> String {
+    match ty {
+        ResolvedType::I32 | ResolvedType::I64 => format!("str({expr})"),
+        ResolvedType::Bool => format!("(\"1\" if {expr} else \"0\")"),
+        ResolvedType::Enum { .. } => format!("str(int({expr}))"),
+        ResolvedType::Struct { unit, name } => {
+            format!("fmt_{}({expr})", cairn_type_base(unit, name))
+        }
+    }
+}
+
+fn run_py_target(
+    prog: &ResolvedProgram,
+    op_vectors: &[(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)],
+    scratch: &Path,
+    py_src: &str,
+) -> Result<Vec<String>, String> {
+    let dir = scratch.join("py_oracle");
+    fs::create_dir_all(&dir).map_err(|e| format!("diff-oracle mkdir py_oracle: {e}"))?;
+    fs::write(dir.join("cairn_verified.py"), py_src)
+        .map_err(|e| format!("diff-oracle write cairn_verified.py: {e}"))?;
+    let mut src = String::from(
+        "import os\nimport sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\nimport cairn_verified as k\n\n",
+    );
+    for (unit, name) in struct_types(prog) {
+        let id = cairn_type_base(unit, name);
+        let parts: Vec<String> = struct_fields_by_unit(prog, unit, name)
+            .iter()
+            .map(|(field, ty)| py_fmt_expr(&format!("getattr(v, {:?})", py_ident(field)), ty))
+            .collect();
+        let body = if parts.is_empty() {
+            "return \"{}\"".to_string()
+        } else {
+            format!(
+                "return \"{{\" + \",\".join([{}]) + \"}}\"",
+                parts.join(", ")
+            )
+        };
+        let _ = writeln!(src, "def fmt_{id}(v):\n    {body}\n");
+    }
+    src.push_str("out = []\n");
+    for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
+        let fn_name = py_op_name_in_program(prog, &u.name, &op.name);
+        let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
+        let fmt = py_fmt_expr("r", &ret_ty);
+        if op.params.is_empty() {
+            let _ = writeln!(src, "r = k.{fn_name}()\nout.append(\"{oi}:0:\" + {fmt})");
+        } else {
+            src.push_str("vecs = [\n");
+            for args in vecs {
+                let row = args
+                    .iter()
+                    .map(|v| py_literal(prog, v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(src, "    ({row},),");
+            }
+            src.push_str("]\n");
+            let _ = writeln!(
+                src,
+                "for vi, a in enumerate(vecs):\n    r = k.{fn_name}({})\n    out.append(\"{oi}:\" + str(vi) + \":\" + {fmt})",
+                call_args_index(op, "a")
+            );
+        }
+    }
+    src.push_str("sys.stdout.write(\"\\n\".join(out) + \"\\n\")\n");
+    let main_path = dir.join("main.py");
+    fs::write(&main_path, src).map_err(|e| format!("diff-oracle write main.py: {e}"))?;
+    let py = find_tool(
+        "python3",
+        &[
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+            "/opt/homebrew/bin/python3",
+        ],
+    )
+    .ok_or_else(|| {
+        "diff-oracle: `--verify-emitted` with `--emit-py` requires `python3` on PATH".to_string()
+    })?;
+    let run = Command::new(&py)
+        .arg("-I")
+        .arg(&main_path)
+        .output()
+        .map_err(|e| format!("diff-oracle spawn python3: {e}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "diff-oracle python3 run failed ({}):\n{}",
             format_exit_status(run.status),
             String::from_utf8_lossy(&run.stderr)
         ));

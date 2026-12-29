@@ -29,6 +29,8 @@ pub fn py_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
+const PY_RESERVED_TYPES: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case int bool str abs min max type id list dict set len range dataclass dataclasses enum IntEnum RuntimeError print object super Exception ValueError Enum tuple float bytes bytearray memoryview complex property staticmethod isinstance issubclass callable getattr setattr hasattr sorted reversed enumerate zip map filter sum any all chr ord hex oct bin divmod pow round slice format repr hash iter next open input vars dir globals locals eval exec compile builtins _cairn_i32 _cairn_i64 _cairn_i32_div _cairn_i32_rem _cairn_i64_div _cairn_i64_rem _cairn_enum _cairn_dataclasses _cairn_builtins";
+
 /// Program-wide injective, collision-free Python type names for all nominal
 /// types, preserving legacy spellings when collision-free.
 pub fn py_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), String> {
@@ -39,7 +41,10 @@ pub fn py_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), St
         }
     }
     items.sort_unstable();
-    let mut used = BTreeSet::new();
+    let mut used: BTreeSet<String> = PY_RESERVED_TYPES
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .collect();
     let mut assigned = BTreeMap::new();
     for (uname, tname) in items {
         let base = py_type_name(&uname, &tname);
@@ -52,14 +57,6 @@ pub fn py_type_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), St
         assigned.insert((uname, tname), cand);
     }
     assigned
-}
-
-/// Injective, collision-free Python type name across the whole program.
-pub fn py_type_name_in_program(prog: &ResolvedProgram, unit_name: &str, type_name: &str) -> String {
-    py_type_name_map(prog)
-        .get(&(unit_name.to_string(), type_name.to_string()))
-        .cloned()
-        .unwrap_or_else(|| py_type_name(unit_name, type_name))
 }
 
 /// Deterministic Python function name for a native Cairn op.
@@ -81,6 +78,9 @@ pub fn py_op_name_map(prog: &ResolvedProgram) -> BTreeMap<(String, String), Stri
         "_cairn_i64",
         "_cairn_i64_div",
         "_cairn_i64_rem",
+        "_cairn_enum",
+        "_cairn_dataclasses",
+        "_cairn_builtins",
     ] {
         used.insert(helper.to_string());
     }
@@ -116,7 +116,7 @@ pub fn py_op_name_in_program(prog: &ResolvedProgram, unit_name: &str, op_name: &
         .unwrap_or_else(|| py_op_name(unit_name, op_name))
 }
 
-fn py_ident(name: &str) -> String {
+pub(crate) fn py_ident(name: &str) -> String {
     // `_` is reserved for throwaway loop counters and `_cairn*`/`cairn_*`
     // names are reserved for emitter helpers/temporaries or escape output.
     // Escaping is injective: all escaped names start with `cairn_`, so user
@@ -329,12 +329,12 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
         .map(|u| format!("{} (v{})", u.name, u.version))
         .collect();
     let _ = writeln!(out, "# Canonical units: {}\n", units.join(", "));
-    out.push_str("from __future__ import annotations\n");
+    out.push_str("from __future__ import annotations\nimport builtins as _cairn_builtins\n");
     if has_struct {
-        out.push_str("from dataclasses import dataclass\n");
+        out.push_str("import dataclasses as _cairn_dataclasses\n");
     }
     if has_enum {
-        out.push_str("from enum import IntEnum\n");
+        out.push_str("import enum as _cairn_enum\n");
     }
     out.push_str("\ndef _cairn_i32(x: int) -> int:\n    x &= 0xFFFFFFFF\n    return x - 0x100000000 if x & 0x80000000 else x\n\n");
 
@@ -343,11 +343,11 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
     let mut global_names = BTreeSet::from(["_cairn_i32".to_string()]);
     if div32 {
         global_names.insert("_cairn_i32_div".to_string());
-        out.push_str("def _cairn_i32_div(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    q = abs(a) // abs(b)\n    if (a < 0) != (b < 0):\n        q = -q\n    return _cairn_i32(q)\n\n");
+        out.push_str("def _cairn_i32_div(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    q = _cairn_builtins.abs(a) // _cairn_builtins.abs(b)\n    if (a < 0) != (b < 0):\n        q = -q\n    return _cairn_i32(q)\n\n");
     }
     if rem32 {
         global_names.insert("_cairn_i32_rem".to_string());
-        out.push_str("def _cairn_i32_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = abs(a) % abs(b)\n    return -r if a < 0 else r\n\n");
+        out.push_str("def _cairn_i32_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = _cairn_builtins.abs(a) % _cairn_builtins.abs(b)\n    return -r if a < 0 else r\n\n");
     }
     if uses_i64 {
         global_names.insert("_cairn_i64".to_string());
@@ -355,11 +355,11 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
     }
     if div64 {
         global_names.insert("_cairn_i64_div".to_string());
-        out.push_str("def _cairn_i64_div(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    q = abs(a) // abs(b)\n    if (a < 0) != (b < 0):\n        q = -q\n    return _cairn_i64(q)\n\n");
+        out.push_str("def _cairn_i64_div(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    q = _cairn_builtins.abs(a) // _cairn_builtins.abs(b)\n    if (a < 0) != (b < 0):\n        q = -q\n    return _cairn_i64(q)\n\n");
     }
     if rem64 {
         global_names.insert("_cairn_i64_rem".to_string());
-        out.push_str("def _cairn_i64_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = abs(a) % abs(b)\n    return -r if a < 0 else r\n\n");
+        out.push_str("def _cairn_i64_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = _cairn_builtins.abs(a) % _cairn_builtins.abs(b)\n    return -r if a < 0 else r\n\n");
     }
 
     let op_names = py_op_name_map(prog);
@@ -373,7 +373,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
             global_names.insert(pname.clone());
             match &td.kind {
                 TypeKind::Enum { variants } => {
-                    let _ = writeln!(out, "class {pname}(IntEnum):");
+                    let _ = writeln!(out, "class {pname}(_cairn_enum.IntEnum):");
                     if variants.is_empty() {
                         out.push_str("    pass\n");
                     } else {
@@ -384,7 +384,10 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                     out.push('\n');
                 }
                 TypeKind::Struct { fields } => {
-                    let _ = writeln!(out, "@dataclass(frozen=True)\nclass {pname}:");
+                    let _ = writeln!(
+                        out,
+                        "@_cairn_dataclasses.dataclass(frozen=True)\nclass {pname}:"
+                    );
                     if fields.is_empty() {
                         out.push_str("    pass\n");
                     } else {
@@ -471,7 +474,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
                 &empty_live,
             );
             if !stmts_rust_always_return(&stmts) {
-                out.push_str("    raise RuntimeError(\"unreachable\")\n");
+                out.push_str("    raise _cairn_builtins.RuntimeError(\"unreachable\")\n");
             }
             out.push('\n');
         }
@@ -569,7 +572,7 @@ impl<'a> PyFnGen<'a> {
                         }
                     }
                     let counter = alloc_py_name("cairn_tmp_loop", self.used);
-                    let _ = writeln!(out, "{pad}for {counter} in range({count}):");
+                    let _ = writeln!(out, "{pad}for {counter} in _cairn_builtins.range({count}):");
                     self.emit_block(out, body, in_scope, var_types, indent + 1, &loop_live);
                 }
                 Stmt::If {

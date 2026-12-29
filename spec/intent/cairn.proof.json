@@ -10,7 +10,7 @@
   "release_llvm_ir_sha256": "0ea81eeeca6cb1f36f11b6cafc5dd2ea591ab06a559aa13a7633444cc5050a21",
   "header_sha256": "ad7e1430bafb5de559f1b343ad11e3c805284bd267307988b37d6e0d80185ad9",
   "emitted_targets": ["rust"],
-  "rust_sha256": "1eab6f9ffb012f982a2cd3c8ba0fdfe5083ba365c18e4c4226d9710821e8e774",
+  "rust_sha256": "555e0cc10884f3157082bf973fbe0d2d68717d6bf0f4628206f08689038c2eae",
   "native_archive_sha256": "8482140f05f1f4d1c63edaf4d2dc44d95ecd1a5e1fb4d3e41b8e0157665f3b97",
   "verified_cases": 697,
   "extern_policy": "require_real",
