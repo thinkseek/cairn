@@ -766,14 +766,25 @@ pub fn verify_proof_with_pin(
     policy: ExternPolicy,
     trusted_sha256: Option<&str>,
 ) -> Result<(ProofStatus, Option<ProofChain>), String> {
+    verify_proof_inner(proof_path, out_dir, source_root, policy, trusted_sha256)
+        .map(|(status, chain, _)| (status, chain))
+}
+
+fn verify_proof_inner(
+    proof_path: &Path,
+    out_dir: &Path,
+    source_root: &Path,
+    policy: ExternPolicy,
+    trusted_sha256: Option<&str>,
+) -> Result<(ProofStatus, Option<ProofChain>, Option<ResolvedProgram>), String> {
     let proof_bytes = match read_bytes(proof_path)? {
         Ok(bytes) => bytes,
-        Err(missing) => return Ok((missing, None)),
+        Err(missing) => return Ok((missing, None, None)),
     };
     if let Some(pin) = trusted_sha256
         && let Some(status) = check_digest(ProofField::ProofDigest, pin, sha256_hex(&proof_bytes))
     {
-        return Ok((status, None));
+        return Ok((status, None, None));
     }
     let proof_text = match String::from_utf8(proof_bytes) {
         Ok(s) => s,
@@ -783,16 +794,21 @@ pub fn verify_proof_with_pin(
                     reason: format!("proof file is not valid UTF-8: {e}"),
                 },
                 None,
+                None,
             ));
         }
     };
     let chain = match parse_proof(&proof_text) {
         Ok(chain) => chain,
-        Err(reason) => return Ok((ProofStatus::Malformed { reason }, None)),
+        Err(reason) => return Ok((ProofStatus::Malformed { reason }, None, None)),
     };
-
-    let status = verify_chain(&chain, proof_path, out_dir, source_root, policy)?;
-    Ok((status, Some(chain)))
+    let units = match read_verified_sources(&chain, source_root)? {
+        Ok(units) => units,
+        Err(status) => return Ok((status, Some(chain), None)),
+    };
+    let prog = check_program(units)?;
+    let status = verify_chain(&chain, &prog, proof_path, out_dir, source_root, policy)?;
+    Ok((status, Some(chain), Some(prog)))
 }
 
 /// Parse the same source bytes that passed the digest check (no second open).
@@ -1120,10 +1136,8 @@ pub(crate) fn validate_c_source_preprocessor(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove preprocessor directives from comment/string-stripped C text after
-/// validating it with the unified fail-closed directive scanner.
-fn strip_preprocessor_inactive(stripped: &str) -> Result<String, String> {
-    validate_c_source_preprocessor(stripped)?;
+/// Blank out already-validated preprocessor directive lines in comment/string-stripped C text.
+fn blank_preprocessor_lines(stripped: &str) -> String {
     let bytes = stripped.as_bytes();
     let mut out = String::with_capacity(stripped.len());
     let mut i = 0usize;
@@ -1134,7 +1148,7 @@ fn strip_preprocessor_inactive(stripped: &str) -> Result<String, String> {
         }
         let line = &stripped[start..i];
         let mut j = 0usize;
-        while j < line.len() && matches!(line.as_bytes()[j], b' ' | b'\t' | 0x0b | 0x0c) {
+        while j < line.len() && is_c_hspace(line.as_bytes()[j]) {
             j += 1;
         }
         if line.as_bytes().get(j) == Some(&b'#') {
@@ -1154,7 +1168,7 @@ fn strip_preprocessor_inactive(stripped: &str) -> Result<String, String> {
             }
         }
     }
-    Ok(out)
+    out
 }
 
 fn prefix_has_static(prefix: &str) -> bool {
@@ -1178,10 +1192,7 @@ fn prefix_has_static(prefix: &str) -> bool {
     false
 }
 
-fn text_defines_symbol(stripped: &str, sym: &str) -> bool {
-    let Ok(text) = strip_preprocessor_inactive(stripped) else {
-        return false;
-    };
+fn collect_text_defined_symbols(text: &str, out: &mut BTreeSet<String>) {
     let b = text.as_bytes();
     let is_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -1218,20 +1229,18 @@ fn text_defines_symbol(stripped: &str, sym: &str) -> bool {
         while i < b.len() && is_ident(b[i]) {
             i += 1;
         }
+        if brace_depth != 0 || prefix_has_static(&text[stmt_start..start]) {
+            continue;
+        }
         let tok = &text[start..i];
-        if tok != sym || brace_depth != 0 {
-            continue;
-        }
-        if prefix_has_static(&text[stmt_start..start]) {
-            continue;
-        }
         let mut j = i;
         while j < b.len() && b[j].is_ascii_whitespace() {
             j += 1;
         }
         // Assembly label definition: `sym:` (not `::`).
         if j < b.len() && b[j] == b':' && b.get(j + 1) != Some(&b':') {
-            return true;
+            out.insert(tok.to_owned());
+            continue;
         }
         // C function definition: `sym(<params>) { ... }` (not a prototype ending `;`).
         if j < b.len() && b[j] == b'(' {
@@ -1258,31 +1267,26 @@ fn text_defines_symbol(stripped: &str, sym: &str) -> bool {
                     k += 1;
                 }
                 if k < b.len() && b[k] == b'{' {
-                    return true;
+                    out.insert(tok.to_owned());
+                    i = k;
                 }
             }
         }
     }
-    false
 }
 
-fn elf_defined_symbol(bytes: &[u8], sym: &str) -> bool {
-    elf_defined_symbol_inner(bytes, sym).unwrap_or(false)
-}
-
-fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
+fn collect_elf_defined_symbols(bytes: &[u8], out: &mut BTreeSet<String>) -> Option<()> {
     if bytes.len() < 52 || &bytes[..4] != b"\x7fELF" {
-        return Some(false);
+        return None;
     }
     let class = bytes[4];
     let data = bytes[5];
     if data != 1 && data != 2 {
-        return Some(false);
+        return None;
     }
     let le = data == 1;
     let rd16 = |off: usize| -> Option<u16> {
-        let end = off.checked_add(2)?;
-        let s = bytes.get(off..end)?;
+        let s = bytes.get(off..off.checked_add(2)?)?;
         Some(if le {
             u16::from_le_bytes([s[0], s[1]])
         } else {
@@ -1290,8 +1294,7 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
         })
     };
     let rd32 = |off: usize| -> Option<u32> {
-        let end = off.checked_add(4)?;
-        let s = bytes.get(off..end)?;
+        let s = bytes.get(off..off.checked_add(4)?)?;
         Some(if le {
             u32::from_le_bytes([s[0], s[1], s[2], s[3]])
         } else {
@@ -1299,8 +1302,7 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
         })
     };
     let rd64 = |off: usize| -> Option<u64> {
-        let end = off.checked_add(8)?;
-        let s = bytes.get(off..end)?;
+        let s = bytes.get(off..off.checked_add(8)?)?;
         let mut a = [0u8; 8];
         a.copy_from_slice(s);
         Some(if le {
@@ -1322,10 +1324,10 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
             rd16(0x30)? as usize,
         )
     } else {
-        return Some(false);
+        return None;
     };
     if shentsize == 0 || shnum == 0 {
-        return Some(false);
+        return None;
     }
     for idx in 0..shnum {
         let sh = shoff.checked_add(idx.checked_mul(shentsize)?)?;
@@ -1333,7 +1335,7 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
             .checked_add(shentsize)
             .is_none_or(|end| end > bytes.len())
         {
-            return Some(false);
+            return None;
         }
         let sh_type = rd32(sh.checked_add(4)?)?;
         if sh_type != 2 && sh_type != 11 {
@@ -1383,6 +1385,7 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
         if str_off > bytes.len() || str_size > bytes.len() - str_off {
             continue;
         }
+        let raw = &bytes[str_off..str_off + str_size];
         let count = sh_size / sh_entsize;
         for j in 0..count {
             let Some(entry) = sh_offset.checked_add(j.checked_mul(sh_entsize)?) else {
@@ -1393,17 +1396,6 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
                 .is_none_or(|end| end > bytes.len())
             {
                 break;
-            }
-            let st_name = rd32(entry)? as usize;
-            if st_name >= str_size {
-                continue;
-            }
-            let raw = &bytes[str_off..str_off + str_size];
-            let Some(end) = raw[st_name..].iter().position(|&c| c == 0) else {
-                continue;
-            };
-            if &raw[st_name..st_name + end] != sym.as_bytes() {
-                continue;
             }
             let (st_info, st_shndx) = if class == 2 {
                 (
@@ -1417,50 +1409,64 @@ fn elf_defined_symbol_inner(bytes: &[u8], sym: &str) -> Option<bool> {
                 )
             };
             let bind = st_info >> 4;
-            if st_shndx != 0 && (bind == 1 || bind == 2) {
-                return Some(true);
+            if st_shndx == 0 || (bind != 1 && bind != 2) {
+                continue;
+            }
+            let st_name = rd32(entry)? as usize;
+            if st_name >= str_size {
+                continue;
+            }
+            let Some(end) = raw[st_name..].iter().position(|&c| c == 0) else {
+                continue;
+            };
+            if let Ok(name) = std::str::from_utf8(&raw[st_name..st_name + end])
+                && !name.is_empty()
+            {
+                out.insert(name.to_owned());
             }
         }
     }
-    Some(false)
+    Some(())
 }
 
-/// Only pure standard system headers are accepted in proof-bound C sources;
-/// quoted includes and arbitrary headers could rename macros/symbols or
-/// override constants and are rejected fail-closed.
-pub(crate) fn c_source_include_error(text: &str) -> Option<String> {
-    validate_c_source_preprocessor(text).err()
+/// Preprocess/scan one extern input once and collect every defined global/weak
+/// ELF symbol or top-level non-static C/asm symbol into `out`.
+/// Returns `Err` when a UTF-8 C source violates the fail-closed preprocessor
+/// allowlist.
+pub(crate) fn collect_extern_defined_symbols(
+    bytes: &[u8],
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if bytes.starts_with(b"\x7fELF") {
+        let _ = collect_elf_defined_symbols(bytes, out);
+        return Ok(());
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(());
+    };
+    validate_c_source_preprocessor(text)?;
+    let stripped = strip_c_comments_and_strings(text);
+    let cleaned = blank_preprocessor_lines(&stripped);
+    collect_text_defined_symbols(&cleaned, out);
+    Ok(())
 }
 
 pub fn extern_symbol_defined_in_input(bytes: &[u8], sym: &str) -> bool {
     if sym.is_empty() {
         return false;
     }
-    if bytes.starts_with(b"\x7fELF") {
-        return elf_defined_symbol(bytes, sym);
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    if c_source_include_error(text).is_some() {
-        return false;
-    }
-    let stripped = strip_c_comments_and_strings(text);
-    text_defines_symbol(&stripped, sym)
+    let mut defined = BTreeSet::new();
+    collect_extern_defined_symbols(bytes, &mut defined).is_ok() && defined.contains(sym)
 }
 
 fn verify_chain(
     chain: &ProofChain,
+    prog: &ResolvedProgram,
     proof_path: &Path,
     out_dir: &Path,
     source_root: &Path,
     policy: ExternPolicy,
 ) -> Result<ProofStatus, String> {
-    let units = match read_verified_sources(chain, source_root)? {
-        Ok(units) => units,
-        Err(status) => return Ok(status),
-    };
-    let prog = check_program(units)?;
     let mut records = chain.protocols.iter();
     for unit in &prog.units {
         for proto in &unit.protocols {
@@ -1487,7 +1493,7 @@ fn verify_chain(
             reason: "unexpected extra protocols in proof".into(),
         });
     }
-    let expected_bindings = expected_extern_bindings(&prog);
+    let expected_bindings = expected_extern_bindings(prog);
     if chain.extern_bindings != expected_bindings {
         return Ok(ProofStatus::Malformed {
             reason: "extern_bindings missing or mismatched declared extern ops/rules".into(),
@@ -1497,7 +1503,7 @@ fn verify_chain(
         (None, None, None, None);
     let (mut go_mismatch, mut ts_mismatch, mut py_mismatch) = (None, None, None);
 
-    let (_, actual_ir) = emit_canonical_ir(&prog);
+    let (_, actual_ir) = emit_canonical_ir(prog);
     if let Some(mismatch) = check_digest(
         ProofField::CanonicalIr,
         &chain.canonical_ir_sha256,
@@ -1514,7 +1520,7 @@ fn verify_chain(
         return Ok(missing);
     }
 
-    let regen_header = emit_c_header(&prog);
+    let regen_header = emit_c_header(prog);
     let regen_header_sha = sha256_hex(regen_header.as_bytes());
     if let Some(expected_header) = &chain.header_sha256
         && let Some(mismatch) = check_digest(
@@ -1553,7 +1559,7 @@ fn verify_chain(
         }
     }
     if let Some(expected_rust) = &chain.rust_sha256 {
-        let regen_rust = match emit_rust_module(&prog) {
+        let regen_rust = match emit_rust_module(prog) {
             Ok(src) => src,
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
@@ -1575,7 +1581,7 @@ fn verify_chain(
     }
     if let Some(expected_go) = &chain.go_sha256 {
         let pkg = chain.go_package.as_deref().unwrap_or(DEFAULT_GO_PACKAGE);
-        let regen_go = match emit_go_module(&prog, pkg) {
+        let regen_go = match emit_go_module(prog, pkg) {
             Ok(src) => src,
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
@@ -1596,7 +1602,7 @@ fn verify_chain(
         }
     }
     if let Some(expected_ts) = &chain.ts_sha256 {
-        let regen_ts = match emit_ts_module(&prog) {
+        let regen_ts = match emit_ts_module(prog) {
             Ok(src) => src,
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
@@ -1617,7 +1623,7 @@ fn verify_chain(
         }
     }
     if let Some(expected_py) = &chain.py_sha256 {
-        let regen_py = match emit_py_module(&prog) {
+        let regen_py = match emit_py_module(prog) {
             Ok(src) => src,
             Err(reason) => return Ok(ProofStatus::Malformed { reason }),
         };
@@ -1666,7 +1672,7 @@ fn verify_chain(
             &chain.release_llvm_ir_sha256,
         ),
     ] {
-        let regen = emit_llvm_ir(&prog, mode);
+        let regen = emit_llvm_ir(prog, mode);
         if let Some(mismatch) = check_digest(field, expected, sha256_hex(regen.as_bytes())) {
             ir_mismatch.get_or_insert(mismatch);
         }
@@ -1680,7 +1686,7 @@ fn verify_chain(
         return Ok(missing);
     }
 
-    let Some(expected_cases) = try_expected_verified_cases(&prog) else {
+    let Some(expected_cases) = try_expected_verified_cases(prog) else {
         return Ok(ProofStatus::Malformed {
             reason: "expected verified case count overflowed u64".to_owned(),
         });
@@ -1738,7 +1744,7 @@ fn verify_chain(
     let needs_smt = prog.units.iter().any(|u| {
         u.ops
             .iter()
-            .any(|op| !op.rules.is_empty() && crate::smt::op_is_smt_eligible(&prog, u, op))
+            .any(|op| !op.rules.is_empty() && crate::smt::op_is_smt_eligible(prog, u, op))
             || !u.protocols.is_empty()
     });
     if hashes_clean && needs_smt {
@@ -1748,7 +1754,7 @@ fn verify_chain(
                     .into(),
             });
         };
-        match crate::smt::verify_program_smt(&prog, &solver) {
+        match crate::smt::verify_program_smt(prog, &solver) {
             Ok(report) => {
                 if !protocol_semantics_match(&report.protocols, &chain.protocols) {
                     return Ok(ProofStatus::Malformed {
@@ -1839,14 +1845,19 @@ fn verify_chain(
         }
         resolved_inputs.push(bytes);
     }
+    // Preprocess and index each bound extern input once.
+    let mut defined_extern_symbols = BTreeSet::new();
+    let mut first_include_err: Option<String> = None;
+    for bytes in &resolved_inputs {
+        if let Err(err) = collect_extern_defined_symbols(bytes, &mut defined_extern_symbols) {
+            first_include_err.get_or_insert(err);
+        }
+    }
     // P0-6: an `extern_stubbed` declaration must never shadow a symbol that
     // is actually defined in a bound extern input (fail closed regardless of
     // the recorded extern policy).
     for sym in &chain.extern_stubbed {
-        if resolved_inputs
-            .iter()
-            .any(|bytes| extern_symbol_defined_in_input(bytes, sym))
-        {
+        if defined_extern_symbols.contains(sym.as_str()) {
             return Ok(ProofStatus::Malformed {
                 reason: format!(
                     "stubbed symbol `{sym}` in `extern_stubbed` is actually defined in a bound extern input"
@@ -1856,14 +1867,10 @@ fn verify_chain(
     }
     // Fail closed on any bound C source with quoted/non-allowlisted includes
     // before symbol/coverage or semantic checks can ignore them.
-    for bytes in &resolved_inputs {
-        if let Ok(text) = std::str::from_utf8(bytes)
-            && let Some(err) = c_source_include_error(text)
-        {
-            return Ok(ProofStatus::Malformed {
-                reason: format!("unsupported C preprocessor include in extern input: {err}"),
-            });
-        }
+    if let Some(err) = first_include_err {
+        return Ok(ProofStatus::Malformed {
+            reason: format!("unsupported C preprocessor include in extern input: {err}"),
+        });
     }
     if require_real_chain && !declared_externs.is_empty() {
         if chain.extern_inputs.is_empty() {
@@ -1872,10 +1879,7 @@ fn verify_chain(
             });
         }
         for sym in &declared_externs {
-            if !resolved_inputs
-                .iter()
-                .any(|bytes| extern_symbol_defined_in_input(bytes, sym))
-            {
+            if !defined_extern_symbols.contains(*sym) {
                 return Ok(ProofStatus::Malformed {
                     reason: format!(
                         "require_real proof does not bind declared extern symbol `{sym}` as a real C/asm definition or ELF symbol in any recorded extern input"
@@ -1892,7 +1896,7 @@ fn verify_chain(
     if hashes_clean {
         let stubbed: BTreeSet<String> = chain.extern_stubbed.iter().cloned().collect();
         if let Err(reason) =
-            crate::proof_semantics::verify_proof_semantics(&prog, &stubbed, &resolved_inputs)
+            crate::proof_semantics::verify_proof_semantics(prog, &stubbed, &resolved_inputs)
         {
             let reason = if reason.contains("semantic re-verification") {
                 reason
@@ -2286,30 +2290,19 @@ fn summarize_program(prog: &ResolvedProgram) -> (Vec<String>, u64, u64, u64) {
     (units, ops_count, exhaustive_ops, representative_ops)
 }
 
-fn load_verified_sources_stats(
-    chain: &ProofChain,
-    source_root: &Path,
-) -> Option<(Vec<String>, u64, u64, u64)> {
-    let units = read_verified_sources(chain, source_root).ok()?.ok()?;
-    let prog = check_program(units).ok()?;
-    Some(summarize_program(&prog))
-}
-
 pub fn summarize_proof(
     proof_path: &Path,
     out_dir: &Path,
     source_root: &Path,
     policy: ExternPolicy,
 ) -> ProofSummary {
-    let (verification, chain) =
-        match verify_proof_with_chain(proof_path, out_dir, source_root, policy) {
-            Ok((status, chain)) => (Ok(status), chain),
-            Err(e) => (Err(e), None),
+    let (verification, chain, prog) =
+        match verify_proof_inner(proof_path, out_dir, source_root, policy, None) {
+            Ok((status, chain, prog)) => (Ok(status), chain, prog),
+            Err(e) => (Err(e), None, None),
         };
-    let (units, ops_count, exhaustive_ops, representative_ops) = chain
-        .as_ref()
-        .and_then(|c| load_verified_sources_stats(c, source_root))
-        .unwrap_or_default();
+    let (units, ops_count, exhaustive_ops, representative_ops) =
+        prog.as_ref().map(summarize_program).unwrap_or_default();
 
     let (verified_ok, error_kind, error_field, error_message) = match verification {
         Ok(ProofStatus::Valid { .. }) => (true, None, None, None),

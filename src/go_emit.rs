@@ -132,7 +132,7 @@ const GO_HELPERS: &[&str] = &["cairnI32Div", "cairnI32Rem", "cairnI64Div", "cair
 /// Program-wide deterministic allocator for every Go package-level name
 /// (helpers, types, enum constants, FromI32 funcs, and ops), reserving Go
 /// keywords and predeclared identifiers.
-struct GoNameAlloc {
+pub(crate) struct GoNameAlloc {
     type_names: BTreeMap<(String, String), String>,
     variant_names: BTreeMap<(String, String, String), String>,
     enum_from_i32_names: BTreeMap<(String, String), String>,
@@ -158,7 +158,7 @@ fn alloc_go_op(base: &str, used: &mut BTreeSet<String>) -> String {
     cand
 }
 
-fn build_go_names(prog: &ResolvedProgram) -> GoNameAlloc {
+pub(crate) fn build_go_names(prog: &ResolvedProgram) -> GoNameAlloc {
     let mut used: BTreeSet<String> = GO_KEYWORDS
         .iter()
         .chain(GO_PREDECLARED.iter())
@@ -211,14 +211,14 @@ fn build_go_names(prog: &ResolvedProgram) -> GoNameAlloc {
 }
 
 impl GoNameAlloc {
-    fn type_name(&self, unit: &str, name: &str) -> String {
+    pub(crate) fn type_name(&self, unit: &str, name: &str) -> String {
         self.type_names
             .get(&(unit.to_string(), name.to_string()))
             .cloned()
             .unwrap_or_else(|| go_type_name(unit, name))
     }
 
-    fn variant_name(&self, unit: &str, name: &str, variant: &str) -> String {
+    pub(crate) fn variant_name(&self, unit: &str, name: &str, variant: &str) -> String {
         self.variant_names
             .get(&(unit.to_string(), name.to_string(), variant.to_string()))
             .cloned()
@@ -238,11 +238,22 @@ impl GoNameAlloc {
             .unwrap_or_else(|| format!("{}FromI32", self.type_name(unit, name)))
     }
 
-    fn op_name(&self, unit: &str, op: &str) -> String {
+    pub(crate) fn op_name(&self, unit: &str, op: &str) -> String {
         self.op_names
             .get(&(unit.to_string(), op.to_string()))
             .cloned()
             .unwrap_or_else(|| go_op_name(unit, op))
+    }
+
+    pub(crate) fn type_for_resolved(&self, ty: &ResolvedType) -> String {
+        match ty {
+            ResolvedType::Bool => "bool".to_string(),
+            ResolvedType::I32 => "int32".to_string(),
+            ResolvedType::I64 => "int64".to_string(),
+            ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
+                self.type_name(unit, name)
+            }
+        }
     }
 
     fn helper_name(&self, base: &str) -> String {
@@ -421,17 +432,6 @@ fn go_local_ident(name: &str) -> String {
     }
 }
 
-pub(crate) fn go_type_for_resolved_in_program(prog: &ResolvedProgram, ty: &ResolvedType) -> String {
-    match ty {
-        ResolvedType::Bool => "bool".to_string(),
-        ResolvedType::I32 => "int32".to_string(),
-        ResolvedType::I64 => "int64".to_string(),
-        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
-            go_type_name_in_program(prog, unit, name)
-        }
-    }
-}
-
 /// Fold all-constant i32 expressions with exact wrapping/div/rem semantics so
 /// Go never rejects an overflowing constant expression at compile time.
 fn const_i32(expr: &Expr) -> Option<i32> {
@@ -589,7 +589,7 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                         let _ = writeln!(
                             out,
                             "\t{fname:<width$} {}",
-                            type_name_resolved(&names, &rty),
+                            names.type_for_resolved(&rty),
                             width = max_len
                         );
                     }
@@ -612,7 +612,7 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                 let rty = prog.resolve_type(u, &p.ty).expect("checked param type");
                 let pname = alloc_alpha_name(&p.name, &mut used, go_local_ident);
                 env.insert(p.name.clone(), pname.clone());
-                params.push(format!("{pname} {}", type_name_resolved(&names, &rty)));
+                params.push(format!("{pname} {}", names.type_for_resolved(&rty)));
                 locals.insert(pname, rty);
             }
             let stmts = alpha_rename_stmts(raw_stmts, &mut env, &mut used, go_local_ident);
@@ -623,7 +623,7 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
                 "func {}({}) {} {{",
                 names.op_name(&u.name, &op.name),
                 params.join(", "),
-                type_name_resolved(&names, &ret_rty)
+                names.type_for_resolved(&ret_rty)
             );
             GoFnGen {
                 prog,
@@ -643,17 +643,6 @@ pub fn emit_go_module(prog: &ResolvedProgram, package_name: &str) -> Result<Stri
     Ok(out)
 }
 
-fn type_name_resolved(names: &GoNameAlloc, ty: &ResolvedType) -> String {
-    match ty {
-        ResolvedType::Bool => "bool".to_string(),
-        ResolvedType::I32 => "int32".to_string(),
-        ResolvedType::I64 => "int64".to_string(),
-        ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
-            names.type_name(unit, name)
-        }
-    }
-}
-
 struct GoFnGen<'a> {
     prog: &'a ResolvedProgram,
     unit: &'a Unit,
@@ -666,7 +655,7 @@ impl GoFnGen<'_> {
     }
 
     fn type_for_resolved(&self, ty: &ResolvedType) -> String {
-        type_name_resolved(self.names, ty)
+        self.names.type_for_resolved(ty)
     }
 
     fn variant_name(&self, unit: &str, name: &str, variant: &str) -> String {

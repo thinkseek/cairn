@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write;
 use std::fs;
@@ -16,14 +16,17 @@ use std::process::Command;
 
 use crate::ast::*;
 use crate::check::{ResolvedProgram, ResolvedType};
-use crate::go_emit::{
-    go_field_name_for, go_op_name_in_program, go_type_for_resolved_in_program,
-    go_type_name_in_program, go_variant_name_for,
-};
+use crate::go_emit::{GoNameAlloc, build_go_names, go_field_name, go_field_names_in_decl};
 use crate::llvm::{c_ident, cairn_type_base};
-use crate::py_emit::{py_ident, py_op_name_in_program, py_type_name, py_type_name_map};
-use crate::rust_emit::{rust_ident, rust_op_name_in_program, rust_type_name_in_program};
-use crate::ts_emit::{ts_member, ts_op_name_in_program, ts_type_name, ts_type_name_map};
+use crate::py_emit::{py_ident, py_op_name, py_op_name_map, py_type_name, py_type_name_map};
+use crate::rust_emit::{
+    rust_ident, rust_op_name, rust_op_name_map, rust_type_name, rust_type_name_map,
+};
+use crate::ts_emit::{ts_member, ts_op_name, ts_op_name_map, ts_type_name, ts_type_name_map};
+
+type NameMap = BTreeMap<(String, String), String>;
+type EnumVariantMap<'a> = BTreeMap<(&'a str, &'a str), &'a [String]>;
+type GoFieldMaps<'a> = BTreeMap<(&'a str, &'a str), BTreeMap<String, String>>;
 
 const MAX_BOUNDARY_VECTORS_PER_OP: usize = 96;
 const PRNG_VECTORS_PER_OP: usize = 128;
@@ -115,6 +118,11 @@ pub fn verify_emitted_parity_with_sources(
         return Err("diff-oracle: `--verify-emitted` requires at least one emitted target (`--emit-rust`, `--emit-go`, `--emit-ts`, or `--emit-py`)".to_string());
     }
 
+    let enums: EnumVariantMap<'_> = prog
+        .enums
+        .iter()
+        .map(|((u, t), vs)| ((u.as_str(), t.as_str()), vs.as_slice()))
+        .collect();
     let mut op_vectors: Vec<(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)> = Vec::new();
     let mut total_vectors = 0usize;
     for u in &prog.units {
@@ -122,7 +130,7 @@ pub fn verify_emitted_parity_with_sources(
             if !matches!(op.body, OpBody::Native(_)) {
                 continue;
             }
-            let vecs = generate_vectors_for_op(prog, u, op);
+            let vecs = generate_vectors_for_op(prog, &enums, u, op);
             total_vectors += vecs.len();
             op_vectors.push((u, op, vecs));
         }
@@ -142,26 +150,40 @@ pub fn verify_emitted_parity_with_sources(
     let _ = fs::remove_dir_all(&scratch.0);
     fs::create_dir_all(&scratch.0).map_err(|e| format!("diff-oracle mkdir: {e}"))?;
 
-    let c_lines = run_c_oracle(prog, &op_vectors, &scratch.0, archive_path, header_path)?;
+    let op_vecs = &op_vectors;
+    let enums_ref = &enums;
+    let scratch_dir = &scratch.0;
+    let (c_res, rs_res, go_res, ts_res, py_res) = std::thread::scope(|s| {
+        let rs_h = rust_src.map(|src| {
+            s.spawn(move || run_rust_target(prog, op_vecs, enums_ref, scratch_dir, src))
+        });
+        let go_h = go_src.map(|(pkg, src)| {
+            s.spawn(move || run_go_target(prog, op_vecs, enums_ref, scratch_dir, pkg, src))
+        });
+        let ts_h = ts_src
+            .map(|src| s.spawn(move || run_ts_target(prog, op_vecs, enums_ref, scratch_dir, src)));
+        let py_h = py_src
+            .map(|src| s.spawn(move || run_py_target(prog, op_vecs, enums_ref, scratch_dir, src)));
+        let c_res = run_c_oracle(prog, op_vecs, scratch_dir, archive_path, header_path);
+        (
+            c_res,
+            rs_h.map(|h| h.join().expect("diff-oracle rust thread panicked")),
+            go_h.map(|h| h.join().expect("diff-oracle go thread panicked")),
+            ts_h.map(|h| h.join().expect("diff-oracle ts thread panicked")),
+            py_h.map(|h| h.join().expect("diff-oracle py thread panicked")),
+        )
+    });
 
-    if let Some(src) = rust_src {
-        let rs_lines = run_rust_target(prog, &op_vectors, &scratch.0, src)?;
-        compare_outputs("rust", &op_vectors, &c_lines, &rs_lines)?;
-    }
-
-    if let Some((pkg, src)) = go_src {
-        let go_lines = run_go_target(prog, &op_vectors, &scratch.0, pkg, src)?;
-        compare_outputs("go", &op_vectors, &c_lines, &go_lines)?;
-    }
-
-    if let Some(src) = ts_src {
-        let ts_lines = run_ts_target(prog, &op_vectors, &scratch.0, src)?;
-        compare_outputs("ts", &op_vectors, &c_lines, &ts_lines)?;
-    }
-
-    if let Some(src) = py_src {
-        let py_lines = run_py_target(prog, &op_vectors, &scratch.0, src)?;
-        compare_outputs("py", &op_vectors, &c_lines, &py_lines)?;
+    let c_lines = c_res?;
+    for (backend, res) in [
+        ("rust", rs_res),
+        ("go", go_res),
+        ("ts", ts_res),
+        ("py", py_res),
+    ] {
+        if let Some(lines) = res.transpose()? {
+            compare_outputs(backend, &op_vectors, &c_lines, &lines)?;
+        }
     }
 
     Ok(DiffOracleReport {
@@ -268,6 +290,7 @@ fn collect_literals_stmts(stmts: &[Stmt], i32s: &mut BTreeSet<i32>, i64s: &mut B
 
 fn generate_vectors_for_op(
     prog: &ResolvedProgram,
+    enums: &EnumVariantMap<'_>,
     unit: &Unit,
     op: &OpDecl,
 ) -> Vec<Vec<ConcreteVal>> {
@@ -308,7 +331,7 @@ fn generate_vectors_for_op(
 
     let per_param: Vec<Vec<ConcreteVal>> = param_tys
         .iter()
-        .map(|ty| boundary_values_for_type(prog, ty, &i32s, &i64s))
+        .map(|ty| boundary_values_for_type(prog, enums, ty, &i32s, &i64s))
         .collect();
 
     // Deterministic mixed-radix walk over boundary combinations up to cap.
@@ -336,7 +359,7 @@ fn generate_vectors_for_op(
     for _ in 0..PRNG_VECTORS_PER_OP {
         let row = param_tys
             .iter()
-            .map(|ty| random_value_for_type(prog, ty, &i32s, &i64s, &mut rng))
+            .map(|ty| random_value_for_type(prog, enums, ty, &i32s, &i64s, &mut rng))
             .collect();
         vectors.push(row);
     }
@@ -345,6 +368,7 @@ fn generate_vectors_for_op(
 
 fn boundary_values_for_type(
     prog: &ResolvedProgram,
+    enums: &EnumVariantMap<'_>,
     ty: &ResolvedType,
     i32s: &[i32],
     i64s: &[i64],
@@ -353,21 +377,18 @@ fn boundary_values_for_type(
         ResolvedType::Bool => vec![ConcreteVal::Bool(false), ConcreteVal::Bool(true)],
         ResolvedType::I32 => i32s.iter().copied().map(ConcreteVal::I32).collect(),
         ResolvedType::I64 => i64s.iter().copied().map(ConcreteVal::I64).collect(),
-        ResolvedType::Enum { unit, name } => {
-            let n = enum_variant_count(prog, unit, name);
-            (0..n)
-                .map(|idx| ConcreteVal::Enum {
-                    unit: unit.clone(),
-                    name: name.clone(),
-                    idx,
-                })
-                .collect()
-        }
+        ResolvedType::Enum { unit, name } => (0..enums[&(unit.as_str(), name.as_str())].len())
+            .map(|idx| ConcreteVal::Enum {
+                unit: unit.clone(),
+                name: name.clone(),
+                idx,
+            })
+            .collect(),
         ResolvedType::Struct { unit, name } => {
             let fdecls = struct_fields_by_unit(prog, unit, name);
             let field_choices: Vec<Vec<ConcreteVal>> = fdecls
                 .iter()
-                .map(|(_, fty)| boundary_values_for_type(prog, fty, i32s, i64s))
+                .map(|(_, fty)| boundary_values_for_type(prog, enums, fty, i32s, i64s))
                 .collect();
             let total = field_choices
                 .iter()
@@ -400,6 +421,7 @@ fn boundary_values_for_type(
 
 fn random_value_for_type(
     prog: &ResolvedProgram,
+    enums: &EnumVariantMap<'_>,
     ty: &ResolvedType,
     i32s: &[i32],
     i64s: &[i64],
@@ -426,7 +448,7 @@ fn random_value_for_type(
         ResolvedType::Enum { unit, name } => ConcreteVal::Enum {
             unit: unit.clone(),
             name: name.clone(),
-            idx: (rng.next_u64() as usize) % enum_variant_count(prog, unit, name).max(1),
+            idx: (rng.next_u64() as usize) % enums[&(unit.as_str(), name.as_str())].len().max(1),
         },
         ResolvedType::Struct { unit, name } => {
             let fdecls = struct_fields_by_unit(prog, unit, name);
@@ -435,7 +457,7 @@ fn random_value_for_type(
                 .map(|(fnm, fty)| {
                     (
                         fnm.clone(),
-                        random_value_for_type(prog, fty, i32s, i64s, rng),
+                        random_value_for_type(prog, enums, fty, i32s, i64s, rng),
                     )
                 })
                 .collect();
@@ -477,43 +499,19 @@ fn struct_fields_by_unit(
         .collect()
 }
 
-fn enum_variant_count(prog: &ResolvedProgram, unit_name: &str, type_name: &str) -> usize {
-    let u = prog
-        .units
-        .iter()
-        .find(|u| u.name == unit_name)
-        .expect("enum unit");
-    let td = u
-        .types
-        .iter()
-        .find(|t| t.name == type_name)
-        .expect("enum type");
-    let TypeKind::Enum { variants } = &td.kind else {
-        panic!("expected enum {unit_name}.{type_name}");
-    };
-    variants.len()
+fn lookup_name(
+    map: &NameMap,
+    unit: &str,
+    name: &str,
+    fallback: fn(&str, &str) -> String,
+) -> String {
+    map.get(&(unit.to_string(), name.to_string()))
+        .cloned()
+        .unwrap_or_else(|| fallback(unit, name))
 }
 
-fn enum_variant_name(
-    prog: &ResolvedProgram,
-    unit_name: &str,
-    type_name: &str,
-    idx: usize,
-) -> String {
-    let u = prog
-        .units
-        .iter()
-        .find(|u| u.name == unit_name)
-        .expect("enum unit");
-    let td = u
-        .types
-        .iter()
-        .find(|t| t.name == type_name)
-        .expect("enum type");
-    let TypeKind::Enum { variants } = &td.kind else {
-        panic!("expected enum {unit_name}.{type_name}");
-    };
-    variants[idx].clone()
+fn enum_variant<'a>(enums: &EnumVariantMap<'a>, unit: &str, name: &str, idx: usize) -> &'a str {
+    &enums[&(unit, name)][idx]
 }
 
 fn format_exit_status(status: std::process::ExitStatus) -> String {
@@ -701,7 +699,7 @@ fn run_c_oracle(
         .collect())
 }
 
-fn rust_oracle_type(prog: &ResolvedProgram, ty: &ResolvedType) -> String {
+fn rust_oracle_type(type_names: &NameMap, ty: &ResolvedType) -> String {
     match ty {
         ResolvedType::Bool => "bool".into(),
         ResolvedType::I32 => "i32".into(),
@@ -709,13 +707,13 @@ fn rust_oracle_type(prog: &ResolvedProgram, ty: &ResolvedType) -> String {
         ResolvedType::Enum { unit, name } | ResolvedType::Struct { unit, name } => {
             format!(
                 "cairn_verified::{}",
-                rust_type_name_in_program(prog, unit, name)
+                lookup_name(type_names, unit, name, rust_type_name)
             )
         }
     }
 }
 
-fn rust_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
+fn rust_literal(enums: &EnumVariantMap<'_>, type_names: &NameMap, val: &ConcreteVal) -> String {
     match val {
         ConcreteVal::I32(v) => {
             if *v == i32::MIN {
@@ -739,21 +737,21 @@ fn rust_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
             }
         }
         ConcreteVal::Enum { unit, name, idx } => {
-            let v = enum_variant_name(prog, unit, name, *idx);
+            let v = enum_variant(enums, unit, name, *idx);
             format!(
                 "cairn_verified::{}::{}",
-                rust_type_name_in_program(prog, unit, name),
-                rust_ident(&v)
+                lookup_name(type_names, unit, name, rust_type_name),
+                rust_ident(v)
             )
         }
         ConcreteVal::Struct { unit, name, fields } => {
             let inner: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| format!("{}: {}", rust_ident(k), rust_literal(prog, v)))
+                .map(|(k, v)| format!("{}: {}", rust_ident(k), rust_literal(enums, type_names, v)))
                 .collect();
             format!(
                 "cairn_verified::{} {{ {} }}",
-                rust_type_name_in_program(prog, unit, name),
+                lookup_name(type_names, unit, name, rust_type_name),
                 inner.join(", ")
             )
         }
@@ -790,9 +788,12 @@ fn emit_rust_print(out: &mut String, expr: &str, ty: &ResolvedType) {
 fn run_rust_target(
     prog: &ResolvedProgram,
     op_vectors: &[(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)],
+    enums: &EnumVariantMap<'_>,
     scratch: &Path,
     rust_src: &str,
 ) -> Result<Vec<String>, String> {
+    let type_names = rust_type_name_map(prog);
+    let op_names = rust_op_name_map(prog);
     let mod_path = scratch.join("cairn_verified.rs");
     fs::write(&mod_path, rust_src)
         .map_err(|e| format!("diff-oracle write cairn_verified.rs: {e}"))?;
@@ -802,7 +803,7 @@ fn run_rust_target(
     );
     for (unit, name) in struct_types(prog) {
         let id = cairn_type_base(unit, name);
-        let ty = rust_type_name_in_program(prog, unit, name);
+        let ty = lookup_name(&type_names, unit, name, rust_type_name);
         let _ = writeln!(
             src,
             "fn fmt_struct_{id}(buf: &mut String, v: &cairn_verified::{ty}) {{"
@@ -817,7 +818,7 @@ fn run_rust_target(
         src.push_str("    buf.push('}');\n}\n");
     }
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
-        let fn_name = rust_op_name_in_program(prog, &u.name, &op.name);
+        let fn_name = lookup_name(&op_names, &u.name, &op.name, rust_op_name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
         let _ = writeln!(src, "#[inline(never)]\nfn run_op_{oi}(buf: &mut String) {{");
         if op.params.is_empty() {
@@ -829,14 +830,14 @@ fn run_rust_target(
             let _ = writeln!(src, "    struct Args{oi} {{");
             for (i, p) in op.params.iter().enumerate() {
                 let ty = prog.resolve_type(u, &p.ty).expect("param ty");
-                let _ = writeln!(src, "        p{i}: {},", rust_oracle_type(prog, &ty));
+                let _ = writeln!(src, "        p{i}: {},", rust_oracle_type(&type_names, &ty));
             }
             let _ = writeln!(src, "    }}\n    static VECS: &[Args{oi}] = &[");
             for args in vecs {
                 let row = args
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| format!("p{i}: {}", rust_literal(prog, v)))
+                    .map(|(i, v)| format!("p{i}: {}", rust_literal(enums, &type_names, v)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(src, "        Args{oi} {{ {row} }},");
@@ -904,7 +905,20 @@ fn run_rust_target(
         .collect())
 }
 
-fn go_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
+fn go_field_lookup(fields: &GoFieldMaps<'_>, unit: &str, name: &str, field: &str) -> String {
+    fields
+        .get(&(unit, name))
+        .and_then(|m| m.get(field))
+        .cloned()
+        .unwrap_or_else(|| go_field_name(field))
+}
+
+fn go_literal(
+    enums: &EnumVariantMap<'_>,
+    names: &GoNameAlloc,
+    fields_map: &GoFieldMaps<'_>,
+    val: &ConcreteVal,
+) -> String {
     match val {
         ConcreteVal::I32(v) => format!("int32({v})"),
         ConcreteVal::I64(v) => format!("int64({v})"),
@@ -916,8 +930,8 @@ fn go_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
             }
         }
         ConcreteVal::Enum { unit, name, idx } => {
-            let v = enum_variant_name(prog, unit, name, *idx);
-            go_variant_name_for(prog, unit, name, &v)
+            let v = enum_variant(enums, unit, name, *idx);
+            names.variant_name(unit, name, v)
         }
         ConcreteVal::Struct { unit, name, fields } => {
             let inner: Vec<String> = fields
@@ -925,16 +939,12 @@ fn go_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
                 .map(|(k, v)| {
                     format!(
                         "{}: {}",
-                        go_field_name_for(prog, unit, name, k),
-                        go_literal(prog, v)
+                        go_field_lookup(fields_map, unit, name, k),
+                        go_literal(enums, names, fields_map, v)
                     )
                 })
                 .collect();
-            format!(
-                "{}{{{}}}",
-                go_type_name_in_program(prog, unit, name),
-                inner.join(", ")
-            )
+            format!("{}{{{}}}", names.type_name(unit, name), inner.join(", "))
         }
     }
 }
@@ -963,10 +973,17 @@ fn emit_go_print(out: &mut String, expr: &str, ty: &ResolvedType) {
 fn run_go_target(
     prog: &ResolvedProgram,
     op_vectors: &[(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)],
+    enums: &EnumVariantMap<'_>,
     scratch: &Path,
     pkg: &str,
     go_src: &str,
 ) -> Result<Vec<String>, String> {
+    let names = build_go_names(prog);
+    let field_maps: GoFieldMaps<'_> = prog
+        .structs
+        .iter()
+        .map(|((u, t), fs)| ((u.as_str(), t.as_str()), go_field_names_in_decl(fs)))
+        .collect();
     let go_dir = scratch.join("go_oracle");
     fs::create_dir_all(&go_dir).map_err(|e| format!("diff-oracle mkdir go_oracle: {e}"))?;
     fs::write(go_dir.join("go.mod"), "module cairndifforacle\n\ngo 1.22\n")
@@ -982,7 +999,7 @@ fn run_go_target(
     );
     for (unit, name) in struct_types(prog) {
         let id = cairn_type_base(unit, name);
-        let ty = go_type_name_in_program(prog, unit, name);
+        let ty = names.type_name(unit, name);
         let _ = writeln!(src, "func printStruct_{id}(buf *bytes.Buffer, v {ty}) {{");
         src.push_str("\tbuf.WriteByte('{')\n");
         for (i, (field, ty)) in struct_fields_by_unit(prog, unit, name).iter().enumerate() {
@@ -991,14 +1008,14 @@ fn run_go_target(
             }
             emit_go_print(
                 &mut src,
-                &format!("v.{}", go_field_name_for(prog, unit, name, field)),
+                &format!("v.{}", go_field_lookup(&field_maps, unit, name, field)),
                 ty,
             );
         }
         src.push_str("\tbuf.WriteByte('}')\n}\n");
     }
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
-        let fn_name = go_op_name_in_program(prog, &u.name, &op.name);
+        let fn_name = names.op_name(&u.name, &op.name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
         let _ = writeln!(src, "func runOp_{oi}(buf *bytes.Buffer) {{");
         if op.params.is_empty() {
@@ -1007,17 +1024,13 @@ fn run_go_target(
             src.push_str("\tvecs := []struct {\n");
             for (i, p) in op.params.iter().enumerate() {
                 let ty = prog.resolve_type(u, &p.ty).expect("param ty");
-                let _ = writeln!(
-                    src,
-                    "\t\tp{i} {}",
-                    go_type_for_resolved_in_program(prog, &ty)
-                );
+                let _ = writeln!(src, "\t\tp{i} {}", names.type_for_resolved(&ty));
             }
             src.push_str("\t}{\n");
             for args in vecs {
                 let row = args
                     .iter()
-                    .map(|v| go_literal(prog, v))
+                    .map(|v| go_literal(enums, &names, &field_maps, v))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(src, "\t\t{{{row}}},");
@@ -1062,21 +1075,17 @@ fn run_go_target(
         .collect())
 }
 
-fn ts_name(prog: &ResolvedProgram, unit: &str, name: &str) -> String {
-    ts_type_name_map(prog)
-        .get(&(unit.to_string(), name.to_string()))
-        .cloned()
-        .unwrap_or_else(|| ts_type_name(unit, name))
-}
-
-fn ts_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
+fn ts_literal(enums: &EnumVariantMap<'_>, type_names: &NameMap, val: &ConcreteVal) -> String {
     match val {
         ConcreteVal::I32(v) => format!("{v}"),
         ConcreteVal::I64(v) => format!("{v}n"),
         ConcreteVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         ConcreteVal::Enum { unit, name, idx } => {
-            let v = enum_variant_name(prog, unit, name, *idx);
-            ts_member(&format!("k.{}", ts_name(prog, unit, name)), &v)
+            let v = enum_variant(enums, unit, name, *idx);
+            ts_member(
+                &format!("k.{}", lookup_name(type_names, unit, name, ts_type_name)),
+                v,
+            )
         }
         ConcreteVal::Struct { fields, .. } => {
             let inner: Vec<String> = fields
@@ -1087,7 +1096,7 @@ fn ts_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
                     } else {
                         k.clone()
                     };
-                    format!("{key}: {}", ts_literal(prog, v))
+                    format!("{key}: {}", ts_literal(enums, type_names, v))
                 })
                 .collect();
             format!("{{ {} }}", inner.join(", "))
@@ -1117,9 +1126,12 @@ fn call_args_index(op: &OpDecl, row: &str) -> String {
 fn run_ts_target(
     prog: &ResolvedProgram,
     op_vectors: &[(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)],
+    enums: &EnumVariantMap<'_>,
     scratch: &Path,
     ts_src: &str,
 ) -> Result<Vec<String>, String> {
+    let type_names = ts_type_name_map(prog);
+    let op_names = ts_op_name_map(prog);
     let dir = scratch.join("ts_oracle");
     fs::create_dir_all(&dir).map_err(|e| format!("diff-oracle mkdir ts_oracle: {e}"))?;
     fs::write(dir.join("cairn_verified.ts"), ts_src)
@@ -1143,7 +1155,7 @@ fn run_ts_target(
     }
     src.push_str("const out: string[] = [];\n");
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
-        let fn_name = ts_op_name_in_program(prog, &u.name, &op.name);
+        let fn_name = lookup_name(&op_names, &u.name, &op.name, ts_op_name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
         let fmt = ts_fmt_expr("r", &ret_ty);
         src.push_str("{\n");
@@ -1158,7 +1170,7 @@ fn run_ts_target(
                 let row = args
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| format!("p{i}: {}", ts_literal(prog, v)))
+                    .map(|(i, v)| format!("p{i}: {}", ts_literal(enums, &type_names, v)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(src, "    {{ {row} }},");
@@ -1195,25 +1207,29 @@ fn run_ts_target(
         .collect())
 }
 
-fn py_name(prog: &ResolvedProgram, unit: &str, name: &str) -> String {
-    py_type_name_map(prog)
-        .get(&(unit.to_string(), name.to_string()))
-        .cloned()
-        .unwrap_or_else(|| py_type_name(unit, name))
-}
-
-fn py_literal(prog: &ResolvedProgram, val: &ConcreteVal) -> String {
+fn py_literal(enums: &EnumVariantMap<'_>, type_names: &NameMap, val: &ConcreteVal) -> String {
     match val {
         ConcreteVal::I32(v) => format!("{v}"),
         ConcreteVal::I64(v) => format!("{v}"),
         ConcreteVal::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         ConcreteVal::Enum { unit, name, idx } => {
-            let v = enum_variant_name(prog, unit, name, *idx);
-            format!("k.{}.{}", py_name(prog, unit, name), py_ident(&v))
+            let v = enum_variant(enums, unit, name, *idx);
+            format!(
+                "k.{}.{}",
+                lookup_name(type_names, unit, name, py_type_name),
+                py_ident(v)
+            )
         }
         ConcreteVal::Struct { unit, name, fields } => {
-            let args: Vec<String> = fields.iter().map(|(_, v)| py_literal(prog, v)).collect();
-            format!("k.{}({})", py_name(prog, unit, name), args.join(", "))
+            let args: Vec<String> = fields
+                .iter()
+                .map(|(_, v)| py_literal(enums, type_names, v))
+                .collect();
+            format!(
+                "k.{}({})",
+                lookup_name(type_names, unit, name, py_type_name),
+                args.join(", ")
+            )
         }
     }
 }
@@ -1232,9 +1248,12 @@ fn py_fmt_expr(expr: &str, ty: &ResolvedType) -> String {
 fn run_py_target(
     prog: &ResolvedProgram,
     op_vectors: &[(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)],
+    enums: &EnumVariantMap<'_>,
     scratch: &Path,
     py_src: &str,
 ) -> Result<Vec<String>, String> {
+    let type_names = py_type_name_map(prog);
+    let op_names = py_op_name_map(prog);
     let dir = scratch.join("py_oracle");
     fs::create_dir_all(&dir).map_err(|e| format!("diff-oracle mkdir py_oracle: {e}"))?;
     fs::write(dir.join("cairn_verified.py"), py_src)
@@ -1260,7 +1279,7 @@ fn run_py_target(
     }
     src.push_str("out = []\n");
     for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
-        let fn_name = py_op_name_in_program(prog, &u.name, &op.name);
+        let fn_name = lookup_name(&op_names, &u.name, &op.name, py_op_name);
         let ret_ty = prog.resolve_type(u, &op.ret).expect("ret ty");
         let fmt = py_fmt_expr("r", &ret_ty);
         if op.params.is_empty() {
@@ -1270,7 +1289,7 @@ fn run_py_target(
             for args in vecs {
                 let row = args
                     .iter()
-                    .map(|v| py_literal(prog, v))
+                    .map(|v| py_literal(enums, &type_names, v))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let _ = writeln!(src, "    ({row},),");
