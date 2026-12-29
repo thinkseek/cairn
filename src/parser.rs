@@ -388,6 +388,7 @@ impl Parser {
         let ret = self.parse_type_ref()?;
 
         let mut budget: Option<Budget> = None;
+        let mut budget_auto = false;
         let mut traces = Vec::new();
         let mut rules = Vec::new();
 
@@ -396,7 +397,15 @@ impl Parser {
                 if budget.is_some() {
                     return Err(self.err("duplicate `budget` clause on op"));
                 }
-                budget = Some(self.parse_budget()?);
+                if self.eat_kw("auto") {
+                    budget_auto = true;
+                    budget = Some(Budget {
+                        mem_bytes: 0,
+                        steps: 0,
+                    });
+                } else {
+                    budget = Some(self.parse_budget()?);
+                }
                 if self.peek_kind() == &TokenKind::Semi {
                     self.next();
                 }
@@ -418,12 +427,12 @@ impl Parser {
         let budget = budget.ok_or_else(|| {
             if self.peek_kind() == &TokenKind::LBrace {
                 format!(
-                    "{}:{}: op `{name}` must declare `budget mem <= ..., steps <= ...` before `{{` (place `budget`, `trace`, and `rule` clauses in the header before the opening `{{`, not inside the body)",
+                    "{}:{}: op `{name}` must declare `budget mem <= ..., steps <= ...` or `budget auto` before `{{` (place `budget`, `trace`, and `rule` clauses in the header before the opening `{{`, not inside the body)",
                     span.line, span.col
                 )
             } else {
                 format!(
-                    "{}:{}: op `{name}` must declare `budget mem <= ..., steps <= ...`",
+                    "{}:{}: op `{name}` must declare `budget mem <= ..., steps <= ...` or `budget auto`",
                     span.line, span.col
                 )
             }
@@ -461,6 +470,7 @@ impl Parser {
             params,
             ret,
             budget,
+            budget_auto,
             traces,
             rules,
             body,

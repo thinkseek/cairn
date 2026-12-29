@@ -6,6 +6,10 @@ use std::fmt;
 
 use crate::ast::*;
 
+/// Hard fail-closed caps for statically inferred `budget auto` bounds.
+pub const MAX_AUTO_BUDGET_MEM_BYTES: u64 = 65_536;
+pub const MAX_AUTO_BUDGET_STEPS: u64 = 4_096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BudgetCost {
     pub mem_bytes: u64,
@@ -299,23 +303,25 @@ pub fn check_op_budget(
     match &op.body {
         OpBody::Native(stmts) => {
             let required = worst_case_path_budget(prog, unit, &op.name, stmts)?;
-            if op.budget.mem_bytes < required.mem_bytes {
-                return Err(BudgetError::UnderDeclared {
-                    dimension: BudgetDimension::Memory,
-                    unit: unit.name.clone(),
-                    op: op.name.clone(),
-                    declared: op.budget.mem_bytes,
-                    required: required.mem_bytes,
-                });
-            }
-            if op.budget.steps < required.steps {
-                return Err(BudgetError::UnderDeclared {
-                    dimension: BudgetDimension::Steps,
-                    unit: unit.name.clone(),
-                    op: op.name.clone(),
-                    declared: op.budget.steps,
-                    required: required.steps,
-                });
+            if !op.budget_auto {
+                if op.budget.mem_bytes < required.mem_bytes {
+                    return Err(BudgetError::UnderDeclared {
+                        dimension: BudgetDimension::Memory,
+                        unit: unit.name.clone(),
+                        op: op.name.clone(),
+                        declared: op.budget.mem_bytes,
+                        required: required.mem_bytes,
+                    });
+                }
+                if op.budget.steps < required.steps {
+                    return Err(BudgetError::UnderDeclared {
+                        dimension: BudgetDimension::Steps,
+                        unit: unit.name.clone(),
+                        op: op.name.clone(),
+                        declared: op.budget.steps,
+                        required: required.steps,
+                    });
+                }
             }
             Ok(required)
         }
@@ -326,20 +332,122 @@ pub fn check_op_budget(
     }
 }
 
-fn format_budget_diagnostic(span: Span, err: &BudgetError) -> String {
+fn format_budget_diagnostic(span: Span, err: &BudgetError, tight: Option<BudgetCost>) -> String {
     match err {
         BudgetError::Overflow { .. } => format!("{}:{}: {}", span.line, span.col, err.message()),
         BudgetError::UnderDeclared {
             dimension,
             required,
             ..
-        } => format!(
-            "{}:{}: {} (worst-case path {dimension} {required})",
-            span.line,
-            span.col,
-            err.message()
-        ),
+        } => {
+            let base = format!(
+                "{}:{}: {} (worst-case path {dimension} {required})",
+                span.line,
+                span.col,
+                err.message()
+            );
+            match tight {
+                Some(bound) => format!(
+                    "{base}; hint: minimum tight budget is `budget mem <= {}B, steps <= {}` (or use `budget auto`)",
+                    bound.mem_bytes, bound.steps
+                ),
+                None => base,
+            }
+        }
     }
+}
+
+/// Deterministic callee-before-caller order across the acyclic op call graph.
+/// Assumes `check_call_graph_dag` already accepted the program.
+fn op_dependency_order(prog: &ResolvedProgram) -> Vec<String> {
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for unit in &prog.units {
+        for op in &unit.ops {
+            let qname = format!("{}.{}", unit.name, op.name);
+            let mut edges = BTreeSet::new();
+            if let OpBody::Native(stmts) = &op.body {
+                collect_resolved_stmt_callees(prog, unit, stmts, &mut edges);
+            }
+            graph.insert(qname, edges);
+        }
+    }
+    let mut state: BTreeMap<String, u8> = BTreeMap::new();
+    let mut order = Vec::new();
+    for root in graph.keys() {
+        if state.get(root).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let root_callees: Vec<String> = graph
+            .get(root)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        state.insert(root.clone(), 1);
+        let mut stack: Vec<(String, Vec<String>, usize)> = vec![(root.clone(), root_callees, 0)];
+        while let Some((_node, callees, idx)) = stack.last_mut() {
+            if *idx < callees.len() {
+                let callee = callees[*idx].clone();
+                *idx += 1;
+                if state.get(&callee).copied().unwrap_or(0) == 0 {
+                    let next: Vec<String> = graph
+                        .get(&callee)
+                        .map(|s| s.iter().cloned().collect())
+                        .unwrap_or_default();
+                    state.insert(callee.clone(), 1);
+                    stack.push((callee, next, 0));
+                }
+            } else {
+                let (done, _, _) = stack.pop().expect("non-empty DFS stack");
+                state.insert(done.clone(), 2);
+                order.push(done);
+            }
+        }
+    }
+    order
+}
+
+fn materialize_auto_budgets(prog: &mut ResolvedProgram) -> Result<(), String> {
+    for qname in op_dependency_order(prog) {
+        let Some((uname, op_idx)) = prog.op_index.get(&qname).cloned() else {
+            continue;
+        };
+        let Some(unit_pos) = prog.units.iter().position(|u| u.name == uname) else {
+            continue;
+        };
+        let unit = prog.units[unit_pos].clone();
+        let op = unit.ops[op_idx].clone();
+        if !op.budget_auto {
+            continue;
+        }
+        let required = match &op.body {
+            OpBody::Native(stmts) => worst_case_path_budget(prog, &unit, &op.name, stmts)
+                .map_err(|err| format_budget_diagnostic(op.span, &err, None))?,
+            OpBody::ExternC { .. } | OpBody::ExternExec { .. } => {
+                return Err(format!(
+                    "{}:{}: `budget auto` cannot be statically inferred for extern op `{}.{}`; declare an explicit `budget mem <= ..., steps <= ...`",
+                    op.span.line, op.span.col, unit.name, op.name
+                ));
+            }
+        };
+        if required.mem_bytes > MAX_AUTO_BUDGET_MEM_BYTES || required.steps > MAX_AUTO_BUDGET_STEPS
+        {
+            return Err(format!(
+                "{}:{}: `budget auto` on `{}.{}` exceeds hard safety cap: inferred mem <= {}B, steps <= {} (max auto budget mem <= {}B, steps <= {}); reduce worst-case work or declare an explicit budget",
+                op.span.line,
+                op.span.col,
+                unit.name,
+                op.name,
+                required.mem_bytes,
+                required.steps,
+                MAX_AUTO_BUDGET_MEM_BYTES,
+                MAX_AUTO_BUDGET_STEPS
+            ));
+        }
+        prog.units[unit_pos].ops[op_idx].budget = Budget {
+            mem_bytes: required.mem_bytes,
+            steps: required.steps,
+        };
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -1146,6 +1254,11 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
     prog.check_call_graph_dag()
         .map_err(|cycle| cycle.message())?;
 
+    // 2d. Materialize exact tight worst-case bounds for `budget auto` ops in
+    //     callee-before-caller DAG order so every downstream IR/proof/LLVM
+    //     artifact sees deterministic explicit tight budgets.
+    materialize_auto_budgets(&mut prog)?;
+
     // 3. Validate types, bodies, rules, traces, effect containment, and budget conservation.
     for u in &prog.units {
         for op in &u.ops {
@@ -1833,7 +1946,14 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
 
         // Compositional monotonic budget conservation:
         // parent budget must cover worst-case path sum of callee budgets + own statements.
-        check_op_budget(prog, unit, op).map_err(|err| format_budget_diagnostic(op.span, &err))?;
+        if let Err(err) = check_op_budget(prog, unit, op) {
+            let tight = if matches!(err, BudgetError::UnderDeclared { .. }) {
+                worst_case_path_budget(prog, unit, &op.name, stmts).ok()
+            } else {
+                None
+            };
+            return Err(format_budget_diagnostic(op.span, &err, tight));
+        }
     }
 
     Ok(())

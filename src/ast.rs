@@ -150,6 +150,9 @@ pub struct OpDecl {
     pub params: Vec<Param>,
     pub ret: TypeRef,
     pub budget: Budget,
+    /// `true` when the source declared `budget auto` (the checker materializes
+    /// the exact tight worst-case bound into `budget`).
+    pub budget_auto: bool,
     pub traces: Vec<TraceClause>,
     pub rules: Vec<Rule>,
     pub body: OpBody,

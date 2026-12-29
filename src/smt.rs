@@ -2404,7 +2404,8 @@ fn finish_op_smt(
                     "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
                      TAUTOLOGICAL RULE: rule #{idx} assertion is unconditionally true (line {line}, SMT {} / {})\n  \
                      op: {}.{}\n  \
-                     reason: `assert` holds for all inputs independent of `out`, so this rule proved nothing",
+                     reason: `assert` holds for all inputs independent of `out`, so this rule proved nothing\n  \
+                     hint: the assertion must constrain the returned `out` (e.g. `out >= 0` or `out == f(x)`), not hold for arbitrary unconstrained `out`",
                     logic.label(),
                     solver.name,
                     unit.name,
