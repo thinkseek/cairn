@@ -7,6 +7,7 @@ default_profile = "pr"
 meta_paths = [
   "gate.toml",
   "scripts/check-cairn.py",
+  "scripts/check-pr-bloat.py",
 ]
 paired_paths = [
   "src/**",

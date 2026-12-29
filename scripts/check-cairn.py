@@ -172,12 +172,70 @@ def detect_backend_label() -> str:
     return "none"
 
 
+def check_pr_bloat_gate() -> None:
+    bloat = str(ROOT / "scripts/check-pr-bloat.py")
+    proc = subprocess.run([sys.executable, bloat, "--self-test"], cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        fail("scripts/check-pr-bloat.py --self-test failed")
+
+    pr_base = os.environ.get("CAIRN_PR_BASE", "").strip()
+    pr_head: str | None = None
+    if (
+        not pr_base
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        and os.environ.get("GITHUB_BASE_REF")
+    ):
+        base_ref = os.environ["GITHUB_BASE_REF"].strip()
+        pr_base = f"origin/{base_ref}"
+        pr_head = "HEAD"
+        shallow = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+            unshallow = subprocess.run(
+                ["git", "fetch", "--no-tags", "--unshallow", "origin"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            if unshallow.returncode != 0:
+                sys.stderr.write(unshallow.stderr)
+                fail("git fetch --unshallow origin failed during PR bloat gate")
+        fetch_base = subprocess.run(
+            ["git", "fetch", "--no-tags", "origin", f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if fetch_base.returncode != 0:
+            sys.stderr.write(fetch_base.stderr)
+            fail(f"git fetch origin {base_ref} failed during PR bloat gate")
+
+    if pr_base:
+        cmd = [sys.executable, bloat, "--base", pr_base]
+        if pr_head is not None:
+            cmd.extend(["--head", pr_head])
+        gate = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        if gate.stdout:
+            sys.stdout.write(gate.stdout)
+        if gate.returncode != 0:
+            sys.stderr.write(gate.stderr)
+            fail(f"scripts/check-pr-bloat.py failed against {pr_base}")
+
+
 def main() -> None:
     check_hygiene()
     check_feature_registry()
     check_self_bootstrap()
+    check_pr_bloat_gate()
     run_rust_gates()
-    print(f"check-cairn: OK (backend={detect_backend_label()}, hygiene + feature-registry + self-bootstrap + rust test/clippy)")
+    print(f"check-cairn: OK (backend={detect_backend_label()}, hygiene + feature-registry + self-bootstrap + bloat-gate + rust test/clippy)")
 
 
 if __name__ == "__main__":
