@@ -511,6 +511,11 @@ fn op_llvm_readnone_eligible(
             crate::check::visit_expr_callees(&rule.assert, &mut push);
         }
         for raw in callees {
+            if prog.resolve_callee(unit, &raw).is_none()
+                && crate::check::is_i64_mul_div_builtin(&raw)
+            {
+                continue;
+            }
             let Some(tq) = prog.resolve_callee(unit, &raw) else {
                 ok = false;
                 break;
@@ -658,6 +663,60 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
                  }\n",
             );
         }
+    }
+    let (muldiv_floor, muldiv_ceil) = crate::check::program_i64_mul_div_usage(prog);
+    for (sym, used, ceil) in [
+        ("__cairn_i64_mul_div_floor", muldiv_floor, false),
+        ("__cairn_i64_mul_div_ceil", muldiv_ceil, true),
+    ] {
+        if !used {
+            continue;
+        }
+        let qn = if ceil { "%neg_num" } else { "%num" };
+        let qname = if ceil { "%fl" } else { "%q" };
+        let prep = if ceil {
+            "  %neg_num = sub i128 0, %num\n"
+        } else {
+            ""
+        };
+        let post = if ceil {
+            "  %q = sub i128 0, %fl\n"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            "\ndefine internal i64 @{sym}(i64 %a, i64 %b, i64 %c) {{\n\
+entry:\n\
+  %is_zero = icmp eq i64 %c, 0\n\
+  br i1 %is_zero, label %ret_zero, label %normalize\n\
+ret_zero:\n\
+  ret i64 0\n\
+normalize:\n\
+  %a128 = sext i64 %a to i128\n\
+  %b128 = sext i64 %b to i128\n\
+  %c128 = sext i64 %c to i128\n\
+  %prod = mul i128 %a128, %b128\n\
+  %cneg = icmp slt i128 %c128, 0\n\
+  %negprod = sub i128 0, %prod\n\
+  %num = select i1 %cneg, i128 %negprod, i128 %prod\n\
+  %negden = sub i128 0, %c128\n\
+  %den = select i1 %cneg, i128 %negden, i128 %c128\n\
+{prep}  %q0 = sdiv i128 {qn}, %den\n\
+  %r0 = srem i128 {qn}, %den\n\
+  %nneg = icmp slt i128 {qn}, 0\n\
+  %rnz = icmp ne i128 %r0, 0\n\
+  %adj = and i1 %nneg, %rnz\n\
+  %qm1 = sub i128 %q0, 1\n\
+  {qname} = select i1 %adj, i128 %qm1, i128 %q0\n\
+{post}  %is_over = icmp sgt i128 %q, 9223372036854775807\n\
+  %is_under = icmp slt i128 %q, -9223372036854775808\n\
+  %over = select i1 %is_over, i128 9223372036854775807, i128 %q\n\
+  %clamped = select i1 %is_under, i128 -9223372036854775808, i128 %over\n\
+  %out = trunc i128 %clamped to i64\n\
+  ret i64 %out\n\
+}}\n"
+        );
     }
     let _ = writeln!(out);
 
@@ -1749,6 +1808,27 @@ impl<'a> FnCodegen<'a> {
                 }
             }
             Expr::Call { callee, args } => {
+                if self.prog.resolve_callee(self.unit, callee).is_none()
+                    && crate::check::is_i64_mul_div_builtin(callee)
+                {
+                    let mut rendered = Vec::with_capacity(args.len());
+                    for a in args {
+                        let (av, _) = self.emit_expr(a);
+                        rendered.push(av);
+                    }
+                    let fn_name = if callee == "i64_mul_div_floor" {
+                        "@__cairn_i64_mul_div_floor"
+                    } else {
+                        "@__cairn_i64_mul_div_ceil"
+                    };
+                    let tmp = self.fresh();
+                    let _ = writeln!(
+                        self.body,
+                        "  {tmp} = call i64 {fn_name}(i64 {}, i64 {}, i64 {})",
+                        rendered[0], rendered[1], rendered[2]
+                    );
+                    return (tmp, ResolvedType::I64);
+                }
                 let q = self
                     .prog
                     .resolve_callee(self.unit, callee)

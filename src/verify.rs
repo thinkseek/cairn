@@ -2118,7 +2118,25 @@ fn emit_c_common_prologue(out: &mut String, prog: &ResolvedProgram, c_names: &CS
             );
         }
     }
-    if uses_div || uses_rem {
+    let (muldiv_floor, muldiv_ceil) = crate::check::program_i64_mul_div_usage(prog);
+    if muldiv_floor || muldiv_ceil {
+        out.push_str("#ifdef __SIZEOF_INT128__\n");
+        if muldiv_floor {
+            out.push_str("static inline int64_t cairn_i64_mul_div_floor(int64_t a, int64_t b, int64_t c) {\n  if (c == 0) return 0;\n  __int128 num = (__int128)a * (__int128)b;\n  __int128 den = (__int128)c;\n  if (den < 0) { num = -num; den = -den; }\n  __int128 q = num / den;\n  __int128 r = num % den;\n  if (r != 0 && num < 0) q -= 1;\n  if (q > (__int128)INT64_MAX) return INT64_MAX;\n  if (q < (__int128)INT64_MIN) return INT64_MIN;\n  return (int64_t)q;\n}\n");
+        }
+        if muldiv_ceil {
+            out.push_str("static inline int64_t cairn_i64_mul_div_ceil(int64_t a, int64_t b, int64_t c) {\n  if (c == 0) return 0;\n  __int128 num = (__int128)a * (__int128)b;\n  __int128 den = (__int128)c;\n  if (den < 0) { num = -num; den = -den; }\n  __int128 q = num / den;\n  __int128 r = num % den;\n  if (r != 0 && num > 0) q += 1;\n  if (q > (__int128)INT64_MAX) return INT64_MAX;\n  if (q < (__int128)INT64_MIN) return INT64_MIN;\n  return (int64_t)q;\n}\n");
+        }
+        out.push_str("#else\nstatic inline void cairn_mul_u64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {\n  uint64_t a0 = a & 0xffffffffULL, a1 = a >> 32;\n  uint64_t b0 = b & 0xffffffffULL, b1 = b >> 32;\n  uint64_t p0 = a0 * b0, p1 = a0 * b1, p2 = a1 * b0, p3 = a1 * b1;\n  uint64_t mid = (p0 >> 32) + (p1 & 0xffffffffULL) + (p2 & 0xffffffffULL);\n  *lo = (p0 & 0xffffffffULL) | (mid << 32);\n  *hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);\n}\nstatic inline void cairn_div_u128_u64(uint64_t nhi, uint64_t nlo, uint64_t d, uint64_t *qhi, uint64_t *qlo, uint64_t *rem) {\n  uint64_t qh = 0, ql = 0, r = 0;\n  for (int i = 127; i >= 0; i--) {\n    uint64_t bit = (i >= 64) ? ((nhi >> (i - 64)) & 1ULL) : ((nlo >> i) & 1ULL);\n    uint64_t next = (r << 1) | bit;\n    uint64_t qb = 0;\n    if (next >= d) { next -= d; qb = 1; }\n    r = next;\n    qh = (qh << 1) | (ql >> 63);\n    ql = (ql << 1) | qb;\n  }\n  *qhi = qh; *qlo = ql; *rem = r;\n}\nstatic inline int64_t cairn_i64_mul_div_common(int64_t a, int64_t b, int64_t c, int ceil_flag) {\n  if (c == 0) return 0;\n  uint64_t ma = a < 0 ? 0ULL - (uint64_t)a : (uint64_t)a;\n  uint64_t mb = b < 0 ? 0ULL - (uint64_t)b : (uint64_t)b;\n  uint64_t mc = c < 0 ? 0ULL - (uint64_t)c : (uint64_t)c;\n  uint64_t hi = 0, lo = 0, qhi = 0, qlo = 0, rem = 0;\n  cairn_mul_u64(ma, mb, &hi, &lo);\n  cairn_div_u128_u64(hi, lo, mc, &qhi, &qlo, &rem);\n  int neg = ((a < 0) != (b < 0)) != (c < 0);\n  int inc = (!neg && ceil_flag && rem != 0) || (neg && !ceil_flag && rem != 0);\n  if (inc) { qlo += 1; if (qlo == 0) qhi += 1; }\n  if (!neg) {\n    if (qhi != 0 || qlo > 0x7fffffffffffffffULL) return INT64_MAX;\n    return (int64_t)qlo;\n  }\n  if (qhi != 0 || qlo > 0x8000000000000000ULL) return INT64_MIN;\n  return cairn_u64_to_i64(0ULL - qlo);\n}\n");
+        if muldiv_floor {
+            out.push_str("static inline int64_t cairn_i64_mul_div_floor(int64_t a, int64_t b, int64_t c) { return cairn_i64_mul_div_common(a, b, c, 0); }\n");
+        }
+        if muldiv_ceil {
+            out.push_str("static inline int64_t cairn_i64_mul_div_ceil(int64_t a, int64_t b, int64_t c) { return cairn_i64_mul_div_common(a, b, c, 1); }\n");
+        }
+        out.push_str("#endif\n");
+    }
+    if uses_div || uses_rem || muldiv_floor || muldiv_ceil {
         out.push('\n');
     }
     emit_struct_eq_helpers(out, prog, c_names);
@@ -2818,6 +2836,30 @@ impl<'a> CGen<'a> {
                 (format!("(({l}) {sym} ({r}))"), out_ty)
             }
             Expr::Call { callee, args } => {
+                if self.prog.resolve_callee(self.unit, callee).is_none()
+                    && crate::check::is_i64_mul_div_builtin(callee)
+                {
+                    let helper = if callee == "i64_mul_div_floor" {
+                        "cairn_i64_mul_div_floor"
+                    } else {
+                        "cairn_i64_mul_div_ceil"
+                    };
+                    let mut arg_exprs = Vec::with_capacity(args.len());
+                    for a in args {
+                        let (av, aty) = self.lower_expr(out, pad, a, env);
+                        let tmp = self.fresh_local();
+                        let cty = c_type_for_resolved(self.c_names, &aty);
+                        let _ = writeln!(out, "{pad}{cty} {tmp} = {av};");
+                        arg_exprs.push(tmp);
+                    }
+                    let rtmp = self.fresh_local();
+                    let _ = writeln!(
+                        out,
+                        "{pad}int64_t {rtmp} = {helper}({});",
+                        arg_exprs.join(", ")
+                    );
+                    return (rtmp, ResolvedType::I64);
+                }
                 let q = self
                     .prog
                     .resolve_callee(self.unit, callee)
@@ -3644,6 +3686,20 @@ fn expr_to_c_typed(
             (format!("(({l}) {sym} ({r}))"), ResolvedType::Bool)
         }
         Expr::Call { callee, args } => {
+            if prog.resolve_callee(unit, callee).is_none()
+                && crate::check::is_i64_mul_div_builtin(callee)
+            {
+                let helper = if callee == "i64_mul_div_floor" {
+                    "cairn_i64_mul_div_floor"
+                } else {
+                    "cairn_i64_mul_div_ceil"
+                };
+                let c_args: Vec<String> = args
+                    .iter()
+                    .map(|a| expr_to_c(prog, c_names, unit, env, a))
+                    .collect();
+                return (format!("{helper}({})", c_args.join(", ")), ResolvedType::I64);
+            }
             let q = prog
                 .resolve_callee(unit, callee)
                 .expect("checked rule callee");

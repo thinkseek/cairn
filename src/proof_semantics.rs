@@ -152,6 +152,24 @@ pub(crate) fn rem_i64(a: i64, b: i64) -> i64 {
     }
 }
 
+pub(crate) fn mul_div_i64(a: i64, b: i64, c: i64, ceil: bool) -> i64 {
+    if c == 0 {
+        return 0;
+    }
+    let mut num = i128::from(a) * i128::from(b);
+    let mut den = i128::from(c);
+    if den < 0 {
+        num = -num;
+        den = -den;
+    }
+    let q = if ceil {
+        -((-num).div_euclid(den))
+    } else {
+        num.div_euclid(den)
+    };
+    q.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 enum Flow<T> {
     Normal,
     Return(T),
@@ -781,6 +799,26 @@ impl<'s, 'p> Interp<'s, 'p> {
                 }
             }
             Expr::Call { callee, args } => {
+                if self.sem.prog.resolve_callee(unit, callee).is_none()
+                    && crate::check::is_i64_mul_div_builtin(callee)
+                {
+                    let mut values = Vec::with_capacity(args.len());
+                    for a in args {
+                        values.push(self.eval_expr(unit, scopes, a)?);
+                    }
+                    if values.len() != 3 {
+                        return Err(format!(
+                            "cairn builtin `{callee}` expects 3 arguments, got {}",
+                            values.len()
+                        ));
+                    }
+                    let (a, b, c) = match (&values[0], &values[1], &values[2]) {
+                        (Value::I64(a), Value::I64(b), Value::I64(c)) => (*a, *b, *c),
+                        _ => return Err(format!("cairn builtin `{callee}` expects i64 arguments")),
+                    };
+                    self.steps = self.steps.saturating_add(4);
+                    return Ok(Value::I64(mul_div_i64(a, b, c, callee == "i64_mul_div_ceil")));
+                }
                 let q = self
                     .sem
                     .prog
