@@ -1914,7 +1914,16 @@ impl<'a> SmtBuilder<'a> {
                         let f = if is_div { "div" } else { "mod" };
                         let e = if self.logic == SmtLogic::Nia && !self.raw_body {
                             let sf = if is_div { "sdiv" } else { "srem" };
-                            format!("(_{sf}{bits} {l} {r})")
+                            let const_div = if is_i64 {
+                                const_i64(rhs)
+                            } else {
+                                const_i32(rhs).map(i64::from)
+                            };
+                            if matches!(const_div, Some(c) if c != 0 && c != -1) {
+                                format!("(_{sf}{bits}_nz {l} {r})")
+                            } else {
+                                format!("(_{sf}{bits} {l} {r})")
+                            }
                         } else if pos {
                             format!("({f} {l} {r})")
                         } else if pos_r {
@@ -2615,7 +2624,7 @@ fn smt_header_for_logic(logic: SmtLogic) -> String {
              (define-fun _add64 ((a Int) (b Int)) Int (_wrap64 (+ a b)))\n\
              (define-fun _sub64 ((a Int) (b Int)) Int (_wrap64 (- a b)))\n\
              (define-fun _neg64 ((a Int)) Int (ite (= a (- 9223372036854775808)) (- 9223372036854775808) (- a)))\n\
-             (define-fun _mul64 ((a Int) (b Int)) Int (_wrap64 (* a b)))\n\
+             (define-fun _mul64 ((a Int) (b Int)) Int (- (mod (+ (* a b) 9223372036854775808) 18446744073709551616) 9223372036854775808))\n\
              (define-fun _sdiv64 ((a Int) (b Int)) Int (ite (= b 0) 0 (ite (and (= a (- 9223372036854775808)) (= b (- 1))) (- 9223372036854775808) (ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) (ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))))\n\
              (define-fun _srem64 ((a Int) (b Int)) Int (ite (or (= b 0) (and (= a (- 9223372036854775808)) (= b (- 1)))) 0 (let ((ab (ite (> b 0) b (- b)))) (ite (>= a 0) (mod a ab) (- (mod (- a) ab))))))\n\
              (define-fun _sdiv64_nz ((a Int) (b Int)) Int (ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) (ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))\n\

@@ -126,6 +126,7 @@ op mul_div_floor_signed(a: i64, b: i64, c: i64) -> i64
   if r > 0i64 {
     let complement_floor: i64 = mul_div_floor(c - r, y, c);
     residual_ceil = y - complement_floor;
+    if residual_ceil < 0i64 { residual_ceil = 0i64; }
   }
   if base > 9223372036854775807i64 - residual_ceil {
     return -9223372036854775808i64;
@@ -160,11 +161,9 @@ fn nonlinear_64bit_kernels_prove_fast() {
     let start = Instant::now();
     verify_program_smt(&prog, &solver).expect("nonlinear 64-bit kernels must prove");
     let elapsed = start.elapsed();
-    // Sound Body-NoWrap now sends unprovable signed overflow obligations through
-    // exact QF_NIA instead of accepting contradictory obligation negations.
     assert!(
-        elapsed < Duration::from_secs(10),
-        "nonlinear 64-bit kernels took {elapsed:?}, expected < 10s"
+        elapsed < Duration::from_secs(5),
+        "nonlinear 64-bit kernels took {elapsed:?}, expected < 5s"
     );
 }
 
@@ -363,5 +362,41 @@ fn multi_obligation_nowrap_requires_all_obligations_to_hold() {
     assert!(
         err.contains("COUNTEREXAMPLE:"),
         "wrapping pair rule must report COUNTEREXAMPLE:, got:\n{err}"
+    );
+}
+
+
+const MULTI_WRAP_MUL_OK_CA: &str = r#"unit multi_wrap_mul_ok v1
+op big_mul(x: i64, y: i64) -> i64
+  budget auto
+  rule when x == 10000000000i64 && y == 10000000000i64 => out == 7766279631452241920i64
+{
+  let p: i64 = x * y;
+  return p;
+}
+"#;
+
+const MULTI_WRAP_MUL_BAD_CA: &str = r#"unit multi_wrap_mul_bad v1
+op big_mul(x: i64, y: i64) -> i64
+  budget auto
+  rule when x == 10000000000i64 && y == 10000000000i64 => out > 9000000000000000000i64
+{
+  let p: i64 = x * y;
+  return p;
+}
+"#;
+
+#[test]
+fn multi_wrap_mul_uses_exact_modulo_2_64() {
+    let Some(solver) = find_smt_solver() else {
+        return;
+    };
+    verify_program_smt(&parse_check(MULTI_WRAP_MUL_OK_CA), &solver)
+        .expect("10^10 * 10^10 must wrap modulo 2^64 to 7766279631452241920");
+    let err = verify_program_smt(&parse_check(MULTI_WRAP_MUL_BAD_CA), &solver)
+        .expect_err("false rule above the wrapped product must fail");
+    assert!(
+        err.contains("COUNTEREXAMPLE:"),
+        "multi-wrap multiplication false rule must report COUNTEREXAMPLE:, got:\n{err}"
     );
 }
