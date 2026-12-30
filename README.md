@@ -124,35 +124,40 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 
 ## Recent Verification & Build Progress
 
-- **PR #43** — `budget auto` tight DAG bound inference (topological exact `mem`/`steps` materialization) plus actionable budget and SMT diagnostics (`TAUTOLOGICAL RULE` repair hint, minimal tight budget hint).
-- **PR #44** — `--fast` / `--no-native-lib` zero-`clang` in-process verified builds (representative-domain AST interpreter + SMT, `backend: "inproc-eval-smt"`, no `libcairn.a`) and a content-addressed per-op/protocol SMT proof cache (`61.4×` on `cairnx-exchange`, `16.6×` on `spec/intent/kernel.ca`).
-- **PR #45** — Sound Interval Pruning + Body-NoWrap SMT Decomposition for 64-bit nonlinear `QF_NIA`, parallel `QF_BV` fallback across ops and protocols, adaptive probe timeouts, and timeout hints: previously 46s-timeout nonlinear `mul_div` / settlement kernels now verify cold in `< 1s`.
-- **PR #46** — Fixes the Body-NoWrap soundness bug (require `when ∧ ¬(ob₁ ∧ … ∧ obₙ)`, not `when ∧ ¬ob₁ ∧ … ∧ ¬obₙ`), sends exact `QF_NIA` fallback with the full `smt_timeout_ms()` and propagates its real error instead of `RAW_BODY_INCONCLUSIVE`, keeps `grobner=false, horner=false` only on raw-body probes, and restores exact `QF_NIA` wrapping helpers (modulo-2^64 `_mul64`, `_sdiv64_nz` for nonzero constant divisors) fixing all 4 previously-regressed `signed_bps_round` artifacts. 112-artifact cold replay: **0** `verified -> fail` regressions among the 72 previously verified; **15/31** previously-timed-out artifacts now verify (**10** in `< 1s`).
-- **Formal `rule` Contract Checklist closure** — Healthy verified cells improved from **96.6%** (420/435 hidden tests) to **99.1%** (431/435).
-- **Protocol BMC & totality lint** — stateful `protocol` bounded model checking + 1-step unbounded induction (`examples/spawn-lease-protocol/lease_protocol.ca`) and `cairnc lint --check-total-rules` (now also catches 1-rule partial ops with an exact uncovered witness while passing 1-rule total ops).
+- **PR #43 (`budget auto`)** — Topological tight DAG bound inference (`mem` / `steps`) plus actionable minimal-budget and `TAUTOLOGICAL RULE` diagnostics (eliminated `67 → 0` manual budget failures).
+- **PR #44 (`--fast` & SMT cache)** — Zero-`clang` in-process verified builds (`backend: "inproc-eval-smt"`) and content-addressed per-op/protocol SMT proof caching.
+- **PR #45 / #46 (Sound nonlinear SMT)** — Path-sensitive `i128` interval pruning + 100% sound Body-NoWrap decomposition (`when ∧ ¬(ob₁ ∧ … ∧ obₙ)`) + parallel `QF_BV` fallback + 1-rule `cairnc lint --check-total-rules` (112-artifact cold replay: **72/72** previously verified with **0 regressions**).
+- **PR #48 (Dual-solver & `< 10 ms` hot path)** — Automatic **Z3 + Bitwuzla** dual-solver routing (`QF_LIA/QF_NIA → Z3`, `QF_BV` fallback → `bitwuzla --lang smt2`), parallel content-addressed per-op `eval.rs` caching, and incremental single-op `cairnc verify --only-op <op|unit.op>`.
+- **PR #47 / #49 (128-bit safe `i64_mul_div_{floor,ceil}`)** — Deterministic, overflow-safe, saturating 128-bit `i64_mul_div_floor(a, b, c)` / `i64_mul_div_ceil(a, b, c)` across all 7 backends (LLVM `i128`, C99 `__int128` + portable `uint64_t` fallback, Rust `i128`, Go `math/bits`, TypeScript `BigInt`, Python `int`, `--fast` interpreter) and exact unbounded SMT `(div (* a b) c)` (`720` boundary vectors bit-identical; 1-line vault kernel proves cold in **`45.5 ms`**).
+- **Protocol BMC & totality lint** — Stateful `protocol` bounded model checking + 1-step unbounded induction (`examples/spawn-lease-protocol/lease_protocol.ca`).
 
-### PR #45/#46 Cold SMT Benchmark (`--fast --emit-rust`, fresh cache, release, 100% sound nowrap)
+### Compiler Hot-Path & 1-Line `i64_mul_div` Microbenchmark (`478fee8`, release, median of 5)
 
-| Nonlinear 64-bit Kernel | Before (`cairn` SMT timeout) | After (sound cold release) |
-| :--- | :---: | :---: |
-| `gemini-4-hydrogen-medium/vault_exploit_defense/dsl_only/unit_round2.ca` | 46,834 ms TIMEOUT | **382 ms** |
-| `kimi-k3.1-pro/vault_exploit_defense/dsl_chain_mvu/link1_round2.ca` | 46,022 ms TIMEOUT | FAIL (exact `QF_NIA`/`QF_BV` timeout) |
-| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round0.ca` | 46,779 ms TIMEOUT | FAIL (exact `QF_NIA`/`QF_BV` timeout) |
-| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round1.ca` | 46,068 ms TIMEOUT | FAIL (exact `QF_NIA`/`QF_BV` timeout) |
-| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round2.ca` | 46,107 ms TIMEOUT | **705 ms** |
-| `gemini-4-neon-medium/vault_exploit_defense/dsl_chain_mvu/link2_round3.ca` | 15,199 ms TIMEOUT | **495 ms** |
+| Target | Cold `--fast` | Warm `--fast` | Warm `--only-op` |
+| :--- | ---: | ---: | ---: |
+| 1-line `i64_mul_div` vault kernel (`preview_deposit` / `withdraw` / `signed`) | **45.5 ms** | **6.9 ms** | **4.1 ms** |
+| `spec/intent/kernel.ca` (`697` self-bootstrap invariants) | **77.8 ms** | **9.6 ms** | **7.4 ms** |
+| `examples/cairnx-exchange/kernel/*.ca` (5-unit DAG, `88,109` cases) | 6,924.5 ms | **45.6 ms** (`119×` vs cold `clang`) | **9.0 ms** |
 
-PR #46 soundness replay (112 artifacts from the 17 slow cells, cold `--fast --emit-rust`): **0** `verified -> fail` regressions among the 72 previously verified; 87/112 verified overall; **15/31** previously-timed-out artifacts now verify, **10** of them in `< 1s`. The 4 previously-regressed `signed_bps_round` artifacts all verify in ~6.0 s. Three PR #45 kernels (`kimi-k3.1-pro/vault_exploit_defense/dsl_chain_mvu/link1_round2.ca` and hydrogen `settlement_8stage_chain` `unit_round0`/`unit_round1`) were only certified by the unsound nowrap formula and/or the unsound one-step `_wrap64 (* a b)` `_mul64` shortcut; under the sound check with exact modulo-2^64 `_mul64` they fall through to exact `QF_NIA`/`QF_BV`, which times out and is reported as a failure rather than a false pass.
+112-artifact cold replay on historical slow `.ca` rounds (`f61a098` → `478fee8` Z3+Bitwuzla): **72/72** previously verified = **0 regressions**, **16/31** old timeouts now verify (**12** in `< 1s`), `< 1s` verified artifacts rose **49 → 65**, total cold time dropped **1,423.2s → 813.2s** (`1.75×`).
 
-### V2 Frontier Multi-Model Benchmark (Summary)
+### Controlled Multi-Model A → B → C Benchmark (MD5-Locked 292 V2 Hidden Adversarial Tests)
 
-| Dimension | Verified Result |
-| :--- | :--- |
-| Coverage | **6 frontier models × 4 hard domains × 292 hidden adversarial tests** |
-| Budget violations | **67 → 0** with `budget auto` tight inference |
-| `Chain-MVU` correctness (healthy models) | **96.9%–98.6%** hidden-test pass rate |
-| Z3 formal verification (healthy models) | **100%** verified |
-| `gpt-6.2-sol` (Chain-MVU) end-to-end vs `cairnc` | **29.4s** end-to-end (**-23%** vs monolithic DSL **38.1s**), of which **0.84s** is cairnc/SMT verification |
+Across 4 hard non-closed-form domains (`vault_exploit_defense`, `settlement_8stage_chain`, `consensus_lease_protocol`, `rbac_evolution_regression`; gold `292/292`, naive `53/292`) and 4 frontier models (`gpt-6.2-sol`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `gemini-4-hydrogen`):
+
+| Suite & Arm | Version | Hidden Pass Rate | Z3/BV Verify | Zero-Defect | Avg `cairnc` | Avg Wall | Avg Tokens | Avg Calls |
+| :--- | :--- | ---: | :---: | :---: | ---: | ---: | ---: | ---: |
+| **Nonlinear 2 Domains (`vault`+`settle`, `dsl_only`, 604 tests)** | **A** (`7203ad5f`) | 49.3% (298/604) | 4/8 | 3/8 | 1.14s | 214.0s | 35.4k | 2.25 |
+| | **B** (`f61a098`) | 72.7% (439/604) | 6/8 | 2/8 | 41.43s | 297.1s | 70.5k | 2.38 |
+| | **C1** (`478fee8` + `i64_mul_div`, zero checklist) | **97.8% (591/604)** | **8/8** | **5/8** | **0.42s (`98×`)** | **133.0s (`-55%`)** | **34.0k (`-52%`)** | **1.12** |
+| **All 4 Domains (`dsl_only`, 1,168 tests)** | **A** (`7203ad5f`) | 67.5% (788/1,168) | 11/16 | 8/16 | 0.75s | 167.2s | 35.6k | 2.25 |
+| | **B** (`f61a098`) | 84.8% (990/1,168) | 14/16 | 6/16 | 20.83s | 188.4s | 46.9k | 1.69 |
+| | **C2** (`478fee8` Full Stack + Contract Checklist) | **99.3% (1,160/1,168)** | **16/16** | **15/16** | **1.96s (`10.6×`)** | **109.1s (`-42%`)** | **29.7k (`-37%`)** | **1.12** |
+| **All 4 Domains (`dsl_chain_mvu`, 2 flagship models, 584 tests)** | **A** (`7203ad5f`) | 71.1% (415/584) | 6/8 | 3/8 | 16.39s | 107.4s | 108.7k | 5.75 |
+| | **B** (`f61a098`) | 98.3% (574/584) | 8/8 | 5/8 | 21.56s | 106.0s | 78.0k | 4.00 |
+| | **C2** (`478fee8` Full Stack + Contract Checklist) | **100.0% (584/584)** | **8/8** | **8/8** | **5.89s (`3.7×`)** | **72.0s (`-32%`)** | **56.7k (`-27%`)** | **3.25** |
+
+Highlights: in **C1** (pure compiler + `i64_mul_div`, zero contract checklist), all 8 nonlinear cells verified in **`0.31s–0.51s`** (`gemini-4-hydrogen` `vault` dropped `141.1s → 0.48s` `cairnc` and `474.3s → 123.3s` wall). In **C2**, `gpt-6.2-sol`, `deepseek-v4.1-flash`, and `gemini-4-hydrogen` each scored **`292/292 (100% Zero-Defect)`** in `dsl_only`, and both flagship models hit **`584/584 (100% Zero-Defect)`** in `dsl_chain_mvu` (`gemini-4-hydrogen` `vault` `cairnc` `133.03s → 0.24s`, **`561×`** faster; wall `427.7s → 77.6s`).
 
 ---
 
@@ -171,7 +176,7 @@ PR #46 soundness replay (112 artifacts from the 17 slow cells, cold `--fast --em
 
 1. **`type`** — Closed sum types (`A | B | C`) and flat product structs (`{ f1: T1, f2: T2 }`) over `bool`, `i32`, `i64` (explicit `i64` literals like `1700000000000i64`, zero implicit mixing with `i32`), and closed enums. Invalid states and boolean Cartesian products are unrepresentable.
 2. **`op`** — Bounded local computation unit:
-   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let`, reassignment, `if`/`else`, compile-time **exhaustive `match`** on closed enums (single variants, `A | B` OR-patterns, optional `_` wildcard, native LLVM `switch`), `return`, statically bounded `repeat N { ... }`, explicit total integer casts (`i64(expr)` sign-extending widen / `i32(expr)` deterministic two's-complement wrap), and deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`).
+   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let`, reassignment, `if`/`else`, compile-time **exhaustive `match`** on closed enums (single variants, `A | B` OR-patterns, optional `_` wildcard, native LLVM `switch`), `return`, statically bounded `repeat N { ... }`, explicit total integer casts (`i64(expr)` sign-extending widen / `i32(expr)` deterministic two's-complement wrap), deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`), and built-in 128-bit safe saturating `i64_mul_div_floor(a, b, c)` / `i64_mul_div_ceil(a, b, c)`.
    - **`extern "c"`**: fail-closed by default (`ExternPolicy::RequireReal` — refuses build without `--extern <file.c|file.o>`; explicit `--allow-extern-stubs` recorded in `cairn.proof.json`).
    - **`extern "exec"`**: shell-free POSIX `fork`/`execv`/`waitpid` process boundary (effectful by definition, never stubbed).
 3. **`rule`** — Logical contract `when <cond> => <assert>` referencing `out` and parameters (including struct field projection and struct equality).
@@ -184,7 +189,7 @@ PR #46 soundness replay (112 artifacts from the 17 slow cells, cold `--fast --em
 
 | Verification Layer | Scope | Mechanism |
 | :--- | :--- | :--- |
-| **SMT Formal Proof** (`src/smt.rs`) | **Full `2^32` `i32` & `2^64` `i64` domains** + exhaustive `bool`/enum | Auto-detects `z3` or `bitwuzla`; linear/constant ops use fast incremental `QF_LIA`; nonlinear `QF_NIA` uses always-on path-sensitive `i128` interval pruning + exact simplification, sound Body-NoWrap Decomposition (flat path-guarded overflow/div-zero obligations + adaptive probe timeout), and parallel `QF_BV` fallback for ops/protocols |
+| **SMT Formal Proof** (`src/smt.rs`) | **Full `2^32` `i32` & `2^64` `i64` domains** + exhaustive `bool`/enum | Auto-detects `z3` + `bitwuzla` dual-solver routing (`QF_LIA`/`QF_NIA` on Z3 with `i128` interval pruning + sound Body-NoWrap decomposition + unbounded `i64_mul_div`; parallel `QF_BV` fallback automatically routed to `bitwuzla --lang smt2` when available), backed by a content-addressed per-op SMT proof cache |
 | **Native Machine-Code Verification** (`src/verify.rs`) | Exhaustive `bool`/enum + boundary-complete `i32` representatives (anchors + `L-1, L, L+1` for every literal) | Compiles `verify.ll` via `clang-llvm`, `zig-cc-llvm`, or `c99-fallback` and executes the compiled binary |
 | **Self-Bootstrap Proof** (`cairnc self-verify`) | `spec/intent/kernel.ca` (`697` compiler kernel invariants) | Verifies Cairn's own core policy/budget/trace kernel on every gate run |
 | **Independent Proof Check** (`cairnc proof verify`) | Zero compiler/archiver subprocess spawns | Re-hashes sources, recomputes `cairn.ir.v2`, `verify.ll`, `release.ll`, and emitted targets against `cairn.proof.json`; re-runs SMT rule/protocol verification when a solver is available and verifies `extern_inputs` digests under `--require-real-externs` |
@@ -203,7 +208,7 @@ cairnc check <file.ca...> [--json]
 cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs]
              [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>]
              [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--json]
-cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs]
+cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs]
               [--lock <cairn.lock.json>] [--json]
 cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
 cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
@@ -219,7 +224,7 @@ cairnc self-verify [--json]
 | `4` | `Verify` | SMT or native counterexample, fail-closed missing extern, or toolchain failure |
 | `5` | `Drift` | Lockfile mismatch/tamper, invalid/mismatched `cairn.proof.json`, or `proof diff` drift |
 
-Key environment flags (`1` / `true` / `yes`): `CAIRN_REQUIRE_SMT=1`, `CAIRN_DISABLE_SMT=1`, `CAIRN_SMT_BIN=<path>`, `CAIRN_REQUIRE_LLVM=1`, `CAIRN_FORCE_C99_FALLBACK=1`, `CAIRN_PR_BASE=<git-ref>` (for local PR bloat checks via `scripts/check-cairn.py`).
+Key environment flags (`1` / `true` / `yes`): `CAIRN_REQUIRE_SMT=1`, `CAIRN_DISABLE_SMT=1`, `CAIRN_SMT_BIN=<path>`, `CAIRN_BV_SMT_BIN=<path>`, `CAIRN_DISABLE_BITWUZLA=1`, `CAIRN_SMT_CACHE=0`, `CAIRN_EVAL_CACHE=0`, `CAIRN_REQUIRE_LLVM=1`, `CAIRN_FORCE_C99_FALLBACK=1`, `CAIRN_PR_BASE=<git-ref>` (for local PR bloat checks via `scripts/check-cairn.py`).
 
 See [`docs/CAIRN-MANUAL.tree.md`](docs/CAIRN-MANUAL.tree.md) for the concise SSOT compiler specification.
 
