@@ -129,19 +129,21 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 - **PR #45 / #46 (Sound nonlinear SMT)** — Path-sensitive `i128` interval pruning + 100% sound Body-NoWrap decomposition (`when ∧ ¬(ob₁ ∧ … ∧ obₙ)`) + parallel `QF_BV` fallback + 1-rule `cairnc lint --check-total-rules` (112-artifact cold replay: **72/72** previously verified with **0 regressions**).
 - **PR #48 (Dual-solver & `< 10 ms` hot path)** — Automatic **Z3 + Bitwuzla** dual-solver routing (`QF_LIA/QF_NIA → Z3`, `QF_BV` fallback → `bitwuzla --lang smt2`), parallel content-addressed per-op `eval.rs` caching, and incremental single-op `cairnc verify --only-op <op|unit.op>`.
 - **PR #47 / #49 (128-bit safe `i64_mul_div_{floor,ceil}`)** — Deterministic, overflow-safe, saturating 128-bit `i64_mul_div_floor(a, b, c)` / `i64_mul_div_ceil(a, b, c)` across all 7 backends (LLVM `i128`, C99 `__int128` + portable `uint64_t` fallback, Rust `i128`, Go `math/bits`, TypeScript `BigInt`, Python `int`, `--fast` interpreter) and exact unbounded SMT `(div (* a b) c)` (`720` boundary vectors bit-identical; 1-line vault kernel proves cold in **`45.5 ms`**).
+- **PR #51 (Parallel totality, solver race & intra-op parallel `eval.rs`)** — Body-free `QF_LIA` parallel cached rule totality (`settlement` lint **`2,648 ms → 58 ms`**, `45.5×`) + 1-command `--require-total-rules` on `build`/`verify`, Z3 exact `QF_NIA` vs Bitwuzla `QF_BV` parallel cancellation race, top-level non-`push/pop` `QF_NIA` (`cairnx-exchange` cold **`7.0s → 2.5s`**), and intra-op parallel `eval.rs` (`rbac` `541,436` cases **`1,782 ms → 110.5 ms`**, `16.1×`).
+- **PR #52 (Anti-cheating `--contract <spec.ca>`)** — First-class external contract verification: lock immutable `type`s, `op` signatures, `rule`s, `trace`s, `budget` ceilings, and `protocol` invariants in a bodyless `spec.ca` while implementations author only op bodies, with SHA-256 `contracts` binding in `cairn.proof.json` verified independently by `cairnc proof verify`.
 - **Protocol BMC & totality lint** — Stateful `protocol` bounded model checking + 1-step unbounded induction (`examples/spawn-lease-protocol/lease_protocol.ca`).
 
-### Compiler Hot-Path & 1-Line `i64_mul_div` Microbenchmark (`478fee8`, release, median of 5)
+### Compiler Hot-Path & 1-Line `i64_mul_div` Microbenchmark (`2a519c0`, release, median of 5)
 
 | Target | Cold `--fast` | Warm `--fast` | Warm `--only-op` |
 | :--- | ---: | ---: | ---: |
 | 1-line `i64_mul_div` vault kernel (`preview_deposit` / `withdraw` / `signed`) | **45.5 ms** | **6.9 ms** | **4.1 ms** |
 | `spec/intent/kernel.ca` (`697` self-bootstrap invariants) | **77.8 ms** | **9.6 ms** | **7.4 ms** |
-| `examples/cairnx-exchange/kernel/*.ca` (5-unit DAG, `88,109` cases) | 6,924.5 ms | **45.6 ms** (`119×` vs cold `clang`) | **9.0 ms** |
+| `examples/cairnx-exchange/kernel/*.ca` (5-unit DAG, `86,317` cases) | **2,496.9 ms** (`2.8×` vs `478fee8`) | **45.6 ms** (`119×` vs cold `clang`) | **9.0 ms** |
 
 112-artifact cold replay on historical slow `.ca` rounds (`f61a098` → `478fee8` Z3+Bitwuzla): **72/72** previously verified = **0 regressions**, **16/31** old timeouts now verify (**12** in `< 1s`), `< 1s` verified artifacts rose **49 → 65**, total cold time dropped **1,423.2s → 813.2s** (`1.75×`).
 
-### Controlled Multi-Model A → B → C Benchmark (MD5-Locked 292 V2 Hidden Adversarial Tests)
+### Controlled Multi-Model A → B → C → D Benchmark (MD5-Locked 292 V2 Hidden Adversarial Tests)
 
 Across 4 hard non-closed-form domains (`vault_exploit_defense`, `settlement_8stage_chain`, `consensus_lease_protocol`, `rbac_evolution_regression`; gold `292/292`, naive `53/292`) and 4 frontier models (`gpt-6.2-sol`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`, `gemini-4-hydrogen`):
 
@@ -152,12 +154,13 @@ Across 4 hard non-closed-form domains (`vault_exploit_defense`, `settlement_8sta
 | | **C1** (`478fee8` + `i64_mul_div`, zero checklist) | **97.8% (591/604)** | **8/8** | **5/8** | **0.42s (`98×`)** | **133.0s (`-55%`)** | **34.0k (`-52%`)** | **1.12** |
 | **All 4 Domains (`dsl_only`, 1,168 tests)** | **A** (`7203ad5f`) | 67.5% (788/1,168) | 11/16 | 8/16 | 0.75s | 167.2s | 35.6k | 2.25 |
 | | **B** (`f61a098`) | 84.8% (990/1,168) | 14/16 | 6/16 | 20.83s | 188.4s | 46.9k | 1.69 |
-| | **C2** (`478fee8` Full Stack + Contract Checklist) | **99.3% (1,160/1,168)** | **16/16** | **15/16** | **1.96s (`10.6×`)** | **109.1s (`-42%`)** | **29.7k (`-37%`)** | **1.12** |
+| | **C2** (`478fee8` + prose checklist) | 99.3% (1,160/1,168) | 16/16 | 15/16 | 1.96s | 109.1s | 29.7k | 1.12 |
+| | **D** (`2a519c0` `--contract` + `--require-total-rules`) | **100.0% (1,168/1,168)** | **16/16 (`proof` 16/16)** | **16/16** | **0.32s (`64×` vs B)** | **61.8s (`-67%` vs B)** | **21.0k (`-55%` vs B)** | **1.00 (0 repairs)** |
 | **All 4 Domains (`dsl_chain_mvu`, 2 flagship models, 584 tests)** | **A** (`7203ad5f`) | 71.1% (415/584) | 6/8 | 3/8 | 16.39s | 107.4s | 108.7k | 5.75 |
 | | **B** (`f61a098`) | 98.3% (574/584) | 8/8 | 5/8 | 21.56s | 106.0s | 78.0k | 4.00 |
-| | **C2** (`478fee8` Full Stack + Contract Checklist) | **100.0% (584/584)** | **8/8** | **8/8** | **5.89s (`3.7×`)** | **72.0s (`-32%`)** | **56.7k (`-27%`)** | **3.25** |
+| | **C2** (`478fee8` Full Stack) | **100.0% (584/584)** | **8/8** | **8/8** | **5.89s (`3.7×`)** | **72.0s (`-32%`)** | **56.7k (`-27%`)** | **3.25** |
 
-Highlights: in **C1** (pure compiler + `i64_mul_div`, zero contract checklist), all 8 nonlinear cells verified in **`0.31s–0.51s`** (`gemini-4-hydrogen` `vault` dropped `141.1s → 0.48s` `cairnc` and `474.3s → 123.3s` wall). In **C2**, `gpt-6.2-sol`, `deepseek-v4.1-flash`, and `gemini-4-hydrogen` each scored **`292/292 (100% Zero-Defect)`** in `dsl_only`, and both flagship models hit **`584/584 (100% Zero-Defect)`** in `dsl_chain_mvu` (`gemini-4-hydrogen` `vault` `cairnc` `133.03s → 0.24s`, **`561×`** faster; wall `427.7s → 77.6s`).
+Highlights: with **Arm D (`--contract <spec.ca> --fast --require-total-rules`)**, all **4 frontier models across all 4 hard domains** achieved **`1,168/1,168 (100.0% Zero-Defect)`**, **`16/16` first-try 1-shot (`0.00` repairs)**, **`16/16` `cairnc proof verify`**, **`0.13s–0.91s` `cairnc`** (avg `0.32s`), and **`-28.4%`** authored LOC vs C2 (`gpt-6.2-sol` averaged **`24.1s`** wall / **`0.25s`** `cairnc` / **`9.4k`** tokens across all 4 domains).
 
 ---
 
@@ -203,12 +206,14 @@ Proofs must list `emitted_targets` (an empty list means no optional sources); ea
 ## CLI Contract & Environment Controls
 
 ```text
-cairnc lint <file.ca...> [--check-total-rules|--smt] [--json]
-cairnc check <file.ca...> [--json]
-cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs]
+cairnc lint <file.ca...> [--contract <spec.ca>] [--check-total-rules|--smt] [--json]
+cairnc check <file.ca...> [--contract <spec.ca>] [--json]
+cairnc build <file.ca...> --out <dir> [--contract <spec.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs]
              [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>]
-             [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--json]
-cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs]
+             [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--require-total-rules]
+             [--verify-emitted] [--json]
+cairnc verify <file.ca...> [--out <dir>] [--contract <spec.ca>] [--only-op <op|unit.op>]
+              [--require-total-rules] [--extern <file.c|file.o>] [--allow-extern-stubs]
               [--lock <cairn.lock.json>] [--json]
 cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
 cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
