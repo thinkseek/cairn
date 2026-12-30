@@ -1108,7 +1108,7 @@ fn lint(files: &[PathBuf], check_total_rules: bool) -> Result<Vec<LintWarning>, 
         prog_units.sort_by(|a, b| a.name.cmp(&b.name));
         for unit in prog_units {
             for op in &unit.ops {
-                if op.rules.len() < 2 || !op_is_smt_eligible(&prog, unit, op) {
+                if op.rules.is_empty() || !op_is_smt_eligible(&prog, unit, op) {
                     continue;
                 }
                 match check_op_rule_totality(&prog, unit, op, &solver) {
