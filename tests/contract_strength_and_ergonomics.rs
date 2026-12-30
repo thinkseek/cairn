@@ -311,6 +311,138 @@ fn if_expressions_desugar_cleanly_before_downstream_stages() {
     }
 }
 
+const SHORT_CIRCUIT_TRACE_CA: &str = r#"unit sc v1
+op helper() -> i32
+  budget auto
+{
+  return 1;
+}
+
+op guard_effect(flag: bool) -> i32
+  budget auto
+  rule when flag => out == 1
+  rule when !flag => out == 7
+  trace when !flag => forbid helper
+{
+  let x = if flag { helper() } else { 7 };
+  return x;
+}
+"#;
+
+#[test]
+fn if_expression_desugars_with_true_short_circuit() {
+    let dir = TempDir::new("short_circuit");
+    fs::write(dir.path().join("sc.ca"), SHORT_CIRCUIT_TRACE_CA).unwrap();
+    let build = run_cairnc(
+        dir.path(),
+        &["build", "sc.ca", "--out", "out", "--emit-rust", "--fast"],
+    );
+    assert_eq!(build.status.code(), Some(0), "{}", combined(&build));
+    let unit = parse_unit(SHORT_CIRCUIT_TRACE_CA).expect("parse");
+    let prog = check_program(vec![unit]).expect("check");
+    let guard = prog.find_op("sc.guard_effect").expect("guard op");
+    let OpBody::Native(stmts) = &guard.body else {
+        panic!("expected native body");
+    };
+    let init = stmts
+        .iter()
+        .find_map(|s| match s {
+            Stmt::Let { name, expr, .. } if name == "x" => Some(expr),
+            _ => None,
+        })
+        .expect("let x");
+    assert!(
+        matches!(init, Expr::Int(0)),
+        "let must be zero-initialized before the branch, got {init:?}"
+    );
+    let if_stmt = stmts
+        .iter()
+        .find_map(|s| match s {
+            Stmt::If {
+                cond: Expr::Ident(c),
+                then_body,
+                else_body,
+                ..
+            } if c == "flag" => Some((then_body, else_body)),
+            _ => None,
+        })
+        .expect("if flag");
+    assert!(
+        if_stmt.0.iter().any(|s| matches!(s, Stmt::Assign { .. })),
+        "then branch must assign x"
+    );
+    assert!(
+        if_stmt.1.iter().any(|s| matches!(s, Stmt::Assign { .. })),
+        "else branch must assign x"
+    );
+}
+
+const MATCH_ARM_IF_CA: &str = r#"unit mi v1
+type E = A | B
+
+op pick(e: E, x: i32) -> i32
+  budget auto
+  rule when e == E.A && x > 0 => out == x
+  rule when e == E.A && x <= 0 => out == 0
+  rule when e == E.B => out == 7
+{
+  match e {
+    E.A => {
+      let y = if x > 0 { x } else { 0 };
+      return y;
+    }
+    E.B => {
+      return 7;
+    }
+  }
+}
+"#;
+
+#[test]
+fn if_expression_inside_match_arm_desugars_and_builds() {
+    let dir = TempDir::new("match_arm_if");
+    fs::write(dir.path().join("mi.ca"), MATCH_ARM_IF_CA).unwrap();
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "mi.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+        ],
+    );
+    assert_eq!(build.status.code(), Some(0), "{}", combined(&build));
+    for artifact in [
+        "cairn_verified.rs",
+        "cairn_verified.go",
+        "cairn_verified.ts",
+        "cairn_verified.py",
+    ] {
+        assert!(
+            dir.path().join("out").join(artifact).is_file(),
+            "missing {artifact}"
+        );
+    }
+    let unit = parse_unit(MATCH_ARM_IF_CA).expect("parse");
+    let prog = check_program(vec![unit]).expect("check");
+    for unit in &prog.units {
+        for op in &unit.ops {
+            if let OpBody::Native(stmts) = &op.body {
+                assert_let_types_concrete(stmts);
+                assert!(
+                    matches!(stmts.first(), Some(Stmt::Match { arms, .. }) if matches!(
+                        arms[0].body.first(),
+                        Some(Stmt::Let { expr: Expr::Int(0), .. })
+                    )),
+                    "match arm if-expression must desugar to zero-init let"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn if_expression_error_cases_are_crisp() {
     let dir = TempDir::new("if_errors");

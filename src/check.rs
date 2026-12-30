@@ -1824,12 +1824,49 @@ pub fn resolved_type_to_type_ref(ty: &ResolvedType) -> TypeRef {
 }
 
 fn unpack_if_expr(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
-    match expr {
-        Expr::Call { callee, args } if callee == "__cairn_if" && args.len() == 3 => {
-            Some((&args[0], &args[1], &args[2]))
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    (callee == "__cairn_if" && args.len() == 3).then(|| (&args[0], &args[1], &args[2]))
+}
+
+fn zero_expr_for(prog: &ResolvedProgram, unit: &Unit, ty: &ResolvedType) -> Result<Expr, String> {
+    Ok(match ty {
+        ResolvedType::Bool => Expr::Bool(false),
+        ResolvedType::I32 => Expr::Int(0),
+        ResolvedType::I64 => Expr::Int64(0),
+        ResolvedType::Enum { unit: u, name } => {
+            let first = prog
+                .enums
+                .get(&(u.clone(), name.clone()))
+                .and_then(|v| v.first())
+                .ok_or_else(|| format!("empty enum `{u}.{name}`"))?
+                .clone();
+            Expr::Field {
+                base: Box::new(Expr::Ident(name.clone())),
+                field: first,
+            }
         }
-        _ => None,
-    }
+        ResolvedType::Struct { unit: u, name } => {
+            let decls = prog
+                .structs
+                .get(&(u.clone(), name.clone()))
+                .ok_or_else(|| format!("unknown struct `{u}.{name}`"))?;
+            let owner = prog.find_unit(u).unwrap_or(unit);
+            let fields = decls
+                .iter()
+                .map(|d| {
+                    let ft = prog.resolve_type(owner, &d.ty).map_err(|e| e.message())?;
+                    Ok((d.name.clone(), zero_expr_for(prog, owner, &ft)?))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Expr::StructLit {
+                name: name.clone(),
+                fields,
+                spread: None,
+            }
+        }
+    })
 }
 
 fn walk_expr(
@@ -1904,9 +1941,7 @@ impl<'a> IfDesugarer<'a> {
             .params
             .iter()
             .map(|p| {
-                let ty = prog.resolve_type(unit, &p.ty);
-                let ty =
-                    ty.map_err(|e| format!("{}:{}: {}", op.span.line, op.span.col, e.message()))?;
+                let ty = prog.resolve_type(unit, &p.ty).map_err(|e| e.message())?;
                 Ok((p.name.clone(), ty))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
@@ -1921,14 +1956,13 @@ impl<'a> IfDesugarer<'a> {
 
     fn infer_type(&self, expr: &Expr) -> Result<ResolvedType, String> {
         let mut flat = expr.clone();
-        let mut dummy = Vec::new();
         walk_expr(&mut flat, &mut |e| {
             while let Some((_, t, _)) = unpack_if_expr(e) {
                 *e = t.clone();
             }
             Ok(false)
         })?;
-        check_expr_collecting(self.prog, self.unit, &self.env, &flat, &mut dummy)
+        check_expr_collecting(self.prog, self.unit, &self.env, &flat, &mut Vec::new())
     }
 
     fn hoist_if(&mut self, expr: &Expr, prep: &mut Vec<Stmt>) -> Result<Expr, String> {
@@ -1936,13 +1970,14 @@ impl<'a> IfDesugarer<'a> {
         let ty = self.infer_type(expr)?;
         let temp = format!("__if_{}", self.next_if);
         self.next_if += 1;
-        let t = self.rewrite_expr(t, prep)?;
         let span = self.cur_span;
         let tref = resolved_type_to_type_ref(&ty);
-        prep.push(s_let(temp.clone(), tref, t, span));
+        let zero = zero_expr_for(self.prog, self.unit, &ty)?;
+        prep.push(s_let(temp.clone(), tref, zero, span));
         let cond = self.rewrite_expr(c, prep)?;
+        let tb = self.branch(Branch::Assign(&temp), t)?;
         let eb = self.branch(Branch::Assign(&temp), e)?;
-        prep.push(s_if(cond, Vec::new(), eb, span));
+        prep.push(s_if(cond, tb, eb, span));
         Ok(Expr::Ident(temp))
     }
 
@@ -1961,46 +1996,25 @@ impl<'a> IfDesugarer<'a> {
 
     fn branch(&mut self, target: Branch<'_>, expr: &Expr) -> Result<Vec<Stmt>, String> {
         let span = self.cur_span;
+        let mut prep = Vec::new();
         if let Some((c, t, e)) = unpack_if_expr(expr) {
-            let mut prep = Vec::new();
             let cond = self.rewrite_expr(c, &mut prep)?;
             let tb = self.branch(target, t)?;
             let eb = self.branch(target, e)?;
             prep.push(s_if(cond, tb, eb, span));
             return Ok(prep);
         }
-        let mut prep = Vec::new();
         let expr = self.rewrite_expr(expr, &mut prep)?;
         let st = match target {
-            Branch::Assign(name) => {
-                let n = name.to_string();
-                Stmt::Assign {
-                    name: n,
-                    expr,
-                    span,
-                }
-            }
+            Branch::Assign(name) => Stmt::Assign {
+                name: name.to_string(),
+                expr,
+                span,
+            },
             Branch::Return => Stmt::Return { expr, span },
         };
         prep.push(st);
         Ok(prep)
-    }
-
-    fn root_if(
-        &mut self,
-        expr: &Expr,
-        target: Branch<'_>,
-        out: &mut Vec<Stmt>,
-    ) -> Result<bool, String> {
-        let Some((c, t, e)) = unpack_if_expr(expr) else {
-            return Ok(false);
-        };
-        let cond = self.rewrite_expr(c, out)?;
-        let tb = self.branch(target, t)?;
-        let eb = self.branch(target, e)?;
-        let span = self.cur_span;
-        out.push(s_if(cond, tb, eb, span));
-        Ok(true)
     }
 
     fn desugar_block(&mut self, stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
@@ -2032,11 +2046,12 @@ impl<'a> IfDesugarer<'a> {
                 let tref = resolved_type_to_type_ref(&resolved);
                 let out_ty = if inferred { tref } else { ty.clone() };
                 if let Some((c, t, e)) = unpack_if_expr(expr) {
-                    let t = self.rewrite_expr(t, &mut out)?;
-                    out.push(s_let(name.clone(), out_ty, t, span));
+                    let zero = zero_expr_for(self.prog, self.unit, &resolved)?;
+                    out.push(s_let(name.clone(), out_ty, zero, span));
                     let cond = self.rewrite_expr(c, &mut out)?;
+                    let tb = self.branch(Branch::Assign(name), t)?;
                     let eb = self.branch(Branch::Assign(name), e)?;
-                    out.push(s_if(cond, Vec::new(), eb, span));
+                    out.push(s_if(cond, tb, eb, span));
                 } else {
                     let expr = self.rewrite_expr(expr, &mut out)?;
                     out.push(s_let(name.clone(), out_ty, expr, span));
@@ -2044,22 +2059,10 @@ impl<'a> IfDesugarer<'a> {
                 self.env.insert(name.clone(), resolved);
             }
             Stmt::Assign { name, expr, .. } => {
-                let is_if = self.root_if(expr, Branch::Assign(name), &mut out)?;
-                if !is_if {
-                    let expr = self.rewrite_expr(expr, &mut out)?;
-                    out.push(Stmt::Assign {
-                        name: name.clone(),
-                        expr,
-                        span,
-                    });
-                }
+                out.extend(self.branch(Branch::Assign(name), expr)?);
             }
             Stmt::Return { expr, .. } => {
-                let is_if = self.root_if(expr, Branch::Return, &mut out)?;
-                if !is_if {
-                    let expr = self.rewrite_expr(expr, &mut out)?;
-                    out.push(Stmt::Return { expr, span });
-                }
+                out.extend(self.branch(Branch::Return, expr)?);
             }
             Stmt::If {
                 cond,
@@ -2080,7 +2083,29 @@ impl<'a> IfDesugarer<'a> {
                     span,
                 });
             }
-            Stmt::Match { .. } => out.push(stmt.clone()),
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let scrutinee = self.rewrite_expr(scrutinee, &mut out)?;
+                let arms = arms
+                    .iter()
+                    .map(|arm| {
+                        self.cur_span = arm.span;
+                        Ok(MatchArm {
+                            patterns: arm.patterns.clone(),
+                            body: self.desugar_block(&arm.body)?,
+                            span: arm.span,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                out.push(Stmt::Match {
+                    scrutinee,
+                    arms,
+                    span: *span,
+                });
+            }
         }
         Ok(out)
     }

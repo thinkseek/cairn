@@ -1242,35 +1242,26 @@ fn lint(
         };
         let solver = required_solver(CliErrorKind::Check, required_by)?;
         let mut push_smt = |op: String, code: &'static str, title: &str, w: String| {
-            let msg = format!("{title}:\n{}", w.trim_end());
-            warnings.push(LintWarning {
-                op,
-                code,
-                message: msg,
-            });
+            let message = format!("{title}:\n{}", w.trim_end());
+            warnings.push(LintWarning { op, code, message });
         };
+        let smt_err = |e| CliError::new(CliErrorKind::Check, e);
         if check_total_rules {
-            let found = check_program_rule_totality(&prog, &solver)
-                .map_err(|e| CliError::new(CliErrorKind::Check, e))?;
-            for (op, w) in found {
-                push_smt(
-                    op,
-                    "uncovered_rule",
-                    "rule clauses do not cover all inputs; uncovered witness",
-                    w,
-                );
+            let (code, title) = (
+                "uncovered_rule",
+                "rule clauses do not cover all inputs; uncovered witness",
+            );
+            for (op, w) in check_program_rule_totality(&prog, &solver).map_err(smt_err)? {
+                push_smt(op, code, title, w);
             }
         }
         if check_contract_strength {
-            let found = check_program_contract_strength(&prog, &solver)
-                .map_err(|e| CliError::new(CliErrorKind::Check, e))?;
-            for (op, w) in found {
-                push_smt(
-                    op,
-                    "underconstrained_contract",
-                    "contract does not uniquely determine outputs; under-constrained witness",
-                    w,
-                );
+            let (code, title) = (
+                "underconstrained_contract",
+                "contract does not uniquely determine outputs; under-constrained witness",
+            );
+            for (op, w) in check_program_contract_strength(&prog, &solver).map_err(smt_err)? {
+                push_smt(op, code, title, w);
             }
         }
     }
@@ -1278,59 +1269,43 @@ fn lint(
 }
 
 fn required_solver(kind: CliErrorKind, flag: &str) -> Result<SmtSolver, CliError> {
-    find_smt_solver().ok_or_else(|| {
-        let msg = format!(
-            "SMT solver (`z3` or `bitwuzla`) is required for {flag} but none was found on PATH"
-        );
-        CliError::new(kind, msg)
-    })
+    let msg = format!(
+        "SMT solver (`z3` or `bitwuzla`) is required for {flag} but none was found on PATH"
+    );
+    find_smt_solver().ok_or_else(|| CliError::new(kind, msg))
 }
 
-fn require_strong_contracts_check(
+fn require_contract_check(
     prog: &ResolvedProgram,
     target: Option<(&Unit, &OpDecl)>,
+    strong: bool,
 ) -> Result<(), CliError> {
-    let solver = required_solver(CliErrorKind::Verify, "--require-strong-contracts")?;
-    let under = match target {
-        Some((u, o)) => check_op_contract_strength(prog, u, o, &solver)
-            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?
+    let flag = ["--require-total-rules", "--require-strong-contracts"][strong as usize];
+    let solver = required_solver(CliErrorKind::Verify, flag)?;
+    let err = |e| CliError::new(CliErrorKind::Verify, e);
+    let findings = match (strong, target) {
+        (true, Some((u, o))) => check_op_contract_strength(prog, u, o, &solver)
+            .map_err(err)?
             .map(|w| vec![(format!("{}.{}", u.name, o.name), w)])
             .unwrap_or_default(),
-        None => check_program_contract_strength(prog, &solver)
-            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?,
-    };
-    if under.is_empty() {
-        return Ok(());
-    }
-    let title = "UNDERCONSTRAINED CONTRACT: rule contract does not uniquely determine all outputs:";
-    let mut msg = String::from(title);
-    for (op, w) in under {
-        msg.push_str(&format!("\n  op: {op}\n{}", w.trim_end()));
-    }
-    Err(CliError::new(CliErrorKind::Verify, msg))
-}
-
-fn require_total_rules_check(
-    prog: &ResolvedProgram,
-    target: Option<(&Unit, &OpDecl)>,
-) -> Result<(), CliError> {
-    let solver = required_solver(CliErrorKind::Verify, "--require-total-rules")?;
-    let uncovered = match target {
-        Some((unit, op)) => check_op_rule_totality(prog, unit, op, &solver)
-            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?
-            .map(|w| vec![(format!("{}.{}", unit.name, op.name), w)])
+        (true, None) => check_program_contract_strength(prog, &solver).map_err(err)?,
+        (false, Some((u, o))) => check_op_rule_totality(prog, u, o, &solver)
+            .map_err(err)?
+            .map(|w| vec![(format!("{}.{}", u.name, o.name), w)])
             .unwrap_or_default(),
-        None => check_program_rule_totality(prog, &solver)
-            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?,
+        (false, None) => check_program_rule_totality(prog, &solver).map_err(err)?,
     };
-    if uncovered.is_empty() {
+    if findings.is_empty() {
         return Ok(());
     }
-    let mut msg = String::from("UNCOVERED RULE: rule clauses do not cover all inputs:");
-    for (op, witness) in uncovered {
+    let mut msg = String::from(match strong {
+        true => "UNDERCONSTRAINED CONTRACT: rule contract does not uniquely determine all outputs:",
+        false => "UNCOVERED RULE: rule clauses do not cover all inputs:",
+    });
+    for (op, w) in findings {
         msg.push_str(&format!("\n  op: {op}"));
-        if !witness.trim().is_empty() {
-            msg.push_str(&format!("\n{}", witness.trim_end()));
+        if !w.trim().is_empty() {
+            msg.push_str(&format!("\n{}", w.trim_end()));
         }
     }
     Err(CliError::new(CliErrorKind::Verify, msg))
@@ -1582,10 +1557,10 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             let (prog, source_digests, contract_digests, ir_sha256) =
                 load_and_check(&files, &contracts)?;
             if require_total_rules {
-                require_total_rules_check(&prog, None)?;
+                require_contract_check(&prog, None, false)?;
             }
             if require_strong_contracts {
-                require_strong_contracts_check(&prog, None)?;
+                require_contract_check(&prog, None, true)?;
             }
             let archive_path = out_dir.join("libcairn.a");
             let header_path = out_dir.join("cairn.h");
@@ -1732,18 +1707,18 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             let (prog, source_digests, contract_digests, ir_sha256) =
                 load_and_check(&files, &contracts)?;
             if require_total_rules && only_op.is_none() {
-                require_total_rules_check(&prog, None)?;
+                require_contract_check(&prog, None, false)?;
             }
             if require_strong_contracts && only_op.is_none() {
-                require_strong_contracts_check(&prog, None)?;
+                require_contract_check(&prog, None, true)?;
             }
             if let Some(target) = &only_op {
                 let (unit, op, qname) = resolve_only_op(&prog, target)?;
                 if require_total_rules {
-                    require_total_rules_check(&prog, Some((unit, op)))?;
+                    require_contract_check(&prog, Some((unit, op)), false)?;
                 }
                 if require_strong_contracts {
-                    require_strong_contracts_check(&prog, Some((unit, op)))?;
+                    require_contract_check(&prog, Some((unit, op)), true)?;
                 }
                 let eval_res = cairn::eval::verify_op_inproc(&prog, unit, op)
                     .map_err(|e| CliError::new(CliErrorKind::Verify, e));

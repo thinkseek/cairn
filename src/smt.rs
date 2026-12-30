@@ -2354,41 +2354,28 @@ impl<'a> SmtBuilder<'a> {
         result
     }
 
-    fn eval_stub(
-        &mut self,
-        unit: &Unit,
-        op: &OpDecl,
-        call_env: &BTreeMap<String, SmtVal>,
-    ) -> Result<SmtVal, String> {
+    fn eval_stub(&mut self, unit: &Unit, op: &OpDecl, env: &BTreeMap<String, SmtVal>) -> SmtVal {
         let ret_ty = self.prog.resolve_type(unit, &op.ret).expect("ret ty");
         let id = self.next_id;
         self.next_id += 1;
-        let v = {
-            let logic = self.logic;
-            let sym = format!("$stub${id}");
-            let mut w = SmtWriter::new(&mut self.decls, &mut self.caps);
-            declare_param(
-                self.prog,
-                unit,
-                &op.name,
-                &[sym],
-                &ret_ty,
-                logic,
-                &mut w,
-                None,
-            )?
+        let sym = format!("$stub${id}");
+        let mut w = SmtWriter::new(&mut self.decls, &mut self.caps);
+        let res = declare_param(self.prog, unit, &op.name, &[sym], &ret_ty, self.logic, &mut w, None);
+        let v = match res {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_error(e);
+                return self.default_val(&ret_ty);
+            }
         };
-        let mut renv = call_env.clone();
+        let mut renv = env.clone();
         renv.insert("out".to_string(), v.clone());
         for r in &op.rules {
-            let w = self.eval_expr(unit, &renv, &r.when);
-            let w = w.as_scalar().to_string();
-            let a = self.eval_expr(unit, &renv, &r.assert);
-            let a = a.as_scalar().to_string();
-            let imp = format!("(=> {w} {a})");
-            self.append_decl(&format!("(assert {imp})\n"));
+            let w = self.eval_expr(unit, &renv, &r.when).as_scalar().to_string();
+            let a = self.eval_expr(unit, &renv, &r.assert).as_scalar().to_string();
+            self.append_decl(&format!("(assert (=> {w} {a}))\n"));
         }
-        Ok(v)
+        v
     }
 
     fn eval_call_inner(
@@ -2427,17 +2414,7 @@ impl<'a> SmtBuilder<'a> {
             }
             pending.push(key);
             if cur_op.is_contract_stub {
-                match self.eval_stub(cur_unit, cur_op, &call_env) {
-                    Ok(v) => break (v, Vec::new()),
-                    Err(e) => {
-                        self.set_error(e);
-                        let ret_ty = self
-                            .prog
-                            .resolve_type(cur_unit, &cur_op.ret)
-                            .expect("ret ty");
-                        break (self.default_val(&ret_ty), Vec::new());
-                    }
-                }
+                break (self.eval_stub(cur_unit, cur_op, &call_env), Vec::new());
             }
             let tail = match &cur_op.body {
                 OpBody::Native(stmts) if stmts.len() == 1 => match &stmts[0] {
@@ -4884,26 +4861,31 @@ fn encode_contract_query(
         let b = decl("out_b", "__out_b", &rty, None)?;
         (a, b)
     };
-    let mut env_a = env.clone(); env_a.insert("out".to_string(), out_a.clone());
-    let mut env_b = env.clone(); env_b.insert("out".to_string(), out_b.clone());
+    let mut env_a = env.clone();
+    env_a.insert("out".to_string(), out_a.clone());
+    let mut env_b = env.clone();
+    env_b.insert("out".to_string(), out_b.clone());
     let mut cover = Vec::new();
     for r in &op.rules {
-        let pair = |b: &mut SmtBuilder, e: &BTreeMap<String, SmtVal>| {
+        let mut pair = |e: &BTreeMap<String, SmtVal>| {
             let w = b.eval_expr(unit, e, &r.when);
             let a = b.eval_expr(unit, e, &r.assert);
             (w.as_scalar().to_string(), a.as_scalar().to_string())
         };
-        let (wa, aa) = pair(&mut b, &env_a);
-        let (wb, ab) = pair(&mut b, &env_b);
+        let (wa, aa) = pair(&env_a);
+        let (wb, ab) = pair(&env_b);
         let _ = writeln!(b.decls, "(assert (=> {wa} {aa}))");
         let _ = writeln!(b.decls, "(assert (=> {wb} {ab}))");
         cover.push(wa);
     }
-    b.take_error().map_or(Ok(()), |e| Err(format!("SMT ENCODING ERROR: {e}")))?;
+    b.take_error()
+        .map_or(Ok(()), |e| Err(format!("SMT ENCODING ERROR: {e}")))?;
     let mut query = format!("{header}{}", b.decls);
     let _ = writeln!(query, "(assert (or false {}))", cover.join(" "));
-    let mut la = Vec::new(); collect_typed_val_leaves("out_a", &out_a, &mut la);
-    let mut lb = Vec::new(); collect_typed_val_leaves("out_b", &out_b, &mut lb);
+    let mut la = Vec::new();
+    let mut lb = Vec::new();
+    collect_typed_val_leaves("out_a", &out_a, &mut la);
+    collect_typed_val_leaves("out_b", &out_b, &mut lb);
     let mut diffs = Vec::new();
     for ((_, x, _), (_, y, _)) in la.iter().zip(&lb) {
         diffs.push(format!("(not (= {x} {y}))"));
@@ -4926,7 +4908,8 @@ fn contract_witness(
         let va = vals.get(sa).map(String::as_str).unwrap_or("?");
         let vb = vals.get(sb).map(String::as_str).unwrap_or("?");
         if va != vb {
-            diffs.push(format!("out{} ({va} vs {vb})", la.trim_start_matches("out_a")));
+            let la = la.trim_start_matches("out_a");
+            diffs.push(format!("out{la} ({va} vs {vb})"));
         }
     }
     let pw = format_witness(prog, stdout, params, &[]);
@@ -4947,28 +4930,25 @@ pub fn check_op_contract_strength(
     if op.rules.is_empty() || !op_is_smt_eligible(prog, unit, op) {
         return Ok(None);
     }
-    let mut memo = BTreeMap::new();
     let bvs = find_bv_solver(solver);
     let mut sol = solver;
-    let mut logic = op_preferred_logic(prog, unit, op, sol, &mut memo);
+    let mut logic = op_preferred_logic(prog, unit, op, sol, &mut BTreeMap::new());
     loop {
         let timeout = smt_timeout_ms();
         let (query, params, la, lb) = encode_contract_query(prog, unit, op, sol, logic, timeout)?;
         if smt_cache_get(sol, &query).is_some_and(|b| b.is_empty()) {
             return Ok(None);
         }
-        let raw = run_smt_solver_raw(sol, &query, timeout);
-        let raw = raw.map_err(|e| format!("{e} (contract strength `{}`)", op.name))?;
+        let raw = run_smt_solver_raw(sol, &query, timeout)
+            .map_err(|e| format!("{e} (contract strength `{}`)", op.name))?;
         let status = smt_statuses(&raw).into_iter().next().unwrap_or_default();
         if status == "unsat" {
             smt_cache_put(sol, &query, "");
             return Ok(None);
         }
         if status == "sat" {
-            let mut syms: Vec<&str> = Vec::new();
-            syms.extend(params.iter().map(|(_, s, _)| s.as_str()));
-            syms.extend(la.iter().map(|(_, s, _)| s.as_str()));
-            syms.extend(lb.iter().map(|(_, s, _)| s.as_str()));
+            let mut syms: Vec<&str> = params.iter().map(|(_, s, _)| s.as_str()).collect();
+            syms.extend(la.iter().chain(&lb).map(|(_, s, _)| s.as_str()));
             let q = format!("{query}(get-value ({}))\n", syms.join(" "));
             let out = run_smt_solver(sol, &q, timeout).unwrap_or_default();
             return Ok(Some(contract_witness(prog, &out, &params, &la, &lb)));
@@ -4989,22 +4969,24 @@ pub fn check_program_contract_strength(
     prog: &ResolvedProgram,
     solver: &SmtSolver,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut ops: Vec<_> = Vec::new();
-    for u in &prog.units {
-        for o in &u.ops {
-            if !o.rules.is_empty() {
-                ops.push((u, o));
-            }
-        }
-    }
+    let mut ops: Vec<_> = prog
+        .units
+        .iter()
+        .flat_map(|u| {
+            u.ops
+                .iter()
+                .filter(|o| !o.rules.is_empty())
+                .map(move |o| (u, o))
+        })
+        .collect();
     ops.sort_by(|a, b| (&a.0.name, &a.1.name).cmp(&(&b.0.name, &b.1.name)));
     let results = std::thread::scope(|scope| -> Result<Vec<Option<(String, String)>>, String> {
         let hs: Vec<_> = ops
             .iter()
             .map(|(u, o)| {
                 scope.spawn(move || {
-                    let r = check_op_contract_strength(prog, u, o, solver);
-                    r.map(|w| w.map(|w| (format!("{}.{}", u.name, o.name), w)))
+                    check_op_contract_strength(prog, u, o, solver)
+                        .map(|w| w.map(|w| (format!("{}.{}", u.name, o.name), w)))
                 })
             })
             .collect();
