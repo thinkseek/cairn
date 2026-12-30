@@ -825,6 +825,10 @@ impl ResolvedProgram {
     }
 }
 
+pub fn is_i64_mul_div_builtin(name: &str) -> bool {
+    matches!(name, "i64_mul_div_floor" | "i64_mul_div_ceil")
+}
+
 const C_RESERVED_ORDINARY: &[&str] = &[
     "main",
     "cairn_rt_reset",
@@ -2679,6 +2683,24 @@ fn check_expr_collecting(
                 .map_err(|err| err.message())
         }
         Expr::Call { callee, args } => {
+            if prog.resolve_callee(unit, callee).is_none() && is_i64_mul_div_builtin(callee) {
+                if args.len() != 3 {
+                    return Err(format!(
+                        "call to `{callee}` expected 3 args, got {}",
+                        args.len()
+                    ));
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let at = check_expr_collecting(prog, unit, env, arg, callees)?;
+                    if at != ResolvedType::I64 {
+                        return Err(format!(
+                            "arg {i} of `{callee}` expected `I64`, got `{}`",
+                            diag_type(&at)
+                        ));
+                    }
+                }
+                return Ok(ResolvedType::I64);
+            }
             let q = prog
                 .resolve_callee(unit, callee)
                 .ok_or_else(|| format!("unknown callee `{callee}` in unit `{}`", unit.name))?;
@@ -2959,6 +2981,10 @@ pub fn expr_budget(
                     steps: op.budget.steps,
                 };
                 total = total.checked_add(callee_cost, &unit.name, op_name)?;
+            } else if prog.resolve_callee(unit, callee).is_none()
+                && is_i64_mul_div_builtin(callee)
+            {
+                total = total.checked_add_steps(4, &unit.name, op_name)?;
             }
             Ok(total)
         }
@@ -3068,6 +3094,50 @@ pub fn program_uses_div_rem(prog: &ResolvedProgram) -> (bool, bool) {
     (div, rem)
 }
 
+/// Returns `(uses_floor, uses_ceil)` for unshadowed `i64_mul_div_floor` /
+/// `i64_mul_div_ceil` calls across native bodies, rules, and trace predicates.
+pub fn program_i64_mul_div_usage(prog: &ResolvedProgram) -> (bool, bool) {
+    fn record(prog: &ResolvedProgram, unit: &Unit, callee: &str, flags: &mut (bool, bool)) {
+        if prog.resolve_callee(unit, callee).is_some() {
+            return;
+        }
+        match callee {
+            "i64_mul_div_floor" => flags.0 = true,
+            "i64_mul_div_ceil" => flags.1 = true,
+            _ => {}
+        }
+    }
+    fn scan_traces(
+        prog: &ResolvedProgram,
+        unit: &Unit,
+        tr: &TraceClause,
+        flags: &mut (bool, bool),
+    ) {
+        if let TraceClause::When { cond, clauses, .. } = tr {
+            visit_expr_callees(cond, &mut |c| record(prog, unit, c, flags));
+            for c in clauses {
+                scan_traces(prog, unit, c, flags);
+            }
+        }
+    }
+    let mut flags = (false, false);
+    for u in &prog.units {
+        for op in &u.ops {
+            if let OpBody::Native(stmts) = &op.body {
+                visit_stmt_callees(stmts, &mut |c| record(prog, u, c, &mut flags));
+            }
+            for r in &op.rules {
+                visit_expr_callees(&r.when, &mut |c| record(prog, u, c, &mut flags));
+                visit_expr_callees(&r.assert, &mut |c| record(prog, u, c, &mut flags));
+            }
+            for tr in &op.traces {
+                scan_traces(prog, u, tr, &mut flags);
+            }
+        }
+    }
+    flags
+}
+
 /// True when any type declaration, op signature, binding, or literal in `prog` uses `i64`.
 pub fn program_uses_i64(prog: &ResolvedProgram) -> bool {
     fn expr_uses_i64(expr: &Expr) -> bool {
@@ -3085,7 +3155,9 @@ pub fn program_uses_i64(prog: &ResolvedProgram) -> bool {
             }
             | Expr::Field { base: expr, .. } => expr_uses_i64(expr),
             Expr::Binary { lhs, rhs, .. } => expr_uses_i64(lhs) || expr_uses_i64(rhs),
-            Expr::Call { args, .. } => args.iter().any(expr_uses_i64),
+            Expr::Call { callee, args } => {
+                is_i64_mul_div_builtin(callee) || args.iter().any(expr_uses_i64)
+            }
             Expr::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_uses_i64(e)),
         }
     }
@@ -3170,6 +3242,9 @@ pub(crate) fn resolve_nonscalar_expr_type<'a>(
         Expr::Ident(name) => lookup(name).cloned(),
         Expr::StructLit { name, .. } => prog.resolve_type(unit, &TypeRef::Named(name.clone())).ok(),
         Expr::Call { callee, .. } => {
+            if prog.resolve_callee(unit, callee).is_none() && is_i64_mul_div_builtin(callee) {
+                return Some(ResolvedType::I64);
+            }
             let (owner, idx) = prog.op_index.get(&prog.resolve_callee(unit, callee)?)?;
             let ou = prog.units.iter().find(|u| u.name == *owner)?;
             prog.resolve_type(ou, &ou.ops[*idx].ret).ok()

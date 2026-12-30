@@ -200,6 +200,11 @@ fn eligible_frame<'a>(
             crate::check::visit_expr_callees(&r.assert, &mut push);
         }
         for name in names {
+            if prog.resolve_callee(unit, &name).is_none()
+                && crate::check::is_i64_mul_div_builtin(&name)
+            {
+                continue;
+            }
             let resolved = prog.resolve_callee(unit, &name).and_then(|tq| {
                 let target = prog.find_op(&tq)?;
                 let (owner_name, _) = prog.op_index.get(&tq)?;
@@ -1003,6 +1008,34 @@ fn expr_references_ident(expr: &Expr, ident: &str) -> bool {
 const I32_RANGE: (i128, i128) = (i32::MIN as i128, i32::MAX as i128);
 const I64_RANGE: (i128, i128) = (i64::MIN as i128, i64::MAX as i128);
 
+fn smt_muldiv_bv_expr(is_ceil: bool, a: &str, b: &str, c: &str) -> String {
+    let zero = "#x00000000000000000000000000000000";
+    let one = "#x00000000000000000000000000000001";
+    let max = "#x00000000000000007fffffffffffffff";
+    let min = "#xffffffffffffffff8000000000000000";
+    let qn = if is_ceil {
+        "(bvneg n)"
+    } else {
+        "n"
+    };
+    let res = if is_ceil { "(bvneg fl)" } else { "fl" };
+    format!(
+        "(ite (= {c} #x0000000000000000) #x0000000000000000 \
+         (let ((n0 (bvmul ((_ sign_extend 64) {a}) ((_ sign_extend 64) {b}))) \
+                (c128 ((_ sign_extend 64) {c}))) \
+           (let ((negc (bvslt c128 {zero}))) \
+             (let ((n (ite negc (bvneg n0) n0)) \
+                   (d (ite negc (bvneg c128) c128))) \
+               (let ((qn {qn})) \
+                 (let ((q (bvsdiv qn d)) \
+                       (r (bvsrem qn d))) \
+                   (let ((fl (ite (and (bvslt qn {zero}) (not (= r {zero}))) (bvsub q {one}) q))) \
+                     (let ((res {res})) \
+                       (let ((cl (ite (bvsgt res {max}) {max} (ite (bvslt res {min}) {min} res)))) \
+                         ((_ extract 63 0) cl))))))))))"
+    )
+}
+
 fn seed_iv(map: &mut BTreeMap<String, (i128, i128)>, key: &str, val: &SmtVal) {
     match val {
         SmtVal::I32(s) | SmtVal::I64(s) => {
@@ -1070,9 +1103,62 @@ fn expr_is_lia(expr: &Expr) -> bool {
                 _ => true,
             }
         }
-        Expr::Call { args, .. } => args.iter().all(expr_is_lia),
+        Expr::Call { callee, args } => {
+            !crate::check::is_i64_mul_div_builtin(callee) && args.iter().all(expr_is_lia)
+        }
         Expr::StructLit { fields, .. } => fields.iter().all(|(_, e)| expr_is_lia(e)),
     }
+}
+
+fn floor_div_pos(n: i128, d: i128) -> i128 {
+    n.div_euclid(d)
+}
+
+fn ceil_div_pos(n: i128, d: i128) -> i128 {
+    -((-n).div_euclid(d))
+}
+
+/// Unclamped `[lo, hi]` interval for `floor/ceil(a * b / c)` when `c` has a
+/// known nonzero sign; `None` when operand bounds or divisor sign are unknown.
+fn muldiv_quotient_iv(
+    a: Option<(i128, i128)>,
+    b: Option<(i128, i128)>,
+    c: Option<(i128, i128)>,
+    ceil: bool,
+) -> Option<(i128, i128)> {
+    let (alo, ahi) = a?;
+    let (blo, bhi) = b?;
+    let (clo, chi) = c?;
+    let ps = [
+        alo.checked_mul(blo)?,
+        alo.checked_mul(bhi)?,
+        ahi.checked_mul(blo)?,
+        ahi.checked_mul(bhi)?,
+    ];
+    let mut nlo = *ps.iter().min()?;
+    let mut nhi = *ps.iter().max()?;
+    let (dlo, dhi);
+    if clo >= 1 {
+        dlo = clo;
+        dhi = chi;
+    } else if chi <= -1 {
+        let old_lo = nlo;
+        nlo = -nhi;
+        nhi = -old_lo;
+        dlo = -chi;
+        dhi = -clo;
+    } else {
+        return None;
+    }
+    let q = |n: i128, d: i128| {
+        if ceil {
+            ceil_div_pos(n, d)
+        } else {
+            floor_div_pos(n, d)
+        }
+    };
+    let qs = [q(nlo, dlo), q(nlo, dhi), q(nhi, dlo), q(nhi, dhi)];
+    Some((*qs.iter().min()?, *qs.iter().max()?))
 }
 
 fn stmts_are_lia(stmts: &[Stmt]) -> bool {
@@ -1674,6 +1760,11 @@ impl<'a> SmtBuilder<'a> {
             Expr::Cast { target, .. } => matches!(target, CastTarget::I64),
             Expr::Binary { lhs, .. } => self.expr_i64(unit, env, lhs),
             Expr::Call { callee, .. } => {
+                if self.prog.resolve_callee(unit, callee).is_none()
+                    && crate::check::is_i64_mul_div_builtin(callee)
+                {
+                    return true;
+                }
                 let (tu, to) = call_target(self.prog, unit, callee);
                 matches!(self.prog.resolve_type(tu, &to.ret), Ok(ResolvedType::I64))
             }
@@ -1754,6 +1845,28 @@ impl<'a> SmtBuilder<'a> {
                     _ => return Some(r),
                 };
                 Some(self.finish_iv(res.0, res.1, r))
+            }
+            Expr::Call { callee, args } => {
+                if self.prog.resolve_callee(unit, callee).is_none()
+                    && crate::check::is_i64_mul_div_builtin(callee)
+                {
+                    if args.len() != 3 {
+                        return None;
+                    }
+                    let a = self.iv_of_with(unit, env, ivs, &args[0]);
+                    let b = self.iv_of_with(unit, env, ivs, &args[1]);
+                    let c = self.iv_of_with(unit, env, ivs, &args[2]);
+                    return Some(
+                        match muldiv_quotient_iv(a, b, c, callee == "i64_mul_div_ceil") {
+                            Some((lo, hi)) => (
+                                lo.clamp(I64_RANGE.0, I64_RANGE.1),
+                                hi.clamp(I64_RANGE.0, I64_RANGE.1),
+                            ),
+                            None => I64_RANGE,
+                        },
+                    );
+                }
+                None
             }
             _ => None,
         }
@@ -2155,6 +2268,49 @@ impl<'a> SmtBuilder<'a> {
         callee: &str,
         args: &[Expr],
     ) -> SmtVal {
+        if self.prog.resolve_callee(unit, callee).is_none()
+            && crate::check::is_i64_mul_div_builtin(callee)
+        {
+            if self.error.is_some() {
+                return SmtVal::I64(self.i64_const(0));
+            }
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(self.eval_expr(unit, env, a).as_scalar().to_string());
+            }
+            if vals.len() != 3 {
+                self.set_error(format!("cairn builtin `{callee}` expects 3 arguments"));
+                return SmtVal::I64(self.i64_const(0));
+            }
+            let is_ceil = callee == "i64_mul_div_ceil";
+            let expr = if self.logic.is_int() {
+                let a_iv = self.iv_of_with(unit, env, &self.intervals, &args[0]);
+                let b_iv = self.iv_of_with(unit, env, &self.intervals, &args[1]);
+                let c_iv = self.iv_of_with(unit, env, &self.intervals, &args[2]);
+                let (a, b, c) = (&vals[0], &vals[1], &vals[2]);
+                if matches!(c_iv, Some((lo, _)) if lo >= 1) {
+                    let body = if is_ceil {
+                        format!("(div (+ (* {a} {b}) (- {c} 1)) {c})")
+                    } else {
+                        format!("(div (* {a} {b}) {c})")
+                    };
+                    match muldiv_quotient_iv(a_iv, b_iv, c_iv, is_ceil) {
+                        Some((lo, hi)) if lo >= I64_RANGE.0 && hi <= I64_RANGE.1 => body,
+                        _ => format!("(_clamp64 {body})"),
+                    }
+                } else {
+                    let f = if is_ceil {
+                        "_muldiv_ceil64"
+                    } else {
+                        "_muldiv_floor64"
+                    };
+                    format!("({f} {a} {b} {c})")
+                }
+            } else {
+                smt_muldiv_bv_expr(is_ceil, &vals[0], &vals[1], &vals[2])
+            };
+            return SmtVal::I64(self.def_i64(&expr));
+        }
         let saved = (
             self.collect_branches,
             self.path_cond.clone(),
@@ -2209,7 +2365,9 @@ impl<'a> SmtBuilder<'a> {
                 },
                 _ => None,
             };
-            if let Some(Expr::Call { callee: next_callee, args: next_args }) = tail {
+            if let Some(Expr::Call { callee: next_callee, args: next_args }) = tail
+                && self.prog.resolve_callee(cur_unit, next_callee).is_some()
+            {
                 let (next_unit, next_op) = call_target(self.prog, cur_unit, next_callee);
                 let mut next_env = BTreeMap::new();
                 for (p, a) in next_op.params.iter().zip(next_args) {
@@ -2767,7 +2925,10 @@ fn smt_header_for_logic(logic: SmtLogic) -> String {
              (define-fun _sdiv64 ((a Int) (b Int)) Int (ite (= b 0) 0 (ite (and (= a (- 9223372036854775808)) (= b (- 1))) (- 9223372036854775808) (ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) (ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))))\n\
              (define-fun _srem64 ((a Int) (b Int)) Int (ite (or (= b 0) (and (= a (- 9223372036854775808)) (= b (- 1)))) 0 (let ((ab (ite (> b 0) b (- b)))) (ite (>= a 0) (mod a ab) (- (mod (- a) ab))))))\n\
              (define-fun _sdiv64_nz ((a Int) (b Int)) Int (ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) (ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))\n\
-             (define-fun _srem64_nz ((a Int) (b Int)) Int (let ((ab (ite (> b 0) b (- b)))) (ite (>= a 0) (mod a ab) (- (mod (- a) ab)))))\n",
+             (define-fun _srem64_nz ((a Int) (b Int)) Int (let ((ab (ite (> b 0) b (- b)))) (ite (>= a 0) (mod a ab) (- (mod (- a) ab)))))\n\
+             (define-fun _clamp64 ((x Int)) Int (ite (> x 9223372036854775807) 9223372036854775807 (ite (< x (- 9223372036854775808)) (- 9223372036854775808) x)))\n\
+             (define-fun _muldiv_floor64 ((a Int) (b Int) (c Int)) Int (ite (= c 0) 0 (_clamp64 (ite (> c 0) (div (* a b) c) (div (- (* a b)) (- c))))))\n\
+             (define-fun _muldiv_ceil64 ((a Int) (b Int) (c Int)) Int (ite (= c 0) 0 (_clamp64 (ite (> c 0) (div (+ (* a b) (- c 1)) c) (div (+ (- (* a b)) (- (- c) 1)) (- c))))))\n",
         ),
     }
 }
