@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -687,6 +687,49 @@ fn run_smt_shard(
     out
 }
 
+fn race_op_nia_bv(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    z3: &SmtSolver,
+    bv: &SmtSolver,
+) -> Result<(), String> {
+    let cancel = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel();
+    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        for (idx, (solver, logic)) in [(z3, SmtLogic::Nia), (bv, SmtLogic::Bv)].into_iter().enumerate() {
+            let tx = tx.clone();
+            let cancel = &cancel;
+            scope.spawn(move || {
+                let res = verify_op_smt_exact(prog, unit, op, solver, logic, Some(cancel));
+                if res.is_ok() || res.as_ref().is_err_and(|e| is_fatal_op_err(e)) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                let _ = tx.send((idx, res));
+            });
+        }
+        drop(tx);
+        let mut out: Vec<Option<Result<(), String>>> = vec![None, None];
+        for _ in 0..2 {
+            if let Ok((idx, res)) = rx.recv() {
+                out[idx] = Some(res);
+            }
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("SMT race worker returned no result".to_string())))
+            .collect()
+    });
+    let mut it = results.into_iter();
+    let nia = it.next().unwrap_or_else(|| Err("SMT race missing Z3 result".to_string()));
+    let bv_res = it.next().unwrap_or_else(|| Err("SMT race missing BV result".to_string()));
+    match (nia, bv_res) {
+        (Err(e), _) if is_fatal_op_err(&e) => Err(e),
+        (_, Err(e)) if is_fatal_op_err(&e) => Err(e),
+        (Ok(()), _) | (_, Ok(())) => Ok(()),
+        (Err(e), _) => Err(e),
+    }
+}
+
 /// Verify one SMT fallback step; `QF_BV` steps route to the secondary
 /// bit-vector solver when available.
 fn run_smt_fallback(
@@ -701,30 +744,9 @@ fn run_smt_fallback(
     match (m, job) {
         (1, JobKind::Op { unit, op, .. }) => {
             if let Some(bv_solver) = bv {
-                let fast = smt_timeout_ms().min(1_500);
-                match verify_op_smt_with_logic_timeout(
-                    prog,
-                    unit,
-                    op,
-                    bv_solver,
-                    SmtLogic::Bv,
-                    fast,
-                ) {
-                    Ok(()) => return Ok(None),
-                    Err(e) if is_fatal_op_err(&e) => return Err(e),
-                    Err(_) => {}
-                }
-                return match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, false) {
-                    Ok(()) => Ok(None),
-                    Err(e) if is_fatal_op_err(&e) => Err(e),
-                    Err(e) => match verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv) {
-                        Ok(()) => Ok(None),
-                        Err(e2) if is_fatal_op_err(&e2) => Err(e2),
-                        Err(_) => Err(e),
-                    },
-                };
+                return race_op_nia_bv(prog, unit, op, solver, bv_solver).map(|()| None);
             }
-            match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, false) {
+            match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, None) {
                 Ok(()) => Ok(None),
                 Err(e) if is_fatal_op_err(&e) => Err(e),
                 Err(_) => verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None),
@@ -2939,6 +2961,7 @@ struct SmtScript {
     groups: Vec<Vec<String>>,
     use_probe: bool,
     bv_tactic: bool,
+    top_level: bool,
 }
 
 impl SmtScript {
@@ -3018,6 +3041,26 @@ fn build_plan_script(
             first = false;
         }
         let q_timeout = if script.use_probe { probe_timeout_ms(timeout_ms, solver) } else { timeout_ms };
+        if reset && script.top_level && !script.use_probe && !script.bv_tactic {
+            for group in &script.groups {
+                for q in group {
+                    if !first {
+                        out.push_str("(reset)\n");
+                    }
+                    out.push_str(&script.header);
+                    out.push_str(&script.decls);
+                    first = false;
+                    if !q.is_empty() {
+                        out.push_str(q);
+                        out.push('\n');
+                    }
+                    let _ = writeln!(out, "(set-option :timeout {q_timeout})");
+                    out.push_str("(check-sat)\n");
+                    queries += 1;
+                }
+            }
+            continue;
+        }
         for group in &script.groups {
             if group.is_empty() {
                 continue;
@@ -3183,6 +3226,7 @@ fn encode_op_smt(
             groups,
             use_probe: raw,
             bv_tactic: logic == SmtLogic::Bv,
+            top_level: logic == SmtLogic::Nia && !raw,
         },
         rules,
         branches,
@@ -3291,18 +3335,7 @@ fn verify_op_smt_with_logic(
     solver: &SmtSolver,
     logic: SmtLogic,
 ) -> Result<(), String> {
-    verify_op_smt_exact(prog, unit, op, solver, logic, false)
-}
-
-fn verify_op_smt_with_logic_timeout(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    op: &OpDecl,
-    solver: &SmtSolver,
-    logic: SmtLogic,
-    timeout_ms: u64,
-) -> Result<(), String> {
-    verify_op_smt_exact_timeout(prog, unit, op, solver, logic, false, Some(timeout_ms))
+    verify_op_smt_exact(prog, unit, op, solver, logic, None)
 }
 
 fn verify_op_smt_exact(
@@ -3311,30 +3344,16 @@ fn verify_op_smt_exact(
     op: &OpDecl,
     solver: &SmtSolver,
     logic: SmtLogic,
-    probe: bool,
-) -> Result<(), String> {
-    verify_op_smt_exact_timeout(prog, unit, op, solver, logic, probe, None)
-}
-
-fn verify_op_smt_exact_timeout(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    op: &OpDecl,
-    solver: &SmtSolver,
-    logic: SmtLogic,
-    probe: bool,
-    timeout_override: Option<u64>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let mut plan = encode_op_smt(prog, unit, op, logic, true, false)?;
-    if probe {
-        plan.script.use_probe = true;
-    }
-    let timeout_ms = timeout_override.unwrap_or_else(smt_timeout_ms);
+    plan.script.top_level = false;
+    let timeout_ms = smt_timeout_ms();
     let (text, _) = build_plan_script(solver, timeout_ms, &[&plan.script]);
     if smt_cache_get(solver, &text).is_some_and(|body| body.is_empty()) {
         return Ok(());
     }
-    let raw = run_smt_solver_raw(solver, &text, timeout_ms)
+    let raw = run_smt_solver_raw_cancel(solver, &text, timeout_ms, cancel)
         .map_err(|e| format!("{e} (while verifying `{}.{}`)", unit.name, op.name))?;
     let statuses = smt_statuses(&raw);
     finish_op_smt(prog, unit, op, solver, logic, &plan, &statuses)?;
@@ -3417,14 +3436,24 @@ fn recv_pipe_by_deadline(
     deadline: Instant,
     child: &mut Child,
     program: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let wait_for = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(wait_for) {
-        Ok(buf) => Ok(Some(buf)),
-        Err(RecvTimeoutError::Timeout) => Ok(None),
-        Err(RecvTimeoutError::Disconnected) => {
-            let _ = terminate_child(child);
-            Err(format!("`{program}` pipe reader panicked"))
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let wait_for = (deadline - now).min(Duration::from_millis(5));
+        match rx.recv_timeout(wait_for) {
+            Ok(buf) => return Ok(Some(buf)),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = terminate_child(child);
+                return Err(format!("`{program}` pipe reader panicked"));
+            }
         }
     }
 }
@@ -3440,12 +3469,25 @@ struct WatchedOutput {
 /// concurrently draining stdin, stdout, and stderr on detached threads.
 /// Pipes are drained before reaping the leader so `pgid == child.id()` stays
 /// reserved until any timeout-triggered group kill completes.
+#[cfg(test)]
 fn run_command_with_watchdog(
-    mut cmd: Command,
+    cmd: Command,
     stdin_data: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<WatchedOutput, String> {
+    run_command_with_watchdog_cancel(cmd, stdin_data, timeout, None)
+}
+
+fn run_command_with_watchdog_cancel(
+    mut cmd: Command,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<WatchedOutput, String> {
     let program = cmd.get_program().to_string_lossy().into_owned();
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(format!("`{program}` cancelled"));
+    }
     cmd.stdin(if stdin_data.is_some() {
         Stdio::piped()
     } else {
@@ -3506,23 +3548,31 @@ fn run_command_with_watchdog(
         })
     };
 
-    let Some(stdout) = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, &program)? else {
+    let Some(stdout) = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, &program, cancel)? else {
         return timeout_output(&mut child);
     };
-    let Some(stderr) = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, &program)? else {
+    let Some(stderr) = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, &program, cancel)? else {
         return timeout_output(&mut child);
     };
     // Keep the leader unreaped until stdin also reaches a terminal state so a
     // descendant holding stdin open cannot outlive the watchdog or risk PGID reuse.
     let stdin_err = if let Some(rx) = stdin_rx {
-        let wait_for = deadline.saturating_duration_since(Instant::now());
-        match rx.recv_timeout(wait_for) {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e),
-            Err(RecvTimeoutError::Timeout) => return timeout_output(&mut child),
-            Err(RecvTimeoutError::Disconnected) => {
-                let _ = terminate_child(&mut child);
-                return Err(format!("`{program}` stdin writer panicked"));
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return timeout_output(&mut child);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return timeout_output(&mut child);
+            }
+            match rx.recv_timeout((deadline - now).min(Duration::from_millis(5))) {
+                Ok(Ok(())) => break None,
+                Ok(Err(e)) => break Some(e),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    let _ = terminate_child(&mut child);
+                    return Err(format!("`{program}` stdin writer panicked"));
+                }
             }
         }
     } else {
@@ -3534,7 +3584,7 @@ fn run_command_with_watchdog(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 let now = Instant::now();
-                if now >= deadline {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || now >= deadline {
                     return timeout_output(&mut child);
                 }
                 std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
@@ -3561,12 +3611,22 @@ fn run_command_with_watchdog(
 }
 
 fn run_smt_solver_raw(solver: &SmtSolver, script: &str, timeout_ms: u64) -> Result<String, String> {
+    run_smt_solver_raw_cancel(solver, script, timeout_ms, None)
+}
+
+fn run_smt_solver_raw_cancel(
+    solver: &SmtSolver,
+    script: &str,
+    timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
     let (solver_budget_ms, watchdog) =
         batch_timeout_budgets(script, timeout_ms, solver.name);
-    let out = run_command_with_watchdog(
+    let out = run_command_with_watchdog_cancel(
         solver_command(solver, solver_budget_ms),
         Some(script.as_bytes()),
         watchdog,
+        cancel,
     )
     .map_err(|e| format!("SMT solver `{}`: {e}", solver.name))?;
     if out.timed_out {
@@ -4063,6 +4123,7 @@ fn encode_proto_smt(
             groups,
             use_probe: false,
             bv_tactic: logic == SmtLogic::Bv,
+            top_level: false,
         },
         checks,
         pre_syms,
@@ -4327,6 +4388,270 @@ fn verify_protocol_smt_with_logic(
     Ok(rec)
 }
 
+fn op_body_is_lia(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl, memo: &mut BTreeMap<String, bool>) -> bool {
+    let q = format!("{}.{}", unit.name, op.name);
+    if let Some(&v) = memo.get(&q) {
+        return v;
+    }
+    memo.insert(q.clone(), false);
+    let OpBody::Native(stmts) = &op.body else {
+        return false;
+    };
+    if !stmts_are_lia(stmts) {
+        return false;
+    }
+    let mut names = Vec::new();
+    crate::check::visit_stmt_callees(stmts, &mut |c| names.push(c.to_string()));
+    let mut ok = true;
+    for name in names {
+        let resolved = prog.resolve_callee(unit, &name).and_then(|cq| {
+            let cop = prog.find_op(&cq)?;
+            let (owner, _) = prog.op_index.get(&cq)?;
+            let cu = prog.units.iter().find(|u| &u.name == owner)?;
+            Some((cu, cop))
+        });
+        match resolved {
+            Some((cu, cop)) if op_body_is_lia(prog, cu, cop, memo) => {}
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    memo.insert(q, ok);
+    ok
+}
+
+fn whens_are_lia(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
+    let mut memo = BTreeMap::new();
+    for r in &op.rules {
+        if !expr_is_lia(&r.when) {
+            return false;
+        }
+        let mut names = Vec::new();
+        crate::check::visit_expr_callees(&r.when, &mut |c| names.push(c.to_string()));
+        for name in names {
+            let resolved = prog.resolve_callee(unit, &name).and_then(|cq| {
+                let cop = prog.find_op(&cq)?;
+                let (owner, _) = prog.op_index.get(&cq)?;
+                let cu = prog.units.iter().find(|u| &u.name == owner)?;
+                Some((cu, cop))
+            });
+            match resolved {
+                Some((cu, cop)) if op_body_is_lia(prog, cu, cop, &mut memo) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn totality_logic(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    lia_memo: &mut BTreeMap<String, bool>,
+) -> SmtLogic {
+    if op
+        .rules
+        .iter()
+        .any(|r| expr_references_ident(&r.when, "out"))
+    {
+        return op_preferred_logic(prog, unit, op, solver, lia_memo);
+    }
+    if solver.name != "z3" {
+        return SmtLogic::Bv;
+    }
+    if whens_are_lia(prog, unit, op) {
+        SmtLogic::Lia
+    } else {
+        SmtLogic::Nia
+    }
+}
+
+fn encode_op_totality_smt(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    logic: SmtLogic,
+) -> Result<OpSmtPlan, String> {
+    if op
+        .rules
+        .iter()
+        .any(|r| expr_references_ident(&r.when, "out"))
+    {
+        return encode_op_smt(prog, unit, op, logic, false, false);
+    }
+    let mut header = smt_header_for_logic(logic);
+    let mut param_leaves = Vec::new();
+    let mut env = BTreeMap::new();
+    let mut builder = SmtBuilder::new(prog, logic);
+    let op_label = format!("`{}.{}`", unit.name, op.name);
+    let op_err = |e: String| {
+        format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\n\
+             SMT ENCODING ERROR: {e} (while verifying {op_label})"
+        )
+    };
+    {
+        let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+        for p in &op.params {
+            let pty = prog.resolve_type(unit, &p.ty).expect("param ty");
+            let pval = declare_param(
+                prog,
+                unit,
+                &p.name,
+                std::slice::from_ref(&p.name),
+                &pty,
+                logic,
+                &mut w,
+                Some(&mut param_leaves),
+            )
+            .map_err(&op_err)?;
+            env.insert(p.name.clone(), pval);
+        }
+    }
+    let mut rules = Vec::with_capacity(op.rules.len());
+    for r in &op.rules {
+        let when_sym = builder
+            .eval_expr(unit, &env, &r.when)
+            .as_scalar()
+            .to_string();
+        if let Some(err) = builder.take_error() {
+            return Err(op_err(err));
+        }
+        rules.push((r.span.line, when_sym, String::new()));
+    }
+    Ok(OpSmtPlan {
+        script: SmtScript {
+            header,
+            decls: builder.decls,
+            groups: Vec::new(),
+            use_probe: false,
+            bv_tactic: logic == SmtLogic::Bv,
+            top_level: false,
+        },
+        rules,
+        branches: Vec::new(),
+        param_leaves,
+        out_leaves: Vec::new(),
+        raw_has_obligs: Vec::new(),
+    })
+}
+
+fn totality_query(solver: &SmtSolver, timeout_ms: u64, plan: &OpSmtPlan) -> String {
+    let whens: Vec<&str> = plan.rules.iter().map(|(_, w, _)| w.as_str()).collect();
+    let mut q = String::with_capacity(plan.script.header.len() + plan.script.decls.len() + 256);
+    q.push_str(&plan.script.header);
+    q.push_str(&plan.script.decls);
+    let _ = writeln!(q, "(assert (not (or {})))", whens.join(" "));
+    if solver.name == "z3" {
+        let _ = writeln!(q, "(set-option :timeout {timeout_ms})");
+        q.push_str("(check-sat-using (then simplify solve-eqs smt))\n");
+    } else {
+        emit_check_sat(&mut q, solver, timeout_ms);
+    }
+    q
+}
+
+struct TotalityJob<'a> {
+    unit: &'a Unit,
+    op: &'a OpDecl,
+    logic: SmtLogic,
+    plan: OpSmtPlan,
+    query: String,
+}
+
+type TotalityOutcome = (usize, Result<Option<String>, String>);
+
+fn finish_totality_status(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+    job: &TotalityJob<'_>,
+    status: &str,
+    timeout_ms: u64,
+) -> Result<Option<String>, String> {
+    match status {
+        "unsat" => {
+            smt_cache_put(solver, &job.query, "");
+            Ok(None)
+        }
+        "sat" => {
+            let syms: Vec<&str> = job
+                .plan
+                .param_leaves
+                .iter()
+                .map(|(_, s, _)| s.as_str())
+                .collect();
+            if syms.is_empty() {
+                return Ok(Some(String::new()));
+            }
+            let mut wq = job.query.clone();
+            let _ = writeln!(wq, "(get-value ({}))", syms.join(" "));
+            let witness_out = run_smt_solver(solver, &wq, timeout_ms).unwrap_or_default();
+            Ok(Some(format_witness(
+                prog,
+                &witness_out,
+                &job.plan.param_leaves,
+                &[],
+            )))
+        }
+        other => Err(format!(
+            "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{other}` for rule totality check of `{}.{}`; override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}",
+            solver.name,
+            job.logic.label(),
+            job.unit.name,
+            job.op.name
+        )),
+    }
+}
+
+fn run_totality_plan(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+    job: &TotalityJob<'_>,
+    timeout_ms: u64,
+) -> Result<Option<String>, String> {
+    let raw = run_smt_solver_raw(solver, &job.query, timeout_ms).map_err(|e| {
+        format!(
+            "{e} (while checking rule totality of `{}.{}`)",
+            job.unit.name, job.op.name
+        )
+    })?;
+    let status = smt_statuses(&raw).into_iter().next();
+    finish_totality_status(
+        prog,
+        solver,
+        job,
+        status.as_deref().unwrap_or("no status"),
+        timeout_ms,
+    )
+}
+
+fn run_op_totality_once(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Result<Option<String>, String> {
+    let plan = encode_op_totality_smt(prog, unit, op, logic)?;
+    let timeout_ms = smt_timeout_ms();
+    let query = totality_query(solver, timeout_ms, &plan);
+    if smt_cache_get(solver, &query).is_some_and(|b| b.is_empty()) {
+        return Ok(None);
+    }
+    let job = TotalityJob {
+        unit,
+        op,
+        logic,
+        plan,
+        query,
+    };
+    run_totality_plan(prog, solver, &job, timeout_ms)
+}
+
 /// Check whether all conditional `rule when` preconditions of `op` cover the
 /// full input domain (`>= 1` rule). Returns an uncovered counterexample
 /// witness string when the disjunction of preconditions is not total.
@@ -4340,7 +4665,7 @@ pub fn check_op_rule_totality(
         return Ok(None);
     }
     let mut memo = BTreeMap::new();
-    let logic = op_preferred_logic(prog, unit, op, solver, &mut memo);
+    let logic = totality_logic(prog, unit, op, solver, &mut memo);
     match run_op_totality_once(prog, unit, op, solver, logic) {
         Err(e) if logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
             let bv = find_bv_solver(solver);
@@ -4350,58 +4675,129 @@ pub fn check_op_rule_totality(
     }
 }
 
-fn run_op_totality_once(
+fn run_totality_shard(
     prog: &ResolvedProgram,
-    unit: &Unit,
-    op: &OpDecl,
     solver: &SmtSolver,
-    logic: SmtLogic,
-) -> Result<Option<String>, String> {
-    let plan = encode_op_smt(prog, unit, op, logic, false, false)?;
-    let whens: Vec<&str> = plan.rules.iter().map(|(_, w, _)| w.as_str()).collect();
-    let uncovered = format!("(not (or {}))", whens.join(" "));
-    let timeout_ms = smt_timeout_ms();
-    let mut q = String::with_capacity(plan.script.header.len() + plan.script.decls.len() + 256);
-    q.push_str(&plan.script.header);
-    q.push_str(&plan.script.decls);
-    let _ = writeln!(q, "(assert {uncovered})");
-    emit_check_sat(&mut q, solver, timeout_ms);
-    let raw = run_smt_solver_raw(solver, &q, timeout_ms).map_err(|e| {
-        format!(
-            "{e} (while checking rule totality of `{}.{}`)",
-            unit.name, op.name
-        )
-    })?;
-    let first = smt_statuses(&raw).into_iter().next();
-    match first.as_deref() {
-        Some("unsat") => Ok(None),
-        Some("sat") => {
-            let syms: Vec<&str> = plan
-                .param_leaves
-                .iter()
-                .map(|(_, s, _)| s.as_str())
-                .collect();
-            if syms.is_empty() {
-                return Ok(Some(String::new()));
+    jobs: &[TotalityJob<'_>],
+    shard: &[usize],
+    timeout_ms: u64,
+) -> Vec<TotalityOutcome> {
+    if solver.name == "z3" && shard.len() > 1 {
+        let mut combined = String::new();
+        for (pos, &ji) in shard.iter().enumerate() {
+            if pos > 0 {
+                combined.push_str("(reset)\n");
             }
-            let _ = writeln!(q, "(get-value ({}))", syms.join(" "));
-            let witness_out = run_smt_solver(solver, &q, timeout_ms).unwrap_or_default();
-            Ok(Some(format_witness(
-                prog,
-                &witness_out,
-                &plan.param_leaves,
-                &[],
-            )))
+            combined.push_str(&jobs[ji].query);
         }
-        other => Err(format!(
-            "SMT solver `{}` ({}, timeout={timeout_ms}ms) timed out or returned `{}` for rule totality check of `{}.{}`; override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}",
-            solver.name,
-            logic.label(),
-            other.unwrap_or("no status"),
-            unit.name,
-            op.name
-        )),
+        if let Ok(raw) = run_smt_solver_raw(solver, &combined, timeout_ms) {
+            let statuses = smt_statuses(&raw);
+            if statuses.len() == shard.len() {
+                return shard
+                    .iter()
+                    .zip(statuses)
+                    .map(|(&ji, status)| {
+                        (
+                            ji,
+                            finish_totality_status(prog, solver, &jobs[ji], &status, timeout_ms),
+                        )
+                    })
+                    .collect();
+            }
+        }
     }
+    shard
+        .iter()
+        .map(|&ji| (ji, run_totality_plan(prog, solver, &jobs[ji], timeout_ms)))
+        .collect()
+}
+
+/// Check rule-clause totality for every eligible op in `prog` in parallel
+/// (body-free `when`-only encoding, per-op SMT cache for proven-total ops,
+/// Z3 `(reset)` batching per shard). Returns deterministic sorted
+/// `(unit.op, uncovered_witness)` pairs.
+pub fn check_program_rule_totality(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+) -> Result<Vec<(String, String)>, String> {
+    let mut eligible: Vec<(&Unit, &OpDecl)> = Vec::new();
+    for unit in &prog.units {
+        for op in &unit.ops {
+            if !op.rules.is_empty() && op_is_smt_eligible(prog, unit, op) {
+                eligible.push((unit, op));
+            }
+        }
+    }
+    eligible.sort_by(|a, b| (&a.0.name, &a.1.name).cmp(&(&b.0.name, &b.1.name)));
+    let timeout_ms = smt_timeout_ms();
+    let mut lia_memo = BTreeMap::new();
+    let mut jobs: Vec<TotalityJob<'_>> = Vec::new();
+    for (unit, op) in eligible {
+        let logic = totality_logic(prog, unit, op, solver, &mut lia_memo);
+        let plan = encode_op_totality_smt(prog, unit, op, logic)?;
+        let query = totality_query(solver, timeout_ms, &plan);
+        if smt_cache_get(solver, &query).is_some_and(|b| b.is_empty()) {
+            continue;
+        }
+        jobs.push(TotalityJob {
+            unit,
+            op,
+            logic,
+            plan,
+            query,
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(jobs.len());
+    let mut shards: Vec<Vec<usize>> = vec![Vec::new(); workers.max(1)];
+    let n_shards = shards.len();
+    for ji in 0..jobs.len() {
+        shards[ji % n_shards].push(ji);
+    }
+    let results: Vec<Vec<TotalityOutcome>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = shards
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|shard| {
+                    let jobs = &jobs;
+                    scope.spawn(move || run_totality_shard(prog, solver, jobs, shard, timeout_ms))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("totality worker thread panicked"))
+                .collect()
+        });
+    let mut ordered: Vec<TotalityOutcome> =
+        results.into_iter().flatten().collect();
+    ordered.sort_by_key(|(ji, _)| *ji);
+    let mut uncovered = Vec::new();
+    for (ji, res) in ordered {
+        let job = &jobs[ji];
+        let res = match res {
+            Err(e) if job.logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
+                let bv = find_bv_solver(solver);
+                run_op_totality_once(
+                    prog,
+                    job.unit,
+                    job.op,
+                    bv.as_ref().unwrap_or(solver),
+                    SmtLogic::Bv,
+                )
+            }
+            other => other,
+        };
+        if let Some(witness) = res? {
+            uncovered.push((format!("{}.{}", job.unit.name, job.op.name), witness));
+        }
+    }
+    uncovered.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(uncovered)
 }
 
 #[cfg(test)]
