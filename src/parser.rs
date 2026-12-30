@@ -9,6 +9,20 @@ pub fn parse_unit(src: &str) -> Result<Unit, String> {
         tokens,
         pos: 0,
         depth: 0,
+        contract: false,
+    };
+    p.parse_unit()
+}
+
+/// Parse an external contract `.ca` file: identical to [`parse_unit`] except a
+/// native `op` declaration may terminate with `;` instead of `{ ... }`.
+pub fn parse_contract_unit(src: &str) -> Result<Unit, String> {
+    let tokens = lex(src)?;
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        contract: true,
     };
     p.parse_unit()
 }
@@ -22,6 +36,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    contract: bool,
 }
 
 impl Parser {
@@ -87,6 +102,15 @@ impl Parser {
 
     fn eat_kw(&mut self, kw: &str) -> bool {
         if matches!(self.peek_kind(), TokenKind::Ident(s) if s == kw) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_semi(&mut self) -> bool {
+        if self.peek_kind() == &TokenKind::Semi {
             self.next();
             true
         } else {
@@ -391,6 +415,7 @@ impl Parser {
         let mut budget_auto = false;
         let mut traces = Vec::new();
         let mut rules = Vec::new();
+        let mut clause_semi = false;
 
         loop {
             if self.eat_kw("budget") {
@@ -406,19 +431,13 @@ impl Parser {
                 } else {
                     budget = Some(self.parse_budget()?);
                 }
-                if self.peek_kind() == &TokenKind::Semi {
-                    self.next();
-                }
+                clause_semi = self.eat_semi();
             } else if self.eat_kw("trace") {
                 traces.extend(self.parse_trace_list()?);
-                if self.peek_kind() == &TokenKind::Semi {
-                    self.next();
-                }
+                clause_semi = self.eat_semi();
             } else if self.eat_kw("rule") {
                 rules.push(self.parse_rule()?);
-                if self.peek_kind() == &TokenKind::Semi {
-                    self.next();
-                }
+                clause_semi = self.eat_semi();
             } else {
                 break;
             }
@@ -438,19 +457,16 @@ impl Parser {
             }
         })?;
 
+        let mut is_contract_stub = false;
         let body = match extern_abi.as_deref() {
             Some("c") => {
-                if self.peek_kind() == &TokenKind::Semi {
-                    self.next();
-                }
+                self.eat_semi();
                 OpBody::ExternC {
                     symbol: extern_target.unwrap_or_else(|| name.clone()),
                 }
             }
             Some("exec") => {
-                if self.peek_kind() == &TokenKind::Semi {
-                    self.next();
-                }
+                self.eat_semi();
                 let command = extern_target.ok_or_else(|| {
                     format!(
                         "{}:{}: `op extern \"exec\" {name}` requires `as \"<command>\"`",
@@ -459,10 +475,16 @@ impl Parser {
                 })?;
                 OpBody::ExternExec { command }
             }
-            _ => {
-                let stmts = self.parse_block()?;
-                OpBody::Native(stmts)
+            _ if self.contract && self.peek_kind() != &TokenKind::LBrace => {
+                if !(self.eat_semi() || clause_semi) {
+                    return Err(self.err(&format!(
+                        "expected `{{` or `;` after op `{name}` header"
+                    )));
+                }
+                is_contract_stub = true;
+                OpBody::Native(Vec::new())
             }
+            _ => OpBody::Native(self.parse_block()?),
         };
 
         Ok(OpDecl {
@@ -471,9 +493,11 @@ impl Parser {
             ret,
             budget,
             budget_auto,
+            budget_ceiling: None,
             traces,
             rules,
             body,
+            is_contract_stub,
             span,
         })
     }

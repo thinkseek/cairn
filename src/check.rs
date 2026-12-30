@@ -1050,7 +1050,175 @@ fn reject_builtin_decl_name(kind: &str, name: &str, span: Span) -> Result<(), St
     Ok(())
 }
 
+fn trace_clause_eq(a: &TraceClause, b: &TraceClause) -> bool {
+    match (a, b) {
+        (TraceClause::Forbid { target: x, .. }, TraceClause::Forbid { target: y, .. })
+        | (TraceClause::Require { target: x, .. }, TraceClause::Require { target: y, .. }) => {
+            x == y
+        }
+        (
+            TraceClause::Order {
+                first: af,
+                second: as_,
+                ..
+            },
+            TraceClause::Order {
+                first: bf,
+                second: bs,
+                ..
+            },
+        ) => af == bf && as_ == bs,
+        (
+            TraceClause::When {
+                cond: ac,
+                clauses: al,
+                ..
+            },
+            TraceClause::When {
+                cond: bc,
+                clauses: bl,
+                ..
+            },
+        ) => {
+            ac == bc
+                && al.len() == bl.len()
+                && al.iter().zip(bl).all(|(x, y)| trace_clause_eq(x, y))
+        }
+        _ => false,
+    }
+}
+
+/// Merge immutable external contract declarations into implementation units.
+/// Enforces identical types/signatures/protocol geometry and budget ceilings,
+/// and injects every contract rule, trace, and protocol invariant so a weakened
+/// or omitted implementation cannot bypass the contract.
+pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Result<(), String> {
+    for cu in contract_units {
+        let iu = impl_units.iter_mut().find(|u| u.name == cu.name).ok_or_else(|| {
+            format!(
+                "CONTRACT MISMATCH: missing unit `{}` required by contract",
+                cu.name
+            )
+        })?;
+        for ct in &cu.types {
+            let it = iu.types.iter().find(|t| t.name == ct.name).ok_or_else(|| {
+                format!(
+                    "CONTRACT MISMATCH: type `{}.{}` missing from implementation",
+                    cu.name, ct.name
+                )
+            })?;
+            if it.kind != ct.kind {
+                return Err(format!(
+                    "CONTRACT MISMATCH: type `{}.{}` differs from contract (variants/fields/order must match exactly)",
+                    cu.name, ct.name
+                ));
+            }
+        }
+        for cop in &cu.ops {
+            let iop = iu.ops.iter_mut().find(|o| o.name == cop.name).ok_or_else(|| {
+                format!(
+                    "CONTRACT MISMATCH: missing op `{}.{}` required by contract",
+                    cu.name, cop.name
+                )
+            })?;
+            if iop.is_contract_stub {
+                return Err(format!(
+                    "CONTRACT MISMATCH: op `{}.{}` has no implementation body",
+                    cu.name, cop.name
+                ));
+            }
+            if iop.params != cop.params || iop.ret != cop.ret {
+                return Err(format!(
+                    "CONTRACT MISMATCH: op `{}.{}` signature differs from contract",
+                    cu.name, cop.name
+                ));
+            }
+            if !cop.budget_auto {
+                if !iop.budget_auto
+                    && (iop.budget.mem_bytes > cop.budget.mem_bytes
+                        || iop.budget.steps > cop.budget.steps)
+                {
+                    return Err(format!(
+                        "CONTRACT MISMATCH: op `{}.{}` budget mem <= {}B, steps <= {} exceeds contract ceiling mem <= {}B, steps <= {}",
+                        cu.name,
+                        cop.name,
+                        iop.budget.mem_bytes,
+                        iop.budget.steps,
+                        cop.budget.mem_bytes,
+                        cop.budget.steps
+                    ));
+                }
+                iop.budget_ceiling = Some(match iop.budget_ceiling {
+                    Some(c) => Budget {
+                        mem_bytes: c.mem_bytes.min(cop.budget.mem_bytes),
+                        steps: c.steps.min(cop.budget.steps),
+                    },
+                    None => cop.budget,
+                });
+            }
+            for cr in &cop.rules {
+                if !iop
+                    .rules
+                    .iter()
+                    .any(|r| r.when == cr.when && r.assert == cr.assert)
+                {
+                    iop.rules.push(cr.clone());
+                }
+            }
+            for ct in &cop.traces {
+                if !iop.traces.iter().any(|t| trace_clause_eq(t, ct)) {
+                    iop.traces.push(ct.clone());
+                }
+            }
+        }
+        for cp in &cu.protocols {
+            if let Some(ip) = iu.protocols.iter_mut().find(|p| p.name == cp.name) {
+                if ip.state_ty != cp.state_ty
+                    || ip.init_op != cp.init_op
+                    || ip.step_ops != cp.step_ops
+                {
+                    return Err(format!(
+                        "CONTRACT MISMATCH: protocol `{}.{}` differs from contract (state/init/step)",
+                        cu.name, cp.name
+                    ));
+                }
+                if ip.bound < cp.bound {
+                    return Err(format!(
+                        "CONTRACT MISMATCH: protocol `{}.{}` bound {} is below contract bound {}",
+                        cu.name, cp.name, ip.bound, cp.bound
+                    ));
+                }
+                for inv in &cp.invariants {
+                    if let Some(existing) = ip.invariants.iter().find(|x| x.name == inv.name) {
+                        if existing.expr != inv.expr {
+                            return Err(format!(
+                                "CONTRACT MISMATCH: protocol `{}.{}` invariant `{}` differs from contract",
+                                cu.name, cp.name, inv.name
+                            ));
+                        }
+                    } else {
+                        ip.invariants.push(inv.clone());
+                    }
+                }
+            } else {
+                iu.protocols.push(cp.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
+    for unit in &units {
+        for op in &unit.ops {
+            if op.is_contract_stub {
+                return Err(format!(
+                    "contract stub op `{}` has no implementation body",
+                    op.name
+                ));
+            }
+        }
+    }
     let mut by_name: BTreeMap<String, Unit> = BTreeMap::new();
     for u in units {
         if by_name.contains_key(&u.name) {
@@ -1262,6 +1430,25 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
     //     callee-before-caller DAG order so every downstream IR/proof/LLVM
     //     artifact sees deterministic explicit tight budgets.
     materialize_auto_budgets(&mut prog)?;
+
+    // 2e. Enforce contract budget ceilings after `budget auto` materialization.
+    for u in &prog.units {
+        for op in &u.ops {
+            if let Some(ceiling) = op.budget_ceiling
+                && (op.budget.mem_bytes > ceiling.mem_bytes || op.budget.steps > ceiling.steps)
+            {
+                return Err(format!(
+                    "CONTRACT MISMATCH: op `{}.{}` budget mem <= {}B, steps <= {} exceeds contract ceiling mem <= {}B, steps <= {}",
+                    u.name,
+                    op.name,
+                    op.budget.mem_bytes,
+                    op.budget.steps,
+                    ceiling.mem_bytes,
+                    ceiling.steps
+                ));
+            }
+        }
+    }
 
     // 3. Validate types, bodies, rules, traces, effect containment, and budget conservation.
     for u in &prog.units {
