@@ -55,7 +55,7 @@ pub fn py_type_name(unit_name: &str, type_name: &str) -> String {
     py_module_name(format!("{}{}", rust_unit_prefix(unit_name), type_name))
 }
 
-const PY_RESERVED_TYPES: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case int bool str abs min max type id list dict set len range dataclass dataclasses enum IntEnum RuntimeError print object super Exception ValueError Enum tuple float bytes bytearray memoryview complex property staticmethod isinstance issubclass callable getattr setattr hasattr sorted reversed enumerate zip map filter sum any all chr ord hex oct bin divmod pow round slice format repr hash iter next open input vars dir globals locals eval exec compile builtins _cairn_i32 _cairn_i64 _cairn_i32_div _cairn_i32_rem _cairn_i64_div _cairn_i64_rem _cairn_enum _cairn_dataclasses _cairn_builtins mro";
+const PY_RESERVED_TYPES: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case int bool str abs min max type id list dict set len range dataclass dataclasses enum IntEnum RuntimeError print object super Exception ValueError Enum tuple float bytes bytearray memoryview complex property staticmethod isinstance issubclass callable getattr setattr hasattr sorted reversed enumerate zip map filter sum any all chr ord hex oct bin divmod pow round slice format repr hash iter next open input vars dir globals locals eval exec compile builtins _cairn_i32 _cairn_i64 _cairn_i32_div _cairn_i32_rem _cairn_i64_div _cairn_i64_rem _cairn_i64_mul_div_floor _cairn_i64_mul_div_ceil _cairn_enum _cairn_dataclasses _cairn_builtins mro";
 const PY_HELPERS: &[&str] = &[
     "_cairn_i32",
     "_cairn_i32_div",
@@ -63,6 +63,8 @@ const PY_HELPERS: &[&str] = &[
     "_cairn_i64",
     "_cairn_i64_div",
     "_cairn_i64_rem",
+    "_cairn_i64_mul_div_floor",
+    "_cairn_i64_mul_div_ceil",
     "_cairn_enum",
     "_cairn_dataclasses",
     "_cairn_builtins",
@@ -210,6 +212,7 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
 
     let uses_i64 = crate::check::program_uses_i64(prog);
     let (div32, rem32, div64, rem64) = crate::check::program_bodies_use_div_rem_by_width(prog);
+    let (muldiv_floor, muldiv_ceil) = crate::rust_emit::program_mul_div_intrinsics(prog);
     let mut global_names = BTreeSet::from(["_cairn_i32".to_string()]);
     if div32 {
         global_names.insert("_cairn_i32_div".to_string());
@@ -230,6 +233,14 @@ pub fn emit_py_module(prog: &ResolvedProgram) -> Result<String, String> {
     if rem64 {
         global_names.insert("_cairn_i64_rem".to_string());
         out.push_str("def _cairn_i64_rem(a: int, b: int) -> int:\n    if b == 0:\n        return 0\n    r = _cairn_builtins.abs(a) % _cairn_builtins.abs(b)\n    return -r if a < 0 else r\n\n");
+    }
+    if muldiv_floor {
+        global_names.insert("_cairn_i64_mul_div_floor".to_string());
+        out.push_str("def _cairn_i64_mul_div_floor(a: int, b: int, c: int) -> int:\n    if c == 0:\n        return 0\n    num = a * b\n    den = c\n    if den < 0:\n        num = -num\n        den = -den\n    q = num // den\n    if q < -9223372036854775808:\n        return -9223372036854775808\n    if q > 9223372036854775807:\n        return 9223372036854775807\n    return q\n\n");
+    }
+    if muldiv_ceil {
+        global_names.insert("_cairn_i64_mul_div_ceil".to_string());
+        out.push_str("def _cairn_i64_mul_div_ceil(a: int, b: int, c: int) -> int:\n    if c == 0:\n        return 0\n    num = a * b\n    den = c\n    if den < 0:\n        num = -num\n        den = -den\n    q = -((-num) // den)\n    if q < -9223372036854775808:\n        return -9223372036854775808\n    if q > 9223372036854775807:\n        return 9223372036854775807\n    return q\n\n");
     }
 
     let type_names = py_type_name_map(prog);
@@ -742,6 +753,18 @@ impl<'a> PyFnGen<'a> {
                 }
             }
             Expr::Call { callee, args } => {
+                let rendered: Vec<String> = args
+                    .iter()
+                    .map(|a| self.emit_expr(a, in_scope, var_types, PREC_TOP))
+                    .collect();
+                if self.prog.resolve_callee(self.unit, callee).is_none() {
+                    let f = match callee.as_str() {
+                        "i64_mul_div_floor" => "_cairn_i64_mul_div_floor",
+                        "i64_mul_div_ceil" => "_cairn_i64_mul_div_ceil",
+                        _ => panic!("checked callee"),
+                    };
+                    return format!("{f}({})", rendered.join(", "));
+                }
                 let q = self
                     .prog
                     .resolve_callee(self.unit, callee)
