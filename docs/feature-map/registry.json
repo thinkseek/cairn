@@ -225,6 +225,7 @@
         "tests/fast_emit_and_smt_cache.rs",
         "tests/lock_and_cli_hardening.rs",
         "tests/loop_units.rs",
+        "tests/nonlinear_smt_fast.rs",
         "tests/polyglot_emit.rs",
         "tests/proof_chain.rs",
         "tests/proof_hardening.rs",
@@ -368,7 +369,8 @@
         "tests/domain_examples.rs",
         "tests/ffi_golden.rs",
         "tests/ffi_struct_golden.rs",
-        "tests/i64_polyglot_smt.rs"
+        "tests/i64_polyglot_smt.rs",
+        "tests/nonlinear_smt_fast.rs"
       ],
       "relations": [
         {

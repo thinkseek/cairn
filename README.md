@@ -122,6 +122,36 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 
 ---
 
+## Recent Verification & Build Progress
+
+- **PR #43** — `budget auto` tight DAG bound inference (topological exact `mem`/`steps` materialization) plus actionable budget and SMT diagnostics (`TAUTOLOGICAL RULE` repair hint, minimal tight budget hint).
+- **PR #44** — `--fast` / `--no-native-lib` zero-`clang` in-process verified builds (representative-domain AST interpreter + SMT, `backend: "inproc-eval-smt"`, no `libcairn.a`) and a content-addressed per-op/protocol SMT proof cache (`61.4×` on `cairnx-exchange`, `16.6×` on `spec/intent/kernel.ca`).
+- **PR #45** — Sound Interval Pruning + Body-NoWrap SMT Decomposition for 64-bit nonlinear `QF_NIA`, parallel `QF_BV` fallback across ops and protocols, adaptive probe timeouts, and timeout hints: previously 46s-timeout nonlinear `mul_div` / settlement kernels now verify cold in `< 1s`.
+- **Protocol BMC & totality lint** — stateful `protocol` bounded model checking + 1-step unbounded induction (`examples/spawn-lease-protocol/lease_protocol.ca`) and `cairnc lint --check-total-rules` (now also catches 1-rule partial ops with an exact uncovered witness while passing 1-rule total ops).
+
+### PR #45 Cold SMT Benchmark (`--fast --emit-rust`, fresh cache, release)
+
+| Nonlinear 64-bit Kernel | Before (`cairn` SMT timeout) | After (cold release) |
+| :--- | :---: | :---: |
+| `gemini-4-hydrogen-medium/vault_exploit_defense/dsl_only/unit_round2.ca` | 46,834 ms TIMEOUT | **246 ms** |
+| `kimi-k3.1-pro/vault_exploit_defense/dsl_chain_mvu/link1_round2.ca` | 46,022 ms TIMEOUT | **223 ms** |
+| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round0.ca` | 46,779 ms TIMEOUT | **364 ms** |
+| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round1.ca` | 46,068 ms TIMEOUT | **167 ms** |
+| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round2.ca` | 46,107 ms TIMEOUT | **190 ms** |
+| `gemini-4-neon-medium/vault_exploit_defense/dsl_chain_mvu/link2_round3.ca` | 15,199 ms TIMEOUT | **499 ms** |
+
+### V2 Frontier Multi-Model Benchmark (Summary)
+
+| Dimension | Verified Result |
+| :--- | :--- |
+| Coverage | **6 frontier models × 4 hard domains × 292 hidden adversarial tests** |
+| Budget violations | **67 → 0** with `budget auto` tight inference |
+| `Chain-MVU` correctness (healthy models) | **96.9%–98.6%** hidden-test pass rate |
+| Z3 formal verification (healthy models) | **100%** verified |
+| `gpt-6.2-sol` vs `cairnc` wall-clock | **29.4s** hand-written vs **0.84s** `cairn` verified build |
+
+---
+
 ## Where Cairn Shines vs. Non-Goals
 
 | Sweet Spot (Use Cairn) | Non-Goals (Keep in Host Language) |
@@ -150,7 +180,7 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 
 | Verification Layer | Scope | Mechanism |
 | :--- | :--- | :--- |
-| **SMT Formal Proof** (`src/smt.rs`) | **Full `2^32` `i32` & `2^64` `i64` domains** + exhaustive `bool`/enum | Auto-detects `z3` or `bitwuzla`; linear/constant ops use fast incremental `QF_LIA`, nonlinear variable ops automatically fall back to `QF_BV` |
+| **SMT Formal Proof** (`src/smt.rs`) | **Full `2^32` `i32` & `2^64` `i64` domains** + exhaustive `bool`/enum | Auto-detects `z3` or `bitwuzla`; linear/constant ops use fast incremental `QF_LIA`; nonlinear `QF_NIA` uses always-on path-sensitive `i128` interval pruning + exact simplification, sound Body-NoWrap Decomposition (flat path-guarded overflow/div-zero obligations + adaptive probe timeout), and parallel `QF_BV` fallback for ops/protocols |
 | **Native Machine-Code Verification** (`src/verify.rs`) | Exhaustive `bool`/enum + boundary-complete `i32` representatives (anchors + `L-1, L, L+1` for every literal) | Compiles `verify.ll` via `clang-llvm`, `zig-cc-llvm`, or `c99-fallback` and executes the compiled binary |
 | **Self-Bootstrap Proof** (`cairnc self-verify`) | `spec/intent/kernel.ca` (`697` compiler kernel invariants) | Verifies Cairn's own core policy/budget/trace kernel on every gate run |
 | **Independent Proof Check** (`cairnc proof verify`) | Zero compiler/archiver subprocess spawns | Re-hashes sources, recomputes `cairn.ir.v2`, `verify.ll`, `release.ll`, and emitted targets against `cairn.proof.json`; re-runs SMT rule/protocol verification when a solver is available and verifies `extern_inputs` digests under `--require-real-externs` |
@@ -164,11 +194,11 @@ Proofs must list `emitted_targets` (an empty list means no optional sources); ea
 ## CLI Contract & Environment Controls
 
 ```text
-cairnc lint <file.ca...> [--json]
+cairnc lint <file.ca...> [--check-total-rules|--smt] [--json]
 cairnc check <file.ca...> [--json]
 cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs]
              [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>]
-             [--emit-ts] [--emit-py] [--emit-all] [--verify-emitted] [--json]
+             [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--json]
 cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs]
               [--lock <cairn.lock.json>] [--json]
 cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
