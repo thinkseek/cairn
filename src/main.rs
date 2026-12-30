@@ -28,8 +28,8 @@ use cairn::proof::{
 };
 use cairn::sha256::sha256_hex;
 use cairn::smt::{
-    ProtocolProofRecord, check_op_rule_totality, check_program_rule_totality, find_smt_solver,
-    verify_op_smt,
+    ProtocolProofRecord, SmtSolver, check_op_contract_strength, check_op_rule_totality,
+    check_program_contract_strength, check_program_rule_totality, find_smt_solver, verify_op_smt,
 };
 use cairn::verify::{
     BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
@@ -118,6 +118,7 @@ pub enum Command {
         contracts: Vec<PathBuf>,
         json: bool,
         check_total_rules: bool,
+        check_contract_strength: bool,
     },
     Check {
         files: Vec<PathBuf>,
@@ -134,6 +135,7 @@ pub enum Command {
         emit_targets: EmitTargets,
         fast: bool,
         require_total_rules: bool,
+        require_strong_contracts: bool,
         json: bool,
     },
     Verify {
@@ -145,6 +147,7 @@ pub enum Command {
         lock_path: Option<PathBuf>,
         only_op: Option<String>,
         require_total_rules: bool,
+        require_strong_contracts: bool,
         json: bool,
     },
     ProofDiff {
@@ -648,6 +651,8 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let mut emit_targets = EmitTargets::default();
     let mut fast = false;
     let mut check_total_rules = false;
+    let mut check_contract_strength = false;
+    let mut require_strong_contracts = false;
     let mut only_op = None;
     let build_flags = matches!(cmd, "build" | "verify");
     let mut i = 0;
@@ -712,6 +717,10 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             || (build_flags && arg == "--require-total-rules")
         {
             check_total_rules = true;
+        } else if cmd == "lint" && arg == "--check-contract-strength" {
+            check_contract_strength = true;
+        } else if build_flags && arg == "--require-strong-contracts" {
+            require_strong_contracts = true;
         } else if arg.starts_with('-') {
             return Err(unknown_flag_error(arg));
         } else {
@@ -721,7 +730,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         }
         i += 1;
     }
-    if files.is_empty() {
+    if files.is_empty() && (cmd != "lint" || contracts.is_empty()) {
         return Err(CliError::usage(format!(
             "no `.ca` input files provided\n{}",
             usage()
@@ -733,9 +742,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         ));
     }
     if !contracts.is_empty() && lock_path.is_some() {
-        return Err(CliError::usage(
-            "--contract cannot be combined with --lock",
-        ));
+        return Err(CliError::usage("--contract cannot be combined with --lock"));
     }
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
     Ok(match cmd {
@@ -744,6 +751,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             contracts,
             json,
             check_total_rules,
+            check_contract_strength,
         },
         "check" => Command::Check {
             files,
@@ -760,6 +768,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             emit_targets,
             fast,
             require_total_rules: check_total_rules,
+            require_strong_contracts,
             json,
         },
         _ => Command::Verify {
@@ -771,6 +780,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             lock_path,
             only_op,
             require_total_rules: check_total_rules,
+            require_strong_contracts,
             json,
         },
     })
@@ -1171,9 +1181,14 @@ fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
 fn lint(
     files: &[PathBuf],
     check_total_rules: bool,
+    check_contract_strength: bool,
     contracts: &[PathBuf],
 ) -> Result<Vec<LintWarning>, CliError> {
-    let (mut units, _, _) = load_units_with_contracts(files, contracts)?;
+    let mut units = if files.is_empty() {
+        load_contract_files(contracts)?.0
+    } else {
+        load_units_with_contracts(files, contracts)?.0
+    };
     // Retain source literals: `check_program` desugars `..base` into field copies.
     let prog = check_program(units.clone()).map_err(|e| CliError::new(CliErrorKind::Check, e))?;
     units.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1185,6 +1200,9 @@ fn lint(
             .find(|u| u.name == unit.name)
             .unwrap_or(unit);
         for op in &unit.ops {
+            if op.is_contract_stub {
+                continue;
+            }
             let OpBody::Native(body) = &op.body else {
                 continue;
             };
@@ -1216,55 +1234,78 @@ fn lint(
             lint_block(&prog, unit, body, &mut vars, &mut warn);
         }
     }
-    if check_total_rules {
-        let solver = find_smt_solver().ok_or_else(|| {
-            CliError::new(
-                CliErrorKind::Check,
-                "SMT solver (`z3` or `bitwuzla`) is required for --check-total-rules but none was found on PATH".to_string(),
-            )
-        })?;
-        for (op, witness) in check_program_rule_totality(&prog, &solver)
-            .map_err(|e| CliError::new(CliErrorKind::Check, e))?
-        {
-            warnings.push(LintWarning {
-                op,
-                code: "uncovered_rule",
-                message: format!(
-                    "rule clauses do not cover all inputs; uncovered witness:\n{}",
-                    witness.trim_end()
-                ),
-            });
+    if check_total_rules || check_contract_strength {
+        let required_by = match (check_total_rules, check_contract_strength) {
+            (true, true) => "--check-total-rules and --check-contract-strength",
+            (false, true) => "--check-contract-strength",
+            _ => "--check-total-rules",
+        };
+        let solver = required_solver(CliErrorKind::Check, required_by)?;
+        let mut push_smt = |op: String, code: &'static str, title: &str, w: String| {
+            let message = format!("{title}:\n{}", w.trim_end());
+            warnings.push(LintWarning { op, code, message });
+        };
+        let smt_err = |e| CliError::new(CliErrorKind::Check, e);
+        if check_total_rules {
+            let (code, title) = (
+                "uncovered_rule",
+                "rule clauses do not cover all inputs; uncovered witness",
+            );
+            for (op, w) in check_program_rule_totality(&prog, &solver).map_err(smt_err)? {
+                push_smt(op, code, title, w);
+            }
+        }
+        if check_contract_strength {
+            let (code, title) = (
+                "underconstrained_contract",
+                "contract does not uniquely determine outputs; under-constrained witness",
+            );
+            for (op, w) in check_program_contract_strength(&prog, &solver).map_err(smt_err)? {
+                push_smt(op, code, title, w);
+            }
         }
     }
     Ok(warnings)
 }
 
-fn require_total_rules_check(
+fn required_solver(kind: CliErrorKind, flag: &str) -> Result<SmtSolver, CliError> {
+    let msg = format!(
+        "SMT solver (`z3` or `bitwuzla`) is required for {flag} but none was found on PATH"
+    );
+    find_smt_solver().ok_or_else(|| CliError::new(kind, msg))
+}
+
+fn require_contract_check(
     prog: &ResolvedProgram,
     target: Option<(&Unit, &OpDecl)>,
+    strong: bool,
 ) -> Result<(), CliError> {
-    let solver = find_smt_solver().ok_or_else(|| {
-        CliError::new(
-            CliErrorKind::Verify,
-            "SMT solver (`z3` or `bitwuzla`) is required for --require-total-rules but none was found on PATH".to_string(),
-        )
-    })?;
-    let uncovered = match target {
-        Some((unit, op)) => check_op_rule_totality(prog, unit, op, &solver)
-            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?
-            .map(|w| vec![(format!("{}.{}", unit.name, op.name), w)])
+    let flag = ["--require-total-rules", "--require-strong-contracts"][strong as usize];
+    let solver = required_solver(CliErrorKind::Verify, flag)?;
+    let err = |e| CliError::new(CliErrorKind::Verify, e);
+    let findings = match (strong, target) {
+        (true, Some((u, o))) => check_op_contract_strength(prog, u, o, &solver)
+            .map_err(err)?
+            .map(|w| vec![(format!("{}.{}", u.name, o.name), w)])
             .unwrap_or_default(),
-        None => check_program_rule_totality(prog, &solver)
-            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?,
+        (true, None) => check_program_contract_strength(prog, &solver).map_err(err)?,
+        (false, Some((u, o))) => check_op_rule_totality(prog, u, o, &solver)
+            .map_err(err)?
+            .map(|w| vec![(format!("{}.{}", u.name, o.name), w)])
+            .unwrap_or_default(),
+        (false, None) => check_program_rule_totality(prog, &solver).map_err(err)?,
     };
-    if uncovered.is_empty() {
+    if findings.is_empty() {
         return Ok(());
     }
-    let mut msg = String::from("UNCOVERED RULE: rule clauses do not cover all inputs:");
-    for (op, witness) in uncovered {
+    let mut msg = String::from(match strong {
+        true => "UNDERCONSTRAINED CONTRACT: rule contract does not uniquely determine all outputs:",
+        false => "UNCOVERED RULE: rule clauses do not cover all inputs:",
+    });
+    for (op, w) in findings {
         msg.push_str(&format!("\n  op: {op}"));
-        if !witness.trim().is_empty() {
-            msg.push_str(&format!("\n{}", witness.trim_end()));
+        if !w.trim().is_empty() {
+            msg.push_str(&format!("\n{}", w.trim_end()));
         }
     }
     Err(CliError::new(CliErrorKind::Verify, msg))
@@ -1470,8 +1511,15 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             files,
             contracts,
             check_total_rules,
+            check_contract_strength,
             ..
-        } => lint(&files, check_total_rules, &contracts).map(ExecOutcome::Lint),
+        } => lint(
+            &files,
+            check_total_rules,
+            check_contract_strength,
+            &contracts,
+        )
+        .map(ExecOutcome::Lint),
         Command::Check {
             files, contracts, ..
         } => {
@@ -1497,6 +1545,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             emit_targets,
             fast,
             require_total_rules,
+            require_strong_contracts,
             json,
         } => {
             if fast && lock_path.is_some() {
@@ -1508,7 +1557,10 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             let (prog, source_digests, contract_digests, ir_sha256) =
                 load_and_check(&files, &contracts)?;
             if require_total_rules {
-                require_total_rules_check(&prog, None)?;
+                require_contract_check(&prog, None, false)?;
+            }
+            if require_strong_contracts {
+                require_contract_check(&prog, None, true)?;
             }
             let archive_path = out_dir.join("libcairn.a");
             let header_path = out_dir.join("cairn.h");
@@ -1649,17 +1701,24 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             lock_path,
             only_op,
             require_total_rules,
+            require_strong_contracts,
             ..
         } => {
             let (prog, source_digests, contract_digests, ir_sha256) =
                 load_and_check(&files, &contracts)?;
             if require_total_rules && only_op.is_none() {
-                require_total_rules_check(&prog, None)?;
+                require_contract_check(&prog, None, false)?;
+            }
+            if require_strong_contracts && only_op.is_none() {
+                require_contract_check(&prog, None, true)?;
             }
             if let Some(target) = &only_op {
                 let (unit, op, qname) = resolve_only_op(&prog, target)?;
                 if require_total_rules {
-                    require_total_rules_check(&prog, Some((unit, op)))?;
+                    require_contract_check(&prog, Some((unit, op)), false)?;
+                }
+                if require_strong_contracts {
+                    require_contract_check(&prog, Some((unit, op)), true)?;
                 }
                 let eval_res = cairn::eval::verify_op_inproc(&prog, unit, op)
                     .map_err(|e| CliError::new(CliErrorKind::Verify, e));
@@ -1669,9 +1728,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     None => {
                         let require_smt = std::env::var("CAIRN_REQUIRE_SMT")
                             .ok()
-                            .is_some_and(|v| {
-                                matches!(v.trim(), "1" | "true" | "TRUE" | "yes")
-                            });
+                            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
                         if require_smt {
                             Err(CliError::new(
                                 CliErrorKind::Verify,
@@ -1690,12 +1747,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     "cairnc verify: VERIFIED (only_op={qname}, {cases} representative cases, ir={})",
                     &ir_sha256[..12]
                 );
-                let mut outcome = CliOutcome::ok(
-                    "verify",
-                    line,
-                    Some(cases),
-                    Some(ir_sha256),
-                );
+                let mut outcome = CliOutcome::ok("verify", line, Some(cases), Some(ir_sha256));
                 outcome.report.only_op = Some(qname);
                 return Ok(ExecOutcome::Standard(outcome));
             }
@@ -1846,7 +1898,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint <file.ca...> [--contract <file.ca>] [--check-total-rules|--require-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc lint [<file.ca...> | --contract <file.ca>] [--contract <file.ca>] [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -1893,7 +1945,8 @@ mod tests {
                 files: vec!["a.ca".into(), "b.ca".into()],
                 contracts: vec![],
                 json: false,
-                check_total_rules: false
+                check_total_rules: false,
+                check_contract_strength: false
             }
         );
         assert_eq!(
@@ -1902,7 +1955,8 @@ mod tests {
                 files: vec!["a.ca".into()],
                 contracts: vec![],
                 json: true,
-                check_total_rules: false
+                check_total_rules: false,
+                check_contract_strength: false
             }
         );
         assert_eq!(
@@ -1946,6 +2000,7 @@ mod tests {
                 },
                 fast: false,
                 require_total_rules: false,
+                require_strong_contracts: false,
                 json: true,
             }
         );
@@ -1974,6 +2029,7 @@ mod tests {
                 },
                 fast: false,
                 require_total_rules: false,
+                require_strong_contracts: false,
                 json: false,
             }
         );
@@ -1993,6 +2049,7 @@ mod tests {
                 lock_path: None,
                 only_op: None,
                 require_total_rules: false,
+                require_strong_contracts: false,
                 json: false
             }
         );
@@ -2150,7 +2207,16 @@ mod tests {
             &["build", "a.ca", "--extern"],
             &["verify", "--unknown", "a.ca"],
             &["verify", "--only-op", "f", "a.ca", "--lock", "l.json"],
-            &["build", "a.ca", "--out", "o", "--contract", "s.ca", "--lock", "l.json"],
+            &[
+                "build",
+                "a.ca",
+                "--out",
+                "o",
+                "--contract",
+                "s.ca",
+                "--lock",
+                "l.json",
+            ],
             &["proof", "nope"],
             &["proof", "diff"],
             &["proof", "diff", "a.json"],

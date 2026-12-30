@@ -296,6 +296,15 @@ fn emit_check_sat(buf: &mut String, solver: &SmtSolver, timeout_ms: u64) {
     buf.push_str("(check-sat)\n");
 }
 
+fn emit_tactic_check_sat(buf: &mut String, solver: &SmtSolver, timeout_ms: u64) {
+    if solver.name == "z3" {
+        let _ = writeln!(buf, "(set-option :timeout {timeout_ms})");
+        buf.push_str("(check-sat-using (then simplify solve-eqs smt))\n");
+    } else {
+        emit_check_sat(buf, solver, timeout_ms);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolInvariantProof {
     pub name: String,
@@ -2345,6 +2354,30 @@ impl<'a> SmtBuilder<'a> {
         result
     }
 
+    fn eval_stub(&mut self, unit: &Unit, op: &OpDecl, env: &BTreeMap<String, SmtVal>) -> SmtVal {
+        let ret_ty = self.prog.resolve_type(unit, &op.ret).expect("ret ty");
+        let id = self.next_id;
+        self.next_id += 1;
+        let sym = format!("$stub${id}");
+        let mut w = SmtWriter::new(&mut self.decls, &mut self.caps);
+        let res = declare_param(self.prog, unit, &op.name, &[sym], &ret_ty, self.logic, &mut w, None);
+        let v = match res {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_error(e);
+                return self.default_val(&ret_ty);
+            }
+        };
+        let mut renv = env.clone();
+        renv.insert("out".to_string(), v.clone());
+        for r in &op.rules {
+            let w = self.eval_expr(unit, &renv, &r.when).as_scalar().to_string();
+            let a = self.eval_expr(unit, &renv, &r.assert).as_scalar().to_string();
+            self.append_decl(&format!("(assert (=> {w} {a}))\n"));
+        }
+        v
+    }
+
     fn eval_call_inner(
         &mut self,
         unit: &Unit,
@@ -2380,6 +2413,9 @@ impl<'a> SmtBuilder<'a> {
                 break (cached, obs);
             }
             pending.push(key);
+            if cur_op.is_contract_stub {
+                break (self.eval_stub(cur_unit, cur_op, &call_env), Vec::new());
+            }
             let tail = match &cur_op.body {
                 OpBody::Native(stmts) if stmts.len() == 1 => match &stmts[0] {
                     Stmt::Return { expr, .. } => Some(expr),
@@ -4546,12 +4582,7 @@ fn totality_query(solver: &SmtSolver, timeout_ms: u64, plan: &OpSmtPlan) -> Stri
     q.push_str(&plan.script.header);
     q.push_str(&plan.script.decls);
     let _ = writeln!(q, "(assert (not (or {})))", whens.join(" "));
-    if solver.name == "z3" {
-        let _ = writeln!(q, "(set-option :timeout {timeout_ms})");
-        q.push_str("(check-sat-using (then simplify solve-eqs smt))\n");
-    } else {
-        emit_check_sat(&mut q, solver, timeout_ms);
-    }
+    emit_tactic_check_sat(&mut q, solver, timeout_ms);
     q
 }
 
@@ -4798,6 +4829,170 @@ pub fn check_program_rule_totality(
     }
     uncovered.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(uncovered)
+}
+
+type ContractQuery = (String, Vec<ParamLeaf>, Vec<TypedLeaf>, Vec<TypedLeaf>);
+
+fn encode_contract_query(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+    timeout_ms: u64,
+) -> Result<ContractQuery, String> {
+    let mut header = smt_header_for_logic(logic);
+    let mut params = Vec::new();
+    let mut env = BTreeMap::new();
+    let mut b = SmtBuilder::new(prog, logic);
+    let (out_a, out_b) = {
+        let mut w = SmtWriter::new(&mut header, &mut b.caps);
+        let mut decl = |label: &str, sym: &str, ty: &ResolvedType, leaves: Option<&mut Vec<ParamLeaf>>| {
+            let s = [sym.to_string()];
+            declare_param(prog, unit, label, &s, ty, logic, &mut w, leaves)
+        };
+        for p in &op.params {
+            let pty = prog.resolve_type(unit, &p.ty).expect("param ty");
+            let v = decl(&p.name, &p.name, &pty, Some(&mut params))?;
+            env.insert(p.name.clone(), v);
+        }
+        let rty = prog.resolve_type(unit, &op.ret).expect("ret ty");
+        let a = decl("out_a", "__out_a", &rty, None)?;
+        let b = decl("out_b", "__out_b", &rty, None)?;
+        (a, b)
+    };
+    let mut env_a = env.clone();
+    env_a.insert("out".to_string(), out_a.clone());
+    let mut env_b = env.clone();
+    env_b.insert("out".to_string(), out_b.clone());
+    let mut cover = Vec::new();
+    for r in &op.rules {
+        let mut pair = |e: &BTreeMap<String, SmtVal>| {
+            let w = b.eval_expr(unit, e, &r.when);
+            let a = b.eval_expr(unit, e, &r.assert);
+            (w.as_scalar().to_string(), a.as_scalar().to_string())
+        };
+        let (wa, aa) = pair(&env_a);
+        let (wb, ab) = pair(&env_b);
+        let _ = writeln!(b.decls, "(assert (=> {wa} {aa}))");
+        let _ = writeln!(b.decls, "(assert (=> {wb} {ab}))");
+        cover.push(wa);
+    }
+    b.take_error()
+        .map_or(Ok(()), |e| Err(format!("SMT ENCODING ERROR: {e}")))?;
+    let mut query = format!("{header}{}", b.decls);
+    let _ = writeln!(query, "(assert (or false {}))", cover.join(" "));
+    let mut la = Vec::new();
+    let mut lb = Vec::new();
+    collect_typed_val_leaves("out_a", &out_a, &mut la);
+    collect_typed_val_leaves("out_b", &out_b, &mut lb);
+    let mut diffs = Vec::new();
+    for ((_, x, _), (_, y, _)) in la.iter().zip(&lb) {
+        diffs.push(format!("(not (= {x} {y}))"));
+    }
+    let _ = writeln!(query, "(assert (or false {}))", diffs.join(" "));
+    emit_tactic_check_sat(&mut query, solver, timeout_ms);
+    Ok((query, params, la, lb))
+}
+
+fn contract_witness(
+    prog: &ResolvedProgram,
+    stdout: &str,
+    params: &[ParamLeaf],
+    out_a: &[TypedLeaf],
+    out_b: &[TypedLeaf],
+) -> String {
+    let vals = parse_smt_values(stdout);
+    let mut diffs = Vec::new();
+    for ((la, sa, _), (_, sb, _)) in out_a.iter().zip(out_b) {
+        let va = vals.get(sa).map(String::as_str).unwrap_or("?");
+        let vb = vals.get(sb).map(String::as_str).unwrap_or("?");
+        if va != vb {
+            let la = la.trim_start_matches("out_a");
+            diffs.push(format!("out{la} ({va} vs {vb})"));
+        }
+    }
+    let pw = format_witness(prog, stdout, params, &[]);
+    let oa = format_witness(prog, stdout, &[], out_a);
+    let ob = format_witness(prog, stdout, &[], out_b);
+    format!("differing outputs: {}\ninput witness:\n{pw}out_a:\n{oa}out_b:\n{ob}", diffs.join(", "))
+}
+
+/// Check whether `op`'s `rule` clauses uniquely determine every output field
+/// over all inputs covered by its rules. Returns an under-constraint witness
+/// when two distinct outputs satisfy the same rules for one input.
+pub fn check_op_contract_strength(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+) -> Result<Option<String>, String> {
+    if op.rules.is_empty() || !op_is_smt_eligible(prog, unit, op) {
+        return Ok(None);
+    }
+    let bvs = find_bv_solver(solver);
+    let mut sol = solver;
+    let mut logic = op_preferred_logic(prog, unit, op, sol, &mut BTreeMap::new());
+    loop {
+        let timeout = smt_timeout_ms();
+        let (query, params, la, lb) = encode_contract_query(prog, unit, op, sol, logic, timeout)?;
+        if smt_cache_get(sol, &query).is_some_and(|b| b.is_empty()) {
+            return Ok(None);
+        }
+        let raw = run_smt_solver_raw(sol, &query, timeout)
+            .map_err(|e| format!("{e} (contract strength `{}`)", op.name))?;
+        let status = smt_statuses(&raw).into_iter().next().unwrap_or_default();
+        if status == "unsat" {
+            smt_cache_put(sol, &query, "");
+            return Ok(None);
+        }
+        if status == "sat" {
+            let mut syms: Vec<&str> = params.iter().map(|(_, s, _)| s.as_str()).collect();
+            syms.extend(la.iter().chain(&lb).map(|(_, s, _)| s.as_str()));
+            let q = format!("{query}(get-value ({}))\n", syms.join(" "));
+            let out = run_smt_solver(sol, &q, timeout).unwrap_or_default();
+            return Ok(Some(contract_witness(prog, &out, &params, &la, &lb)));
+        }
+        if logic == SmtLogic::Nia && !is_fatal_op_err(&status) && let Some(bv) = &bvs {
+            sol = bv;
+            logic = SmtLogic::Bv;
+            continue;
+        }
+        return Err(format!("SMT solver `{}` returned `{status}` (contract strength)", sol.name));
+    }
+}
+
+/// Check contract uniqueness for every eligible op in `prog` in parallel
+/// across ops, with per-op SMT cache. Returns deterministic sorted
+/// `(unit.op, witness)` pairs.
+pub fn check_program_contract_strength(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+) -> Result<Vec<(String, String)>, String> {
+    let mut ops: Vec<_> = prog
+        .units
+        .iter()
+        .flat_map(|u| {
+            u.ops
+                .iter()
+                .filter(|o| !o.rules.is_empty())
+                .map(move |o| (u, o))
+        })
+        .collect();
+    ops.sort_by(|a, b| (&a.0.name, &a.1.name).cmp(&(&b.0.name, &b.1.name)));
+    let results = std::thread::scope(|scope| -> Result<Vec<Option<(String, String)>>, String> {
+        let hs: Vec<_> = ops
+            .iter()
+            .map(|(u, o)| {
+                scope.spawn(move || {
+                    check_op_contract_strength(prog, u, o, solver)
+                        .map(|w| w.map(|w| (format!("{}.{}", u.name, o.name), w)))
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("contract worker panicked")).collect()
+    })?;
+    Ok(results.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
