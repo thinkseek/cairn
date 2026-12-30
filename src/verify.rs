@@ -537,7 +537,17 @@ pub fn verify_and_build_with_targets(
     policy: ExternPolicy,
     targets: &EmitTargets,
 ) -> Result<BuildReport, String> {
-    verify_and_build_mode(prog, opts, policy, targets, false)
+    verify_and_build_with_targets_contracts(prog, opts, policy, targets, &[])
+}
+
+pub fn verify_and_build_with_targets_contracts(
+    prog: &ResolvedProgram,
+    opts: &BuildOptions,
+    policy: ExternPolicy,
+    targets: &EmitTargets,
+    contracts: &[(String, String)],
+) -> Result<BuildReport, String> {
+    verify_and_build_mode(prog, opts, policy, targets, false, contracts)
 }
 
 /// Zero-`clang`/`ar` pure-target build (`--fast` / `--no-native-lib`).
@@ -547,7 +557,17 @@ pub fn verify_and_build_fast_with_targets(
     policy: ExternPolicy,
     targets: &EmitTargets,
 ) -> Result<BuildReport, String> {
-    verify_and_build_mode(prog, opts, policy, targets, true)
+    verify_and_build_fast_with_targets_contracts(prog, opts, policy, targets, &[])
+}
+
+pub fn verify_and_build_fast_with_targets_contracts(
+    prog: &ResolvedProgram,
+    opts: &BuildOptions,
+    policy: ExternPolicy,
+    targets: &EmitTargets,
+    contracts: &[(String, String)],
+) -> Result<BuildReport, String> {
+    verify_and_build_mode(prog, opts, policy, targets, true, contracts)
 }
 
 fn verify_and_build_mode(
@@ -556,6 +576,7 @@ fn verify_and_build_mode(
     policy: ExternPolicy,
     targets: &EmitTargets,
     fast: bool,
+    contracts: &[(String, String)],
 ) -> Result<BuildReport, String> {
     validate_safe_path(&opts.out_dir, "out directory")?;
     for ext in &opts.extern_inputs {
@@ -599,7 +620,7 @@ fn verify_and_build_mode(
         }
     }
     cleanup_generated_artifacts(&opts.out_dir);
-    let result = verify_and_build_with_targets_inner(prog, opts, policy, targets, fast);
+    let result = verify_and_build_with_targets_inner(prog, opts, policy, targets, fast, contracts);
     if result.is_err() {
         cleanup_generated_artifacts(&opts.out_dir);
     }
@@ -612,6 +633,7 @@ fn verify_and_build_with_targets_inner(
     policy: ExternPolicy,
     targets: &EmitTargets,
     fast: bool,
+    contracts: &[(String, String)],
 ) -> Result<BuildReport, String> {
     if fast {
         if !(targets.rust || targets.go || targets.ts || targets.py) {
@@ -1103,6 +1125,7 @@ fn verify_and_build_with_targets_inner(
         &extern_coverage,
         &extern_input_hashes,
         &protocols,
+        contracts,
     );
     fs::write(&proof_path, proof_json).map_err(|e| format!("write cairn.proof.json: {e}"))?;
 
@@ -3782,6 +3805,7 @@ fn build_proof_json(
     extern_coverage: &ExternCoverage,
     extern_inputs: &[(String, String)],
     protocols: &[crate::smt::ProtocolProofRecord],
+    contracts: &[(String, String)],
 ) -> String {
     let mut out = String::new();
     out.push_str("{\n  \"schema\": \"cairn.proof.v1\",\n");
@@ -3804,6 +3828,21 @@ fn build_proof_json(
         );
     }
     out.push_str("  ],\n");
+    if !contracts.is_empty() {
+        let mut sorted = contracts.to_vec();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out.push_str("  \"contracts\": [\n");
+        for (i, (path, sha)) in sorted.iter().enumerate() {
+            let comma = if i + 1 < sorted.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "    {{\"path\": \"{}\", \"sha256\": \"{}\"}}{comma}",
+                esc(path),
+                esc(sha)
+            );
+        }
+        out.push_str("  ],\n");
+    }
     let _ = writeln!(out, "  \"canonical_ir_sha256\": \"{ir_sha}\",");
     let _ = writeln!(out, "  \"verify_llvm_ir_sha256\": \"{verify_ll_sha}\",");
     let _ = writeln!(out, "  \"release_llvm_ir_sha256\": \"{release_ll_sha}\",");

@@ -35,6 +35,7 @@ const VALID_BACKENDS: [&str; 4] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofChain {
     pub sources: Vec<(String, String)>,
+    pub contracts: Vec<(String, String)>,
     pub backend: String,
     pub compiler: String,
     pub canonical_ir_sha256: String,
@@ -91,6 +92,7 @@ pub enum ProofField {
     PyModule,
     ExternPolicy,
     ExternInputs,
+    Contracts,
 }
 
 impl ProofField {
@@ -113,6 +115,7 @@ impl ProofField {
             Self::PyModule => "py_sha256",
             Self::ExternPolicy => "extern_policy",
             Self::ExternInputs => "extern_inputs",
+            Self::Contracts => "contracts",
         }
     }
 }
@@ -287,6 +290,38 @@ fn parse_protocols(root: &Json) -> Result<Vec<ProtocolProofRecord>, String> {
         });
     }
     Ok(records)
+}
+
+fn parse_contracts(root: &Json) -> Result<Vec<(String, String)>, String> {
+    let Some(value) = root.get(ProofField::Contracts.as_str()) else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("contracts must be a non-empty array")?;
+    let mut entries: Vec<(String, String)> = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        if item.as_object().is_none() {
+            return Err(format!("contracts entry #{idx} must be a JSON object"));
+        }
+        let path = req_str(item, "path", &format!("contracts entry #{idx} `path`"))?;
+        validate_source_path(&path, idx)?;
+        let sha = req_digest(
+            item,
+            "sha256",
+            &format!("contracts entry #{idx} `sha256`"),
+        )?;
+        if let Some((prev_path, _)) = entries.last()
+            && prev_path.as_str() >= path.as_str()
+        {
+            return Err(format!(
+                "contracts entries must be sorted by unique `path` (entry #{idx} `{path}`)"
+            ));
+        }
+        entries.push((path, sha));
+    }
+    Ok(entries)
 }
 
 fn parse_extern_inputs(root: &Json) -> Result<Vec<(String, String)>, String> {
@@ -546,6 +581,7 @@ pub fn parse_proof(text: &str) -> Result<ProofChain, String> {
     Ok(ProofChain {
         protocols: parse_protocols(&root)?,
         sources,
+        contracts: parse_contracts(&root)?,
         backend,
         compiler,
         canonical_ir_sha256,
@@ -814,10 +850,19 @@ fn verify_proof_inner(
         Ok(chain) => chain,
         Err(reason) => return Ok((ProofStatus::Malformed { reason }, None, None)),
     };
-    let units = match read_verified_sources(&chain, source_root)? {
+    let mut units = match read_verified_sources(&chain, source_root)? {
         Ok(units) => units,
         Err(status) => return Ok((status, Some(chain), None)),
     };
+    if !chain.contracts.is_empty() {
+        let contracts = match read_verified_contracts(&chain, source_root)? {
+            Ok(contracts) => contracts,
+            Err(status) => return Ok((status, Some(chain), None)),
+        };
+        if let Err(reason) = crate::check::apply_contracts(&mut units, &contracts) {
+            return Ok((ProofStatus::Malformed { reason }, Some(chain), None));
+        }
+    }
     let prog = check_program(units)?;
     let status = verify_chain(&chain, &prog, proof_path, out_dir, source_root, policy)?;
     Ok((status, Some(chain), Some(prog)))
@@ -859,6 +904,42 @@ fn read_verified_sources(
         }
         let text = std::str::from_utf8(&bytes).map_err(|e| format!("{path}: {e}"))?;
         units.push(crate::parser::parse_unit(text).map_err(|e| format!("{path}: {e}"))?);
+    }
+    Ok(Ok(units))
+}
+
+/// Parse contract files bound by the proof, enforcing SHA-256 and source root.
+fn read_verified_contracts(
+    chain: &ProofChain,
+    root: &Path,
+) -> Result<Result<Vec<Unit>, ProofStatus>, String> {
+    let mut units = Vec::with_capacity(chain.contracts.len());
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("failed to resolve source root `{}`: {e}", root.display()))?;
+    for (path, expected) in &chain.contracts {
+        let full = root.join(path);
+        let bytes = match read_bytes(&full)? {
+            Ok(bytes) => bytes,
+            Err(status) => return Ok(Err(status)),
+        };
+        let canon_full = fs::canonicalize(&full)
+            .map_err(|e| format!("failed to resolve contract `{}`: {e}", full.display()))?;
+        if !canon_full.starts_with(&canon_root) {
+            return Ok(Err(ProofStatus::Malformed {
+                reason: format!(
+                    "contract `{path}` resolves to `{}` outside source root `{}`",
+                    canon_full.display(),
+                    canon_root.display()
+                ),
+            }));
+        }
+        if let Some(status) = check_digest(ProofField::Contracts, expected, sha256_hex(&bytes)) {
+            return Ok(Err(status));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|e| format!("{path}: {e}"))?;
+        units.push(
+            crate::parser::parse_contract_unit(text).map_err(|e| format!("{path}: {e}"))?,
+        );
     }
     Ok(Ok(units))
 }

@@ -235,9 +235,11 @@ op big_mem(x: i32) -> i32
             steps: u64::MAX,
         },
         budget_auto: false,
+        budget_ceiling: None,
         traces: Vec::new(),
         rules: Vec::new(),
         body: OpBody::Native(mem_stmts),
+        is_contract_stub: false,
         span: sp(),
     };
     assert_eq!(
@@ -311,9 +313,11 @@ op big_steps(x: i32) -> i32
             steps: u64::MAX,
         },
         budget_auto: false,
+        budget_ceiling: None,
         traces: Vec::new(),
         rules: Vec::new(),
         body: OpBody::Native(step_stmts),
+        is_contract_stub: false,
         span: sp(),
     };
     assert_eq!(

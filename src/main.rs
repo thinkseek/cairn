@@ -9,16 +9,19 @@
 //!   cairnc self-verify [--json]
 //!   cairnc --help | -h
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cairn::ast::{BinOp, Expr, OpBody, OpDecl, Stmt, TypeRef, Unit};
-use cairn::check::{ResolvedProgram, ResolvedType, check_op_budget, check_program};
+use cairn::check::{
+    ResolvedProgram, ResolvedType, apply_contracts, check_op_budget, check_program,
+};
 use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
+use cairn::parser::parse_contract_unit;
 use cairn::proof::{
     PROOF_SCHEMA, ProofStatus, ProofSummary, parse_proof, protocols_json, summarize_proof,
     verify_proof_with_pin, verify_self_bootstrap,
@@ -32,8 +35,9 @@ use cairn::verify::{
     BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
     LockStatus, evaluate_lock_spec, evaluate_lock_spec_with_targets, hash_extern_inputs,
     load_units_from_paths, lock_status_message, read_regular_file_bounded, validate_safe_path,
-    verify_and_build_fast_with_targets, verify_and_build_with_policy,
-    verify_and_build_with_targets, verify_emitted_requested, write_lock_spec_with_targets,
+    verify_and_build_fast_with_targets_contracts, verify_and_build_with_policy,
+    verify_and_build_with_targets_contracts, verify_emitted_requested,
+    write_lock_spec_with_targets,
 };
 
 pub const CLI_SCHEMA: &str = "cairn.cli.v1";
@@ -111,15 +115,18 @@ impl CliError {
 pub enum Command {
     Lint {
         files: Vec<PathBuf>,
+        contracts: Vec<PathBuf>,
         json: bool,
         check_total_rules: bool,
     },
     Check {
         files: Vec<PathBuf>,
+        contracts: Vec<PathBuf>,
         json: bool,
     },
     Build {
         files: Vec<PathBuf>,
+        contracts: Vec<PathBuf>,
         out_dir: PathBuf,
         extern_inputs: Vec<PathBuf>,
         extern_policy: ExternPolicy,
@@ -131,6 +138,7 @@ pub enum Command {
     },
     Verify {
         files: Vec<PathBuf>,
+        contracts: Vec<PathBuf>,
         out_dir: PathBuf,
         extern_inputs: Vec<PathBuf>,
         extern_policy: ExternPolicy,
@@ -506,7 +514,14 @@ fn emit_error(command: &str, err: &CliError, json: bool) {
 fn is_value_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--out" | "--lock" | "--extern" | "--source-root" | "--go-package" | "--proof-sha256" | "--only-op"
+        "--out"
+            | "--lock"
+            | "--extern"
+            | "--contract"
+            | "--source-root"
+            | "--go-package"
+            | "--proof-sha256"
+            | "--only-op"
     )
 }
 
@@ -627,7 +642,7 @@ fn parse_self_verify_args(args: &[String], mut json: bool) -> Result<Command, Cl
 }
 
 fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Command, CliError> {
-    let (mut files, mut extern_inputs) = (Vec::new(), Vec::new());
+    let (mut files, mut extern_inputs, mut contracts) = (Vec::new(), Vec::new(), Vec::new());
     let (mut out_dir, mut lock_path) = (None, None);
     let mut extern_policy = ExternPolicy::RequireReal;
     let mut emit_targets = EmitTargets::default();
@@ -656,6 +671,9 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         {
             validate_safe_path(&v, "--extern").map_err(CliError::usage)?;
             extern_inputs.push(v);
+        } else if let Some(v) = take_or_eq(args, &mut i, "--contract", "a contract file path")? {
+            validate_safe_path(&v, "--contract").map_err(CliError::usage)?;
+            contracts.push(v);
         } else if build_flags && arg == "--allow-extern-stubs" {
             extern_policy = ExternPolicy::AllowStubs;
         } else if cmd == "verify"
@@ -714,16 +732,27 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             "--only-op is an incremental partial check and cannot be combined with --lock",
         ));
     }
+    if !contracts.is_empty() && lock_path.is_some() {
+        return Err(CliError::usage(
+            "--contract cannot be combined with --lock",
+        ));
+    }
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
     Ok(match cmd {
         "lint" => Command::Lint {
             files,
+            contracts,
             json,
             check_total_rules,
         },
-        "check" => Command::Check { files, json },
+        "check" => Command::Check {
+            files,
+            contracts,
+            json,
+        },
         "build" => Command::Build {
             files,
+            contracts,
             out_dir,
             extern_inputs,
             extern_policy,
@@ -735,6 +764,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         },
         _ => Command::Verify {
             files,
+            contracts,
             out_dir,
             extern_inputs,
             extern_policy,
@@ -897,7 +927,12 @@ pub fn classify_proof_status(status: ProofStatus) -> Result<(u64, String), CliEr
     }
 }
 
-type CheckedProgram = (ResolvedProgram, Vec<(String, String)>, String);
+type CheckedProgram = (
+    ResolvedProgram,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    String,
+);
 
 pub fn prog_has_extern_c(prog: &ResolvedProgram) -> bool {
     prog.units.iter().any(|u| {
@@ -907,12 +942,69 @@ pub fn prog_has_extern_c(prog: &ResolvedProgram) -> bool {
     })
 }
 
-fn load_and_check(files: &[PathBuf]) -> Result<CheckedProgram, CliError> {
-    let (units, digests) =
+type ContractUnits = (Vec<Unit>, Vec<(String, String)>);
+type ImplUnitsWithContracts = (Vec<Unit>, Vec<(String, String)>, Vec<(String, String)>);
+
+fn load_contract_files(paths: &[PathBuf]) -> Result<ContractUnits, CliError> {
+    let mut units = Vec::new();
+    let mut digests = Vec::new();
+    let mut seen = BTreeSet::new();
+    for p in paths {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| p.display().to_string());
+        if !seen.insert(name.clone()) {
+            return Err(CliError::new(
+                CliErrorKind::Input,
+                format!(
+                    "duplicate contract filename `{name}` (`{}` collides with an earlier --contract input)",
+                    p.display()
+                ),
+            ));
+        }
+        validate_safe_path(p, "contract").map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+        let bytes = read_regular_file_bounded(p, 16 * 1024 * 1024, "contract")
+            .map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+        let content = String::from_utf8(bytes).map_err(|e| {
+            CliError::new(
+                CliErrorKind::Input,
+                format!("failed to read `{}`: {e}", p.display()),
+            )
+        })?;
+        let sha = sha256_hex(content.as_bytes());
+        let unit = parse_contract_unit(&content)
+            .map_err(|e| CliError::new(CliErrorKind::Input, format!("{}:{e}", p.display())))?;
+        units.push(unit);
+        digests.push((name, sha));
+    }
+    digests.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((units, digests))
+}
+
+fn load_units_with_contracts(
+    files: &[PathBuf],
+    contracts: &[PathBuf],
+) -> Result<ImplUnitsWithContracts, CliError> {
+    let (mut units, source_digests) =
         load_units_from_paths(files).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+    let contract_digests = if contracts.is_empty() {
+        Vec::new()
+    } else {
+        let (contract_units, digests) = load_contract_files(contracts)?;
+        apply_contracts(&mut units, &contract_units)
+            .map_err(|e| CliError::new(CliErrorKind::Check, e))?;
+        digests
+    };
+    Ok((units, source_digests, contract_digests))
+}
+
+fn load_and_check(files: &[PathBuf], contracts: &[PathBuf]) -> Result<CheckedProgram, CliError> {
+    let (units, digests, contract_digests) = load_units_with_contracts(files, contracts)?;
     let prog = check_program(units).map_err(|e| CliError::new(CliErrorKind::Check, e))?;
     let (_, ir_sha256) = emit_canonical_ir(&prog);
-    Ok((prog, digests, ir_sha256))
+    Ok((prog, digests, contract_digests, ir_sha256))
 }
 
 struct LintWarning {
@@ -1076,9 +1168,12 @@ fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
     }
 }
 
-fn lint(files: &[PathBuf], check_total_rules: bool) -> Result<Vec<LintWarning>, CliError> {
-    let (mut units, _) =
-        load_units_from_paths(files).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+fn lint(
+    files: &[PathBuf],
+    check_total_rules: bool,
+    contracts: &[PathBuf],
+) -> Result<Vec<LintWarning>, CliError> {
+    let (mut units, _, _) = load_units_with_contracts(files, contracts)?;
     // Retain source literals: `check_program` desugars `..base` into field copies.
     let prog = check_program(units.clone()).map_err(|e| CliError::new(CliErrorKind::Check, e))?;
     units.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1373,11 +1468,14 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
         ))),
         Command::Lint {
             files,
+            contracts,
             check_total_rules,
             ..
-        } => lint(&files, check_total_rules).map(ExecOutcome::Lint),
-        Command::Check { files, .. } => {
-            let (prog, _, ir_sha256) = load_and_check(&files)?;
+        } => lint(&files, check_total_rules, &contracts).map(ExecOutcome::Lint),
+        Command::Check {
+            files, contracts, ..
+        } => {
+            let (prog, _, _, ir_sha256) = load_and_check(&files, &contracts)?;
             let line = format!(
                 "cairnc check: OK ({} unit(s), ir_sha256={ir_sha256})",
                 prog.units.len()
@@ -1391,6 +1489,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
         }
         Command::Build {
             files,
+            contracts,
             out_dir,
             extern_inputs,
             extern_policy,
@@ -1406,7 +1505,8 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     "--fast/--no-native-lib does not emit libcairn.a and cannot be combined with --lock",
                 ));
             }
-            let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
+            let (prog, source_digests, contract_digests, ir_sha256) =
+                load_and_check(&files, &contracts)?;
             if require_total_rules {
                 require_total_rules_check(&prog, None)?;
             }
@@ -1466,9 +1566,21 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 source_digests: source_digests.clone(),
             };
             let report = if fast {
-                verify_and_build_fast_with_targets(&prog, &opts, extern_policy, &emit_targets)
+                verify_and_build_fast_with_targets_contracts(
+                    &prog,
+                    &opts,
+                    extern_policy,
+                    &emit_targets,
+                    &contract_digests,
+                )
             } else {
-                verify_and_build_with_targets(&prog, &opts, extern_policy, &emit_targets)
+                verify_and_build_with_targets_contracts(
+                    &prog,
+                    &opts,
+                    extern_policy,
+                    &emit_targets,
+                    &contract_digests,
+                )
             }
             .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
             if let (Some(lock), Some(digests)) = (&lock_path, &extern_digests) {
@@ -1530,6 +1642,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
         }
         Command::Verify {
             files,
+            contracts,
             out_dir,
             extern_inputs,
             extern_policy,
@@ -1538,7 +1651,8 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             require_total_rules,
             ..
         } => {
-            let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
+            let (prog, source_digests, contract_digests, ir_sha256) =
+                load_and_check(&files, &contracts)?;
             if require_total_rules && only_op.is_none() {
                 require_total_rules_check(&prog, None)?;
             }
@@ -1618,8 +1732,18 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 extern_inputs,
                 source_digests,
             };
-            let report = verify_and_build_with_policy(&prog, &opts, extern_policy)
-                .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
+            let report = if contract_digests.is_empty() {
+                verify_and_build_with_policy(&prog, &opts, extern_policy)
+            } else {
+                verify_and_build_with_targets_contracts(
+                    &prog,
+                    &opts,
+                    extern_policy,
+                    &EmitTargets::default(),
+                    &contract_digests,
+                )
+            }
+            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
             let line = format_verified_line("verify", &report, None);
             Ok(ExecOutcome::Standard(
                 CliOutcome::ok(
@@ -1722,7 +1846,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint <file.ca...> [--check-total-rules|--require-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc lint <file.ca...> [--contract <file.ca>] [--check-total-rules|--require-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -1767,6 +1891,7 @@ mod tests {
             parse_args(&args(&["lint", "a.ca", "b.ca"])).unwrap(),
             Command::Lint {
                 files: vec!["a.ca".into(), "b.ca".into()],
+                contracts: vec![],
                 json: false,
                 check_total_rules: false
             }
@@ -1775,6 +1900,7 @@ mod tests {
             parse_args(&args(&["--json", "lint", "a.ca"])).unwrap(),
             Command::Lint {
                 files: vec!["a.ca".into()],
+                contracts: vec![],
                 json: true,
                 check_total_rules: false
             }
@@ -1783,6 +1909,7 @@ mod tests {
             parse_args(&args(&["check", "a.ca", "b.ca"])).unwrap(),
             Command::Check {
                 files: vec!["a.ca".into(), "b.ca".into()],
+                contracts: vec![],
                 json: false
             }
         );
@@ -1790,6 +1917,7 @@ mod tests {
             parse_args(&args(&["--json", "check", "a.ca"])).unwrap(),
             Command::Check {
                 files: vec!["a.ca".into()],
+                contracts: vec![],
                 json: true
             }
         );
@@ -1807,6 +1935,7 @@ mod tests {
             .unwrap(),
             Command::Build {
                 files: vec!["a.ca".into()],
+                contracts: vec![],
                 out_dir: "out_dir".into(),
                 extern_inputs: vec!["ext.c".into()],
                 extern_policy: ExternPolicy::AllowStubs,
@@ -1830,6 +1959,7 @@ mod tests {
             .unwrap(),
             Command::Build {
                 files: vec!["a.ca".into()],
+                contracts: vec![],
                 out_dir: "cairn-out".into(),
                 extern_inputs: vec![],
                 extern_policy: ExternPolicy::RequireReal,
@@ -1856,6 +1986,7 @@ mod tests {
             parse_args(&args(&["verify", "a.ca"])).unwrap(),
             Command::Verify {
                 files: vec!["a.ca".into()],
+                contracts: vec![],
                 out_dir: "cairn-out".into(),
                 extern_inputs: vec![],
                 extern_policy: ExternPolicy::RequireReal,
@@ -2000,7 +2131,7 @@ mod tests {
 
     #[test]
     fn parse_args_rejects_usage_errors() {
-        let cases: [&[&str]; 32] = [
+        let cases: [&[&str]; 33] = [
             &[],
             &["--json"],
             &["bogus"],
@@ -2019,6 +2150,7 @@ mod tests {
             &["build", "a.ca", "--extern"],
             &["verify", "--unknown", "a.ca"],
             &["verify", "--only-op", "f", "a.ca", "--lock", "l.json"],
+            &["build", "a.ca", "--out", "o", "--contract", "s.ca", "--lock", "l.json"],
             &["proof", "nope"],
             &["proof", "diff"],
             &["proof", "diff", "a.json"],

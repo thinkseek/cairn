@@ -153,9 +153,13 @@ pub struct OpDecl {
     /// `true` when the source declared `budget auto` (the checker materializes
     /// the exact tight worst-case bound into `budget`).
     pub budget_auto: bool,
+    /// Contract-declared budget ceiling enforced after `budget auto` materialization.
+    pub budget_ceiling: Option<Budget>,
     pub traces: Vec<TraceClause>,
     pub rules: Vec<Rule>,
     pub body: OpBody,
+    /// `true` for a bodyless `op ...;` declaration in an external contract file.
+    pub is_contract_stub: bool,
     pub span: Span,
 }
 
