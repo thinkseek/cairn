@@ -127,18 +127,22 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 - **PR #43** — `budget auto` tight DAG bound inference (topological exact `mem`/`steps` materialization) plus actionable budget and SMT diagnostics (`TAUTOLOGICAL RULE` repair hint, minimal tight budget hint).
 - **PR #44** — `--fast` / `--no-native-lib` zero-`clang` in-process verified builds (representative-domain AST interpreter + SMT, `backend: "inproc-eval-smt"`, no `libcairn.a`) and a content-addressed per-op/protocol SMT proof cache (`61.4×` on `cairnx-exchange`, `16.6×` on `spec/intent/kernel.ca`).
 - **PR #45** — Sound Interval Pruning + Body-NoWrap SMT Decomposition for 64-bit nonlinear `QF_NIA`, parallel `QF_BV` fallback across ops and protocols, adaptive probe timeouts, and timeout hints: previously 46s-timeout nonlinear `mul_div` / settlement kernels now verify cold in `< 1s`.
+- **PR #46** — Fixes the Body-NoWrap soundness bug (require `when ∧ ¬(ob₁ ∧ … ∧ obₙ)`, not `when ∧ ¬ob₁ ∧ … ∧ ¬obₙ`), sends exact `QF_NIA` fallback with the full `smt_timeout_ms()` and propagates its real error instead of `RAW_BODY_INCONCLUSIVE`, keeps `grobner=false, horner=false` only on raw-body probes, and restores wrapping exact `QF_NIA` encoding (`_mul64`/`_sdiv64`) fixing all 4 previously-regressed `signed_bps_round` artifacts. 112-artifact cold replay: **0** `verified -> fail` regressions among the 72 previously verified; **16/31** previously-timed-out artifacts now verify (**10** in `< 1s`).
+- **Formal `rule` Contract Checklist closure** — Healthy verified cells improved from **96.6%** (420/435 hidden tests) to **99.1%** (431/435).
 - **Protocol BMC & totality lint** — stateful `protocol` bounded model checking + 1-step unbounded induction (`examples/spawn-lease-protocol/lease_protocol.ca`) and `cairnc lint --check-total-rules` (now also catches 1-rule partial ops with an exact uncovered witness while passing 1-rule total ops).
 
-### PR #45 Cold SMT Benchmark (`--fast --emit-rust`, fresh cache, release)
+### PR #45/#46 Cold SMT Benchmark (`--fast --emit-rust`, fresh cache, release, 100% sound nowrap)
 
-| Nonlinear 64-bit Kernel | Before (`cairn` SMT timeout) | After (cold release) |
+| Nonlinear 64-bit Kernel | Before (`cairn` SMT timeout) | After (sound cold release) |
 | :--- | :---: | :---: |
-| `gemini-4-hydrogen-medium/vault_exploit_defense/dsl_only/unit_round2.ca` | 46,834 ms TIMEOUT | **246 ms** |
-| `kimi-k3.1-pro/vault_exploit_defense/dsl_chain_mvu/link1_round2.ca` | 46,022 ms TIMEOUT | **223 ms** |
-| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round0.ca` | 46,779 ms TIMEOUT | **364 ms** |
-| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round1.ca` | 46,068 ms TIMEOUT | **167 ms** |
-| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round2.ca` | 46,107 ms TIMEOUT | **190 ms** |
-| `gemini-4-neon-medium/vault_exploit_defense/dsl_chain_mvu/link2_round3.ca` | 15,199 ms TIMEOUT | **499 ms** |
+| `gemini-4-hydrogen-medium/vault_exploit_defense/dsl_only/unit_round2.ca` | 46,834 ms TIMEOUT | **382 ms** |
+| `kimi-k3.1-pro/vault_exploit_defense/dsl_chain_mvu/link1_round2.ca` | 46,022 ms TIMEOUT | **5,550 ms** |
+| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round0.ca` | 46,779 ms TIMEOUT | FAIL (exact `QF_NIA`/`QF_BV` timeout) |
+| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round1.ca` | 46,068 ms TIMEOUT | FAIL (exact `QF_NIA`/`QF_BV` timeout) |
+| `gemini-4-hydrogen-medium/settlement_8stage_chain/dsl_only/unit_round2.ca` | 46,107 ms TIMEOUT | **705 ms** |
+| `gemini-4-neon-medium/vault_exploit_defense/dsl_chain_mvu/link2_round3.ca` | 15,199 ms TIMEOUT | **495 ms** |
+
+PR #46 soundness replay (112 artifacts from the 17 slow cells, cold `--fast --emit-rust`): **0** `verified -> fail` regressions among the 72 previously verified; 88/112 verified overall; **16/31** previously-timed-out artifacts now verify, **10** of them in `< 1s`. The 4 previously-regressed `signed_bps_round` artifacts all verify in ~3.56 s. Two PR #45 kernels (`settlement_8stage_chain` hydrogen `unit_round0`/`unit_round1`) were only certified by the unsound nowrap formula; under the sound check they fall through to exact `QF_NIA`/`QF_BV`, which times out and is reported as a failure rather than a false pass.
 
 ### V2 Frontier Multi-Model Benchmark (Summary)
 
@@ -148,7 +152,7 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 | Budget violations | **67 → 0** with `budget auto` tight inference |
 | `Chain-MVU` correctness (healthy models) | **96.9%–98.6%** hidden-test pass rate |
 | Z3 formal verification (healthy models) | **100%** verified |
-| `gpt-6.2-sol` vs `cairnc` wall-clock | **29.4s** hand-written vs **0.84s** `cairn` verified build |
+| `gpt-6.2-sol` (Chain-MVU) end-to-end vs `cairnc` | **29.4s** end-to-end (**-23%** vs monolithic DSL **38.1s**), of which **0.84s** is cairnc/SMT verification |
 
 ---
 
