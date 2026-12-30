@@ -88,7 +88,33 @@ const RUST_HELPERS: &[&str] = &[
     "cairn_i32_rem",
     "cairn_i64_div",
     "cairn_i64_rem",
+    "cairn_i64_mul_div_floor",
+    "cairn_i64_mul_div_ceil",
 ];
+
+/// Returns `(uses_floor, uses_ceil)` for unshadowed `i64_mul_div_floor` /
+/// `i64_mul_div_ceil` intrinsic calls across native op bodies.
+pub(crate) fn program_mul_div_intrinsics(prog: &ResolvedProgram) -> (bool, bool) {
+    let mut flags = (false, false);
+    for u in &prog.units {
+        for op in &u.ops {
+            let OpBody::Native(stmts) = &op.body else {
+                continue;
+            };
+            crate::check::visit_stmt_callees(stmts, &mut |callee| {
+                if prog.resolve_callee(u, callee).is_some() {
+                    return;
+                }
+                match callee {
+                    "i64_mul_div_floor" => flags.0 = true,
+                    "i64_mul_div_ceil" => flags.1 = true,
+                    _ => {}
+                }
+            });
+        }
+    }
+    flags
+}
 
 fn rust_reserved(name: &str) -> bool {
     RUST_RESERVED_TYPES
@@ -636,6 +662,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
     }
 
     let divrem_flags: Cell<(bool, bool, bool, bool)> = Cell::new((false, false, false, false));
+    let muldiv_flags: Cell<(bool, bool)> = Cell::new((false, false));
     let op_names = alloc_op_name_map_with(prog, &type_names, RUST_HELPERS, None, rust_op_name);
     let mut reserved: BTreeSet<String> = op_names.values().cloned().collect();
     for helper in RUST_HELPERS {
@@ -729,6 +756,7 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
                 type_names: &type_names,
                 reserved: &reserved,
                 divrem: &divrem_flags,
+                muldiv: &muldiv_flags,
             }
             .emit_stmts(
                 &mut ops_out,
@@ -764,6 +792,17 @@ pub fn emit_rust_module(prog: &ResolvedProgram) -> Result<String, String> {
     if rem64 {
         out.push_str(
             "#[inline]\nfn cairn_i64_rem(a: i64, b: i64) -> i64 {\n    if b == 0 { 0 } else { a.wrapping_rem(b) }\n}\n\n",
+        );
+    }
+    let (muldiv_floor, muldiv_ceil) = muldiv_flags.get();
+    if muldiv_floor {
+        out.push_str(
+            "#[inline]\nfn cairn_i64_mul_div_floor(a: i64, b: i64, c: i64) -> i64 {\n    if c == 0 {\n        return 0;\n    }\n    let mut num = i128::from(a) * i128::from(b);\n    let mut den = i128::from(c);\n    if den < 0 {\n        num = -num;\n        den = -den;\n    }\n    let q = num.div_euclid(den).clamp(i128::from(i64::MIN), i128::from(i64::MAX));\n    i64::try_from(q).unwrap_or_default()\n}\n\n",
+        );
+    }
+    if muldiv_ceil {
+        out.push_str(
+            "#[inline]\nfn cairn_i64_mul_div_ceil(a: i64, b: i64, c: i64) -> i64 {\n    if c == 0 {\n        return 0;\n    }\n    let mut num = i128::from(a) * i128::from(b);\n    let mut den = i128::from(c);\n    if den < 0 {\n        num = -num;\n        den = -den;\n    }\n    let q = (-((-num).div_euclid(den))).clamp(i128::from(i64::MIN), i128::from(i64::MAX));\n    i64::try_from(q).unwrap_or_default()\n}\n\n",
         );
     }
     out.push_str(&types_out);
@@ -1066,6 +1105,7 @@ struct RustFnGen<'a> {
     type_names: &'a BTreeMap<(String, String), String>,
     reserved: &'a BTreeSet<String>,
     divrem: &'a Cell<(bool, bool, bool, bool)>,
+    muldiv: &'a Cell<(bool, bool)>,
 }
 
 impl<'a> RustFnGen<'a> {
@@ -1504,6 +1544,24 @@ impl<'a> RustFnGen<'a> {
                 if wrap { format!("({s})") } else { s }
             }
             Expr::Call { callee, args } => {
+                if self.prog.resolve_callee(self.unit, callee).is_none() {
+                    let f = match callee.as_str() {
+                        "i64_mul_div_floor" => {
+                            self.muldiv.set((true, self.muldiv.get().1));
+                            "cairn_i64_mul_div_floor"
+                        }
+                        "i64_mul_div_ceil" => {
+                            self.muldiv.set((self.muldiv.get().0, true));
+                            "cairn_i64_mul_div_ceil"
+                        }
+                        _ => panic!("checked callee"),
+                    };
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| self.emit_expr(a, locals, PREC_TOP, false))
+                        .collect();
+                    return format!("{f}({})", rendered.join(", "));
+                }
                 let q = self
                     .prog
                     .resolve_callee(self.unit, callee)

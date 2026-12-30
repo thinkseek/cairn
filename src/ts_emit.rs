@@ -22,7 +22,7 @@ const PREC_CMP: u8 = 3;
 const PREC_UNARY: u8 = 4;
 
 /// JS/TS reserved words, ambient globals, and emitter helpers.
-const TS_RESERVED: &str = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public arguments eval await async number boolean string symbol object undefined NaN Infinity Math Number BigInt bigint globalThis Error Object String Array Boolean Function Symbol JSON console Promise Date RegExp Map Set WeakMap WeakSet Uint8Array Int32Array cairnI32Div cairnI32Rem cairnI64Div cairnI64Rem any unknown never";
+const TS_RESERVED: &str = "break case catch class const continue debugger default delete do else enum export extends false finally for function if import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface package private protected public arguments eval await async number boolean string symbol object undefined NaN Infinity Math Number BigInt bigint globalThis Error Object String Array Boolean Function Symbol JSON console Promise Date RegExp Map Set WeakMap WeakSet Uint8Array Int32Array cairnI32Div cairnI32Rem cairnI64Div cairnI64Rem cairnI64MulDivFloor cairnI64MulDivCeil any unknown never";
 
 fn ts_reserved(name: &str) -> bool {
     TS_RESERVED.split_ascii_whitespace().any(|r| r == name)
@@ -33,7 +33,14 @@ pub fn ts_type_name(unit_name: &str, type_name: &str) -> String {
     format!("{}{}", rust_unit_prefix(unit_name), type_name)
 }
 
-const TS_HELPERS: &[&str] = &["cairnI32Div", "cairnI32Rem", "cairnI64Div", "cairnI64Rem"];
+const TS_HELPERS: &[&str] = &[
+    "cairnI32Div",
+    "cairnI32Rem",
+    "cairnI64Div",
+    "cairnI64Rem",
+    "cairnI64MulDivFloor",
+    "cairnI64MulDivCeil",
+];
 
 /// Program-wide injective, collision-free TypeScript type names for all
 /// nominal types, preserving legacy spellings when collision-free.
@@ -543,15 +550,23 @@ impl<'a> TsFnGen<'a> {
                 }
             }
             Expr::Call { callee, args } => {
+                let rendered: Vec<String> = args
+                    .iter()
+                    .map(|a| self.emit_expr(a, scope, PREC_TOP))
+                    .collect();
+                if self.prog.resolve_callee(self.unit, callee).is_none() {
+                    let f = match callee.as_str() {
+                        "i64_mul_div_floor" => "cairnI64MulDivFloor",
+                        "i64_mul_div_ceil" => "cairnI64MulDivCeil",
+                        _ => panic!("checked callee"),
+                    };
+                    return format!("{f}({})", rendered.join(", "));
+                }
                 let q = self
                     .prog
                     .resolve_callee(self.unit, callee)
                     .expect("checked callee");
                 let target = self.prog.find_op(&q).expect("checked op");
-                let rendered: Vec<String> = args
-                    .iter()
-                    .map(|a| self.emit_expr(a, scope, PREC_TOP))
-                    .collect();
                 let owner = &self.prog.op_index[&q].0;
                 let fname = self
                     .op_names
@@ -695,6 +710,7 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
         .collect();
     let _ = writeln!(out, "// Canonical units: {}\n", units.join(", "));
     let (div32, rem32, div64, rem64) = crate::check::program_bodies_use_div_rem_by_width(prog);
+    let (muldiv_floor, muldiv_ceil) = crate::rust_emit::program_mul_div_intrinsics(prog);
     for (used, helper) in [
         (
             div32,
@@ -711,6 +727,14 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
         (
             rem64,
             "function cairnI64Rem(a: bigint, b: bigint): bigint {\n    if (b === 0n || (a === -9223372036854775808n && b === -1n)) return 0n;\n    return globalThis.BigInt.asIntN(64, a % b);\n}\n\n",
+        ),
+        (
+            muldiv_floor,
+            "function cairnI64MulDivFloor(a: bigint, b: bigint, c: bigint): bigint {\n    if (c === 0n) return 0n;\n    let num = a * b;\n    let den = c;\n    if (den < 0n) {\n        num = -num;\n        den = -den;\n    }\n    let q = num / den;\n    if (num < 0n && num % den !== 0n) q -= 1n;\n    if (q < -9223372036854775808n) return -9223372036854775808n;\n    if (q > 9223372036854775807n) return 9223372036854775807n;\n    return q;\n}\n\n",
+        ),
+        (
+            muldiv_ceil,
+            "function cairnI64MulDivCeil(a: bigint, b: bigint, c: bigint): bigint {\n    if (c === 0n) return 0n;\n    let num = a * b;\n    let den = c;\n    if (den < 0n) {\n        num = -num;\n        den = -den;\n    }\n    let q = num / den;\n    if (num > 0n && num % den !== 0n) q += 1n;\n    if (q < -9223372036854775808n) return -9223372036854775808n;\n    if (q > 9223372036854775807n) return 9223372036854775807n;\n    return q;\n}\n\n",
         ),
     ] {
         if used {
