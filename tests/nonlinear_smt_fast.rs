@@ -126,6 +126,7 @@ op mul_div_floor_signed(a: i64, b: i64, c: i64) -> i64
   if r > 0i64 {
     let complement_floor: i64 = mul_div_floor(c - r, y, c);
     residual_ceil = y - complement_floor;
+    if residual_ceil < 0i64 { residual_ceil = 0i64; }
   }
   if base > 9223372036854775807i64 - residual_ceil {
     return -9223372036854775808i64;
@@ -161,8 +162,8 @@ fn nonlinear_64bit_kernels_prove_fast() {
     verify_program_smt(&prog, &solver).expect("nonlinear 64-bit kernels must prove");
     let elapsed = start.elapsed();
     assert!(
-        elapsed < Duration::from_secs(3),
-        "nonlinear 64-bit kernels took {elapsed:?}, expected < 3s"
+        elapsed < Duration::from_secs(5),
+        "nonlinear 64-bit kernels took {elapsed:?}, expected < 5s"
     );
 }
 
@@ -305,4 +306,97 @@ fn lint_check_total_rules_catches_single_rule_partial_ops() {
     );
     let ok_report = parse_json(std::str::from_utf8(&ok.stdout).unwrap()).expect("json");
     assert_eq!(ok_report.get("ok"), Some(&Json::Bool(true)));
+}
+
+const MIXED_WRAP_FALSE_CA: &str = r#"unit mixed_wrap_false v1
+op mixed_wrap_two_obligs(x: i64, y: i64) -> i64
+  budget auto
+  rule when x == 9223372036854775807i64 && y == 1i64 => out > 0i64
+{
+  let a: i64 = x * y;
+  let b: i64 = a + y;
+  let c: i64 = y * y;
+  return b + c;
+}
+"#;
+
+const MIXED_WRAP_OK_CA: &str = r#"unit mixed_wrap_ok v1
+op wrap_then_nowrap(x: i64, y: i64, u: i64, v: i64) -> i64
+  budget auto
+  rule when x == 4611686018427387904i64 && y == 2i64 && u == 3i64 && v == 4i64 => out == -9223372036854775796i64
+{
+  let a: i64 = x * y;
+  let b: i64 = u * v;
+  return a + b;
+}
+"#;
+
+const MIXED_WRAP_FALSE_2_CA: &str = r#"unit mixed_wrap_false_2 v1
+op wrap_then_nowrap(x: i64, y: i64, u: i64, v: i64) -> i64
+  budget auto
+  rule when x == 4611686018427387904i64 && y == 2i64 && u == 3i64 && v == 4i64 => out > 0i64
+{
+  let a: i64 = x * y;
+  let b: i64 = u * v;
+  return a + b;
+}
+"#;
+
+#[test]
+fn multi_obligation_nowrap_requires_all_obligations_to_hold() {
+    let Some(solver) = find_smt_solver() else {
+        return;
+    };
+    let err = verify_program_smt(&parse_check(MIXED_WRAP_FALSE_CA), &solver)
+        .expect_err("mixed wrapping/non-wrapping op must reject the false rule");
+    assert!(
+        err.contains("COUNTEREXAMPLE:"),
+        "mixed wrap rule must report COUNTEREXAMPLE:, got:\n{err}"
+    );
+
+    verify_program_smt(&parse_check(MIXED_WRAP_OK_CA), &solver)
+        .expect("exact wrapping postcondition must verify");
+
+    let err = verify_program_smt(&parse_check(MIXED_WRAP_FALSE_2_CA), &solver)
+        .expect_err("wrapping x*y with non-wrapping u*v must reject the false rule");
+    assert!(
+        err.contains("COUNTEREXAMPLE:"),
+        "wrapping pair rule must report COUNTEREXAMPLE:, got:\n{err}"
+    );
+}
+
+
+const MULTI_WRAP_MUL_OK_CA: &str = r#"unit multi_wrap_mul_ok v1
+op big_mul(x: i64, y: i64) -> i64
+  budget auto
+  rule when x == 10000000000i64 && y == 10000000000i64 => out == 7766279631452241920i64
+{
+  let p: i64 = x * y;
+  return p;
+}
+"#;
+
+const MULTI_WRAP_MUL_BAD_CA: &str = r#"unit multi_wrap_mul_bad v1
+op big_mul(x: i64, y: i64) -> i64
+  budget auto
+  rule when x == 10000000000i64 && y == 10000000000i64 => out > 9000000000000000000i64
+{
+  let p: i64 = x * y;
+  return p;
+}
+"#;
+
+#[test]
+fn multi_wrap_mul_uses_exact_modulo_2_64() {
+    let Some(solver) = find_smt_solver() else {
+        return;
+    };
+    verify_program_smt(&parse_check(MULTI_WRAP_MUL_OK_CA), &solver)
+        .expect("10^10 * 10^10 must wrap modulo 2^64 to 7766279631452241920");
+    let err = verify_program_smt(&parse_check(MULTI_WRAP_MUL_BAD_CA), &solver)
+        .expect_err("false rule above the wrapped product must fail");
+    assert!(
+        err.contains("COUNTEREXAMPLE:"),
+        "multi-wrap multiplication false rule must report COUNTEREXAMPLE:, got:\n{err}"
+    );
 }

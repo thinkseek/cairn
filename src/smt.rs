@@ -625,7 +625,7 @@ fn run_smt_shard(
 fn run_smt_fallback(p: &ResolvedProgram, s: &SmtSolver, job: &JobKind<'_>, m: u8) -> JobResult {
     let (prog, solver) = (p, s);
     match (m, job) {
-        (1, JobKind::Op { unit, op, .. }) => match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, true) {
+        (1, JobKind::Op { unit, op, .. }) => match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, false) {
             Ok(()) => Ok(None),
             Err(e) if is_fatal_op_err(&e) => Err(e),
             Err(_) => verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv).map(|()| None),
@@ -740,7 +740,13 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
                 .unwrap_or_else(|| Err("SMT worker returned no result".to_string()));
             outcomes[ji] = Some(match res {
                 Ok(v) => Ok(v),
-                Err(e) if is_fatal_op_err(&e) || is_fatal_proto_err(&e) => Err(e),
+                Err(e)
+                    if is_fatal_op_err(&e)
+                        || is_fatal_proto_err(&e)
+                        || orig.as_ref().err().is_some_and(|m| m.contains(RAW_FALLBACK_MARKER)) =>
+                {
+                    Err(e)
+                }
                 Err(_) => orig,
             });
         }
@@ -1845,7 +1851,7 @@ impl<'a> SmtBuilder<'a> {
                         };
                         let proven =
                             matches!(iv, (Some(lo), Some(hi)) if lo >= range.0 && hi <= range.1);
-                        let e = if proven || self.raw_body {
+                        let e = if self.raw_body || (proven && self.logic == SmtLogic::Lia) {
                             format!("({} {l} {r})", if sym == "add" { "+" } else { "-" })
                         } else {
                             format!("(_{sym}{bits} {l} {r})")
@@ -1887,7 +1893,7 @@ impl<'a> SmtBuilder<'a> {
                             } else {
                                 format!("(- (mod (+ {prod} 2147483648) 4294967296) 2147483648)")
                             }
-                        } else if proven || self.raw_body {
+                        } else if self.raw_body {
                             format!("(* {l} {r})")
                         } else {
                             format!("(_mul{bits} {l} {r})")
@@ -1906,7 +1912,19 @@ impl<'a> SmtBuilder<'a> {
                         let neg_r = matches!(riv, Some((_, rhi)) if rhi <= -1);
                         let safe_neg = matches!((liv, riv), (Some((l0, _)), Some((_, rhi))) if rhi <= -2 || l0 > range.0);
                         let f = if is_div { "div" } else { "mod" };
-                        let e = if pos {
+                        let e = if self.logic == SmtLogic::Nia && !self.raw_body {
+                            let sf = if is_div { "sdiv" } else { "srem" };
+                            let const_div = if is_i64 {
+                                const_i64(rhs)
+                            } else {
+                                const_i32(rhs).map(i64::from)
+                            };
+                            if matches!(const_div, Some(c) if c != 0 && c != -1) {
+                                format!("(_{sf}{bits}_nz {l} {r})")
+                            } else {
+                                format!("(_{sf}{bits} {l} {r})")
+                            }
+                        } else if pos {
                             format!("({f} {l} {r})")
                         } else if pos_r {
                             format!("(ite (>= {l} 0) ({f} {l} {r}) (- ({f} (- {l}) {r})))")
@@ -2591,7 +2609,6 @@ fn smt_header_for_logic(logic: SmtLogic) -> String {
         SmtLogic::Nia => String::from(
             "(set-logic QF_NIA)\n\
              (set-option :produce-models true)\n\
-             (set-option :smt.arith.nl.grobner false)\n(set-option :smt.arith.nl.horner false)\n\
              (define-fun _in32 ((x Int)) Bool (and (>= x (- 2147483648)) (<= x 2147483647)))\n\
              (define-fun _wrap32 ((x Int)) Int (ite (>= x 2147483648) (- x 4294967296) (ite (< x (- 2147483648)) (+ x 4294967296) x)))\n\
              (define-fun _add32 ((a Int) (b Int)) Int (_wrap32 (+ a b)))\n\
@@ -2607,7 +2624,7 @@ fn smt_header_for_logic(logic: SmtLogic) -> String {
              (define-fun _add64 ((a Int) (b Int)) Int (_wrap64 (+ a b)))\n\
              (define-fun _sub64 ((a Int) (b Int)) Int (_wrap64 (- a b)))\n\
              (define-fun _neg64 ((a Int)) Int (ite (= a (- 9223372036854775808)) (- 9223372036854775808) (- a)))\n\
-             (define-fun _mul64 ((a Int) (b Int)) Int (let ((p (* a b))) (ite (_in64 p) p (- (mod (+ p 9223372036854775808) 18446744073709551616) 9223372036854775808))))\n\
+             (define-fun _mul64 ((a Int) (b Int)) Int (- (mod (+ (* a b) 9223372036854775808) 18446744073709551616) 9223372036854775808))\n\
              (define-fun _sdiv64 ((a Int) (b Int)) Int (ite (= b 0) 0 (ite (and (= a (- 9223372036854775808)) (= b (- 1))) (- 9223372036854775808) (ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) (ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))))\n\
              (define-fun _srem64 ((a Int) (b Int)) Int (ite (or (= b 0) (and (= a (- 9223372036854775808)) (= b (- 1)))) 0 (let ((ab (ite (> b 0) b (- b)))) (ite (>= a 0) (mod a ab) (- (mod (- a) ab))))))\n\
              (define-fun _sdiv64_nz ((a Int) (b Int)) Int (ite (>= a 0) (ite (> b 0) (div a b) (- (div a (- b)))) (ite (> b 0) (- (div (- a) b)) (div (- a) (- b)))))\n\
@@ -2722,12 +2739,19 @@ fn encode_op_smt(
     record_branches: bool,
     raw_ok: bool,
 ) -> Result<OpSmtPlan, String> {
+    let raw = raw_ok && logic == SmtLogic::Nia && record_branches && op.rules.iter().all(|r| !expr_references_ident(&r.when, "out"));
     let mut header = smt_header_for_logic(logic);
+    if raw {
+        header = header.replacen(
+            "(set-logic QF_NIA)\n",
+            "(set-logic QF_NIA)\n(set-option :smt.arith.nl.grobner false)\n(set-option :smt.arith.nl.horner false)\n",
+            1,
+        );
+    }
     let mut param_leaves = Vec::new();
     let mut env = BTreeMap::new();
     let mut builder = SmtBuilder::new(prog, logic);
     builder.collect_branches = record_branches;
-    let raw = raw_ok && logic == SmtLogic::Nia && record_branches && op.rules.iter().all(|r| !expr_references_ident(&r.when, "out"));
     builder.raw_body = raw;
     let op_label = format!("`{}.{}`", unit.name, op.name);
     let op_err = |e: String| {
@@ -2821,13 +2845,11 @@ fn encode_op_smt(
         let mut nowrap = String::new();
         if has_obs {
             sound = format!("(assert {when_sym})\n(assert (not {assert_sym}))");
-            nowrap = format!("(assert {when_sym})");
-        }
-        if has_obs {
             for ob in &raw_obligs {
                 let _ = write!(sound, "\n(assert {ob})");
-                let _ = write!(nowrap, "\n(assert (not {ob}))");
             }
+            let all_ob = conjoin_syms(&raw_obligs);
+            nowrap = format!("(assert {when_sym})\n(assert (not {all_ob}))");
         }
         let mut g = vec![sound, format!("(assert {when_sym})"), format!("(assert (and {fresh_when_sym} (not {fresh_assert_sym})))")];
         if raw {
