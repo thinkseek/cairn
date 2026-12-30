@@ -477,9 +477,7 @@ impl Parser {
             }
             _ if self.contract && self.peek_kind() != &TokenKind::LBrace => {
                 if !(self.eat_semi() || clause_semi) {
-                    return Err(self.err(&format!(
-                        "expected `{{` or `;` after op `{name}` header"
-                    )));
+                    return Err(self.err(&format!("expected `{{` or `;` after op `{name}` header")));
                 }
                 is_contract_stub = true;
                 OpBody::Native(Vec::new())
@@ -623,9 +621,14 @@ impl Parser {
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         let span = self.peek().span;
         if self.eat_kw("let") {
+            self.eat_kw("mut");
             let (name, _) = self.expect_ident()?;
-            self.expect(&TokenKind::Colon)?;
-            let ty = self.parse_type_ref()?;
+            let ty = if self.peek_kind() == &TokenKind::Colon {
+                self.next();
+                self.parse_type_ref()?
+            } else {
+                TypeRef::Named(String::new())
+            };
             self.expect(&TokenKind::Eq)?;
             let expr = self.parse_expr()?;
             self.expect(&TokenKind::Semi)?;
@@ -1002,6 +1005,26 @@ impl Parser {
         self.with_depth(Self::parse_primary_inner)
     }
 
+    fn parse_if_expr_rest(&mut self) -> Result<Expr, String> {
+        let cond = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace)?;
+        let then_expr = self.parse_expr()?;
+        self.expect(&TokenKind::RBrace)?;
+        self.expect_kw("else")?;
+        let else_expr = if self.eat_kw("if") {
+            self.with_depth(|p| p.parse_if_expr_rest())?
+        } else {
+            self.expect(&TokenKind::LBrace)?;
+            let e = self.parse_expr()?;
+            self.expect(&TokenKind::RBrace)?;
+            e
+        };
+        Ok(Expr::Call {
+            callee: "__cairn_if".to_string(),
+            args: vec![cond, then_expr, else_expr],
+        })
+    }
+
     fn parse_primary_inner(&mut self) -> Result<Expr, String> {
         let tok = self.next();
         match tok.kind {
@@ -1026,8 +1049,15 @@ impl Parser {
             TokenKind::Ident(s) => match s.as_str() {
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
+                "if" => self.parse_if_expr_rest(),
                 _ => {
                     if self.peek_kind() == &TokenKind::LParen {
+                        if s == "__cairn_if" {
+                            return Err(format!(
+                                "{}:{}: `__cairn_if` is a reserved compiler intrinsic and cannot be called explicitly",
+                                tok.span.line, tok.span.col
+                            ));
+                        }
                         self.next();
                         let mut args = Vec::new();
                         if self.peek_kind() != &TokenKind::RParen {

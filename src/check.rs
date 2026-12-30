@@ -1209,16 +1209,6 @@ pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Resu
 }
 
 pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
-    for unit in &units {
-        for op in &unit.ops {
-            if op.is_contract_stub {
-                return Err(format!(
-                    "contract stub op `{}` has no implementation body",
-                    op.name
-                ));
-            }
-        }
-    }
     let mut by_name: BTreeMap<String, Unit> = BTreeMap::new();
     for u in units {
         if by_name.contains_key(&u.name) {
@@ -1391,7 +1381,11 @@ pub fn check_program(units: Vec<Unit>) -> Result<ResolvedProgram, String> {
         }
     }
 
-    // 2b-bis. Duplicate `extern "c"` declarations sharing one C symbol must
+    // 2b-bis. Desugar Rust-style `if` expressions and infer omitted `let`
+    //     type annotations before call-graph and budget analysis see the bodies.
+    desugar_program_if_exprs(&mut prog)?;
+
+    // 2b-ter. Duplicate `extern "c"` declarations sharing one C symbol must
     // agree on their exact resolved C ABI signature (return + parameter types).
     let mut extern_c_abi: BTreeMap<String, (ResolvedType, Vec<ResolvedType>)> = BTreeMap::new();
     for u in &prog.units {
@@ -1817,6 +1811,281 @@ fn validate_type_ref(
         .map_err(|err| format!("{}:{}: {}", span.line, span.col, err.message()))
 }
 
+/// Convert a resolved type back into its source-level [`TypeRef`].
+pub fn resolved_type_to_type_ref(ty: &ResolvedType) -> TypeRef {
+    match ty {
+        ResolvedType::Bool => TypeRef::Bool,
+        ResolvedType::I32 => TypeRef::I32,
+        ResolvedType::I64 => TypeRef::I64,
+        ResolvedType::Enum { name, .. } | ResolvedType::Struct { name, .. } => {
+            TypeRef::Named(name.clone())
+        }
+    }
+}
+
+fn unpack_if_expr(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    match expr {
+        Expr::Call { callee, args } if callee == "__cairn_if" && args.len() == 3 => {
+            Some((&args[0], &args[1], &args[2]))
+        }
+        _ => None,
+    }
+}
+
+fn walk_expr(
+    expr: &mut Expr,
+    f: &mut dyn FnMut(&mut Expr) -> Result<bool, String>,
+) -> Result<(), String> {
+    if f(expr)? {
+        return Ok(());
+    }
+    match expr {
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => Ok(()),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            walk_expr(expr, f)
+        }
+        Expr::Binary { lhs, rhs, .. } => [lhs, rhs].into_iter().try_for_each(|e| walk_expr(e, f)),
+        Expr::Call { args, .. } => args.iter_mut().try_for_each(|a| walk_expr(a, f)),
+        Expr::StructLit { fields, .. } => fields.iter_mut().try_for_each(|(_, v)| walk_expr(v, f)),
+    }
+}
+
+fn s_let(name: String, ty: TypeRef, expr: Expr, span: Span) -> Stmt {
+    Stmt::Let {
+        name,
+        ty,
+        expr,
+        span,
+    }
+}
+
+fn s_if(cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt>, span: Span) -> Stmt {
+    Stmt::If {
+        cond,
+        then_body,
+        else_body,
+        span,
+    }
+}
+
+fn desugar_program_if_exprs(prog: &mut ResolvedProgram) -> Result<(), String> {
+    for ui in 0..prog.units.len() {
+        let unit = prog.units[ui].clone();
+        let mut ops = unit.ops.clone();
+        for op in &mut ops {
+            if let OpBody::Native(stmts) = &op.body {
+                let mut d = IfDesugarer::new(prog, &unit, op)?;
+                let out = d.desugar_block(stmts)?;
+                op.body = OpBody::Native(out);
+            }
+        }
+        prog.units[ui].ops = ops;
+    }
+    Ok(())
+}
+
+struct IfDesugarer<'a> {
+    prog: &'a ResolvedProgram,
+    unit: &'a Unit,
+    env: BTreeMap<String, ResolvedType>,
+    next_if: usize,
+    cur_span: Span,
+}
+
+#[derive(Clone, Copy)]
+enum Branch<'a> {
+    Assign(&'a str),
+    Return,
+}
+
+impl<'a> IfDesugarer<'a> {
+    fn new(prog: &'a ResolvedProgram, unit: &'a Unit, op: &OpDecl) -> Result<Self, String> {
+        let env = op
+            .params
+            .iter()
+            .map(|p| {
+                let ty = prog.resolve_type(unit, &p.ty);
+                let ty =
+                    ty.map_err(|e| format!("{}:{}: {}", op.span.line, op.span.col, e.message()))?;
+                Ok((p.name.clone(), ty))
+            })
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        Ok(Self {
+            prog,
+            unit,
+            env,
+            next_if: 0,
+            cur_span: op.span,
+        })
+    }
+
+    fn infer_type(&self, expr: &Expr) -> Result<ResolvedType, String> {
+        let mut flat = expr.clone();
+        let mut dummy = Vec::new();
+        walk_expr(&mut flat, &mut |e| {
+            while let Some((_, t, _)) = unpack_if_expr(e) {
+                *e = t.clone();
+            }
+            Ok(false)
+        })?;
+        check_expr_collecting(self.prog, self.unit, &self.env, &flat, &mut dummy)
+    }
+
+    fn hoist_if(&mut self, expr: &Expr, prep: &mut Vec<Stmt>) -> Result<Expr, String> {
+        let (c, t, e) = unpack_if_expr(expr).expect("if expression has 3 args");
+        let ty = self.infer_type(expr)?;
+        let temp = format!("__if_{}", self.next_if);
+        self.next_if += 1;
+        let t = self.rewrite_expr(t, prep)?;
+        let span = self.cur_span;
+        let tref = resolved_type_to_type_ref(&ty);
+        prep.push(s_let(temp.clone(), tref, t, span));
+        let cond = self.rewrite_expr(c, prep)?;
+        let eb = self.branch(Branch::Assign(&temp), e)?;
+        prep.push(s_if(cond, Vec::new(), eb, span));
+        Ok(Expr::Ident(temp))
+    }
+
+    fn rewrite_expr(&mut self, expr: &Expr, prep: &mut Vec<Stmt>) -> Result<Expr, String> {
+        let mut out = expr.clone();
+        walk_expr(&mut out, &mut |e| {
+            if unpack_if_expr(e).is_none() {
+                return Ok(false);
+            }
+            let repl = self.hoist_if(e, prep)?;
+            *e = repl;
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    fn branch(&mut self, target: Branch<'_>, expr: &Expr) -> Result<Vec<Stmt>, String> {
+        let span = self.cur_span;
+        if let Some((c, t, e)) = unpack_if_expr(expr) {
+            let mut prep = Vec::new();
+            let cond = self.rewrite_expr(c, &mut prep)?;
+            let tb = self.branch(target, t)?;
+            let eb = self.branch(target, e)?;
+            prep.push(s_if(cond, tb, eb, span));
+            return Ok(prep);
+        }
+        let mut prep = Vec::new();
+        let expr = self.rewrite_expr(expr, &mut prep)?;
+        let st = match target {
+            Branch::Assign(name) => {
+                let n = name.to_string();
+                Stmt::Assign {
+                    name: n,
+                    expr,
+                    span,
+                }
+            }
+            Branch::Return => Stmt::Return { expr, span },
+        };
+        prep.push(st);
+        Ok(prep)
+    }
+
+    fn root_if(
+        &mut self,
+        expr: &Expr,
+        target: Branch<'_>,
+        out: &mut Vec<Stmt>,
+    ) -> Result<bool, String> {
+        let Some((c, t, e)) = unpack_if_expr(expr) else {
+            return Ok(false);
+        };
+        let cond = self.rewrite_expr(c, out)?;
+        let tb = self.branch(target, t)?;
+        let eb = self.branch(target, e)?;
+        let span = self.cur_span;
+        out.push(s_if(cond, tb, eb, span));
+        Ok(true)
+    }
+
+    fn desugar_block(&mut self, stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
+        let mut out = Vec::new();
+        for s in stmts {
+            out.extend(self.desugar_stmt(s)?);
+        }
+        Ok(out)
+    }
+
+    fn desugar_stmt(&mut self, stmt: &Stmt) -> Result<Vec<Stmt>, String> {
+        let span = match stmt {
+            Stmt::Let { span, .. }
+            | Stmt::Assign { span, .. }
+            | Stmt::Return { span, .. }
+            | Stmt::If { span, .. }
+            | Stmt::Repeat { span, .. }
+            | Stmt::Match { span, .. } => *span,
+        };
+        self.cur_span = span;
+        let mut out = Vec::new();
+        match stmt {
+            Stmt::Let { name, ty, expr, .. } => {
+                let inferred = matches!(ty, TypeRef::Named(n) if n.is_empty());
+                let resolved = match inferred {
+                    true => self.infer_type(expr)?,
+                    false => validate_type_ref(self.prog, self.unit, ty, span)?,
+                };
+                let tref = resolved_type_to_type_ref(&resolved);
+                let out_ty = if inferred { tref } else { ty.clone() };
+                if let Some((c, t, e)) = unpack_if_expr(expr) {
+                    let t = self.rewrite_expr(t, &mut out)?;
+                    out.push(s_let(name.clone(), out_ty, t, span));
+                    let cond = self.rewrite_expr(c, &mut out)?;
+                    let eb = self.branch(Branch::Assign(name), e)?;
+                    out.push(s_if(cond, Vec::new(), eb, span));
+                } else {
+                    let expr = self.rewrite_expr(expr, &mut out)?;
+                    out.push(s_let(name.clone(), out_ty, expr, span));
+                }
+                self.env.insert(name.clone(), resolved);
+            }
+            Stmt::Assign { name, expr, .. } => {
+                let is_if = self.root_if(expr, Branch::Assign(name), &mut out)?;
+                if !is_if {
+                    let expr = self.rewrite_expr(expr, &mut out)?;
+                    out.push(Stmt::Assign {
+                        name: name.clone(),
+                        expr,
+                        span,
+                    });
+                }
+            }
+            Stmt::Return { expr, .. } => {
+                let is_if = self.root_if(expr, Branch::Return, &mut out)?;
+                if !is_if {
+                    let expr = self.rewrite_expr(expr, &mut out)?;
+                    out.push(Stmt::Return { expr, span });
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let cond = self.rewrite_expr(cond, &mut out)?;
+                let tb = self.desugar_block(then_body)?;
+                let eb = self.desugar_block(else_body)?;
+                out.push(s_if(cond, tb, eb, span));
+            }
+            Stmt::Repeat { count, body, .. } => {
+                let body = self.desugar_block(body)?;
+                out.push(Stmt::Repeat {
+                    count: *count,
+                    body,
+                    span,
+                });
+            }
+            Stmt::Match { .. } => out.push(stmt.clone()),
+        }
+        Ok(out)
+    }
+}
+
 pub fn check_trace_consistency(
     prog: &ResolvedProgram,
     unit: &Unit,
@@ -2061,6 +2330,9 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
     check_trace_consistency(prog, unit, op)
         .map_err(|err| format!("{}:{}: {}", op.span.line, op.span.col, err.message()))?;
 
+    if op.is_contract_stub {
+        return Ok(());
+    }
     // Body + compositional checks.
     if let OpBody::ExternC { symbol } = &op.body {
         validate_extern_c_symbol(symbol).map_err(|msg| {
@@ -2505,7 +2777,7 @@ fn check_stmts(
                 let et = check_expr_collecting(prog, unit, env, expr, callees)?;
                 if et != declared {
                     return Err(format!(
-                        "{}:{}: `let {name}` declared `{}`, got `{}`",
+                        "{}:{}: `let {name}` declared `{}`, got `{}` (type mismatch)",
                         span.line,
                         span.col,
                         diag_type(&declared),
@@ -2527,7 +2799,7 @@ fn check_stmts(
                 let et = check_expr_collecting(prog, unit, env, expr, callees)?;
                 if &et != expected {
                     return Err(format!(
-                        "{}:{}: assignment to `{name}` expects `{}`, got `{}`",
+                        "{}:{}: assignment to `{name}` expects `{}`, got `{}` (type mismatch)",
                         span.line,
                         span.col,
                         diag_type(expected),
@@ -2870,6 +3142,12 @@ fn check_expr_collecting(
                 .map_err(|err| err.message())
         }
         Expr::Call { callee, args } => {
+            if callee == "__cairn_if" {
+                return Err(
+                    "if-expression is only allowed inside op bodies; use when/=> in rules"
+                        .to_string(),
+                );
+            }
             if prog.resolve_callee(unit, callee).is_none() && is_i64_mul_div_builtin(callee) {
                 if args.len() != 3 {
                     return Err(format!(
