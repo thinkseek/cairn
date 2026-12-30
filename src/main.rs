@@ -2,7 +2,7 @@
 //!   cairnc lint <file.ca...> [--json]
 //!   cairnc check <file.ca...> [--json]
 //!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]
-//!   cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
+//!   cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
 //!   cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
 //!   cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
 //!   cairnc proof diff <old.proof.json> <new.proof.json> [--json]
@@ -26,6 +26,7 @@ use cairn::proof::{
 use cairn::sha256::sha256_hex;
 use cairn::smt::{
     ProtocolProofRecord, check_op_rule_totality, find_smt_solver, op_is_smt_eligible,
+    verify_op_smt,
 };
 use cairn::verify::{
     BuildOptions, BuildReport, EmitTargets, EmittedSourceDigests, ExternPolicy, LockSpec,
@@ -133,6 +134,7 @@ pub enum Command {
         extern_inputs: Vec<PathBuf>,
         extern_policy: ExternPolicy,
         lock_path: Option<PathBuf>,
+        only_op: Option<String>,
         json: bool,
     },
     ProofDiff {
@@ -209,6 +211,7 @@ pub struct CliReport {
     pub backend: Option<String>,
     pub extern_policy: Option<String>,
     pub cache_hit: Option<bool>,
+    pub only_op: Option<String>,
     pub protocols: Vec<ProtocolProofRecord>,
 }
 
@@ -234,6 +237,7 @@ impl CliReport {
             backend: None,
             extern_policy: None,
             cache_hit: None,
+            only_op: None,
             protocols: Vec::new(),
         }
     }
@@ -254,6 +258,7 @@ impl CliReport {
             backend: None,
             extern_policy: None,
             cache_hit: None,
+            only_op: None,
             protocols: Vec::new(),
         }
     }
@@ -311,6 +316,9 @@ impl CliReport {
         }
         if let Some(hit) = self.cache_hit {
             entries.push(("cache_hit".to_owned(), Json::Bool(hit)));
+        }
+        if let Some(op) = &self.only_op {
+            entries.push(("only_op".to_owned(), Json::String(op.clone())));
         }
         if !self.protocols.is_empty() {
             entries.push(("protocols".into(), protocols_json(&self.protocols)));
@@ -496,7 +504,7 @@ fn emit_error(command: &str, err: &CliError, json: bool) {
 fn is_value_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--out" | "--lock" | "--extern" | "--source-root" | "--go-package" | "--proof-sha256"
+        "--out" | "--lock" | "--extern" | "--source-root" | "--go-package" | "--proof-sha256" | "--only-op"
     )
 }
 
@@ -623,6 +631,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let mut emit_targets = EmitTargets::default();
     let mut fast = false;
     let mut check_total_rules = false;
+    let mut only_op = None;
     let build_flags = matches!(cmd, "build" | "verify");
     let mut i = 0;
     while i < args.len() {
@@ -647,6 +656,10 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             extern_inputs.push(v);
         } else if build_flags && arg == "--allow-extern-stubs" {
             extern_policy = ExternPolicy::AllowStubs;
+        } else if cmd == "verify"
+            && let Some(v) = take_or_eq(args, &mut i, "--only-op", "an op name")?
+        {
+            only_op = Some(v.to_string_lossy().into_owned());
         } else if cmd == "build" && arg == "--emit-rust" {
             emit_targets.rust = true;
         } else if cmd == "build" && arg == "--emit-go" {
@@ -693,6 +706,11 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             usage()
         )));
     }
+    if only_op.is_some() && lock_path.is_some() {
+        return Err(CliError::usage(
+            "--only-op is an incremental partial check and cannot be combined with --lock",
+        ));
+    }
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
     Ok(match cmd {
         "lint" => Command::Lint {
@@ -717,6 +735,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             extern_inputs,
             extern_policy,
             lock_path,
+            only_op,
             json,
         },
     })
@@ -1248,6 +1267,48 @@ fn lint_expr(
     }
 }
 
+fn resolve_only_op<'a>(
+    prog: &'a ResolvedProgram,
+    target: &str,
+) -> Result<(&'a Unit, &'a cairn::ast::OpDecl, String), CliError> {
+    let all: Vec<(&Unit, &cairn::ast::OpDecl)> = prog
+        .units
+        .iter()
+        .flat_map(|u| u.ops.iter().map(move |op| (u, op)))
+        .collect();
+    let qualified: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|(u, op)| format!("{}.{}", u.name, op.name) == target)
+        .collect();
+    let matches = if qualified.is_empty() {
+        all.iter()
+            .copied()
+            .filter(|(_, op)| op.name == target)
+            .collect::<Vec<_>>()
+    } else {
+        qualified
+    };
+    match matches.as_slice() {
+        [] => Err(CliError::new(
+            CliErrorKind::Check,
+            format!("--only-op `{target}`: no matching op"),
+        )),
+        [(unit, op)] => Ok((unit, op, format!("{}.{}", unit.name, op.name))),
+        _ => Err(CliError::new(
+            CliErrorKind::Check,
+            format!(
+                "--only-op `{target}` is ambiguous across units: {}",
+                matches
+                    .iter()
+                    .map(|(u, op)| format!("{}.{}", u.name, op.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )),
+    }
+}
+
 fn format_verified_line(subcmd: &str, report: &BuildReport, lock: Option<&Path>) -> String {
     let mut extra = String::new();
     for (label, path) in [
@@ -1442,9 +1503,50 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             extern_inputs,
             extern_policy,
             lock_path,
+            only_op,
             ..
         } => {
             let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
+            if let Some(target) = &only_op {
+                let (unit, op, qname) = resolve_only_op(&prog, target)?;
+                let eval_res = cairn::eval::verify_op_inproc(&prog, unit, op)
+                    .map_err(|e| CliError::new(CliErrorKind::Verify, e));
+                let smt_res = match find_smt_solver() {
+                    Some(solver) => verify_op_smt(&prog, unit, op, &solver)
+                        .map_err(|e| CliError::new(CliErrorKind::Verify, e)),
+                    None => {
+                        let require_smt = std::env::var("CAIRN_REQUIRE_SMT")
+                            .ok()
+                            .is_some_and(|v| {
+                                matches!(v.trim(), "1" | "true" | "TRUE" | "yes")
+                            });
+                        if require_smt {
+                            Err(CliError::new(
+                                CliErrorKind::Verify,
+                                format!(
+                                    "CAIRN_REQUIRE_SMT=1: no SMT solver (`z3`/`bitwuzla`) found while verifying `{qname}`"
+                                ),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                };
+                smt_res?;
+                let cases = eval_res?;
+                let line = format!(
+                    "cairnc verify: VERIFIED (only_op={qname}, {cases} representative cases, ir={})",
+                    &ir_sha256[..12]
+                );
+                let mut outcome = CliOutcome::ok(
+                    "verify",
+                    line,
+                    Some(cases),
+                    Some(ir_sha256),
+                );
+                outcome.report.only_op = Some(qname);
+                return Ok(ExecOutcome::Standard(outcome));
+            }
             if let Some(lock) = &lock_path {
                 let extern_digests = hash_extern_inputs(&extern_inputs)
                     .map_err(|e| CliError::new(CliErrorKind::Input, e))?;
@@ -1582,7 +1684,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint <file.ca...> [--check-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc lint <file.ca...> [--check-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -1718,6 +1820,7 @@ mod tests {
                 extern_inputs: vec![],
                 extern_policy: ExternPolicy::RequireReal,
                 lock_path: None,
+                only_op: None,
                 json: false
             }
         );
@@ -1856,7 +1959,7 @@ mod tests {
 
     #[test]
     fn parse_args_rejects_usage_errors() {
-        let cases: [&[&str]; 31] = [
+        let cases: [&[&str]; 32] = [
             &[],
             &["--json"],
             &["bogus"],
@@ -1874,6 +1977,7 @@ mod tests {
             &["build", "a.ca", "--lock"],
             &["build", "a.ca", "--extern"],
             &["verify", "--unknown", "a.ca"],
+            &["verify", "--only-op", "f", "a.ca", "--lock", "l.json"],
             &["proof", "nope"],
             &["proof", "diff"],
             &["proof", "diff", "a.json"],

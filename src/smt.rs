@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::ast::*;
@@ -82,6 +81,58 @@ pub fn find_smt_solver() -> Option<SmtSolver> {
             if local.is_file() {
                 return Some(SmtSolver { name, path: local });
             }
+        }
+    }
+    None
+}
+
+/// Locate a secondary bit-vector solver for `QF_BV` fallback when the primary
+/// solver is `z3`. Explicit `CAIRN_SMT_BIN` / `CAIRN_DISABLE_BITWUZLA` and
+/// `CAIRN_BV_SMT_BIN` overrides are honored strictly.
+pub fn find_bv_solver(primary: &SmtSolver) -> Option<SmtSolver> {
+    if std::env::var_os("CAIRN_SMT_BIN").is_some() {
+        return None;
+    }
+    if std::env::var("CAIRN_DISABLE_BITWUZLA")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return None;
+    }
+    if let Some(explicit) = std::env::var_os("CAIRN_BV_SMT_BIN").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if !p.is_file() {
+            return None;
+        }
+        let name = if p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.contains("bitwuzla"))
+        {
+            "bitwuzla"
+        } else {
+            "z3"
+        };
+        return Some(SmtSolver { name, path: p });
+    }
+    if primary.name != "z3" {
+        return None;
+    }
+    let mut candidates = vec![PathBuf::from("bitwuzla")];
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/bin/bitwuzla"));
+    }
+    candidates.extend([
+        PathBuf::from("/opt/homebrew/bin/bitwuzla"),
+        PathBuf::from("/usr/local/bin/bitwuzla"),
+        PathBuf::from("/usr/bin/bitwuzla"),
+    ]);
+    for cand in candidates {
+        if let Some(found) = resolve_executable(&cand) {
+            return Some(SmtSolver {
+                name: "bitwuzla",
+                path: found,
+            });
         }
     }
     None
@@ -319,6 +370,7 @@ fn is_fatal_op_err(e: &str) -> bool {
         || e.contains("TAUTOLOGICAL RULE:")
         || e.contains("SMT ENCODING ERROR:")
         || e.contains("DEAD BRANCH:")
+        || e.contains(" failed (status")
 }
 
 fn is_fatal_proto_err(e: &str) -> bool {
@@ -326,6 +378,7 @@ fn is_fatal_proto_err(e: &str) -> bool {
         || e.contains("SMT ENCODING ERROR:")
         || e.contains("TAUTOLOGICAL INVARIANT:")
         || e.contains("VACUOUS PROTOCOL:")
+        || e.contains(" failed (status")
 }
 
 fn preferred_proto_logic(
@@ -350,21 +403,29 @@ fn preferred_proto_logic(
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn solver_version(solver: &SmtSolver) -> String {
-    static VERSIONS: OnceLock<Mutex<BTreeMap<PathBuf, String>>> = OnceLock::new();
-    let versions = VERSIONS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut guard = versions.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(v) = guard.get(&solver.path) {
-        return v.clone();
+    let path = &solver.path;
+    let stamp = std::fs::metadata(path).map_or_else(
+        |_| String::new(),
+        |m| format!("{}:{:?}", m.len(), m.modified().ok()),
+    );
+    let dir = smt_cache_dir().map(|d| d.parent().unwrap_or(&d).join("solver-meta-v1"));
+    let file = dir.as_ref().map(|d| {
+        d.join(format!("{}.txt", sha256_hex(format!("{}\0{stamp}", path.display()).as_bytes())))
+    });
+    if let Some(f) = &file && let Ok(text) = std::fs::read_to_string(f) {
+        return text;
     }
-    let version = Command::new(&solver.path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()
+    let version = Command::new(path).arg("--version").stdin(Stdio::null()).output().ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    guard.insert(solver.path.clone(), version.clone());
+    if let (Some(d), Some(f)) = (&dir, &file) && ensure_cache_dir(d).is_ok() {
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = d.join(format!(".tmp-{}-{seq}", std::process::id()));
+        if std::fs::write(&tmp, &version).is_err() || std::fs::rename(&tmp, f).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
     version
 }
 
@@ -621,17 +682,51 @@ fn run_smt_shard(
     out
 }
 
-/// Verify every SMT-eligible op's rules and every `protocol` block in `prog`.
-fn run_smt_fallback(p: &ResolvedProgram, s: &SmtSolver, job: &JobKind<'_>, m: u8) -> JobResult {
+/// Verify one SMT fallback step; `QF_BV` steps route to the secondary
+/// bit-vector solver when available.
+fn run_smt_fallback(
+    p: &ResolvedProgram,
+    s: &SmtSolver,
+    bv: Option<&SmtSolver>,
+    job: &JobKind<'_>,
+    m: u8,
+) -> JobResult {
     let (prog, solver) = (p, s);
+    let bv_solver = bv.unwrap_or(s);
     match (m, job) {
-        (1, JobKind::Op { unit, op, .. }) => match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, false) {
-            Ok(()) => Ok(None),
-            Err(e) if is_fatal_op_err(&e) => Err(e),
-            Err(_) => verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv).map(|()| None),
-        },
-        (2, JobKind::Op { unit, op, .. }) => verify_op_smt_with_logic(prog, unit, op, solver, SmtLogic::Bv).map(|()| None),
-        (3, JobKind::Proto { unit, proto, .. }) => verify_protocol_smt_with_logic(prog, unit, proto, solver, SmtLogic::Bv).map(Some),
+        (1, JobKind::Op { unit, op, .. }) => {
+            if let Some(bv_solver) = bv {
+                let fast = smt_timeout_ms().min(1_500);
+                match verify_op_smt_with_logic_timeout(
+                    prog,
+                    unit,
+                    op,
+                    bv_solver,
+                    SmtLogic::Bv,
+                    fast,
+                ) {
+                    Ok(()) => return Ok(None),
+                    Err(e) if is_fatal_op_err(&e) => return Err(e),
+                    Err(_) => {}
+                }
+                return match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, false) {
+                    Ok(()) => Ok(None),
+                    Err(e) if is_fatal_op_err(&e) => Err(e),
+                    Err(e) => match verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv) {
+                        Ok(()) => Ok(None),
+                        Err(e2) if is_fatal_op_err(&e2) => Err(e2),
+                        Err(_) => Err(e),
+                    },
+                };
+            }
+            match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, false) {
+                Ok(()) => Ok(None),
+                Err(e) if is_fatal_op_err(&e) => Err(e),
+                Err(_) => verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None),
+            }
+        }
+        (2, JobKind::Op { unit, op, .. }) => verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None),
+        (3, JobKind::Proto { unit, proto, .. }) => verify_protocol_smt_with_logic(prog, unit, proto, bv_solver, SmtLogic::Bv).map(Some),
         _ => Err("SMT fallback job mismatch".to_string()),
     }
 }
@@ -675,6 +770,54 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
             protocols: Vec::new(),
         });
     }
+    let outcomes = run_smt_jobs(prog, solver, &jobs)?;
+    let protocols: Vec<ProtocolProofRecord> = outcomes.into_iter().flatten().collect();
+    Ok(SmtReport {
+        proved_protocols: protocols.len(),
+        proved_protocol_invariants: protocols.iter().map(|p| p.invariants.len()).sum(),
+        inductive_protocols: protocols.iter().filter(|p| p.inductive).count(),
+        protocols,
+    })
+}
+
+/// Verify a single op's SMT rules (used by `cairnc verify --only-op`).
+pub fn verify_op_smt(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+) -> Result<(), String> {
+    if op.rules.is_empty() {
+        return Ok(());
+    }
+    if !op_is_smt_eligible(prog, unit, op) {
+        let require_smt = std::env::var("CAIRN_REQUIRE_SMT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        if require_smt {
+            return Err(format!(
+                "CAIRN_REQUIRE_SMT=1: op `{}.{}` declares `rule`s that cannot be verified via SMT (non-native body or extern/impure callee); fail closed instead of falling back to the representative grid",
+                unit.name, op.name
+            ));
+        }
+        return Ok(());
+    }
+    let mut lia_memo = BTreeMap::new();
+    let logic = op_preferred_logic(prog, unit, op, solver, &mut lia_memo);
+    let jobs = [JobKind::Op { unit, op, logic }];
+    run_smt_jobs(prog, solver, &jobs)?;
+    Ok(())
+}
+
+fn run_smt_jobs(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+    jobs: &[JobKind<'_>],
+) -> Result<Vec<Option<ProtocolProofRecord>>, String> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bv_solver = find_bv_solver(solver);
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let shard_count = if solver.name == "z3" {
         workers.min(jobs.len())
@@ -689,7 +832,6 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
     let shard_results: Vec<Vec<(usize, JobResult)>> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for shard in &shards {
-            let jobs = &jobs;
             handles.push(scope.spawn(move || run_smt_shard(prog, solver, jobs, shard)));
         }
         handles
@@ -726,13 +868,19 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
         }
     }
     if !fbs.is_empty() {
+        let bv_ref = bv_solver.as_ref();
         let fb_results: Vec<(usize, JobResult)> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for &(ji, m) in &fbs {
                 let job = &jobs[ji];
-                handles.push(scope.spawn(move || (ji, run_smt_fallback(prog, solver, job, m))));
+                handles.push(scope.spawn(move || {
+                    (ji, run_smt_fallback(prog, solver, bv_ref, job, m))
+                }));
             }
-            handles.into_iter().map(|h| h.join().expect("SMT fallback thread panicked")).collect()
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("SMT fallback thread panicked"))
+                .collect()
         });
         for (ji, res) in fb_results {
             let orig = outcomes[ji]
@@ -751,23 +899,14 @@ pub fn verify_program_smt(prog: &ResolvedProgram, solver: &SmtSolver) -> Result<
             });
         }
     }
-    let mut protocols = Vec::new();
+    let mut results = Vec::with_capacity(jobs.len());
     for (ji, _) in jobs.iter().enumerate() {
         let res = outcomes[ji]
             .take()
             .unwrap_or_else(|| Err("SMT worker returned no result".to_string()));
-        match res {
-            Ok(None) => {}
-            Ok(Some(record)) => protocols.push(record),
-            Err(e) => return Err(e),
-        }
+        results.push(res?);
     }
-    Ok(SmtReport {
-        proved_protocols: protocols.len(),
-        proved_protocol_invariants: protocols.iter().map(|p| p.invariants.len()).sum(),
-        inductive_protocols: protocols.iter().filter(|p| p.inductive).count(),
-        protocols,
-    })
+    Ok(results)
 }
 
 #[derive(Debug, Clone)]
@@ -2659,8 +2798,16 @@ struct OpSmtPlan {
 const RAW_FALLBACK_MARKER: &str = "RAW_BODY_INCONCLUSIVE";
 const SMT_TIMEOUT_HINT: &str = "\n  hint: avoid long repeat loops over 64-bit arithmetic; prefer closed-form base-split (q = a / K; r = a % K) or explicit overflow/range guards";
 
-fn probe_timeout_ms(timeout_ms: u64) -> u64 {
-    if timeout_ms >= 5000 { (timeout_ms / 5).clamp(2000, 3000) } else { timeout_ms }
+fn probe_timeout_ms(timeout_ms: u64, solver: &SmtSolver) -> u64 {
+    if timeout_ms >= 5000 {
+        if solver.name == "z3" && find_bv_solver(solver).is_some() {
+            500
+        } else {
+            (timeout_ms / 5).clamp(2000, 3000)
+        }
+    } else {
+        timeout_ms
+    }
 }
 
 fn smt_statuses(raw: &str) -> Vec<String> {
@@ -2709,7 +2856,7 @@ fn build_plan_script(
             out.push_str(&script.decls);
             first = false;
         }
-        let q_timeout = if script.use_probe { probe_timeout_ms(timeout_ms) } else { timeout_ms };
+        let q_timeout = if script.use_probe { probe_timeout_ms(timeout_ms, solver) } else { timeout_ms };
         for group in &script.groups {
             if group.is_empty() {
                 continue;
@@ -2910,7 +3057,7 @@ fn finish_op_smt(
     let raw_inconcl = |timeout_ms: u64, reason: &str| format!("SMT solver `{sn}` ({lab}, timeout={timeout_ms}ms) {RAW_FALLBACK_MARKER}: raw-body probe inconclusive for `{un}.{on}` ({reason}); override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}");
     let base_timeout = smt_timeout_ms();
     let timeout_ms = if plan.script.use_probe {
-        probe_timeout_ms(base_timeout)
+        probe_timeout_ms(base_timeout, solver)
     } else {
         base_timeout
     };
@@ -2986,6 +3133,17 @@ fn verify_op_smt_with_logic(
     verify_op_smt_exact(prog, unit, op, solver, logic, false)
 }
 
+fn verify_op_smt_with_logic_timeout(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+    timeout_ms: u64,
+) -> Result<(), String> {
+    verify_op_smt_exact_timeout(prog, unit, op, solver, logic, false, Some(timeout_ms))
+}
+
 fn verify_op_smt_exact(
     prog: &ResolvedProgram,
     unit: &Unit,
@@ -2994,11 +3152,23 @@ fn verify_op_smt_exact(
     logic: SmtLogic,
     probe: bool,
 ) -> Result<(), String> {
+    verify_op_smt_exact_timeout(prog, unit, op, solver, logic, probe, None)
+}
+
+fn verify_op_smt_exact_timeout(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+    probe: bool,
+    timeout_override: Option<u64>,
+) -> Result<(), String> {
     let mut plan = encode_op_smt(prog, unit, op, logic, true, false)?;
     if probe {
         plan.script.use_probe = true;
     }
-    let timeout_ms = smt_timeout_ms();
+    let timeout_ms = timeout_override.unwrap_or_else(smt_timeout_ms);
     let (text, _) = build_plan_script(solver, timeout_ms, &[&plan.script]);
     if smt_cache_get(solver, &text).is_some_and(|body| body.is_empty()) {
         return Ok(());
@@ -3017,7 +3187,7 @@ fn solver_command(solver: &SmtSolver, timeout_ms: u64) -> Command {
         // Bitwuzla's CLI supports `--time-limit <ms>` (alias `-t`) as a
         // process-wide solver time limit (verified in bitwuzla
         // `src/main/options.cpp`); pass it alongside the SMT-LIB2 front end.
-        cmd.args(["--smt2", "--produce-models"])
+        cmd.args(["--lang", "smt2", "--produce-models"])
             .arg("--time-limit")
             .arg(timeout_ms.to_string());
     } else {
@@ -3031,8 +3201,16 @@ fn solver_command(solver: &SmtSolver, timeout_ms: u64) -> Command {
 const MAX_SMT_WALL_TIMEOUT_MS: u64 = 3_600_000;
 const WATCHDOG_GRACE_MS: u64 = 2_000;
 
-fn batch_timeout_budgets(script: &str, per_query_timeout_ms: u64) -> (u64, Duration) {
-    let queries = script.matches("(check-sat").count().max(1) as u64;
+fn batch_timeout_budgets(
+    script: &str,
+    per_query_timeout_ms: u64,
+    solver_name: &str,
+) -> (u64, Duration) {
+    let queries = if solver_name == "bitwuzla" {
+        1
+    } else {
+        script.matches("(check-sat").count().max(1) as u64
+    };
     let solver_budget_ms = per_query_timeout_ms
         .saturating_mul(queries)
         .min(MAX_SMT_WALL_TIMEOUT_MS);
@@ -3222,7 +3400,8 @@ fn run_command_with_watchdog(
 }
 
 fn run_smt_solver_raw(solver: &SmtSolver, script: &str, timeout_ms: u64) -> Result<String, String> {
-    let (solver_budget_ms, watchdog) = batch_timeout_budgets(script, timeout_ms);
+    let (solver_budget_ms, watchdog) =
+        batch_timeout_budgets(script, timeout_ms, solver.name);
     let out = run_command_with_watchdog(
         solver_command(solver, solver_budget_ms),
         Some(script.as_bytes()),
@@ -4003,7 +4182,8 @@ pub fn check_op_rule_totality(
     let logic = op_preferred_logic(prog, unit, op, solver, &mut memo);
     match run_op_totality_once(prog, unit, op, solver, logic) {
         Err(e) if logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
-            run_op_totality_once(prog, unit, op, solver, SmtLogic::Bv)
+            let bv = find_bv_solver(solver);
+            run_op_totality_once(prog, unit, op, bv.as_ref().unwrap_or(solver), SmtLogic::Bv)
         }
         other => other,
     }
@@ -4106,7 +4286,7 @@ mod watchdog_tests {
             .collect();
         assert_eq!(
             args,
-            vec!["--smt2", "--produce-models", "--time-limit", "1234"]
+            vec!["--lang", "smt2", "--produce-models", "--time-limit", "1234"]
         );
         let z3 = SmtSolver {
             name: "z3",
@@ -4134,12 +4314,16 @@ mod watchdog_tests {
 
     #[test]
     fn batch_timeout_budgets_scale_add_grace_and_clamp() {
-        let (solver_ms, watchdog) =
-            batch_timeout_budgets("(check-sat)\n(check-sat)\n(check-sat)", 15_000);
+        let script = "(check-sat)\n(check-sat)\n(check-sat)";
+        let (solver_ms, watchdog) = batch_timeout_budgets(script, 15_000, "z3");
         assert_eq!(solver_ms, 45_000);
         assert_eq!(watchdog, Duration::from_millis(45_000 + WATCHDOG_GRACE_MS));
 
-        let (solver_ms, watchdog) = batch_timeout_budgets("(check-sat)\n(check-sat)", u64::MAX);
+        let (solver_ms, watchdog) = batch_timeout_budgets(script, 15_000, "bitwuzla");
+        assert_eq!(solver_ms, 15_000);
+        assert_eq!(watchdog, Duration::from_millis(15_000 + WATCHDOG_GRACE_MS));
+
+        let (solver_ms, watchdog) = batch_timeout_budgets("(check-sat)\n(check-sat)", u64::MAX, "z3");
         assert_eq!(solver_ms, MAX_SMT_WALL_TIMEOUT_MS);
         assert_eq!(
             watchdog,
