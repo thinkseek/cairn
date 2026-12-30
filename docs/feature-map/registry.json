@@ -224,6 +224,7 @@
         "tests/extern_exec_edges.rs",
         "tests/extern_fail_closed.rs",
         "tests/fast_emit_and_smt_cache.rs",
+        "tests/fast_totality_and_parallel_eval.rs",
         "tests/lock_and_cli_hardening.rs",
         "tests/loop_units.rs",
         "tests/mul_div_emitters.rs",

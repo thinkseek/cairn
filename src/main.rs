@@ -14,7 +14,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cairn::ast::{BinOp, Expr, OpBody, Stmt, TypeRef, Unit};
+use cairn::ast::{BinOp, Expr, OpBody, OpDecl, Stmt, TypeRef, Unit};
 use cairn::check::{ResolvedProgram, ResolvedType, check_op_budget, check_program};
 use cairn::go_emit::validate_go_package_name;
 use cairn::ir::emit_canonical_ir;
@@ -25,7 +25,7 @@ use cairn::proof::{
 };
 use cairn::sha256::sha256_hex;
 use cairn::smt::{
-    ProtocolProofRecord, check_op_rule_totality, find_smt_solver, op_is_smt_eligible,
+    ProtocolProofRecord, check_op_rule_totality, check_program_rule_totality, find_smt_solver,
     verify_op_smt,
 };
 use cairn::verify::{
@@ -126,6 +126,7 @@ pub enum Command {
         lock_path: Option<PathBuf>,
         emit_targets: EmitTargets,
         fast: bool,
+        require_total_rules: bool,
         json: bool,
     },
     Verify {
@@ -135,6 +136,7 @@ pub enum Command {
         extern_policy: ExternPolicy,
         lock_path: Option<PathBuf>,
         only_op: Option<String>,
+        require_total_rules: bool,
         json: bool,
     },
     ProofDiff {
@@ -684,11 +686,12 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             emit_targets.go = true;
             emit_targets.ts = true;
             emit_targets.py = true;
-        } else if cmd == "lint"
+        } else if (cmd == "lint"
             && matches!(
                 arg,
                 "--check-total-rules" | "--require-total-rules" | "--smt"
-            )
+            ))
+            || (build_flags && arg == "--require-total-rules")
         {
             check_total_rules = true;
         } else if arg.starts_with('-') {
@@ -727,6 +730,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             lock_path,
             emit_targets,
             fast,
+            require_total_rules: check_total_rules,
             json,
         },
         _ => Command::Verify {
@@ -736,6 +740,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             extern_policy,
             lock_path,
             only_op,
+            require_total_rules: check_total_rules,
             json,
         },
     })
@@ -1123,29 +1128,51 @@ fn lint(files: &[PathBuf], check_total_rules: bool) -> Result<Vec<LintWarning>, 
                 "SMT solver (`z3` or `bitwuzla`) is required for --check-total-rules but none was found on PATH".to_string(),
             )
         })?;
-        let mut prog_units: Vec<&Unit> = prog.units.iter().collect();
-        prog_units.sort_by(|a, b| a.name.cmp(&b.name));
-        for unit in prog_units {
-            for op in &unit.ops {
-                if op.rules.is_empty() || !op_is_smt_eligible(&prog, unit, op) {
-                    continue;
-                }
-                match check_op_rule_totality(&prog, unit, op, &solver) {
-                    Ok(Some(witness)) => warnings.push(LintWarning {
-                        op: format!("{}.{}", unit.name, op.name),
-                        code: "uncovered_rule",
-                        message: format!(
-                            "rule clauses do not cover all inputs; uncovered witness:\n{}",
-                            witness.trim_end()
-                        ),
-                    }),
-                    Ok(None) => {}
-                    Err(e) => return Err(CliError::new(CliErrorKind::Check, e)),
-                }
-            }
+        for (op, witness) in check_program_rule_totality(&prog, &solver)
+            .map_err(|e| CliError::new(CliErrorKind::Check, e))?
+        {
+            warnings.push(LintWarning {
+                op,
+                code: "uncovered_rule",
+                message: format!(
+                    "rule clauses do not cover all inputs; uncovered witness:\n{}",
+                    witness.trim_end()
+                ),
+            });
         }
     }
     Ok(warnings)
+}
+
+fn require_total_rules_check(
+    prog: &ResolvedProgram,
+    target: Option<(&Unit, &OpDecl)>,
+) -> Result<(), CliError> {
+    let solver = find_smt_solver().ok_or_else(|| {
+        CliError::new(
+            CliErrorKind::Verify,
+            "SMT solver (`z3` or `bitwuzla`) is required for --require-total-rules but none was found on PATH".to_string(),
+        )
+    })?;
+    let uncovered = match target {
+        Some((unit, op)) => check_op_rule_totality(prog, unit, op, &solver)
+            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?
+            .map(|w| vec![(format!("{}.{}", unit.name, op.name), w)])
+            .unwrap_or_default(),
+        None => check_program_rule_totality(prog, &solver)
+            .map_err(|e| CliError::new(CliErrorKind::Verify, e))?,
+    };
+    if uncovered.is_empty() {
+        return Ok(());
+    }
+    let mut msg = String::from("UNCOVERED RULE: rule clauses do not cover all inputs:");
+    for (op, witness) in uncovered {
+        msg.push_str(&format!("\n  op: {op}"));
+        if !witness.trim().is_empty() {
+            msg.push_str(&format!("\n{}", witness.trim_end()));
+        }
+    }
+    Err(CliError::new(CliErrorKind::Verify, msg))
 }
 
 fn resolve_struct(prog: &ResolvedProgram, unit: &Unit, ty: &TypeRef) -> Option<ResolvedType> {
@@ -1370,6 +1397,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             lock_path,
             emit_targets,
             fast,
+            require_total_rules,
             json,
         } => {
             if fast && lock_path.is_some() {
@@ -1379,6 +1407,9 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 ));
             }
             let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
+            if require_total_rules {
+                require_total_rules_check(&prog, None)?;
+            }
             let archive_path = out_dir.join("libcairn.a");
             let header_path = out_dir.join("cairn.h");
             let has_extern_c = prog_has_extern_c(&prog);
@@ -1504,11 +1535,18 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             extern_policy,
             lock_path,
             only_op,
+            require_total_rules,
             ..
         } => {
             let (prog, source_digests, ir_sha256) = load_and_check(&files)?;
+            if require_total_rules && only_op.is_none() {
+                require_total_rules_check(&prog, None)?;
+            }
             if let Some(target) = &only_op {
                 let (unit, op, qname) = resolve_only_op(&prog, target)?;
+                if require_total_rules {
+                    require_total_rules_check(&prog, Some((unit, op)))?;
+                }
                 let eval_res = cairn::eval::verify_op_inproc(&prog, unit, op)
                     .map_err(|e| CliError::new(CliErrorKind::Verify, e));
                 let smt_res = match find_smt_solver() {
@@ -1684,7 +1722,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint <file.ca...> [--check-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
+    "usage:\n  cairnc lint <file.ca...> [--check-total-rules|--require-total-rules|--smt] [--json]\n  cairnc check <file.ca...> [--json]\n  cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--json]\n  cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h".to_string()
 }
 
 #[cfg(test)]
@@ -1778,6 +1816,7 @@ mod tests {
                     ..EmitTargets::default()
                 },
                 fast: false,
+                require_total_rules: false,
                 json: true,
             }
         );
@@ -1804,6 +1843,7 @@ mod tests {
                     verify_emitted: false
                 },
                 fast: false,
+                require_total_rules: false,
                 json: false,
             }
         );
@@ -1821,6 +1861,7 @@ mod tests {
                 extern_policy: ExternPolicy::RequireReal,
                 lock_path: None,
                 only_op: None,
+                require_total_rules: false,
                 json: false
             }
         );

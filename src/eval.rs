@@ -24,6 +24,7 @@ use crate::sha256::sha256_hex;
 use crate::verify::{Domain, ParamDomain, domain_cardinality, op_param_domains};
 
 const MAX_EVAL_WORKERS: usize = 192;
+const PARALLEL_EVAL_MIN_CASES: u64 = 16_384;
 static EVAL_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct OpWork<'a> {
@@ -442,11 +443,42 @@ fn eval_op_work(prog: &ResolvedProgram, w: &OpWork<'_>) -> Result<u64, String> {
     {
         return Ok(n);
     }
-    let sem = Semantics::new(prog, &[]);
-    let stubs = BTreeSet::new();
-    for idx in 0..w.count {
-        let args = decode_args(prog, w, idx)?;
-        eval_case(&sem, &stubs, w.unit, w.op, &args)?;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_EVAL_WORKERS);
+    if w.count >= PARALLEL_EVAL_MIN_CASES && workers > 1 {
+        let chunk = w.count.div_ceil(workers as u64);
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut start = 0u64;
+            while start < w.count {
+                let end = (start + chunk).min(w.count);
+                handles.push(scope.spawn(move || -> Result<(), String> {
+                    let sem = Semantics::new(prog, &[]);
+                    let stubs = BTreeSet::new();
+                    for idx in start..end {
+                        let args = decode_args(prog, w, idx)?;
+                        eval_case(&sem, &stubs, w.unit, w.op, &args)?;
+                    }
+                    Ok(())
+                }));
+                start = end;
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("eval worker thread panicked"))
+                .collect()
+        });
+        for r in results {
+            r?;
+        }
+    } else {
+        let sem = Semantics::new(prog, &[]);
+        let stubs = BTreeSet::new();
+        for idx in 0..w.count {
+            let args = decode_args(prog, w, idx)?;
+            eval_case(&sem, &stubs, w.unit, w.op, &args)?;
+        }
     }
     if let Some(path) = cache_path {
         eval_cache_put(&path, w.count);
