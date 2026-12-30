@@ -131,6 +131,7 @@ Key takeaway: even when strong models pass hand-written boundary tests in Arm A,
 - **PR #47 / #49 (128-bit safe `i64_mul_div_{floor,ceil}`)** — Deterministic, overflow-safe, saturating 128-bit `i64_mul_div_floor(a, b, c)` / `i64_mul_div_ceil(a, b, c)` across all 7 backends (LLVM `i128`, C99 `__int128` + portable `uint64_t` fallback, Rust `i128`, Go `math/bits`, TypeScript `BigInt`, Python `int`, `--fast` interpreter) and exact unbounded SMT `(div (* a b) c)` (`720` boundary vectors bit-identical; 1-line vault kernel proves cold in **`45.5 ms`**).
 - **PR #51 (Parallel totality, solver race & intra-op parallel `eval.rs`)** — Body-free `QF_LIA` parallel cached rule totality (`settlement` lint **`2,648 ms → 58 ms`**, `45.5×`) + 1-command `--require-total-rules` on `build`/`verify`, Z3 exact `QF_NIA` vs Bitwuzla `QF_BV` parallel cancellation race, top-level non-`push/pop` `QF_NIA` (`cairnx-exchange` cold **`7.0s → 2.5s`**), and intra-op parallel `eval.rs` (`rbac` `541,436` cases **`1,782 ms → 110.5 ms`**, `16.1×`).
 - **PR #52 (Anti-cheating `--contract <spec.ca>`)** — First-class external contract verification: lock immutable `type`s, `op` signatures, `rule`s, `trace`s, `budget` ceilings, and `protocol` invariants in a bodyless `spec.ca` while implementations author only op bodies, with SHA-256 `contracts` binding in `cairn.proof.json` verified independently by `cairnc proof verify`.
+- **PR #54 (SMT `--check-contract-strength` & Rust-like ergonomics)** — Body-free SMT dual-output uniqueness audit (`∃x, out_a ≠ out_b`) via `cairnc lint --check-contract-strength` (including standalone `cairnc lint --contract <spec.ca>`) and `--require-strong-contracts` on `build`/`verify` to catch under-constrained contracts before code generation (`0.09s–0.13s`); plus pure short-circuit `if cond { e1 } else { e2 }` expressions, optional `let mut`, and `let` type inference desugared in `check.rs` with zero backend changes.
 - **Protocol BMC & totality lint** — Stateful `protocol` bounded model checking + 1-step unbounded induction (`examples/spawn-lease-protocol/lease_protocol.ca`).
 
 ### Compiler Hot-Path & 1-Line `i64_mul_div` Microbenchmark (`2a519c0`, release, median of 5)
@@ -162,6 +163,24 @@ Across 4 hard non-closed-form domains (`vault_exploit_defense`, `settlement_8sta
 
 Highlights: with **Arm D (`--contract <spec.ca> --fast --require-total-rules`)**, all **4 frontier models across all 4 hard domains** achieved **`1,168/1,168 (100.0% Zero-Defect)`**, **`16/16` first-try 1-shot (`0.00` repairs)**, **`16/16` `cairnc proof verify`**, **`0.13s–0.91s` `cairnc`** (avg `0.32s`), and **`-28.4%`** authored LOC vs C2 (`gpt-6.2-sol` averaged **`24.1s`** wall / **`0.25s`** `cairnc` / **`9.4k`** tokens across all 4 domains).
 
+### With Cairn vs. Without Cairn on 5 Cheap Models (Single-Language & 4-Language Zero-Drift)
+
+To test Cairn against **not using Cairn at all** on **cheap/lite/turbo/flash models** (`doubao-seed-2.1-lite`, `doubao-seed-2.2-turbo`, `coze-2.2-turbo`, `glm-5.4`, `deepseek-v4.1-flash-1214`) — including an equal-information control where hand-written native code receives the **exact same tightened `.contract.ca` formal rules**:
+
+| Benchmark & Arm (`5` Cheap Models) | Zero-Defect / Zero-Drift | Vector / Test Pass | Silent False-Green | Authored Files / LOC | Avg Tokens | Avg Wall (Seq / Par) | Proof |
+| :--- | :---: | ---: | :---: | :---: | ---: | ---: | :---: |
+| **Single-Lang Rust (4 domains, 1,460 hidden tests)** | | | | | | | |
+| Arm 0: Without Cairn (plain spec Rust) | 7/20 (35%) | 96.3% (1,406/1,460) | **13/20 (65.0%)** | 1 / 296.5 | 26.1k | 345.8s | None |
+| Arm 1v2: Without Cairn (Rust + exact strong contract text) | 20/20 (100%) | 100.0% (1,460/1,460) | 0/20 (0.0%) | 1 / 292.0 | **18.8k** | **126.6s** | None |
+| Arm 2v2: **With Cairn** (`40190f0` `--require-strong-contracts`) | **20/20 (100%)** | **100.0% (1,460/1,460)** | **0/20 (0.0%)** | 1 / **228.9** | 27.0k | 198.2s | **20/20** |
+| **4-Lang Rust+Go+TS+Py (`vault`+`settlement`, 14,420 checks)** | | | | | | | |
+| M0: Without Cairn (4 langs + exact strong contract text) | 7/10 (70%) | 99.01% (14,277/14,420) | **3/40 (7.5%)** (`143` drift) | 4 / 1,397.1 | 103.1k | 715.7s / 224.1s | None |
+| M1: **With Cairn** (`--emit-all --require-strong-contracts`) | **10/10 (100%)** | **100.0% (14,420/14,420)** | **0/40 (0.0%)** (`0` drift) | **1 (-75%) / 239.8 (-83%)** | **35.6k (-66%)** | **220.8s** (`3.2×` seq) | **10/10** |
+
+Honest boundary takeaway:
+- **Single-language (Rust only)**: once a formal contract is tightened to 0 `--check-contract-strength` warnings, cheap models writing direct Rust (Arm 1v2) are faster (`126.6s / 18.8k` tok vs `198.2s / 27.0k` tok), while Cairn eliminates `65% → 0%` plain-spec silent bugs (all 5 cheap models beat unverified flagship Rust baselines like `gpt-6.2-sol` `291/292` and `gemini-4-neon` `287/292`) and attaches a full `2^64` proof chain.
+- **Multi-language (Rust + Go + TS + Python)**: even when hand-written code receives the **exact same strong contract**, cheap models still ship silent TypeScript/Python drift (`3/10` units, `143` drifting vectors), whereas Cairn delivers **10/10 (100%) zero-drift**, **`-65.5%` tokens**, **`-82.8%` authored LOC**, and is **even faster than running all 4 languages in parallel** (`220.8s` vs `224.1s`).
+
 ---
 
 ## Where Cairn Shines vs. Non-Goals
@@ -179,7 +198,7 @@ Highlights: with **Arm D (`--contract <spec.ca> --fast --require-total-rules`)**
 
 1. **`type`** — Closed sum types (`A | B | C`) and flat product structs (`{ f1: T1, f2: T2 }`) over `bool`, `i32`, `i64` (explicit `i64` literals like `1700000000000i64`, zero implicit mixing with `i32`), and closed enums. Invalid states and boolean Cartesian products are unrepresentable.
 2. **`op`** — Bounded local computation unit:
-   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let`, reassignment, `if`/`else`, compile-time **exhaustive `match`** on closed enums (single variants, `A | B` OR-patterns, optional `_` wildcard, native LLVM `switch`), `return`, statically bounded `repeat N { ... }`, explicit total integer casts (`i64(expr)` sign-extending widen / `i32(expr)` deterministic two's-complement wrap), deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`), and built-in 128-bit safe saturating `i64_mul_div_floor(a, b, c)` / `i64_mul_div_ceil(a, b, c)`.
+   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let` (optional `mut`, optional inferred type), reassignment, `if`/`else` statements and pure short-circuit `if cond { e1 } else { e2 }` expressions, compile-time **exhaustive `match`** on closed enums (single variants, `A | B` OR-patterns, optional `_` wildcard, native LLVM `switch`), `return`, statically bounded `repeat N { ... }`, explicit total integer casts (`i64(expr)` sign-extending widen / `i32(expr)` deterministic two's-complement wrap), deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`), and built-in 128-bit safe saturating `i64_mul_div_floor(a, b, c)` / `i64_mul_div_ceil(a, b, c)`.
    - **`extern "c"`**: fail-closed by default (`ExternPolicy::RequireReal` — refuses build without `--extern <file.c|file.o>`; explicit `--allow-extern-stubs` recorded in `cairn.proof.json`).
    - **`extern "exec"`**: shell-free POSIX `fork`/`execv`/`waitpid` process boundary (effectful by definition, never stubbed).
 3. **`rule`** — Logical contract `when <cond> => <assert>` referencing `out` and parameters (including struct field projection and struct equality).
@@ -206,15 +225,15 @@ Proofs must list `emitted_targets` (an empty list means no optional sources); ea
 ## CLI Contract & Environment Controls
 
 ```text
-cairnc lint <file.ca...> [--contract <spec.ca>] [--check-total-rules|--smt] [--json]
+cairnc lint [file.ca...] [--contract <spec.ca>] [--check-total-rules|--smt] [--check-contract-strength] [--json]
 cairnc check <file.ca...> [--contract <spec.ca>] [--json]
 cairnc build <file.ca...> --out <dir> [--contract <spec.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs]
              [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>]
-             [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--require-total-rules]
-             [--verify-emitted] [--json]
+             [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib]
+             [--require-total-rules] [--require-strong-contracts] [--verify-emitted] [--json]
 cairnc verify <file.ca...> [--out <dir>] [--contract <spec.ca>] [--only-op <op|unit.op>]
-              [--require-total-rules] [--extern <file.c|file.o>] [--allow-extern-stubs]
-              [--lock <cairn.lock.json>] [--json]
+              [--require-total-rules] [--require-strong-contracts] [--extern <file.c|file.o>]
+              [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
 cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
 cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
 cairnc proof diff <old.proof.json> <new.proof.json> [--json]
