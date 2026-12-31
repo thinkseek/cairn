@@ -1306,8 +1306,7 @@ fn run_zig_cc(args: &[String]) -> Result<(), String> {
 fn find_zig() -> Option<PathBuf> {
     if let Ok(path) = env::var("PATH") {
         for dir in env::split_paths(&path) {
-            let candidate = dir.join("zig");
-            if candidate.is_file() {
+            if let Some(candidate) = find_executable_in(&dir, "zig") {
                 return Some(candidate);
             }
         }
@@ -1338,9 +1337,25 @@ const NO_LLVM_DRIVER_ERR: &str =
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = env::var("PATH").ok()?;
     for dir in env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
+        if let Some(candidate) = find_executable_in(&dir, name) {
             return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let candidate = dir.join(name);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    #[cfg(windows)]
+    {
+        let mut exe = candidate.into_os_string();
+        exe.push(".exe");
+        let exe = PathBuf::from(exe);
+        if exe.is_file() {
+            return Some(exe);
         }
     }
     None

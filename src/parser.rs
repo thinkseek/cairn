@@ -623,12 +623,31 @@ impl Parser {
         if self.eat_kw("let") {
             self.eat_kw("mut");
             let (name, _) = self.expect_ident()?;
-            let ty = if self.peek_kind() == &TokenKind::Colon {
+            let has_ty = self.peek_kind() == &TokenKind::Colon;
+            let ty = if has_ty {
                 self.next();
                 self.parse_type_ref()?
             } else {
                 TypeRef::Named(String::new())
             };
+            if self.peek_kind() == &TokenKind::Semi {
+                if !has_ty {
+                    return Err(format!(
+                        "{}:{}: uninitialized `let {name}` requires a type annotation: expected ':' or '='",
+                        span.line, span.col
+                    ));
+                }
+                self.next();
+                return Ok(Stmt::Let {
+                    name,
+                    ty,
+                    expr: Expr::Call {
+                        callee: "__cairn_zero".to_string(),
+                        args: Vec::new(),
+                    },
+                    span,
+                });
+            }
             self.expect(&TokenKind::Eq)?;
             let expr = self.parse_expr()?;
             self.expect(&TokenKind::Semi)?;
@@ -1052,9 +1071,9 @@ impl Parser {
                 "if" => self.parse_if_expr_rest(),
                 _ => {
                     if self.peek_kind() == &TokenKind::LParen {
-                        if s == "__cairn_if" {
+                        if s == "__cairn_if" || s == "__cairn_zero" {
                             return Err(format!(
-                                "{}:{}: `__cairn_if` is a reserved compiler intrinsic and cannot be called explicitly",
+                                "{}:{}: `{s}` is a reserved compiler intrinsic and cannot be called explicitly",
                                 tok.span.line, tok.span.col
                             ));
                         }
