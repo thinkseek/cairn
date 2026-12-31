@@ -145,6 +145,21 @@ op zeroed(flag: bool) -> Payload
 "#;
 
 #[test]
+fn version_flags_print_package_version_and_exit_zero() {
+    let dir = TempDir::new("version");
+    for flag in ["--version", "-V"] {
+        let out = run_cairnc(dir.path(), &[flag]);
+        assert_ok(&out, flag);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cairnc 0.3.0");
+        assert!(
+            out.stderr.is_empty(),
+            "{flag} wrote unexpected stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
 fn uninitialized_typed_lets_pass_all_targets_and_untyped_is_rejected() {
     let dir = TempDir::new("uninit");
     fs::write(dir.path().join("uninit.ca"), UNINIT_CA).unwrap();
