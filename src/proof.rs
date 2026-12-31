@@ -21,7 +21,9 @@ use crate::verified_kernel::{
     CairnKernelPolicyMode, CairnKernelProofStatus, cairn_kernel_check_extern_policy,
     cairn_kernel_decide_proof_verdict, embedded_kernel_sha256, verify_kernel_invariants,
 };
-use crate::verify::{Domain, ExternPolicy, nofollow_nonblock_flags, op_param_domains};
+use crate::verify::{Domain, ExternPolicy, op_param_domains};
+#[cfg(unix)]
+use crate::verify::nofollow_nonblock_flags;
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
 pub const PROOF_SUMMARY_SCHEMA: &str = "cairn.proof-summary.v1";

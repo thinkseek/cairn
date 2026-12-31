@@ -246,7 +246,8 @@
         "tests/static_soundness.rs",
         "tests/struct_llvm_abi.rs",
         "tests/trace_and_struct_verify.rs",
-        "tests/verification_domain.rs"
+        "tests/verification_domain.rs",
+        "tests/windows_ergonomics_and_protocol_contract.rs"
       ],
       "relations": [
         {
@@ -302,7 +303,8 @@
           "tests/static_soundness.rs",
           "tests/struct_llvm_abi.rs",
           "tests/trace_and_struct_verify.rs",
-          "tests/verification_domain.rs"
+          "tests/verification_domain.rs",
+          "tests/windows_ergonomics_and_protocol_contract.rs"
         ],
         "deploys": [],
         "artifacts": [],

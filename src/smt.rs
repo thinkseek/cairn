@@ -77,8 +77,8 @@ pub fn find_smt_solver() -> Option<SmtSolver> {
             }
         }
         if let Ok(home) = std::env::var("HOME") {
-            let local = PathBuf::from(home).join(".local/bin").join(name);
-            if local.is_file() {
+            let local_dir = PathBuf::from(home).join(".local/bin");
+            if let Some(local) = find_in_dir(&local_dir, Path::new(name)) {
                 return Some(SmtSolver { name, path: local });
             }
         }
@@ -119,8 +119,14 @@ pub fn find_bv_solver(primary: &SmtSolver) -> Option<SmtSolver> {
         return None;
     }
     let mut candidates = vec![PathBuf::from("bitwuzla")];
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/bin/bitwuzla"));
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(local) =
+            find_in_dir(&PathBuf::from(home).join(".local/bin"), Path::new("bitwuzla"))
+    {
+        return Some(SmtSolver {
+            name: "bitwuzla",
+            path: local,
+        });
     }
     candidates.extend([
         PathBuf::from("/opt/homebrew/bin/bitwuzla"),
@@ -144,9 +150,26 @@ fn resolve_executable(cmd: &Path) -> Option<PathBuf> {
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let full = dir.join(cmd);
-        if full.is_file() {
-            return Some(full);
+        if let Some(found) = find_in_dir(&dir, cmd) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Locate `cmd` inside `dir`, honoring the Windows `.exe` suffix.
+fn find_in_dir(dir: &Path, cmd: &Path) -> Option<PathBuf> {
+    let full = dir.join(cmd);
+    if full.is_file() {
+        return Some(full);
+    }
+    #[cfg(windows)]
+    {
+        let mut exe = full.into_os_string();
+        exe.push(".exe");
+        let exe = PathBuf::from(exe);
+        if exe.is_file() {
+            return Some(exe);
         }
     }
     None

@@ -829,6 +829,18 @@ pub fn is_i64_mul_div_builtin(name: &str) -> bool {
     matches!(name, "i64_mul_div_floor" | "i64_mul_div_ceil")
 }
 
+/// Built-in `i64_min`/`i64_max`/`i64_clamp`/`i32_min`/`i32_max`/`i32_clamp`
+/// signature `(arity, scalar type)`; desugared into `Stmt::If` in op bodies.
+fn minmax_clamp_builtin(name: &str) -> Option<(usize, ResolvedType)> {
+    match name {
+        "i64_min" | "i64_max" => Some((2, ResolvedType::I64)),
+        "i64_clamp" => Some((3, ResolvedType::I64)),
+        "i32_min" | "i32_max" => Some((2, ResolvedType::I32)),
+        "i32_clamp" => Some((3, ResolvedType::I32)),
+        _ => None,
+    }
+}
+
 const C_RESERVED_ORDINARY: &[&str] = &[
     "main",
     "cairn_rt_reset",
@@ -1926,6 +1938,7 @@ struct IfDesugarer<'a> {
     unit: &'a Unit,
     env: BTreeMap<String, ResolvedType>,
     next_if: usize,
+    next_builtin: usize,
     cur_span: Span,
 }
 
@@ -1950,6 +1963,7 @@ impl<'a> IfDesugarer<'a> {
             unit,
             env,
             next_if: 0,
+            next_builtin: 0,
             cur_span: op.span,
         })
     }
@@ -1984,14 +1998,112 @@ impl<'a> IfDesugarer<'a> {
     fn rewrite_expr(&mut self, expr: &Expr, prep: &mut Vec<Stmt>) -> Result<Expr, String> {
         let mut out = expr.clone();
         walk_expr(&mut out, &mut |e| {
-            if unpack_if_expr(e).is_none() {
-                return Ok(false);
+            if unpack_if_expr(e).is_some() {
+                let repl = self.hoist_if(e, prep)?;
+                *e = repl;
+                return Ok(true);
             }
-            let repl = self.hoist_if(e, prep)?;
-            *e = repl;
-            Ok(true)
+            if let Expr::Call { callee, args } = e
+                && self.prog.resolve_callee(self.unit, callee).is_none()
+                && minmax_clamp_builtin(callee).is_some()
+            {
+                let repl = self.hoist_builtin(callee, args, prep)?;
+                *e = repl;
+                return Ok(true);
+            }
+            Ok(false)
         })?;
         Ok(out)
+    }
+
+    fn fresh_builtin_temp(&mut self) -> String {
+        loop {
+            let name = format!("__b_{}", self.next_builtin);
+            self.next_builtin += 1;
+            if !self.env.contains_key(&name) {
+                return name;
+            }
+        }
+    }
+
+    fn hoist_builtin(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        prep: &mut Vec<Stmt>,
+    ) -> Result<Expr, String> {
+        let span = self.cur_span;
+        let (arity, ty) = minmax_clamp_builtin(callee).expect("builtin call");
+        if args.len() != arity {
+            return Err(format!(
+                "{}:{}: call to `{callee}` expected {arity} args, got {}",
+                span.line,
+                span.col,
+                args.len()
+            ));
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let at = self.infer_type(arg)?;
+            if at != ty {
+                return Err(format!(
+                    "{}:{}: arg {i} of `{callee}` expected `{}`, got `{}`",
+                    span.line,
+                    span.col,
+                    diag_type(&ty),
+                    diag_type(&at)
+                ));
+            }
+        }
+        let tref = resolved_type_to_type_ref(&ty);
+        let zero = zero_expr_for(self.prog, self.unit, &ty)?;
+        let mut temps = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = self.rewrite_expr(arg, prep)?;
+            let temp = self.fresh_builtin_temp();
+            prep.push(s_let(temp.clone(), tref.clone(), value, span));
+            temps.push(temp);
+        }
+        let result = self.fresh_builtin_temp();
+        prep.push(s_let(result.clone(), tref, zero, span));
+        let ident = |name: &str| Expr::Ident(name.to_string());
+        let assign = |name: &str, expr: Expr| Stmt::Assign {
+            name: name.to_string(),
+            expr,
+            span,
+        };
+        let cmp = |op: BinOp, lhs: &str, rhs: &str| Expr::Binary {
+            op,
+            lhs: Box::new(ident(lhs)),
+            rhs: Box::new(ident(rhs)),
+        };
+        let body = if callee.ends_with("_clamp") {
+            let inner = s_if(
+                cmp(BinOp::Gt, &temps[0], &temps[2]),
+                vec![assign(&result, ident(&temps[2]))],
+                vec![assign(&result, ident(&temps[0]))],
+                span,
+            );
+            s_if(
+                cmp(BinOp::Lt, &temps[0], &temps[1]),
+                vec![assign(&result, ident(&temps[1]))],
+                vec![inner],
+                span,
+            )
+        } else {
+            let op = if callee.ends_with("_min") {
+                BinOp::Lt
+            } else {
+                BinOp::Gt
+            };
+            s_if(
+                cmp(op, &temps[0], &temps[1]),
+                vec![assign(&result, ident(&temps[0]))],
+                vec![assign(&result, ident(&temps[1]))],
+                span,
+            )
+        };
+        prep.push(body);
+        Ok(ident(&result))
     }
 
     fn branch(&mut self, target: Branch<'_>, expr: &Expr) -> Result<Vec<Stmt>, String> {
@@ -2045,7 +2157,10 @@ impl<'a> IfDesugarer<'a> {
                 };
                 let tref = resolved_type_to_type_ref(&resolved);
                 let out_ty = if inferred { tref } else { ty.clone() };
-                if let Some((c, t, e)) = unpack_if_expr(expr) {
+                if matches!(expr, Expr::Call { callee, args } if callee == "__cairn_zero" && args.is_empty()) {
+                    let zero = zero_expr_for(self.prog, self.unit, &resolved)?;
+                    out.push(s_let(name.clone(), out_ty, zero, span));
+                } else if let Some((c, t, e)) = unpack_if_expr(expr) {
                     let zero = zero_expr_for(self.prog, self.unit, &resolved)?;
                     out.push(s_let(name.clone(), out_ty, zero, span));
                     let cond = self.rewrite_expr(c, &mut out)?;
@@ -2287,6 +2402,14 @@ fn check_op(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<(), Stri
             ));
         }
         seen_rules.push((&r.when, &r.assert, r.span.line));
+        let rule_ctx = |e: String| {
+            format!(
+                "{}:{}: in op `{}` rule: {e}",
+                r.span.line, r.span.col, op.name
+            )
+        };
+        reject_body_only_builtins(prog, unit, &r.when).map_err(&rule_ctx)?;
+        reject_body_only_builtins(prog, unit, &r.assert).map_err(&rule_ctx)?;
         let mut rule_callees = Vec::new();
         let wt = check_expr_collecting(prog, unit, &rule_env, &r.when, &mut rule_callees).map_err(
             |e| {
@@ -3017,7 +3140,30 @@ fn check_expr(
     if !allow_calls && !dummy.is_empty() {
         return Err("op calls are not allowed inside `rule` or `trace` predicates".to_string());
     }
+    reject_body_only_builtins(prog, unit, expr)?;
     Ok(ty)
+}
+
+fn reject_body_only_builtins(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    expr: &Expr,
+) -> Result<(), String> {
+    let mut body_only = None;
+    visit_expr_callees(expr, &mut |callee| {
+        if body_only.is_none()
+            && prog.resolve_callee(unit, callee).is_none()
+            && minmax_clamp_builtin(callee).is_some()
+        {
+            body_only = Some(callee.to_string());
+        }
+    });
+    if let Some(name) = body_only {
+        return Err(format!(
+            "`{name}` is only supported inside op bodies (wrap it in a helper `op` for rules/traces)"
+        ));
+    }
+    Ok(())
 }
 
 fn check_expr_collecting(
@@ -3172,6 +3318,33 @@ fn check_expr_collecting(
                     "if-expression is only allowed inside op bodies; use when/=> in rules"
                         .to_string(),
                 );
+            }
+            if callee == "__cairn_zero" {
+                return Err(
+                    "`__cairn_zero` is a reserved compiler intrinsic and is only valid as the initializer of a typed `let name: T;` statement"
+                        .to_string(),
+                );
+            }
+            if prog.resolve_callee(unit, callee).is_none()
+                && let Some((arity, ty)) = minmax_clamp_builtin(callee)
+            {
+                if args.len() != arity {
+                    return Err(format!(
+                        "call to `{callee}` expected {arity} args, got {}",
+                        args.len()
+                    ));
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let at = check_expr_collecting(prog, unit, env, arg, callees)?;
+                    if at != ty {
+                        return Err(format!(
+                            "arg {i} of `{callee}` expected `{}`, got `{}`",
+                            diag_type(&ty),
+                            diag_type(&at)
+                        ));
+                    }
+                }
+                return Ok(ty);
             }
             if prog.resolve_callee(unit, callee).is_none() && is_i64_mul_div_builtin(callee) {
                 if args.len() != 3 {

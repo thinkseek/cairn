@@ -1,0 +1,728 @@
+//! PR #61 coverage: zero-friction `.ca` ergonomics (uninitialized typed
+//! `let [mut] x: T;`, built-in `i64_/i32_ min|max|clamp` with exact-once
+//! argument evaluation and full-domain SMT proofs) and external `--contract`
+//! stateful protocol verification (valid impl passes BMC+induction; a subtly
+//! buggy impl whose local rules hold is rejected with a multi-step
+//! `COUNTEREXAMPLE` trace).
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cairn::check::check_program;
+use cairn::json::{Json, parse as parse_json};
+use cairn::parser::parse_unit;
+use cairn::proof::parse_proof;
+use cairn::sha256::sha256_hex;
+use cairn::smt::{find_smt_solver, verify_program_smt};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = if Path::new("/data01/tmp").is_dir() {
+            PathBuf::from("/data01/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base.join(format!(
+            "cairn_pr61_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_cairnc(cwd: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairnc"));
+    cmd.current_dir(cwd).args(args);
+    for key in [
+        "CAIRN_DISABLE_SMT",
+        "CAIRN_SMT_CACHE",
+        "CAIRN_SMT_CACHE_DIR",
+        "CAIRN_EVAL_CACHE",
+        "CAIRN_EVAL_CACHE_DIR",
+        "CAIRN_REQUIRE_SMT",
+        "CAIRN_VERIFY_EMITTED",
+        "CAIRN_SMT_BIN",
+        "CAIRN_BV_SMT_BIN",
+        "CAIRN_DISABLE_BITWUZLA",
+        "CAIRN_SMT_TIMEOUT_MS",
+        "CAIRN_FORCE_C99_FALLBACK",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.output().expect("spawn cairnc")
+}
+
+fn combined(out: &Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn assert_ok(out: &Output, label: &str) {
+    assert!(
+        out.status.success(),
+        "{label} failed (code={:?}):\n{}",
+        out.status.code(),
+        combined(out)
+    );
+}
+
+fn json_of(out: &Output) -> Json {
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    parse_json(text.trim()).unwrap_or_else(|e| panic!("invalid json ({e}): {text}"))
+}
+
+const UNINIT_CA: &str = r#"unit uninit v1
+type Mode = Fast | Slow
+type Payload = { amount: i64, mode: Mode, ready: bool }
+
+op route(seed: i64, up: bool) -> i64
+  budget auto
+  rule when up && seed < 100i64 => out == seed + 1i64
+  rule when !up && seed > -100i64 => out == seed - 1i64
+{
+  let mut p: Payload;
+  p = Payload { amount: seed, mode: Mode.Fast, ready: up };
+  let mode: Mode;
+  if p.ready {
+    mode = Mode.Fast;
+  } else {
+    mode = Mode.Slow;
+  }
+  let mut delta: i64;
+  if mode == Mode.Fast {
+    delta = 1i64;
+  } else {
+    delta = -1i64;
+  }
+  let flag: bool;
+  flag = p.amount > 0i64;
+  let mut outv: i64;
+  if flag {
+    outv = p.amount + delta;
+  } else {
+    outv = p.amount + delta;
+  }
+  return outv;
+}
+
+op zeroed(flag: bool) -> Payload
+  budget auto
+  rule when flag => out.amount == 0i64 && out.mode == Mode.Fast && out.ready
+  rule when !flag => out.amount == 0i64 && out.mode == Mode.Fast && !out.ready
+{
+  let p: Payload;
+  if flag {
+    p = Payload { amount: 0i64, mode: Mode.Fast, ready: true };
+  } else {
+    p = Payload { amount: 0i64, mode: Mode.Fast, ready: false };
+  }
+  return p;
+}
+"#;
+
+#[test]
+fn uninitialized_typed_lets_pass_all_targets_and_untyped_is_rejected() {
+    let dir = TempDir::new("uninit");
+    fs::write(dir.path().join("uninit.ca"), UNINIT_CA).unwrap();
+
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "uninit.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+            "--json",
+        ],
+    );
+    assert_ok(&build, "build --emit-all --fast");
+    let report = json_of(&build);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+    assert!(
+        report
+            .get("verified_cases")
+            .and_then(Json::as_u64)
+            .unwrap_or(0)
+            > 0
+    );
+
+    let out_dir = dir.path().join("out");
+    for artifact in [
+        "cairn.h",
+        "verify.ll",
+        "release.ll",
+        "cairn.ir.json",
+        "cairn_verified.rs",
+        "cairn_verified.go",
+        "cairn_verified.ts",
+        "cairn_verified.py",
+        "cairn.proof.json",
+    ] {
+        assert!(
+            out_dir.join(artifact).is_file(),
+            "missing emitted artifact `{artifact}`"
+        );
+    }
+
+    let verify = run_cairnc(
+        dir.path(),
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
+    );
+    assert_ok(&verify, "proof verify");
+    let verified = json_of(&verify);
+    assert_eq!(verified.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(
+        verified.get("message").and_then(Json::as_str).map(|m| m.contains("VALID")),
+        Some(true)
+    );
+
+    let proof_text = fs::read_to_string(out_dir.join("cairn.proof.json")).unwrap();
+    let chain = parse_proof(&proof_text).expect("parse proof");
+    assert!(chain.header_sha256.is_some());
+    assert!(chain.rust_sha256.is_some());
+    assert!(chain.go_sha256.is_some());
+    assert!(chain.ts_sha256.is_some());
+    assert!(chain.py_sha256.is_some());
+
+    // Untyped uninitialized `let x;` must be rejected cleanly.
+    fs::write(
+        dir.path().join("untyped.ca"),
+        r#"unit untyped v1
+op f(a: i64) -> i64
+  budget auto
+  rule when true => out == a
+{
+  let x;
+  x = a;
+  return x;
+}
+"#,
+    )
+    .unwrap();
+    let untyped = run_cairnc(dir.path(), &["check", "untyped.ca", "--json"]);
+    assert_eq!(untyped.status.code(), Some(3), "{}", combined(&untyped));
+    let msg = combined(&untyped);
+    assert!(msg.contains("expected ':' or '='"), "{msg}");
+    assert!(msg.contains("uninitialized `let x`"), "{msg}");
+
+    // The reserved zero intrinsic cannot be called explicitly.
+    fs::write(
+        dir.path().join("intrinsic.ca"),
+        r#"unit intrinsic v1
+op f(a: i64) -> i64
+  budget auto
+  rule when true => out == a
+{
+  return __cairn_zero();
+}
+"#,
+    )
+    .unwrap();
+    let intrinsic = run_cairnc(dir.path(), &["check", "intrinsic.ca", "--json"]);
+    assert_eq!(intrinsic.status.code(), Some(3), "{}", combined(&intrinsic));
+    assert!(
+        combined(&intrinsic).contains("reserved compiler intrinsic"),
+        "{}",
+        combined(&intrinsic)
+    );
+}
+
+const BUILTINS_CA: &str = r#"unit ergo v1
+type Level = Low | Mid | High
+type Sample = { x: i64, lvl: Level, flag: bool }
+
+op min64(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out <= a && out <= b && (out == a || out == b)
+{
+  return i64_min(a, b);
+}
+
+op max64(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out >= a && out >= b && (out == a || out == b)
+{
+  return i64_max(a, b);
+}
+
+op clamp64(x: i64, lo: i64, hi: i64) -> i64
+  budget auto
+  rule when lo <= hi => out >= lo && out <= hi && (out == x || out == lo || out == hi)
+{
+  return i64_clamp(x, lo, hi);
+}
+
+op min32(a: i32, b: i32) -> i32
+  budget auto
+  rule when true => out <= a && out <= b && (out == a || out == b)
+{
+  return i32_min(a, b);
+}
+
+op max32(a: i32, b: i32) -> i32
+  budget auto
+  rule when true => out >= a && out >= b && (out == a || out == b)
+{
+  return i32_max(a, b);
+}
+
+op clamp32(x: i32, lo: i32, hi: i32) -> i32
+  budget auto
+  rule when lo <= hi => out >= lo && out <= hi && (out == x || out == lo || out == hi)
+{
+  return i32_clamp(x, lo, hi);
+}
+
+op nested_minmax(a: i64, b: i64, c: i64) -> i64
+  budget auto
+  rule when a <= b && b <= c => out == b
+  rule when c <= b && b <= a => out == b
+{
+  return i64_max(i64_min(a, b), i64_min(b, c));
+}
+
+op nested_clamp32(a: i32, b: i32, c: i32) -> i32
+  budget auto
+  rule when b <= c => out >= b && out <= c
+{
+  return i32_clamp(i32_max(a, b), b, c);
+}
+"#;
+
+#[test]
+fn minmax_clamp_builtins_full_smt_proofs_and_polyglot_parity() {
+    let solver = find_smt_solver().expect("z3 required for builtin SMT proof test");
+    let unit = parse_unit(BUILTINS_CA).expect("parse builtins fixture");
+    let prog = check_program(vec![unit]).expect("check builtins fixture");
+    let smt = verify_program_smt(&prog, &solver).expect("all builtin rules must prove via SMT");
+    assert_eq!(smt.proved_protocols, 0);
+
+    let dir = TempDir::new("builtins");
+    fs::write(dir.path().join("ergo.ca"), BUILTINS_CA).unwrap();
+
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "ergo.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build, "build --emit-all --verify-emitted");
+    let report = json_of(&build);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+    assert!(
+        report
+            .get("verified_cases")
+            .and_then(Json::as_u64)
+            .unwrap_or(0)
+            >= 100
+    );
+
+    let out_dir = dir.path().join("out");
+    let proof_text = fs::read_to_string(out_dir.join("cairn.proof.json")).unwrap();
+    let chain = parse_proof(&proof_text).expect("parse builtins proof");
+    assert!(chain.rust_sha256.is_some());
+    assert!(chain.go_sha256.is_some());
+    assert!(chain.ts_sha256.is_some());
+    assert!(chain.py_sha256.is_some());
+    assert!(out_dir.join("cairn_verified.rs").is_file());
+    assert!(out_dir.join("cairn_verified.go").is_file());
+    assert!(out_dir.join("cairn_verified.ts").is_file());
+    assert!(out_dir.join("cairn_verified.py").is_file());
+
+    let verify = run_cairnc(
+        dir.path(),
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
+    );
+    assert_ok(&verify, "proof verify builtins");
+}
+
+#[test]
+fn minmax_clamp_shadowing_and_type_errors_are_crisp() {
+    let dir = TempDir::new("shadow");
+    fs::write(
+        dir.path().join("provider.ca"),
+        r#"unit provider v1
+op i64_min(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == a + b
+{
+  return a + b;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("consumer.ca"),
+        r#"unit consumer v1
+uses provider
+op shadowed(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == a + b
+{
+  return i64_min(a, b);
+}
+op max_builtin(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out >= a && out >= b && (out == a || out == b)
+{
+  return i64_max(a, b);
+}
+"#,
+    )
+    .unwrap();
+    let shadow = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "provider.ca",
+            "consumer.ca",
+            "--out",
+            "out_shadow",
+            "--emit-all",
+            "--fast",
+            "--json",
+        ],
+    );
+    assert_ok(&shadow, "cross-unit shadowed build");
+
+    let write_and_check = |name: &str, src: &str| -> Output {
+        fs::write(dir.path().join(name), src).unwrap();
+        run_cairnc(dir.path(), &["check", name, "--json"])
+    };
+
+    let arity = write_and_check(
+        "arity.ca",
+        r#"unit arity v1
+op f(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == a
+{
+  return i64_min(a);
+}
+"#,
+    );
+    assert_eq!(arity.status.code(), Some(3), "{}", combined(&arity));
+    assert!(
+        combined(&arity).contains("call to `i64_min` expected 2 args, got 1"),
+        "{}",
+        combined(&arity)
+    );
+
+    let arg_ty = write_and_check(
+        "arg_ty.ca",
+        r#"unit arg_ty v1
+op f(a: i32, b: i64) -> i64
+  budget auto
+  rule when true => out == b
+{
+  return i64_min(a, b);
+}
+"#,
+    );
+    assert_eq!(arg_ty.status.code(), Some(3), "{}", combined(&arg_ty));
+    assert!(
+        combined(&arg_ty).contains("arg 0 of `i64_min` expected `I64`, got `I32`"),
+        "{}",
+        combined(&arg_ty)
+    );
+
+    let clamp_ty = write_and_check(
+        "clamp_ty.ca",
+        r#"unit clamp_ty v1
+op f(x: i32, lo: i32, hi: i64) -> i32
+  budget auto
+  rule when true => out == x
+{
+  return i32_clamp(x, lo, hi);
+}
+"#,
+    );
+    assert_eq!(clamp_ty.status.code(), Some(3), "{}", combined(&clamp_ty));
+    assert!(
+        combined(&clamp_ty).contains("arg 2 of `i32_clamp` expected `I32`, got `I64`"),
+        "{}",
+        combined(&clamp_ty)
+    );
+
+    let in_rule = write_and_check(
+        "in_rule.ca",
+        r#"unit in_rule v1
+op f(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == i64_min(a, b)
+{
+  return a;
+}
+"#,
+    );
+    assert_eq!(in_rule.status.code(), Some(3), "{}", combined(&in_rule));
+    assert!(
+        combined(&in_rule).contains("`i64_min` is only supported inside op bodies"),
+        "{}",
+        combined(&in_rule)
+    );
+}
+
+const PROTOCOL_SPEC: &str = r#"unit counter_proto v1
+
+type Phase = Idle | Active | Done
+type CounterState = { phase: Phase, count: i32 }
+
+op init_counter() -> CounterState
+  budget auto;
+
+op step_start(s: CounterState) -> CounterState
+  budget auto
+  rule when s.phase == Phase.Idle => out.phase == Phase.Active;
+
+op step_work(s: CounterState) -> CounterState
+  budget auto
+  rule when s.phase == Phase.Active && s.count < 100 => out.count == s.count + 1;
+
+op step_finish(s: CounterState) -> CounterState
+  budget auto
+  rule when s.count >= 1 && s.phase == Phase.Active => out.phase == Phase.Done;
+
+protocol CounterProtocol {
+  state: CounterState
+  init: init_counter
+  bound: 3
+  step: step_start
+  step: step_work
+  step: step_finish
+  invariant done_has_count: state.phase != Phase.Done || state.count >= 1
+}
+"#;
+
+const PROTOCOL_IMPL_GOOD: &str = r#"unit counter_proto v1
+
+type Phase = Idle | Active | Done
+type CounterState = { phase: Phase, count: i32 }
+
+op init_counter() -> CounterState
+  budget auto
+{
+  return CounterState { phase: Phase.Idle, count: 0 };
+}
+
+op step_start(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Idle {
+    return CounterState { phase: Phase.Active, count: s.count };
+  }
+  return s;
+}
+
+op step_work(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Active && s.count < 100 {
+    return CounterState { phase: s.phase, count: s.count + 1 };
+  }
+  return s;
+}
+
+op step_finish(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Active && s.count >= 1 {
+    return CounterState { phase: Phase.Done, count: s.count };
+  }
+  return s;
+}
+"#;
+
+const PROTOCOL_IMPL_BAD: &str = r#"unit counter_proto v1
+
+type Phase = Idle | Active | Done
+type CounterState = { phase: Phase, count: i32 }
+
+op init_counter() -> CounterState
+  budget auto
+{
+  return CounterState { phase: Phase.Idle, count: 0 };
+}
+
+op step_start(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Idle {
+    return CounterState { phase: Phase.Active, count: s.count };
+  }
+  return s;
+}
+
+op step_work(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Active && s.count < 100 {
+    return CounterState { phase: s.phase, count: s.count + 1 };
+  }
+  return s;
+}
+
+op step_finish(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Active {
+    return CounterState { phase: Phase.Done, count: s.count };
+  }
+  return s;
+}
+"#;
+
+#[test]
+fn external_contract_protocol_passes_and_buggy_impl_rejected_with_trace() {
+    let dir = TempDir::new("proto_contract");
+    fs::write(dir.path().join("spec.ca"), PROTOCOL_SPEC).unwrap();
+    fs::write(dir.path().join("good.ca"), PROTOCOL_IMPL_GOOD).unwrap();
+    fs::write(dir.path().join("bad.ca"), PROTOCOL_IMPL_BAD).unwrap();
+
+    let good = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "good.ca",
+            "--contract",
+            "spec.ca",
+            "--out",
+            "out_good",
+            "--emit-all",
+            "--fast",
+            "--json",
+        ],
+    );
+    assert_ok(&good, "valid contract protocol build");
+    let report = json_of(&good);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+
+    let proof_text = fs::read_to_string(dir.path().join("out_good/cairn.proof.json")).unwrap();
+    assert!(proof_text.contains("\"contracts\""), "{proof_text}");
+    assert!(proof_text.contains("\"protocols\""), "{proof_text}");
+    let chain = parse_proof(&proof_text).expect("parse contract protocol proof");
+    assert_eq!(
+        chain.contracts,
+        vec![(
+            "spec.ca".to_string(),
+            sha256_hex(PROTOCOL_SPEC.as_bytes())
+        )]
+    );
+    let [proto] = &chain.protocols[..] else {
+        panic!("expected one protocol record, got {:?}", chain.protocols);
+    };
+    assert_eq!(proto.unit, "counter_proto");
+    assert_eq!(proto.name, "CounterProtocol");
+    assert_eq!(proto.bound, 3);
+    assert!(proto.inductive, "valid protocol must be 1-step inductive");
+    assert_eq!(proto.invariants.len(), 1);
+    assert_eq!(proto.invariants[0].name, "done_has_count");
+    assert_eq!(proto.invariants[0].bmc, "unsat");
+    assert_eq!(proto.invariants[0].inductive, "unsat");
+
+    let verify = run_cairnc(
+        dir.path(),
+        &[
+            "proof",
+            "verify",
+            "out_good/cairn.proof.json",
+            "--out",
+            "out_good",
+            "--json",
+        ],
+    );
+    assert_ok(&verify, "proof verify contract protocol");
+    let verified = json_of(&verify);
+    assert_eq!(verified.get("ok"), Some(&Json::Bool(true)));
+    let verified_protocols = verified
+        .get("protocols")
+        .and_then(Json::as_array)
+        .expect("protocols in proof verify output");
+    assert_eq!(verified_protocols.len(), 1);
+    assert_eq!(
+        verified_protocols[0].get("inductive"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(
+        verified_protocols[0].get("name").and_then(Json::as_str),
+        Some("CounterProtocol")
+    );
+
+    // Buggy step_finish satisfies the local single-op contract rules but
+    // breaks the multi-step protocol invariant after Idle -> Active -> Done.
+    let bad = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "bad.ca",
+            "--contract",
+            "spec.ca",
+            "--out",
+            "out_bad",
+            "--emit-all",
+            "--fast",
+            "--json",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(4), "{}", combined(&bad));
+    let msg = combined(&bad);
+    assert!(msg.contains("PROTOCOL COUNTEREXAMPLE"), "{msg}");
+    assert!(msg.contains("CounterProtocol.done_has_count"), "{msg}");
+    assert!(msg.contains("step 0 [init_counter]"), "{msg}");
+    assert!(msg.contains("step 1 [step_start]"), "{msg}");
+    assert!(msg.contains("step 2 [step_finish]"), "{msg}");
+    assert!(
+        !msg.contains("COUNTEREXAMPLE: rule"),
+        "buggy impl should pass local single-op rules: {msg}"
+    );
+    assert!(
+        !dir.path().join("out_bad/cairn.proof.json").exists(),
+        "failed protocol verification must not emit a proof"
+    );
+}
