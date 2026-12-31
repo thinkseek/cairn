@@ -1,6 +1,6 @@
 # Cairn 唯一设计手册 (SSOT · 5-Primitive Intent & LLVM Compile==Verify Language)
 
-> 结论：`thinkseek/cairn` 用零外部依赖纯 Rust 编译器 `cairnc` 将 `.ca` 意图源码直接下沉为全语义规范 IR (`cairn.ir.v2`) 与文本 LLVM IR (`.ll`)，经双后端 (`clang-llvm` / `zig-cc-llvm` / `c99-fallback`) 编译后，在编译期对原生机器码执行 `bool`/封闭和类型穷举 + `i32` 边界完备代表域（非全 `2^32` 穷举）的 `rule`/`trace`/`budget` 与 fail-closed `extern "c"` / 无 shell POSIX `extern "exec"` 边界验证；100% 通过后才产出字节可复现的 `libcairn.a`、`cairn.h` 与可独立校验的 `cairn.proof.json` (`cairn.proof.v1`)，并支持可选 `cairn.lock.json` (`cairn.lock.v1`) 漂移锁。
+> 结论：`thinkseek/cairn` 用零外部依赖纯 Rust 编译器 `cairnc` 将 `.ca` 意图源码（及可选外部 `--contract` 契约）直接下沉为全语义规范 IR (`cairn.ir.v2`) 与文本 LLVM IR (`.ll`)，在编译期通过 Z3 + Bitwuzla 对纯原生 op 执行全 `2^32` / `2^64` SMT 形式化证明，并叠加 `--fast` 并行进程内求值或原生机器码（`clang-llvm` / `zig-cc-llvm` / `c99-fallback`）边界完备代表域的 `rule`/`trace`/`budget` 与 fail-closed `extern "c"` / 无 shell POSIX `extern "exec"` 边界验证；100% 通过后才产出字节可复现的 `libcairn.a`、`cairn.h`、零 FFI Rust/Go/TS/Python 源码与可独立校验的 `cairn.proof.json` (`cairn.proof.v1`)，并支持可选 `cairn.lock.json` (`cairn.lock.v1`) 漂移锁。
 
 ```text
 thinkseek/cairn [ROOT RULE · SSOT: 唯一设计权威 · 5 原子原语 · 零外部 Crate · Compile == Verify]
