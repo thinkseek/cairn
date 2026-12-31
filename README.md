@@ -1,6 +1,6 @@
 # Cairn (`.ca`)
 
-[![Release: v0.2.0](https://img.shields.io/badge/Release-v0.2.0-blue.svg)](https://github.com/thinkseek/cairn/releases/tag/v0.2.0)
+[![Release: v0.3.0](https://img.shields.io/badge/Release-v0.3.0-blue.svg)](https://github.com/thinkseek/cairn/releases/tag/v0.3.0)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-indigo.svg)](LICENSE)
 
 **Write critical state machines, ledgers, and safety interlocks once in 5 primitives — formally prove them over the full `2^32` / `2^64` integer domain in under a second, and emit zero-FFI production code for C99/LLVM, Rust, Go, TypeScript, and Python.**
@@ -13,7 +13,7 @@
 
 Most high-severity bugs live in a small, pure decision kernel shared across multiple languages: margin calculations in Rust/Go/TS/Python, battery safety interlocks in C99 firmware + Python simulation, or approval state machines across backend + iOS + Android. Hand-maintaining that core across languages creates silent semantic drift (e.g., Go `big.Int.Div` vs truncating division, Python `//` floor division, JS/TS `Number` 53-bit overflow) and untested integer boundary bugs.
 
-Cairn isolates that kernel into one minimal specification, optionally binds it against an immutable external contract (`--contract <spec.ca>`), proves it across all `2^32` / `2^64` inputs, and seals every generated artifact under a tamper-evident SHA-256 chain proof (`cairn.proof.json`).
+Cairn isolates that kernel into one minimal specification, optionally binds it against an immutable external contract (`--contract <spec.ca>`, including `protocol` invariants), proves it across all `2^32` / `2^64` inputs, and seals every generated artifact under a tamper-evident SHA-256 chain proof (`cairn.proof.json`).
 
 ```mermaid
 flowchart LR
@@ -31,19 +31,27 @@ flowchart LR
 
 ## 30-Second Quick Start
 
-### Install Prebuilt `v0.2.0` Binary (or Build from Source)
+### Install Prebuilt `v0.3.0` Binary (or Build from Source)
 
-Prebuilt `v0.2.0` binaries (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`) plus static `bitwuzla-0.11.1-linux-x86_64` and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/thinkseek/cairn/releases/tag/v0.2.0):
+Prebuilt `v0.3.0` binaries (`cairnc-linux-x86_64`, `cairnc-linux-aarch64`, `cairnc-darwin-arm64`, and `cairnc-windows-x86_64.exe` — `x86_64-pc-windows-gnu`, verified on Windows 11) plus static `bitwuzla-0.11.1-linux-x86_64` and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/thinkseek/cairn/releases/tag/v0.3.0):
 
 ```sh
-# Option A: Download prebuilt v0.2.0 binary (Linux x86_64 example; verify against SHA256SUMS.txt)
-gh release download v0.2.0 --repo thinkseek/cairn -p cairnc-linux-x86_64 -p SHA256SUMS.txt
+# Option A: Download prebuilt v0.3.0 binary (Linux x86_64 example; verify against SHA256SUMS.txt)
+gh release download v0.3.0 --repo thinkseek/cairn -p cairnc-linux-x86_64 -p SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
 install -m 0755 cairnc-linux-x86_64 ~/.local/bin/cairnc
+# Windows x86_64: gh release download v0.3.0 --repo thinkseek/cairn -p cairnc-windows-x86_64.exe
 
 # Option B: Build from source (zero external crates, works offline)
 cargo build --release --offline --bin cairnc
 ```
+
+### What's New in `v0.3.0`
+
+- **Uninitialized typed locals**: `let [mut] x: T;` zero-initializes deterministically by type (`bool=false`, `i32=0`, `i64=0i64`, first enum variant, field-wise struct zero); untyped `let x;` is rejected.
+- **Built-in min/max/clamp**: `i64_min` / `i64_max` / `i64_clamp` and `i32_min` / `i32_max` / `i32_clamp` inside op bodies (arguments evaluated exactly once, desugared to `if` chains, shadowable by user ops).
+- **External contract protocols**: `--contract <spec.ca>` may declare `protocol` blocks; injected protocols run full BMC + 1-step induction against the implementation, rejecting locally rule-clean implementations with a multi-step `PROTOCOL COUNTEREXAMPLE` trace.
+- **Version flag & Windows binary**: `cairnc --version` / `-V` prints `cairnc 0.3.0`; prebuilt `cairnc-windows-x86_64.exe` (`x86_64-pc-windows-gnu`) verified on Windows 11.
 
 ### Compile, Prove, and Emit All 5 Targets
 
@@ -132,7 +140,7 @@ If someone naively writes `(req.gross_cents * req.fee_bps) / 10000`, `cairnc` re
 
 ---
 
-## Benchmarks & Honest Boundaries (`v0.2.0`)
+## Benchmarks & Honest Boundaries (`v0.3.0`)
 
 ### 1. Compiler Hot-Path Latency (Release, Median of 5, Z3 + Bitwuzla)
 
@@ -142,7 +150,7 @@ If someone naively writes `(req.gross_cents * req.fee_bps) / 10000`, `cairnc` re
 | `spec/intent/kernel.ca` (`697` self-bootstrap invariants) | **77.8 ms** | **9.6 ms** | **7.4 ms** |
 | `examples/cairnx-exchange/kernel/*.ca` (5-unit DAG, `86,317` cases) | **2,496.9 ms** | **45.6 ms** (`119×` vs cold `clang`) | **9.0 ms** |
 
-Key engine optimizations in `v0.2.0`: `budget auto` tight DAG bound inference, zero-`clang` `--fast` builds with intra-op parallel `eval.rs` (`rbac` `541,436` cases `1,782 → 110.5 ms`, `16.1×`), content-addressed per-op eval/SMT caches, path-sensitive `i128` interval pruning + sound Body-NoWrap decomposition, automatic **Z3 (`QF_LIA`/`QF_NIA`) + Bitwuzla (`QF_BV`)** parallel cancellation race, body-free parallel cached rule totality (`settlement` lint `2,648 → 58 ms`, `45.5×`), and SMT dual-output `--check-contract-strength` (`0.09s–0.13s`).
+Key engine optimizations in `v0.2.0–v0.3.0`: `budget auto` tight DAG bound inference, zero-`clang` `--fast` builds with intra-op parallel `eval.rs` (`rbac` `541,436` cases `1,782 → 110.5 ms`, `16.1×`), content-addressed per-op eval/SMT caches, path-sensitive `i128` interval pruning + sound Body-NoWrap decomposition, automatic **Z3 (`QF_LIA`/`QF_NIA`) + Bitwuzla (`QF_BV`)** parallel cancellation race, body-free parallel cached rule totality (`settlement` lint `2,648 → 58 ms`, `45.5×`), SMT dual-output `--check-contract-strength` (`0.09s–0.13s`), uninitialized typed `let` zero-init, `i64_/i32_` `min/max/clamp` op-body desugaring, external `--contract` `protocol` BMC+induction, and `--version` / `-V`.
 
 ### 2. Primary Controlled A/B: Non-Leaking Property Contracts on 4 Cheap Models (`Cairn-Property-Bench`)
 
@@ -159,7 +167,25 @@ To avoid both "Cairn vs. Cairn" self-comparison and "contract leaks the implemen
 
 Real drift bugs caught in P0 (hand-written 4 languages): Go `big.Int.Div` double-floor on negative values (`114` vectors across `p02`/`p03`), Go truncated-zero negative floor miss (`1` vector), and TypeScript runtime `ReferenceError` calling undefined `min(...)` (`189/190` vectors on `p10`).
 
-### 3. Additional Benchmarks: Broad 20-Problem Coverage & Coupled 64-Bit Exhaustive-Contract Domains
+### 3. Controlled Protocol-Evolution A/B: Stateful V1→V2 `protocol` Contracts (`Cairn-Protocol-Evol-Bench`, `v0.3.0`)
+
+8 stateful multi-step `protocol` domains (`vault`, `clearing`, `BMS interlock`, `Raft lease`, `escrow DAO`, `K8s quota`, `JWT key lifecycle`, `rate limit`), each evolving V1→V2 across 4 production languages (Rust, Go, TypeScript, Python), scored against **`503` traces / `3,605` transitions / `4,108` state assertions** from independent Python oracles. Same **4 cheap models** (`doubao-seed-2.1-lite`, `doubao-seed-2.2-turbo`, `coze-2.2-turbo`, `deepseek-v4.1-flash-1214`), `temperature=0`, max 3 repair turns, zero oracle-trace feedback, and **100% cold** (`CAIRN_SMT_CACHE=0`, `CAIRN_EVAL_CACHE=0` on every `cairnc` call). Non-leaking `contract_v2.ca` contains only short property `rule`s + one `protocol` block (`bound: 5`, combined invariant), **`0.547–0.643` bytes ratio** vs `gold_v2.ca` and **`0` `i64_mul_div_*`** calls; all Cairn sizes include **`contract_v2.ca + impl_v2.ca`** combined:
+
+| Arm (`4` Cheap Models × `8` Domains = `32` Units / Arm) | Units Pass (Raw / Non-Filtered) | Silent False-Green | Total Authored Size (incl. `contract_v2.ca`) | V1→V2 Churn Lines | Total Tokens | Wall (Seq / 4-Way Par) | Cold Gate |
+| :--- | :---: | :---: | :---: | ---: | ---: | ---: | :---: |
+| E0: Without Cairn (4 hand-written languages, compile-only gate) | 31/32 / **125/125 lang cells** | **0/32** | `15,861` LOC · `490.5 KB` | `15,328` | `919.4k` | `6,979.8s` / `2,379.9s` | `0.18s` |
+| E1: Without Cairn (Rust only + property text) | 31/32 / **31/31** | **0/32** | `5,115` LOC (`4,011`+`1,104`) · `193.4 KB` | `3,888` | `254.5k` | `2,149.8s` | `0.18s` |
+| E2: **With Cairn** (`--contract`, cold build + `proof verify`) | **31/32** / **31/31** | **0/32** | **`4,281` LOC (`3,177`+`1,104`) · `166.2 KB`** | **`2,828`** | **`356.7k`** | **`2,597.4s`** | **`3.28s`** · **`31/32` proof** |
+
+**Undeniable wins (E2 counting `contract_v2.ca + impl_v2.ca` combined vs E0 hand-written 4 languages):**
+- **`4,281` vs `15,861` LOC (`3.70×` fewer)**, **`166.2 KB` vs `490.5 KB` (`2.95×` smaller)**, **`2,828` vs `15,328` V1→V2 churn lines (`5.42×` less churn)**, **`356.7k` vs `919.4k` tokens (`2.58×` cheaper)**, and **`2,597.4s` vs `6,979.8s` sequential wall (`2.69×` faster)**.
+- **`0%` real `.ca` syntax/type errors post-PR #61**: `27/32` units passed cold on the first try; all 9 failed E2 gate attempts were empty/truncated responses (`expected keyword unit, found Eof` or a stray markdown fence), with 4 of the 5 affected units repaired in 8 turns and the 5th the content-filtered unit.
+- **`31/32` `proof verify`** — **100% of non-filtered units** — with `cairnc proof verify` passing on every unit that built.
+- **`8/8` planted multi-step bugs** pass all op-level contract rules yet are caught at **step 2** with `PROTOCOL COUNTEREXAMPLE` (exit `4`), proving the protocol gate is live; all 8 valid `contract_v2` protocols are 1-step inductive (`inductive=true`).
+
+**Honest boundaries:** with explicit V1→V2 delta specs and clean V1 baselines, all **`187` non-filtered units across E0/E1/E2 achieved `0` False Green and `0` cross-language drift**; the only 5 failed units were `deepseek-v4.1-flash-1214` API `content_filter` on `e06` (empty responses, not code defects). If E0 runs all 4 languages in parallel (`2,379.9s`), parallel wall is **~9% faster** than E2 (`2,597.4s`), at the cost of **4× concurrent slots** and **`2.58×` tokens**; the cold `cairnc` gate costs **`3.28s`** per unit (SMT + BMC + induction + proof verify) vs `0.18s` compile-only. No model-generated E2 implementation triggered a semantic counterexample; detector liveness is evidenced by the 8 planted controls above.
+
+### 4. Additional Benchmarks: Broad 20-Problem Coverage & Coupled 64-Bit Exhaustive-Contract Domains
 
 All authored LOC columns below include `contract.ca + impl.ca` for Cairn arms (transparent full-cost accounting):
 
@@ -178,7 +204,8 @@ All authored LOC columns below include `contract.ca + impl.ca` for Cairn arms (t
 | Single-Lang (`4` frontier models, `16` cells) | Arm D **With Cairn** (`--contract`) | **16/16 (100%)** | **0/16** | `194.4` impl (+contract) | `21.0k` | `61.8s` (`0.32s` `cairnc`) | **16/16** |
 
 ### Honest Takeaways & Red-Team Findings
-- **Where Cairn genuinely dominates**: multi-language zero-drift kernels (Rust + Go + TS + Python + C99) — across all **36 benchmark problems** (`98` 4-language delivery units, `392` emitted artifacts), Cairn achieved **100% zero-drift (`98/98`, `0` drift)**, cut LLM token spend by **`-63%` to `-70%`**, delivered **faster than even 4-way parallel hand-written code** (`1.0×–2.0×`), and saved **`3.65×–4.78×` total LOC (`1.4×–2.68×` bytes) even when counting `contract.ca`**, with a `2^64` proof chain attached.
+- **Where Cairn genuinely dominates**: multi-language zero-drift kernels (Rust + Go + TS + Python + C99) — across all **44 benchmark problems** (`129` non-filtered 4-language delivery units, `516` emitted artifacts), Cairn achieved **100% zero-drift (`129/129`, `0` drift)**, cut LLM token spend by **`-61%` to `-70%`**, delivered **faster than sequential hand-written code** (`1.0×–2.69×`) and matched 4-way parallel hand-written code on property/bench suites (`1.0×–2.0×`; `0.92×` on protocol evolution where 4 parallel agents write 4 languages), and saved **`3.65×–4.78×` total LOC (`1.4×–2.95×` bytes) even when counting `contract.ca`**, with a `2^64` proof chain attached (`cairnc proof verify` passing on 100% of non-filtered protocol-evolution units).
+- **Protocol-evolution honesty**: on `Cairn-Protocol-Evol-Bench` all 187 non-filtered units had `0` False Green and `0` drift (the 5 failures were one model's API `content_filter` on `e06`), and `8/8` planted multi-step bugs were caught at step 2 with `PROTOCOL COUNTEREXAMPLE`; E2's cold gate (`3.28s`) costs more than compile-only (`0.18s`) and E0's 4-way parallel wall is ~9% faster than E2 single-call wall.
 - **Single-language & contract-cost honesty**: when you only target **one** language (e.g., Rust) and already have an unambiguous spec, cheap models often write correct single-language Rust faster than Cairn (`48/48` on `Cairn-Property-Bench`, `20/20` on V2 Arm 1v2), and exhaustive `--require-strong-contracts` files are `1.65×–2.03×` the byte size of `gold.ca` (prefer short non-leaking property contracts unless you specifically require functional uniqueness).
 - **SMT repair attribution**: on exhaustive-contract suites where formulas were given upfront, `21/25` repairs were `.ca` syntax/truncation friction and only `1/25` was a semantic `COUNTEREXAMPLE`; on `Cairn-Property-Bench`, built-in `i64_mul_div_*` + Rust-like `if`/`let` syntax yielded `47/48` first-try passes (`1` syntax repair).
 - **Strict scope**: all benchmarks operate inside Cairn's pure bounded integer/enum/struct kernel subset (excluding strings, dynamic collections, floats, and async I/O).
@@ -200,13 +227,13 @@ All authored LOC columns below include `contract.ca + impl.ca` for Cairn arms (t
 
 1. **`type`** — Closed sum types (`A | B | C`) and flat product structs (`{ f1: T1, f2: T2 }`) over `bool`, `i32`, `i64` (explicit `i64` literals like `1700000000000i64`, zero implicit mixing with `i32`), and closed enums. Invalid states and boolean Cartesian products are unrepresentable.
 2. **`op`** — Bounded local computation unit:
-   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let` (optional `mut`, optional inferred type), reassignment, `if`/`else` statements and pure short-circuit `if cond { e1 } else { e2 }` expressions, compile-time **exhaustive `match`** on closed enums (single variants, `A | B` OR-patterns, optional `_` wildcard, native LLVM `switch`), `return`, statically bounded `repeat N { ... }`, explicit total integer casts (`i64(expr)` sign-extending widen / `i32(expr)` deterministic two's-complement wrap), deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`), and built-in 128-bit safe saturating `i64_mul_div_floor(a, b, c)` / `i64_mul_div_ceil(a, b, c)`.
+   - **Native**: lowered to LLVM IR, C99 fallback, and zero-FFI Rust/Go/TS (`bigint` for `i64`)/Python. Supports `let` (optional `mut`, optional inferred type, and uninitialized typed `let [mut] x: T;` with deterministic zero init), reassignment, `if`/`else` statements and pure short-circuit `if cond { e1 } else { e2 }` expressions, compile-time **exhaustive `match`** on closed enums (single variants, `A | B` OR-patterns, optional `_` wildcard, native LLVM `switch`), `return`, statically bounded `repeat N { ... }`, explicit total integer casts (`i64(expr)` sign-extending widen / `i32(expr)` deterministic two's-complement wrap), deterministic 32-bit/64-bit UB-free arithmetic (`/ 0` and `% 0` return `0`; `MIN / -1 == MIN`; `MIN % -1 == 0`), built-in `i64_/i32_` `min`/`max`/`clamp` (op-body desugaring with exact-once argument evaluation), and built-in 128-bit safe saturating `i64_mul_div_floor(a, b, c)` / `i64_mul_div_ceil(a, b, c)`.
    - **`extern "c"`**: fail-closed by default (`ExternPolicy::RequireReal` — refuses build without `--extern <file.c|file.o>`; explicit `--allow-extern-stubs` recorded in `cairn.proof.json`).
    - **`extern "exec"`**: shell-free POSIX `fork`/`execv`/`waitpid` process boundary (effectful by definition, never stubbed).
 3. **`rule`** — Logical contract `when <cond> => <assert>` referencing `out` and parameters (including struct field projection and struct equality). External immutable contracts (`--contract <spec.ca>`) declare bodyless `op ...;` stubs whose types, signatures, budget ceilings, rules, traces, and protocols are enforced and SHA-256 bound into `cairn.proof.json`.
 4. **`trace`** — Effect & ordering constraint (`forbid`, `require`, `a -> b`, conditional `when <cond> => (...)`).
 5. **`budget`** — Monotonic additive resource envelope (`mem <= ..., steps <= ...`, or `budget auto` tight topological DAG inference) checked statically with overflow-safe `u64` algebra across `uses` DAG composition.
-6. **`protocol`** (composed over `type` + `op`) — Stateful multi-step transition verification via SMT bounded model checking (`t = 0..=K`) + 1-step unbounded induction (`t = 0..∞`).
+6. **`protocol`** (composed over `type` + `op`) — Stateful multi-step transition verification via SMT bounded model checking (`t = 0..=K`) + 1-step unbounded induction (`t = 0..∞`); external `--contract` files may declare `protocol` blocks whose invariants are injected and verified against the implementation.
 
 ---
 
@@ -241,7 +268,11 @@ cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--requ
 cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
 cairnc proof diff <old.proof.json> <new.proof.json> [--json]
 cairnc self-verify [--json]
+cairnc --help | -h
+cairnc --version | -V
 ```
+
+`cairnc --version` (or `-V`) prints `cairnc <version>` and exits `0`.
 
 | Exit Code | Status | Meaning |
 | ---: | :--- | :--- |
