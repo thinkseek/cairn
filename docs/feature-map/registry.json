@@ -135,6 +135,9 @@
         "docs/feature-map/backlog/cairn/028.json",
         "docs/feature-map/registry.json",
         "gate.toml",
+        "rsi/scenarios/check-cairn.sh",
+        "rsi/scenarios/no-test-database",
+        "rsi/scenarios/protected",
         "scripts/check-cairn.py",
         "scripts/check-pr-bloat.py",
         "scripts/release-cairn.sh"
