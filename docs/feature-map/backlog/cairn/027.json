@@ -1,0 +1,21 @@
+{
+  "id": 27,
+  "title": "Pin NIST FIPS 180-4 multi-block & padding-boundary test vectors in Cairn stdlib SHA-256",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/sha256.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Expand unit tests in `src/sha256.rs` with NIST FIPS 180-4 standard vectors covering empty input (`e3b0c442...`), 55-byte / 56-byte / 63-byte / 64-byte / 128-byte SHA-256 block-padding boundaries, multi-block message (`abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq`), and the 1,000,000 `'a'` vector (`cdc76e5c...`), ensuring zero padding or bit-length encoding drift in Cairn's TCB hash.",
+    "types": [
+      "Sha256NistVectors = { empty_ok: bool, multi_block_ok: bool, padding_55_56_64_ok: bool, million_a_ok: bool }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY src/sha256.rs (zero edits to registry.json or other files)",
+      "python3 -I scripts/check-cairn.py passes 100% offline (cargo test --offline, cargo clippy --offline --all-targets -- -D warnings, cairnc self-verify --json, cairnc lint)",
+      "Digest algorithm remains pure stdlib zero-unsafe"
+    ]
+  },
+  "prompt": "Implement Objective 027 strictly inside `src/sha256.rs` (do NOT modify any other file).\n\n1. Audit `sha256_hex()` in `src/sha256.rs` across padding block boundaries (55, 56, 63, 64, 128 bytes) and empty/large inputs.\n2. Expand `#[cfg(test)] mod tests` in `src/sha256.rs` to verify:\n   - Empty slice `b\"\"` -> `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`\n   - NIST 2-block vector `b\"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq\"` -> `248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1`\n   - 55-byte, 56-byte, 63-byte, and 64-byte inputs (exact padding rollover boundary)\n   - 1,000,000 `'a'` bytes -> `cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0`\n3. Verify with `python3 -I scripts/check-cairn.py` — must pass 100% offline with zero warnings."
+}

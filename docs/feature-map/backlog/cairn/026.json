@@ -1,0 +1,21 @@
+{
+  "id": 26,
+  "title": "Harden Cairn strict JSON parser & canonical serializer edge-case unit tests",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/json.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Expand `#[cfg(test)] mod tests` in `src/json.rs` to pin strict RFC/Cairn-subset invariants: `MAX_DEPTH` nesting limit enforcement, valid surrogate pairs (`\\uD83D\\uDE00` -> `😀`), unpaired high/low surrogate rejection, duplicate object key rejection, leading-zero & non-integer float/exponent rejection, control-byte escaping in `to_json()`, and canonical sorted-key round-trip determinism.",
+    "types": [
+      "StrictJsonContract = { depth_bounded: bool, surrogate_pairs_valid: bool, duplicate_keys_rejected: bool, canonical_sorted_roundtrip: bool }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY src/json.rs (zero edits to registry.json or other files)",
+      "python3 -I scripts/check-cairn.py passes 100% offline (cargo test --offline, cargo clippy --offline --all-targets -- -D warnings, cairnc self-verify --json, cairnc lint)",
+      "Zero change to wire format of valid JSON values; canonical key sorting preserved"
+    ]
+  },
+  "prompt": "Implement Objective 026 strictly inside `src/json.rs` (do NOT modify any other file).\n\n1. Audit `parse()` and `Json::to_json()` in `src/json.rs` for edge cases:\n   - Depth bound: `MAX_DEPTH + 1` nested arrays/objects return a clean `nesting depth exceeds limit` error (no stack overflow).\n   - Surrogate pairs: valid `\"\\uD83D\\uDE00\"` decodes to `\"😀\"`, while unpaired high (`\"\\uD83D\"`, `\"\\uD83D\\u0041\"`) and unpaired low (`\"\\uDE00\"`) surrogates return clean errors.\n   - Strict numbers: leading zeros (`01`, `-01`), floats (`1.5`), exponents (`1e3`), and i64 overflow fail cleanly; `i64::MIN` and `i64::MAX` round-trip accurately.\n   - Strict objects: duplicate keys fail cleanly; `to_json()` emits keys in canonical lexicographical order and escapes all `< 0x20` control bytes.\n   - Trailing garbage after a valid value fails cleanly.\n2. Expand `#[cfg(test)] mod tests` in `src/json.rs` to pin every invariant above (fix any real bug uncovered in `src/json.rs`).\n3. Verify with `python3 -I scripts/check-cairn.py` — must pass 100% offline with zero warnings."
+}

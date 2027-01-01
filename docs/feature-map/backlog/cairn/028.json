@@ -1,0 +1,21 @@
+{
+  "id": 28,
+  "title": "Pin TypeScript emitter identifier injectivity, reserved-word escaping & prefix collision unit tests",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/ts_emit.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Add focused unit tests in `src/ts_emit.rs` verifying `ts_reserved` keyword/global coverage, `ts_type_name_map` / `ts_op_name_map` injectivity when Cairn units collide with JS/TS reserved words or `_cairn`/`cairnEq` helper prefixes, and deterministic emitted TypeScript output across repeated runs.",
+    "types": [
+      "TsEmitInjectivity = { reserved_escaped: bool, helper_prefix_escaped: bool, op_type_disjoint: bool, deterministic_output: bool }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY src/ts_emit.rs (zero edits to registry.json or other files)",
+      "python3 -I scripts/check-cairn.py passes 100% offline (cargo test --offline, cargo clippy --offline --all-targets -- -D warnings, cairnc self-verify --json, cairnc lint)",
+      "Emitted TypeScript remains erasable syntax compatible with Node native type-stripping"
+    ]
+  },
+  "prompt": "Implement Objective 028 strictly inside `src/ts_emit.rs` (do NOT modify any other file).\n\n1. Audit `ts_reserved`, `ts_type_name_map`, `ts_op_name_map`, and `emit_ts` in `src/ts_emit.rs` for edge-case identifier collisions:\n   - JS/TS reserved words & globals (`class`, `default`, `Error`, `Promise`, `bigint`, `never`, `cairnI32Div`).\n   - Type names starting with `_cairn` or `cairnEq`.\n   - Cross-unit collisions where two units produce the same naive `ts_type_name` or `ts_op_name`.\n   - Determinism: emitting the same `ResolvedProgram` twice yields byte-identical TypeScript output.\n2. Add a concise `#[cfg(test)] mod tests` block in `src/ts_emit.rs` pinning all of the above (fix any real collision bug uncovered in `src/ts_emit.rs`).\n3. Verify with `python3 -I scripts/check-cairn.py` — must pass 100% offline with zero warnings."
+}

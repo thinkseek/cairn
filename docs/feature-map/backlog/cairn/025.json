@@ -1,0 +1,21 @@
+{
+  "id": 25,
+  "title": "Harden Cairn lexer boundary tests (i64 suffix, control chars, malformed dotted paths, UTF-8 spans)",
+  "feature": "cap-cairn-compiler",
+  "files": [
+    "src/lexer.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Add focused unit tests in `src/lexer.rs` covering `i64` literal suffix boundaries (`123i64` vs `123i64x` / `123i64_`), ASCII control-byte rejection (`0x00..0x1f`, `0x7f`), unterminated strings at newline/EOF, malformed dotted paths (`foo.`, `foo..bar`), and accurate line/column spans across multi-byte UTF-8 comments and strings; reject raw `\\r` inside string literals cleanly.",
+    "types": [
+      "LexerBoundaryCoverage = { i64_suffix_boundary: bool, control_char_rejected: bool, malformed_path_rejected: bool, utf8_span_accurate: bool }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY src/lexer.rs (zero edits to registry.json or other files)",
+      "python3 -I scripts/check-cairn.py passes 100% offline (cargo test --offline, cargo clippy --offline --all-targets -- -D warnings, cairnc self-verify --json, cairnc lint)",
+      "All existing Cairn unit/integration tests and self-bootstrap proofs remain untouched and green"
+    ]
+  },
+  "prompt": "Implement Objective 025 strictly inside `src/lexer.rs` (do NOT modify any other file).\n\n1. Audit `lex()` in `src/lexer.rs` for edge-case boundary behavior:\n   - String literals: verify raw ASCII control characters (`< 0x20` including `\\r`/`\\t`/`\\0`, and `0x7f`) and unterminated strings at `\\n` or EOF return clean `line:col:` errors without panicking.\n   - `i64` integer suffixes: verify `42i64` lexes as `TokenKind::Int64(42)`, while `42i64x` or `42i64_` does NOT swallow `i64` as a suffix.\n   - Dotted paths: verify `a.b.c` succeeds while `a.` and `a..b` fail with `malformed path`.\n   - Multi-byte UTF-8 in comments and string literals: verify `Span { line, col }` counts Unicode scalar values accurately and never panics on char boundaries.\n   - Integer overflow (`99999999999999999999999`) returns a clean `invalid integer` error.\n2. Add a concise `#[cfg(test)] mod tests` block at the bottom of `src/lexer.rs` pinning all of the above invariants.\n3. Verify with `python3 -I scripts/check-cairn.py` (using an isolated `CARGO_TARGET_DIR`) — must pass 100% with zero warnings."
+}
