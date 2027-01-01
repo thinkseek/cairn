@@ -296,6 +296,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("nesting depth exceeds limit ({MAX_DEPTH})"));
+        }
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -319,6 +322,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("nesting depth exceeds limit ({MAX_DEPTH})"));
+        }
         self.pos += 1; // '{'
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
@@ -378,5 +384,245 @@ mod tests {
             parse(r#""\u0041\u2603""#).unwrap(),
             Json::String("A☃".to_string())
         );
+    }
+
+    #[test]
+    fn depth_bound_allows_max_depth_and_rejects_max_depth_plus_one() {
+        let max_empty_arr = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse(&max_empty_arr).is_ok());
+
+        let max_scalar_arr = format!("{}0{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse(&max_scalar_arr).is_ok());
+
+        let max_empty_obj = format!(
+            "{}{{}}{}",
+            "{\"a\":".repeat(MAX_DEPTH - 1),
+            "}".repeat(MAX_DEPTH - 1)
+        );
+        assert!(parse(&max_empty_obj).is_ok());
+
+        let max_scalar_obj = format!("{}1{}", "{\"a\":".repeat(MAX_DEPTH), "}".repeat(MAX_DEPTH));
+        assert!(parse(&max_scalar_obj).is_ok());
+
+        let over_empty_arr = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
+        let over_scalar_arr = format!(
+            "{}0{}",
+            "[".repeat(MAX_DEPTH + 1),
+            "]".repeat(MAX_DEPTH + 1)
+        );
+        let over_empty_obj = format!(
+            "{}{{}}{}",
+            "{\"a\":".repeat(MAX_DEPTH),
+            "}".repeat(MAX_DEPTH)
+        );
+        let over_scalar_obj = format!(
+            "{}1{}",
+            "{\"a\":".repeat(MAX_DEPTH + 1),
+            "}".repeat(MAX_DEPTH + 1)
+        );
+        let unclosed_deep = "[".repeat(MAX_DEPTH * 4);
+
+        for input in [
+            over_empty_arr,
+            over_scalar_arr,
+            over_empty_obj,
+            over_scalar_obj,
+            unclosed_deep,
+        ] {
+            let err = parse(&input).expect_err("depth > MAX_DEPTH must fail cleanly");
+            assert!(
+                err.contains("nesting depth exceeds limit"),
+                "expected nesting depth error, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn surrogate_pairs_decode_and_reject_unpaired() {
+        assert_eq!(
+            parse(r#""\uD83D\uDE00""#).unwrap(),
+            Json::String("😀".to_string())
+        );
+        assert_eq!(
+            parse(r#""\ud800\udc00\udbff\udfff""#).unwrap(),
+            Json::String("\u{10000}\u{10FFFF}".to_string())
+        );
+
+        for bad in [
+            r#""\uD83D""#,
+            r#""\uD83Da""#,
+            r#""\uD83D\n""#,
+            r#""\uD83D\u0041""#,
+            r#""\uD83D\uD83D""#,
+            r#""\uD83D\u12""#,
+            r#""\uD83D\uZZZZ""#,
+            r#"{"\uD83D\u0041":1}"#,
+        ] {
+            let err = parse(bad).expect_err("unpaired/invalid high surrogate must fail");
+            assert!(
+                err.contains("surrogate") || err.contains("\\uXXXX escape"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+
+        for bad in [r#""\uDE00""#, r#""\uDE00\uD83D""#, r#"{"\uDE00":1}"#] {
+            let err = parse(bad).expect_err("unpaired low surrogate must fail");
+            assert!(
+                err.contains("unpaired low surrogate"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_numbers_reject_leading_zeros_floats_exponents_and_overflow() {
+        assert_eq!(parse("0").unwrap(), Json::Number(0));
+        assert_eq!(parse("-0").unwrap(), Json::Number(0));
+
+        for edge in [i64::MIN, i64::MAX] {
+            let json = Json::Number(edge);
+            let encoded = json.to_json();
+            assert_eq!(encoded, edge.to_string());
+            assert_eq!(parse(&encoded).unwrap(), json);
+        }
+
+        for bad_zero in ["00", "01", "-00", "-01"] {
+            let err = parse(bad_zero).expect_err("leading zero must fail");
+            assert!(err.contains("leading zero"), "got: {err}");
+        }
+
+        for bad_non_int in [
+            "1.5", "0.5", "-1.0", "1.", "1e3", "1E3", "1e+3", "1e-3", "0e0",
+        ] {
+            let err = parse(bad_non_int).expect_err("non-integer must fail");
+            assert!(err.contains("non-integer"), "got: {err}");
+        }
+
+        for bad_overflow in [
+            "9223372036854775808",
+            "-9223372036854775809",
+            "99999999999999999999999999999",
+        ] {
+            let err = parse(bad_overflow).expect_err("i64 overflow must fail");
+            assert!(err.contains("invalid i64"), "got: {err}");
+        }
+
+        for bad_syntax in ["-", "+1", "-a"] {
+            assert!(parse(bad_syntax).is_err(), "{bad_syntax} must fail");
+        }
+    }
+
+    #[test]
+    fn strict_objects_reject_duplicates_and_canonicalize_sorted_keys() {
+        for dup in [
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"outer":{"k":1,"k":2}}"#,
+        ] {
+            let err = parse(dup).expect_err("duplicate object key must fail");
+            assert!(err.contains("duplicate object key"), "got: {err}");
+        }
+
+        let input = r#"{"z":true,"a":null,"m":{"d":4,"b":[-1,0,1],"c":"hi"}}"#;
+        let parsed = parse(input).unwrap();
+        let canonical = parsed.to_json();
+        assert_eq!(
+            canonical,
+            r#"{"a":null,"m":{"b":[-1,0,1],"c":"hi","d":4},"z":true}"#
+        );
+
+        let reparsed = parse(&canonical).unwrap();
+        assert_eq!(reparsed.to_json(), canonical);
+        assert_eq!(reparsed.get("z"), Some(&Json::Bool(true)));
+        assert_eq!(
+            reparsed
+                .get("m")
+                .and_then(|m| m.get("c"))
+                .and_then(Json::as_str),
+            Some("hi")
+        );
+    }
+
+    #[test]
+    fn control_bytes_escaped_in_to_json_and_unescaped_rejected_in_parse() {
+        let mut all_ctrl = String::new();
+        for b in 0x00u8..0x20 {
+            all_ctrl.push(b as char);
+        }
+        all_ctrl.push_str("\\\"/\u{007f}😀");
+
+        let obj = Json::Object(vec![(all_ctrl.clone(), Json::String(all_ctrl.clone()))]);
+        let serialized = obj.to_json();
+        assert!(
+            serialized.bytes().all(|b| b >= 0x20),
+            "serialized JSON must contain no raw control bytes: {serialized}"
+        );
+        for expected_esc in [
+            r#"\b"#,
+            r#"\t"#,
+            r#"\n"#,
+            r#"\f"#,
+            r#"\r"#,
+            r#"\u0000"#,
+            r#"\u001f"#,
+        ] {
+            assert!(
+                serialized.contains(expected_esc),
+                "missing escape {expected_esc} in {serialized}"
+            );
+        }
+
+        let round_tripped = parse(&serialized).unwrap();
+        assert_eq!(round_tripped, obj);
+        assert_eq!(round_tripped.to_json(), serialized);
+
+        for b in 0x00u8..0x20 {
+            let raw = format!("\"a{}b\"", b as char);
+            let err = parse(&raw).expect_err("unescaped control byte must fail");
+            assert!(err.contains("unescaped control byte"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn trailing_garbage_and_malformed_syntax_fail_cleanly() {
+        for trailing in [
+            "true false",
+            "123 456",
+            "{} []",
+            "[]!",
+            "\"ok\"x",
+            "nullify",
+        ] {
+            let err = parse(trailing).expect_err("trailing garbage must fail");
+            assert!(
+                err.contains("trailing garbage"),
+                "for {trailing:?}, got: {err}"
+            );
+        }
+
+        for malformed in [
+            "",
+            "   \t\r\n ",
+            "nul",
+            "tru",
+            "fals",
+            "[1,]",
+            "[1 2]",
+            "[1",
+            r#"{"a":1,}"#,
+            r#"{"a" 1}"#,
+            r#"{1:2}"#,
+            r#"{"a":1 "b":2}"#,
+            r#"{"a":1"#,
+            r#""unterminated"#,
+            r#""bad\x00""#,
+            r#""trailing\"#,
+        ] {
+            assert!(parse(malformed).is_err(), "{malformed:?} must fail");
+        }
+
+        assert_eq!(Json::Number(-1).as_u64(), None);
+        assert_eq!(Json::Number(42).as_u64(), Some(42));
+        assert_eq!(Json::Array(vec![]).as_array().map(<[Json]>::len), Some(0));
     }
 }
