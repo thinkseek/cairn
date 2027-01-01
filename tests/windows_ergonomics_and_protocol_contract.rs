@@ -150,7 +150,7 @@ fn version_flags_print_package_version_and_exit_zero() {
     for flag in ["--version", "-V"] {
         let out = run_cairnc(dir.path(), &[flag]);
         assert_ok(&out, flag);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cairnc 0.3.0");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cairnc 0.3.1");
         assert!(
             out.stderr.is_empty(),
             "{flag} wrote unexpected stderr: {}",
@@ -739,5 +739,184 @@ fn external_contract_protocol_passes_and_buggy_impl_rejected_with_trace() {
     assert!(
         !dir.path().join("out_bad/cairn.proof.json").exists(),
         "failed protocol verification must not emit a proof"
+    );
+}
+
+const STRICT_SMT_CA: &str = r#"unit strict_smt v1
+
+type Wrap = { v: i64 }
+type Color = Red | Blue
+
+op wrap_same(a: Wrap, b: Wrap) -> bool
+  budget auto
+  rule when a == b => out == true
+  rule when a != b => out == false
+{
+  return a == b;
+}
+
+op classify(c: Color) -> i64
+  budget auto
+  rule when c == Color.Red => out == 1i64
+  rule when c != Color.Red => out == 2i64
+{
+  match c {
+    Color.Red => { return 1i64; }
+    _ => { return 2i64; }
+  }
+}
+
+op clamp10(a: i64) -> i64
+  budget auto
+  rule when true => out >= 0i64 && out <= 10i64 && (a < 0i64 || a > 10i64 || out == a) && (a >= 0i64 || out == 0i64) && (a <= 10i64 || out == 10i64)
+{
+  let mut x: i64;
+  x = a;
+  let mut clamped: i64;
+  clamped = i64_clamp(x, 0i64, 10i64);
+  return clamped;
+}
+
+type Phase = Idle | Active | Done
+type CounterState = { phase: Phase, count: i32 }
+
+op init_counter() -> CounterState
+  budget auto
+{
+  return CounterState { phase: Phase.Idle, count: 0 };
+}
+
+op step_start(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Idle {
+    return CounterState { phase: Phase.Active, count: s.count };
+  }
+  return s;
+}
+
+op step_work(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Active && s.count < 100 {
+    return CounterState { phase: s.phase, count: s.count + 1 };
+  }
+  return s;
+}
+
+op step_finish(s: CounterState) -> CounterState
+  budget auto
+{
+  if s.phase == Phase.Active && s.count >= 1 {
+    return CounterState { phase: Phase.Done, count: s.count };
+  }
+  return s;
+}
+
+protocol CounterProtocol {
+  state: CounterState
+  init: init_counter
+  bound: 3
+  step: step_start
+  step: step_work
+  step: step_finish
+  invariant safe_progress: (state.phase != Phase.Done || state.count >= 1) && state.count >= 0
+}
+"#;
+
+fn find_bitwuzla() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("bitwuzla");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let candidate = PathBuf::from(home).join(".local/bin/bitwuzla");
+    candidate.is_file().then_some(candidate)
+}
+
+fn run_cairnc_bitwuzla(cwd: &Path, bitwuzla: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairnc"));
+    cmd.current_dir(cwd)
+        .args(args)
+        .env_remove("CAIRN_DISABLE_SMT")
+        .env_remove("CAIRN_DISABLE_BITWUZLA")
+        .env_remove("CAIRN_BV_SMT_BIN")
+        .env_remove("CAIRN_SMT_TIMEOUT_MS")
+        .env_remove("CAIRN_REQUIRE_SMT")
+        .env("CAIRN_SMT_BIN", bitwuzla)
+        .env("CAIRN_SMT_CACHE", "0")
+        .env("CAIRN_EVAL_CACHE", "0");
+    cmd.output().expect("spawn cairnc")
+}
+
+#[test]
+fn strict_smtlib2_bitwuzla_only_build_and_proof_verify() {
+    let Some(bitwuzla) = find_bitwuzla() else {
+        eprintln!("skipping: bitwuzla not found on PATH or ~/.local/bin");
+        return;
+    };
+    let dir = TempDir::new("bitwuzla_v031");
+    fs::write(dir.path().join("strict.ca"), STRICT_SMT_CA).unwrap();
+    let start = std::time::Instant::now();
+    let build = run_cairnc_bitwuzla(
+        dir.path(),
+        &bitwuzla,
+        &[
+            "build",
+            "strict.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+            "--require-total-rules",
+            "--require-strong-contracts",
+            "--json",
+        ],
+    );
+    let elapsed = start.elapsed();
+    assert_ok(&build, "bitwuzla-only strict build");
+    let report = json_of(&build);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+    let proof_text = fs::read_to_string(dir.path().join("out/cairn.proof.json")).unwrap();
+    let chain = parse_proof(&proof_text).expect("parse strict proof");
+    let [proto] = &chain.protocols[..] else {
+        panic!("expected one protocol, got {:?}", chain.protocols);
+    };
+    assert_eq!(proto.name, "CounterProtocol");
+    assert_eq!(proto.bound, 3);
+    assert!(proto.inductive, "protocol must be 1-step inductive under bitwuzla");
+    assert_eq!(proto.solver, "bitwuzla");
+    assert_eq!(proto.logic, "QF_BV");
+    assert_eq!(proto.invariants.len(), 1);
+    assert_eq!(proto.invariants[0].name, "safe_progress");
+    assert_eq!(proto.invariants[0].bmc, "unsat");
+    assert_eq!(proto.invariants[0].inductive, "unsat");
+
+    let verify = run_cairnc_bitwuzla(
+        dir.path(),
+        &bitwuzla,
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
+    );
+    assert_ok(&verify, "bitwuzla-only proof verify");
+    let verified = json_of(&verify);
+    assert_eq!(verified.get("ok"), Some(&Json::Bool(true)));
+    eprintln!(
+        "bitwuzla-only strict build + proof verify: {elapsed:?} (bitwuzla={})",
+        bitwuzla.display()
+    );
+    assert!(
+        elapsed.as_secs() < 5,
+        "bitwuzla-only strict build took too long: {elapsed:?}"
     );
 }

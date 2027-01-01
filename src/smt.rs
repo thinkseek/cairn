@@ -1774,6 +1774,8 @@ impl<'a> SmtBuilder<'a> {
                 }
                 if parts.is_empty() {
                     "true".to_string()
+                } else if parts.len() == 1 {
+                    parts.remove(0)
                 } else {
                     self.def_bool(&format!("(and {})", parts.join(" ")))
                 }
@@ -2736,14 +2738,24 @@ impl<'a> SmtBuilder<'a> {
                                 let d = self.i32_const(disc as i32);
                                 Some(self.def_bool(&format!("(= {scrut_sym} {d})")))
                             }).collect();
-                            Some(if eqs.len() == 1 { eqs.remove(0) } else { self.def_bool(&format!("(or {})", eqs.join(" "))) })
+                            Some(if eqs.is_empty() {
+                                "false".to_string()
+                            } else if eqs.len() == 1 {
+                                eqs.remove(0)
+                            } else {
+                                self.def_bool(&format!("(or {})", eqs.join(" ")))
+                            })
                         };
                         let arm_path = match &cond {
                             Some(c) => self.branch_cond(&active, c, false),
                             None if prior_conds.is_empty() => active.clone(),
                             None => {
-                                let or = self.def_bool(&format!("(or {})", prior_conds.join(" ")));
-                                self.branch_cond(&active, &or, true)
+                                let prior = if prior_conds.len() == 1 {
+                                    prior_conds[0].clone()
+                                } else {
+                                    self.def_bool(&format!("(or {})", prior_conds.join(" ")))
+                                };
+                                self.branch_cond(&active, &prior, true)
                             }
                         };
                         if let Some(c) = &cond {
@@ -4604,7 +4616,14 @@ fn totality_query(solver: &SmtSolver, timeout_ms: u64, plan: &OpSmtPlan) -> Stri
     let mut q = String::with_capacity(plan.script.header.len() + plan.script.decls.len() + 256);
     q.push_str(&plan.script.header);
     q.push_str(&plan.script.decls);
-    let _ = writeln!(q, "(assert (not (or {})))", whens.join(" "));
+    let covered = if whens.is_empty() {
+        "false".to_string()
+    } else if whens.len() == 1 {
+        whens[0].to_string()
+    } else {
+        format!("(or {})", whens.join(" "))
+    };
+    let _ = writeln!(q, "(assert (not {covered}))");
     emit_tactic_check_sat(&mut q, solver, timeout_ms);
     q
 }
@@ -4904,7 +4923,12 @@ fn encode_contract_query(
     b.take_error()
         .map_or(Ok(()), |e| Err(format!("SMT ENCODING ERROR: {e}")))?;
     let mut query = format!("{header}{}", b.decls);
-    let _ = writeln!(query, "(assert (or false {}))", cover.join(" "));
+    let cover_expr = if cover.is_empty() {
+        "false".to_string()
+    } else {
+        format!("(or false {})", cover.join(" "))
+    };
+    let _ = writeln!(query, "(assert {cover_expr})");
     let mut la = Vec::new();
     let mut lb = Vec::new();
     collect_typed_val_leaves("out_a", &out_a, &mut la);
@@ -4913,7 +4937,12 @@ fn encode_contract_query(
     for ((_, x, _), (_, y, _)) in la.iter().zip(&lb) {
         diffs.push(format!("(not (= {x} {y}))"));
     }
-    let _ = writeln!(query, "(assert (or false {}))", diffs.join(" "));
+    let diff_expr = if diffs.is_empty() {
+        "false".to_string()
+    } else {
+        format!("(or false {})", diffs.join(" "))
+    };
+    let _ = writeln!(query, "(assert {diff_expr})");
     emit_tactic_check_sat(&mut query, solver, timeout_ms);
     Ok((query, params, la, lb))
 }
