@@ -209,3 +209,96 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
     });
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i64_suffix_boundaries() {
+        let ok = lex("42i64").expect("valid i64 literal");
+        assert_eq!(
+            ok,
+            vec![
+                Token {
+                    kind: TokenKind::Int64(42),
+                    span: Span { line: 1, col: 1 },
+                },
+                Token {
+                    kind: TokenKind::Eof,
+                    span: Span { line: 1, col: 6 },
+                },
+            ]
+        );
+
+        for (src, tail) in [("42i64x", "i64x"), ("42i64_", "i64_")] {
+            let tokens = lex(src).expect("int followed by ident");
+            assert_eq!(tokens[0].kind, TokenKind::Int(42));
+            assert_eq!(tokens[1].kind, TokenKind::Ident(tail.to_string()));
+            assert_eq!(tokens[1].span, Span { line: 1, col: 3 });
+        }
+    }
+
+    #[test]
+    fn string_rejects_raw_control_chars_and_unterminated() {
+        for ctrl in ['\0', '\t', '\r', '\x1f', '\x7f'] {
+            let src = format!("\"a{ctrl}b\"");
+            let err = lex(&src).expect_err("control char must fail");
+            assert!(
+                err.contains("1:3:") && err.contains("raw ASCII control character"),
+                "unexpected error for 0x{:02x}: {err}",
+                ctrl as u32
+            );
+        }
+
+        for src in ["\"unterminated\n", "\"unterminated"] {
+            let err = lex(src).expect_err("unterminated string must fail");
+            assert!(
+                err.contains("1:14:") && err.contains("unterminated string literal"),
+                "unexpected error for {src:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn dotted_paths_valid_and_malformed() {
+        let ok = lex("a.b.c").expect("valid dotted path");
+        assert_eq!(ok[0].kind, TokenKind::Ident("a.b.c".to_string()));
+
+        for bad in ["a.", "a..b"] {
+            let err = lex(bad).expect_err("malformed path must fail");
+            assert!(
+                err.contains("1:1:") && err.contains("malformed path"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_spans_count_scalar_values_in_comments_and_strings() {
+        let tokens = lex("// café 🚀\n  \"a🦀b\" x").expect("valid UTF-8 comment and string");
+        assert_eq!(
+            tokens[0],
+            Token {
+                kind: TokenKind::Str("a🦀b".to_string()),
+                span: Span { line: 2, col: 3 },
+            }
+        );
+        assert_eq!(
+            tokens[1],
+            Token {
+                kind: TokenKind::Ident("x".to_string()),
+                span: Span { line: 2, col: 9 },
+            }
+        );
+
+        let eof_comment = lex("// café 🚀").expect("comment at EOF without newline");
+        assert_eq!(eof_comment.last().unwrap().kind, TokenKind::Eof);
+    }
+
+    #[test]
+    fn integer_overflow_returns_clean_error() {
+        let err = lex("99999999999999999999999").expect_err("u64 overflow must fail");
+        assert!(err.contains("1:1:") && err.contains("invalid integer"), "{err}");
+    }
+}
