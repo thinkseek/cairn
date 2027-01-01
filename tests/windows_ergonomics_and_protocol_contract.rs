@@ -26,15 +26,15 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let base = if Path::new("/data01/tmp").is_dir() {
-            PathBuf::from("/data01/tmp")
-        } else {
-            std::env::temp_dir()
-        };
-        let dir = base.join(format!(
-            "cairn_pr61_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let name = format!("cairn_pr61_{label}_{}_{id}", std::process::id());
+        if Path::new("/data01/tmp").is_dir() {
+            let preferred = Path::new("/data01/tmp").join(&name);
+            let _ = fs::remove_dir_all(&preferred);
+            if fs::create_dir_all(&preferred).is_ok() {
+                return Self(preferred);
+            }
+        }
+        let dir = std::env::temp_dir().join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
