@@ -875,3 +875,320 @@ pub fn emit_ts_module(prog: &ResolvedProgram) -> Result<String, String> {
     out.push_str(&body);
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::check_program;
+    use crate::parser::parse_unit;
+
+    fn check_units(sources: &[&str]) -> ResolvedProgram {
+        let units = sources
+            .iter()
+            .map(|src| parse_unit(src).expect("parse fixture"))
+            .collect();
+        check_program(units).expect("check fixture")
+    }
+
+    #[test]
+    fn ts_reserved_covers_keywords_globals_and_helpers() {
+        for word in [
+            "class",
+            "default",
+            "Error",
+            "Promise",
+            "bigint",
+            "never",
+            "cairnI32Div",
+            "cairnI32Rem",
+            "cairnI64Div",
+            "cairnI64Rem",
+            "cairnI64MulDivFloor",
+            "cairnI64MulDivCeil",
+            "any",
+            "unknown",
+            "globalThis",
+            "Math",
+            "Number",
+            "BigInt",
+            "Boolean",
+        ] {
+            assert!(ts_reserved(word), "expected `{word}` in TS_RESERVED");
+        }
+        for safe in ["Point", "cairnEqPoint", "_cairnTmp", "user_value"] {
+            assert!(!ts_reserved(safe), "unexpected reserved word `{safe}`");
+        }
+
+        let prog = check_units(&[r#"unit _ v1
+type class = { v: i32 }
+type default = { v: i32 }
+type Error = { v: i32 }
+type Promise = { v: i32 }
+type bigint = { v: i32 }
+type never = { v: i32 }
+type cairnI32Div = { v: i32 }
+
+op check_reserved(
+  class: class,
+  default: default,
+  Error: Error,
+  Promise: Promise,
+  bigint: bigint,
+  never: never,
+  cairnI32Div: cairnI32Div
+) -> i32
+  budget mem <= 64B, steps <= 32
+{
+  let x: i32 = class.v + default.v + Error.v + Promise.v + bigint.v + never.v;
+  return x / cairnI32Div.v;
+}
+"#]);
+
+        let type_names = ts_type_name_map(&prog);
+        let mapped: BTreeSet<&str> = type_names.values().map(String::as_str).collect();
+        assert_eq!(
+            mapped.len(),
+            7,
+            "all reserved type names must stay distinct"
+        );
+        for raw in [
+            "class",
+            "default",
+            "Error",
+            "Promise",
+            "bigint",
+            "never",
+            "cairnI32Div",
+        ] {
+            let escaped = &type_names[&("_".to_string(), raw.to_string())];
+            assert_ne!(escaped, raw, "reserved type `{raw}` must be escaped");
+            assert!(
+                !ts_reserved(escaped),
+                "escaped type `{escaped}` must not be reserved"
+            );
+        }
+
+        let ts = emit_ts_module(&prog).expect("emit ts");
+        assert_eq!(ts.matches("function cairnI32Div(").count(), 1, "{ts}");
+        assert!(ts.contains("export interface class__2 {"), "{ts}");
+        assert!(ts.contains("export interface cairnI32Div__2 {"), "{ts}");
+        for p in [
+            "cairn_class: class__2",
+            "cairn_default: default__2",
+            "cairn_Error: Error__2",
+            "cairn_Promise: Promise__2",
+            "cairn_bigint: bigint__2",
+            "cairn_never: never__2",
+            "cairn_cairnI32Div: cairnI32Div__2",
+        ] {
+            assert!(ts.contains(p), "missing escaped param `{p}`:\n{ts}");
+        }
+    }
+
+    #[test]
+    fn helper_prefix_types_and_locals_do_not_collide() {
+        let prog = check_units(&[r#"unit _ v1
+type _cairn = { a: i32 }
+type _cairnTmp = { b: i32 }
+type Box = { v: i32 }
+type cairnEqBox = { w: i32 }
+type cairnT_cairnEqBox = { z: i32 }
+
+op check_prefixes(x: Box, y: Box, _cairnI1: i32, cairnEqBox: i32) -> bool
+  budget mem <= 64B, steps <= 32
+{
+  let mut acc: i32 = _cairnI1 + cairnEqBox;
+  repeat 2 {
+    let _cairnI0: i32 = acc;
+    acc = _cairnI0 + 1;
+  }
+  if acc == 0 {
+    return x == y;
+  }
+  return x == y;
+}
+"#]);
+
+        let type_names = ts_type_name_map(&prog);
+        let op_names = ts_op_name_map(&prog);
+        let unique_types: BTreeSet<&str> = type_names.values().map(String::as_str).collect();
+        assert_eq!(unique_types.len(), 5, "all 5 types must map distinctly");
+        for raw in ["_cairn", "_cairnTmp", "cairnEqBox", "cairnT_cairnEqBox"] {
+            let escaped = &type_names[&("_".to_string(), raw.to_string())];
+            assert!(
+                !escaped.starts_with("_cairn") && !escaped.starts_with("cairnEq"),
+                "type `{raw}` kept forbidden helper prefix: `{escaped}`"
+            );
+        }
+        assert!(
+            op_names
+                .values()
+                .all(|o| !unique_types.contains(o.as_str())),
+            "op names must stay disjoint from types"
+        );
+
+        let ts = emit_ts_module(&prog).expect("emit ts");
+        assert_eq!(ts.matches("function cairnEqBox(").count(), 1, "{ts}");
+        assert!(ts.contains("export interface cairnT__cairn {"), "{ts}");
+        assert!(ts.contains("export interface cairnT__cairnTmp {"), "{ts}");
+        assert!(ts.contains("export interface cairnT_cairnEqBox {"), "{ts}");
+        assert!(
+            ts.contains("export interface cairnT_cairnEqBox__2 {"),
+            "{ts}"
+        );
+        assert!(ts.contains("cairn__cairnI1: number"), "{ts}");
+        assert!(ts.contains("cairn_cairnEqBox: number"), "{ts}");
+        assert!(ts.contains("for (let _cairnI1 = 0;"), "{ts}");
+        assert!(ts.contains("let cairn__cairnI0: number ="), "{ts}");
+    }
+
+    #[test]
+    fn cross_unit_type_and_op_collisions_are_injective_and_disjoint() {
+        let prog = check_units(&[
+            r#"unit a.b v1
+type Item = { x: i32 }
+op run() -> i32
+  budget mem <= 16B, steps <= 8
+{
+  return 1;
+}
+"#,
+            r#"unit a_b v1
+type Item = { x: i32 }
+op run() -> i32
+  budget mem <= 16B, steps <= 8
+{
+  return 2;
+}
+"#,
+            r#"unit a v1
+type BItem = { x: i32 }
+op b_run() -> i32
+  budget mem <= 16B, steps <= 8
+{
+  return 3;
+}
+op b() -> i32
+  budget mem <= 16B, steps <= 8
+{
+  return 4;
+}
+"#,
+            r#"unit _ v1
+type a_b = { x: i32 }
+type _helper = { y: i32 }
+type Item = { z: i32 }
+op eq_helper(p: _helper, q: _helper) -> bool
+  budget mem <= 16B, steps <= 8
+{
+  return p == q;
+}
+"#,
+            r#"unit __ v1
+type Item = { z: i32 }
+"#,
+            r#"unit cairnEq v1
+op helper() -> i32
+  budget mem <= 16B, steps <= 8
+{
+  return 5;
+}
+"#,
+        ]);
+
+        // Confirm naive names actually collide before allocation.
+        assert_eq!(ts_type_name("a.b", "Item"), ts_type_name("a_b", "Item"));
+        assert_eq!(ts_type_name("a.b", "Item"), ts_type_name("a", "BItem"));
+        assert_eq!(ts_type_name("_", "Item"), ts_type_name("__", "Item"));
+        assert_eq!(ts_op_name("a.b", "run"), ts_op_name("a_b", "run"));
+        assert_eq!(ts_op_name("a.b", "run"), ts_op_name("a", "b_run"));
+        assert_eq!(ts_op_name("a", "b"), ts_type_name("_", "a_b"));
+
+        let type_names = ts_type_name_map(&prog);
+        let op_names = ts_op_name_map(&prog);
+        let type_set: BTreeSet<&str> = type_names.values().map(String::as_str).collect();
+        let op_set: BTreeSet<&str> = op_names.values().map(String::as_str).collect();
+        assert_eq!(
+            type_set.len(),
+            7,
+            "type names must be injective: {type_names:?}"
+        );
+        assert_eq!(op_set.len(), 6, "op names must be injective: {op_names:?}");
+        assert!(
+            type_set.is_disjoint(&op_set),
+            "op and type names must be disjoint: types={type_names:?}, ops={op_names:?}"
+        );
+        for t in &type_set {
+            let eq_helper = format!("cairnEq{t}");
+            assert!(
+                !op_set.contains(eq_helper.as_str()),
+                "op collided with eq helper `{eq_helper}`: {op_names:?}"
+            );
+        }
+        for h in TS_HELPERS {
+            assert!(!type_set.contains(h) && !op_set.contains(h));
+        }
+        for ((u, o), expected) in &op_names {
+            assert_eq!(&ts_op_name_in_program(&prog, u, o), expected);
+        }
+
+        let ts = emit_ts_module(&prog).expect("emit ts");
+        for t in &type_set {
+            assert!(ts.contains(&format!("export interface {t} {{")), "{ts}");
+        }
+        for o in &op_set {
+            assert!(ts.contains(&format!("export function {o}(")), "{ts}");
+        }
+        assert!(ts.contains("function cairnEq_helper("), "{ts}");
+    }
+
+    #[test]
+    fn deterministic_ts_emission_is_byte_identical() {
+        let prog = check_units(&[
+            r#"unit alpha.beta v1
+type Mode = Idle | Active
+type State = { mode: Mode, count: i32, big: i64 }
+
+op step(s: State, delta: i32) -> State
+  budget mem <= 64B, steps <= 32
+{
+  match s.mode {
+    Idle => {
+      return State { mode: Active, count: s.count + delta, big: s.big };
+    }
+    Active => {
+      return State { mode: Idle, count: s.count / delta, big: i64_mul_div_floor(s.big, 3i64, 2i64) };
+    }
+  }
+}
+
+op same(a: State, b: State) -> bool
+  budget mem <= 32B, steps <= 8
+{
+  return a == b;
+}
+"#,
+            r#"unit alpha_beta v1
+type Mode = Off | On
+op step(x: i32) -> Mode
+  budget mem <= 16B, steps <= 8
+{
+  if x > 0 {
+    return Mode.On;
+  }
+  return Mode.Off;
+}
+"#,
+        ]);
+
+        let first_types = ts_type_name_map(&prog);
+        let first_ops = ts_op_name_map(&prog);
+        let first_ts = emit_ts_module(&prog).expect("first emit");
+        for _ in 0..4 {
+            assert_eq!(ts_type_name_map(&prog), first_types);
+            assert_eq!(ts_op_name_map(&prog), first_ops);
+            let again = emit_ts_module(&prog).expect("repeat emit");
+            assert_eq!(again, first_ts, "emitted TypeScript must be byte-identical");
+        }
+    }
+}
