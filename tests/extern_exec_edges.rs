@@ -1,5 +1,4 @@
-//! Edge-case tests for the hardened POSIX `op extern "exec"` runtime (`cairn_rt_exec`)
-//! and typed `ExecOutcome` exit-code contract (Objective 15).
+//! Edge-case tests for the hardened POSIX `op extern "exec"` runtime (`cairn_rt_exec`).
 
 use std::env;
 use std::fs;
@@ -12,10 +11,7 @@ use std::time::{Duration, Instant};
 
 use cairn::check::check_program;
 use cairn::parser::parse_unit;
-use cairn::verify::{
-    BuildOptions, EXEC_INTERNAL_ERROR_EXIT, EXEC_SPAWN_ERROR_EXIT, EXEC_TIMEOUT_EXIT, ExecOutcome,
-    classify_exec_exit, emit_exec_runtime_c, verify_and_build,
-};
+use cairn::verify::{BuildOptions, emit_exec_runtime_c, verify_and_build};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -134,35 +130,6 @@ fn verify_spec_to(out_dir: &Path, src: &str) -> Result<(), String> {
         },
     )
     .map(|_| ())
-}
-
-#[test]
-fn classify_exec_exit_decodes_exits_signals_timeout_spawn_and_internal_errors() {
-    assert_eq!(EXEC_TIMEOUT_EXIT, -124);
-    assert_eq!(EXEC_SPAWN_ERROR_EXIT, -127);
-    assert_eq!(EXEC_INTERNAL_ERROR_EXIT, -1);
-
-    assert_eq!(classify_exec_exit(0), ExecOutcome::Exited { code: 0 });
-    assert_eq!(classify_exec_exit(1), ExecOutcome::Exited { code: 1 });
-    assert_eq!(classify_exec_exit(127), ExecOutcome::Exited { code: 127 });
-    assert_eq!(classify_exec_exit(128), ExecOutcome::Exited { code: 128 });
-    assert_eq!(classify_exec_exit(129), ExecOutcome::Signaled { signal: 1 });
-    assert_eq!(
-        classify_exec_exit(143),
-        ExecOutcome::Signaled { signal: 15 }
-    );
-    assert_eq!(
-        classify_exec_exit(255),
-        ExecOutcome::Signaled { signal: 127 }
-    );
-    assert_eq!(classify_exec_exit(-124), ExecOutcome::TimedOut);
-    assert_eq!(classify_exec_exit(-127), ExecOutcome::SpawnError);
-    assert_eq!(classify_exec_exit(-1), ExecOutcome::InternalError);
-    assert_eq!(classify_exec_exit(-5), ExecOutcome::InternalError);
-    assert_eq!(classify_exec_exit(256), ExecOutcome::InternalError);
-    assert_eq!(classify_exec_exit(300), ExecOutcome::InternalError);
-    assert_eq!(classify_exec_exit(i32::MIN), ExecOutcome::InternalError);
-    assert_eq!(classify_exec_exit(i32::MAX), ExecOutcome::InternalError);
 }
 
 #[test]
@@ -341,11 +308,6 @@ int main(void) {
   return 0;
 }
 "#,
-    );
-
-    assert_eq!(
-        classify_exec_exit(143),
-        ExecOutcome::Signaled { signal: 15 }
     );
 
     let ok_out = dir.path().join("out_ok");

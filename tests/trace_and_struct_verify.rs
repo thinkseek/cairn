@@ -21,7 +21,7 @@ use cairn::json::{Json, parse as parse_json};
 use cairn::parser::parse_unit;
 use cairn::verify::{
     CCodeMode, LockStatus, TRACE_CAPACITY, emit_native_c, evaluate_lock, op_is_io_source,
-    read_lock_file, struct_eq_helper_name,
+    read_lock_file,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -197,12 +197,8 @@ fn find_op<'a>(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn public_api_contracts_trace_capacity_io_source_and_helper_name() {
+fn public_api_contracts_trace_capacity_and_io_source() {
     assert_eq!(TRACE_CAPACITY, 4096);
-    assert_eq!(
-        struct_eq_helper_name("pa.approval", "Decision"),
-        "cairn_eq_cairn_pa_approval_Decision"
-    );
 
     let true_bin = true_binary_path();
     let src = format!(

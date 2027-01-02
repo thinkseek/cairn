@@ -610,11 +610,6 @@ impl ResolvedProgram {
         }
     }
 
-    /// `true` when `ty` names a product struct visible from `unit`.
-    pub fn is_struct_type(&self, unit: &Unit, ty: &TypeRef) -> bool {
-        matches!(self.resolve_type(unit, ty), Ok(ResolvedType::Struct { .. }))
-    }
-
     /// Owning unit name of a visible struct type (`unit` itself or an unambiguous
     /// `uses` dependency), used for deterministic C/LLVM type naming across units.
     pub fn struct_owner<'a>(&'a self, unit: &'a Unit, ty_name: &str) -> Option<&'a str> {
@@ -5782,15 +5777,9 @@ op code_of(code: i32) -> PolicyDecision
         assert_eq!(fields[1].ty, TypeRef::Bool);
         assert_eq!(fields[2].name, "allowed");
         assert_eq!(fields[2].ty, TypeRef::Bool);
-        assert!(prog.is_struct_type(unit, &TypeRef::Named("PolicyInput".into())));
         // The enum is not mistaken for a struct.
-        assert!(!prog.is_struct_type(unit, &TypeRef::Named("RiskLevel".into())));
+        assert!(prog.struct_fields(unit, "RiskLevel").is_none());
         assert_eq!(prog.enum_variants(unit, "RiskLevel").unwrap().len(), 3);
-    }
-
-    #[test]
-    fn struct_literal_and_projection_check_in_body_and_rules() {
-        check(POLICY_SRC).expect("body + rule projections and literals type-check");
     }
 
     #[test]

@@ -51,24 +51,14 @@ pub struct ProtocolDecl {
 }
 
 /// Primitive 1: Closed Sum Type (enum) or Product Type (struct).
-///
-/// `variants` is the flat enum-variant list consumed by the frozen LLVM/verify
-/// stage. It is kept as a compatibility mirror: it equals `kind`'s variants for
-/// an [`TypeKind::Enum`] and is empty for a [`TypeKind::Struct`]. The richer
-/// `kind` carries product fields for the frontend and canonical IR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeDecl {
     pub name: String,
     pub kind: TypeKind,
-    pub variants: Vec<String>,
     pub span: Span,
 }
 
 impl TypeDecl {
-    pub fn is_struct(&self) -> bool {
-        matches!(self.kind, TypeKind::Struct { .. })
-    }
-
     /// Product fields in declaration order, or `None` for an enum.
     pub fn fields(&self) -> Option<&[FieldDecl]> {
         match &self.kind {

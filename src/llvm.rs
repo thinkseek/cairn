@@ -20,13 +20,6 @@ pub enum EmitMode {
 
 const LLVM_MODULE_ID: &str = "cairn";
 
-/// Deterministic C typedef / struct-tag base for a type owned by `owner_unit`.
-/// Enum typedefs and product struct typedefs share the `cairn_<unit>_<Name>`
-/// namespace so the generated `cairn.h` is unambiguous and stable.
-pub fn cairn_type_base(unit_name: &str, type_name: &str) -> String {
-    format!("cairn_{}_{}", unit_name.replace('.', "_"), type_name)
-}
-
 pub(crate) fn c_type_name_with(
     prog: &ResolvedProgram,
     c_names: &CSymbolTable,
@@ -2261,26 +2254,29 @@ pub fn emit_c_header(prog: &ResolvedProgram) -> String {
     for u in &prog.units {
         for td in &u.types {
             let tbase = c_names.type_name(&u.name, &td.name);
-            if let Some(fields) = td.fields() {
-                // Deterministic C99 product layout. Every field is a scalar
-                // (bool / int32_t / closed-enum discriminant), matching the
-                // textual LLVM aggregate declaration field-for-field.
-                let _ = writeln!(out, "typedef struct {tbase} {{");
-                for f in fields {
-                    let fty = c_type_name_with(prog, &c_names, u, &f.ty);
-                    let _ = writeln!(out, "    {fty} {name};", name = c_ident(&f.name));
+            match &td.kind {
+                TypeKind::Struct { fields } => {
+                    // Deterministic C99 product layout. Every field is a scalar
+                    // (bool / int32_t / closed-enum discriminant), matching the
+                    // textual LLVM aggregate declaration field-for-field.
+                    let _ = writeln!(out, "typedef struct {tbase} {{");
+                    for f in fields {
+                        let fty = c_type_name_with(prog, &c_names, u, &f.ty);
+                        let _ = writeln!(out, "    {fty} {name};", name = c_ident(&f.name));
+                    }
+                    let _ = writeln!(out, "}} {tbase};");
+                    let _ = writeln!(out);
                 }
-                let _ = writeln!(out, "}} {tbase};");
-                let _ = writeln!(out);
-                continue;
+                TypeKind::Enum { variants } => {
+                    // Closed enum: represented by its int32_t discriminant ABI.
+                    let _ = writeln!(out, "typedef int32_t {tbase};");
+                    for (idx, v) in variants.iter().enumerate() {
+                        let macro_name = c_names.enum_macro(&u.name, &td.name, v);
+                        let _ = writeln!(out, "#define {macro_name} ((int32_t){idx})");
+                    }
+                    let _ = writeln!(out);
+                }
             }
-            // Closed enum: represented by its int32_t discriminant ABI.
-            let _ = writeln!(out, "typedef int32_t {tbase};");
-            for (idx, v) in td.variants.iter().enumerate() {
-                let macro_name = c_names.enum_macro(&u.name, &td.name, v);
-                let _ = writeln!(out, "#define {macro_name} ((int32_t){idx})");
-            }
-            let _ = writeln!(out);
         }
         for op in &u.ops {
             let q = format!("{}.{}", u.name, op.name);

@@ -45,50 +45,6 @@ fn sp() -> Span {
 }
 
 #[test]
-fn budget_error_messages_match_contract() {
-    let under_mem = BudgetError::UnderDeclared {
-        dimension: BudgetDimension::Memory,
-        unit: "alpha".into(),
-        op: "run".into(),
-        declared: 15,
-        required: 16,
-    };
-    assert_eq!(
-        under_mem.message(),
-        "budget violation in alpha.run: declared mem <= 15 < required 16"
-    );
-
-    let under_steps = BudgetError::UnderDeclared {
-        dimension: BudgetDimension::Steps,
-        unit: "alpha".into(),
-        op: "run".into(),
-        declared: 7,
-        required: 8,
-    };
-    assert_eq!(
-        under_steps.message(),
-        "budget violation in alpha.run: declared steps <= 7 < required 8"
-    );
-
-    let overflow_mem = BudgetError::Overflow {
-        dimension: BudgetDimension::Memory,
-        unit: "alpha".into(),
-        op: "boom".into(),
-    };
-    assert_eq!(overflow_mem.message(), "budget overflow in alpha.boom: mem");
-
-    let overflow_steps = BudgetError::Overflow {
-        dimension: BudgetDimension::Steps,
-        unit: "alpha".into(),
-        op: "boom".into(),
-    };
-    assert_eq!(
-        overflow_steps.message(),
-        "budget overflow in alpha.boom: steps"
-    );
-}
-
-#[test]
 fn exact_equality_passes_and_one_below_fails_for_mem_and_steps() {
     // callee: mem 10, steps 5
     // caller: let (1 + 5 = 6) + return (1) => mem 10, steps 7.

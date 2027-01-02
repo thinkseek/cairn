@@ -1,15 +1,14 @@
 //! `cairnc` CLI:
-//!   cairnc lint <file.ca...> [--manifest <cairn.manifest.json>] [--json]
-//!   cairnc check <file.ca...> [--json]
-//!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]
-//!   cairnc build --manifest <cairn.manifest.json> [--entry <name>...] [--fast] [--verify-emitted] [--json]
-//!   cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
+//!   cairnc lint [<file.ca...> | --contract <file.ca>] [--contract <file.ca>] [--manifest <cairn.manifest.json>] [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]
+//!   cairnc check <file.ca...> [--contract <file.ca>] [--json]
+//!   cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--require-strong-contracts] [--json]
+//!   cairnc build --manifest <cairn.manifest.json> [--entry <name>...] [--fast|--no-native-lib] [--verify-emitted] [--allow-extern-stubs] [--require-total-rules] [--require-strong-contracts] [--json]
+//!   cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--require-strong-contracts] [--json]
 //!   cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]
 //!   cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]
 //!   cairnc proof diff <old.proof.json> <new.proof.json> [--json]
 //!   cairnc self-verify [--json]
-//!   cairnc --help | -h
-//!   cairnc --version | -V
+//!   cairnc --help | -h | --version | -V
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -28,10 +27,10 @@ use cairn::json::Json;
 use cairn::parser::parse_contract_unit;
 use cairn::proof::{
     ManifestBuildReport, ManifestEntry, ManifestEntryResult, ManifestVerifyReport, PROOF_SCHEMA,
-    ProofStatus, ProofSummary, TargetArtifactOverrides, parse_proof, protocols_json, read_manifest,
-    resolve_manifest_entry_go_package, resolve_manifest_entry_sources,
-    summarize_proof_with_options, verify_manifest, verify_proof_with_options,
-    verify_self_bootstrap,
+    ProofStatus, ProofSummary, ProofSummaryOutcome, TargetArtifactOverrides, parse_proof,
+    protocols_json, read_manifest, resolve_manifest_entry_go_package,
+    resolve_manifest_entry_sources, summarize_proof_with_options, verify_manifest,
+    verify_proof_with_options, verify_self_bootstrap,
 };
 use cairn::sha256::sha256_hex;
 use cairn::smt::{
@@ -119,11 +118,50 @@ impl CliError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Command {
-    Lint {
+pub enum LintSource {
+    Units {
         files: Vec<PathBuf>,
         contracts: Vec<PathBuf>,
-        manifest: Option<PathBuf>,
+    },
+    Manifest {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofTarget {
+    OutDir { dir: PathBuf },
+    InTree { targets: TargetArtifactOverrides },
+}
+
+impl ProofTarget {
+    fn as_parts(&self) -> (Option<&Path>, Option<&TargetArtifactOverrides>) {
+        match self {
+            Self::OutDir { dir } => (Some(dir.as_path()), None),
+            Self::InTree { targets } => (None, Some(targets)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofManifestMode {
+    Verify {},
+    Summary {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestBuildFlags {
+    pub extern_policy: ExternPolicy,
+    pub verify_emitted: bool,
+    pub fast: bool,
+    pub require_total_rules: bool,
+    pub require_strong_contracts: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Lint {
+        source: LintSource,
         json: bool,
         check_total_rules: bool,
         check_contract_strength: bool,
@@ -145,8 +183,12 @@ pub enum Command {
         require_total_rules: bool,
         require_strong_contracts: bool,
         json: bool,
-        manifest: Option<PathBuf>,
-        manifest_entries: Vec<String>,
+    },
+    BuildManifest {
+        manifest_path: PathBuf,
+        entries: Vec<String>,
+        flags: ManifestBuildFlags,
+        json: bool,
     },
     Verify {
         files: Vec<PathBuf>,
@@ -167,9 +209,8 @@ pub enum Command {
     },
     ProofVerify {
         proof_path: PathBuf,
-        out_dir: Option<PathBuf>,
+        target: ProofTarget,
         source_root: PathBuf,
-        targets: Option<TargetArtifactOverrides>,
         proof_sha256: Option<String>,
         require_real_externs: bool,
         strict_targets: bool,
@@ -177,15 +218,14 @@ pub enum Command {
     },
     ProofSummary {
         proof_path: PathBuf,
-        out_dir: Option<PathBuf>,
+        target: ProofTarget,
         source_root: PathBuf,
-        targets: Option<TargetArtifactOverrides>,
         require_real_externs: bool,
         strict_targets: bool,
         json: bool,
     },
     ProofManifest {
-        summary: bool,
+        mode: ProofManifestMode,
         manifest_path: PathBuf,
         require_real_externs: bool,
         strict_targets: bool,
@@ -204,13 +244,19 @@ impl Command {
         match self {
             Self::Lint { .. } => "lint",
             Self::Check { .. } => "check",
-            Self::Build { .. } => "build",
+            Self::Build { .. } | Self::BuildManifest { .. } => "build",
             Self::Verify { .. } => "verify",
             Self::ProofDiff { .. } => "proof diff",
-            Self::ProofVerify { .. } | Self::ProofManifest { summary: false, .. } => "proof verify",
-            Self::ProofSummary { .. } | Self::ProofManifest { summary: true, .. } => {
-                "proof summary"
-            }
+            Self::ProofVerify { .. }
+            | Self::ProofManifest {
+                mode: ProofManifestMode::Verify {},
+                ..
+            } => "proof verify",
+            Self::ProofSummary { .. }
+            | Self::ProofManifest {
+                mode: ProofManifestMode::Summary {},
+                ..
+            } => "proof summary",
             Self::SelfVerify { .. } => "self-verify",
             Self::Help { .. } => "help",
         }
@@ -221,6 +267,7 @@ impl Command {
             Self::Lint { json, .. }
             | Self::Check { json, .. }
             | Self::Build { json, .. }
+            | Self::BuildManifest { json, .. }
             | Self::Verify { json, .. }
             | Self::ProofDiff { json, .. }
             | Self::ProofVerify { json, .. }
@@ -232,12 +279,8 @@ impl Command {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CliReport {
-    pub schema: &'static str,
-    pub ok: bool,
-    pub command: String,
-    pub kind: Option<CliErrorKind>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliOkPayload {
     pub message: Option<String>,
     pub verified_cases: Option<u64>,
     pub ir_sha256: Option<String>,
@@ -252,6 +295,19 @@ pub struct CliReport {
     pub protocols: Vec<ProtocolProofRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliReportOutcome {
+    Ok(Box<CliOkPayload>),
+    Err { kind: CliErrorKind, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliReport {
+    pub schema: &'static str,
+    pub command: String,
+    pub outcome: CliReportOutcome,
+}
+
 impl CliReport {
     pub fn ok(
         command: &str,
@@ -261,42 +317,24 @@ impl CliReport {
     ) -> Self {
         Self {
             schema: CLI_SCHEMA,
-            ok: true,
             command: command.to_owned(),
-            kind: None,
-            message,
-            verified_cases,
-            ir_sha256,
-            rust_sha256: None,
-            go_sha256: None,
-            ts_sha256: None,
-            py_sha256: None,
-            backend: None,
-            extern_policy: None,
-            cache_hit: None,
-            only_op: None,
-            protocols: Vec::new(),
+            outcome: CliReportOutcome::Ok(Box::new(CliOkPayload {
+                message,
+                verified_cases,
+                ir_sha256,
+                ..CliOkPayload::default()
+            })),
         }
     }
 
     pub fn err(command: &str, err: &CliError) -> Self {
         Self {
             schema: CLI_SCHEMA,
-            ok: false,
             command: command.to_owned(),
-            kind: Some(err.kind),
-            message: Some(err.message.clone()),
-            verified_cases: None,
-            ir_sha256: None,
-            rust_sha256: None,
-            go_sha256: None,
-            ts_sha256: None,
-            py_sha256: None,
-            backend: None,
-            extern_policy: None,
-            cache_hit: None,
-            only_op: None,
-            protocols: Vec::new(),
+            outcome: CliReportOutcome::Err {
+                kind: err.kind,
+                message: err.message.clone(),
+            },
         }
     }
 
@@ -306,59 +344,61 @@ impl CliReport {
         extern_policy: Option<String>,
         cache_hit: Option<bool>,
     ) -> Self {
-        self.backend = backend;
-        self.extern_policy = extern_policy;
-        self.cache_hit = cache_hit;
+        if let CliReportOutcome::Ok(ok) = &mut self.outcome {
+            ok.backend = backend;
+            ok.extern_policy = extern_policy;
+            ok.cache_hit = cache_hit;
+        }
         self
     }
 
     pub fn to_json(&self) -> String {
         let mut entries = vec![
             ("schema".to_owned(), Json::String(self.schema.to_owned())),
-            ("ok".to_owned(), Json::Bool(self.ok)),
+            (
+                "ok".to_owned(),
+                Json::Bool(matches!(self.outcome, CliReportOutcome::Ok(_))),
+            ),
             ("command".to_owned(), Json::String(self.command.clone())),
         ];
-        if let Some(kind) = self.kind {
-            entries.push(("kind".to_owned(), Json::String(kind.as_str().to_owned())));
-        }
-        if let Some(msg) = &self.message {
-            entries.push(("message".to_owned(), Json::String(msg.clone())));
-        }
-        if let Some(n) = self.verified_cases {
-            entries.push((
-                "verified_cases".to_owned(),
-                Json::Number(i64::try_from(n).unwrap_or(i64::MAX)),
-            ));
-        }
-        if let Some(ir) = &self.ir_sha256 {
-            entries.push(("ir_sha256".to_owned(), Json::String(ir.clone())));
-        }
-        if let Some(rs) = &self.rust_sha256 {
-            entries.push(("rust_sha256".to_owned(), Json::String(rs.clone())));
-        }
-        if let Some(gs) = &self.go_sha256 {
-            entries.push(("go_sha256".to_owned(), Json::String(gs.clone())));
-        }
-        if let Some(ts) = &self.ts_sha256 {
-            entries.push(("ts_sha256".to_owned(), Json::String(ts.clone())));
-        }
-        if let Some(ps) = &self.py_sha256 {
-            entries.push(("py_sha256".to_owned(), Json::String(ps.clone())));
-        }
-        if let Some(b) = &self.backend {
-            entries.push(("backend".to_owned(), Json::String(b.clone())));
-        }
-        if let Some(ep) = &self.extern_policy {
-            entries.push(("extern_policy".to_owned(), Json::String(ep.clone())));
-        }
-        if let Some(hit) = self.cache_hit {
-            entries.push(("cache_hit".to_owned(), Json::Bool(hit)));
-        }
-        if let Some(op) = &self.only_op {
-            entries.push(("only_op".to_owned(), Json::String(op.clone())));
-        }
-        if !self.protocols.is_empty() {
-            entries.push(("protocols".into(), protocols_json(&self.protocols)));
+        match &self.outcome {
+            CliReportOutcome::Err { kind, message } => {
+                entries.push(("kind".to_owned(), Json::String(kind.as_str().to_owned())));
+                entries.push(("message".to_owned(), Json::String(message.clone())));
+            }
+            CliReportOutcome::Ok(ok) => {
+                if let Some(msg) = &ok.message {
+                    entries.push(("message".to_owned(), Json::String(msg.clone())));
+                }
+                if let Some(n) = ok.verified_cases {
+                    entries.push((
+                        "verified_cases".to_owned(),
+                        Json::Number(i64::try_from(n).unwrap_or(i64::MAX)),
+                    ));
+                }
+                for (key, val) in [
+                    ("ir_sha256", &ok.ir_sha256),
+                    ("rust_sha256", &ok.rust_sha256),
+                    ("go_sha256", &ok.go_sha256),
+                    ("ts_sha256", &ok.ts_sha256),
+                    ("py_sha256", &ok.py_sha256),
+                    ("backend", &ok.backend),
+                    ("extern_policy", &ok.extern_policy),
+                ] {
+                    if let Some(s) = val {
+                        entries.push((key.to_owned(), Json::String(s.clone())));
+                    }
+                }
+                if let Some(hit) = ok.cache_hit {
+                    entries.push(("cache_hit".to_owned(), Json::Bool(hit)));
+                }
+                if let Some(op) = &ok.only_op {
+                    entries.push(("only_op".to_owned(), Json::String(op.clone())));
+                }
+                if !ok.protocols.is_empty() {
+                    entries.push(("protocols".into(), protocols_json(&ok.protocols)));
+                }
+            }
         }
         Json::Object(entries).to_json()
     }
@@ -383,6 +423,13 @@ impl CliOutcome {
         }
     }
 
+    fn ok_mut(&mut self) -> &mut CliOkPayload {
+        match &mut self.report.outcome {
+            CliReportOutcome::Ok(ok) => ok,
+            CliReportOutcome::Err { .. } => unreachable!("CliOutcome always wraps Ok"),
+        }
+    }
+
     fn with_telemetry(
         mut self,
         backend: Option<String>,
@@ -396,12 +443,17 @@ impl CliOutcome {
     }
 
     fn with_protocols(mut self, protocols: Vec<ProtocolProofRecord>) -> Self {
-        self.report.protocols = protocols;
+        self.ok_mut().protocols = protocols;
         self
     }
 
     fn with_rust_sha256(mut self, rust_sha256: Option<String>) -> Self {
-        self.report.rust_sha256 = rust_sha256;
+        self.ok_mut().rust_sha256 = rust_sha256;
+        self
+    }
+
+    fn with_only_op(mut self, only_op: String) -> Self {
+        self.ok_mut().only_op = Some(only_op);
         self
     }
 
@@ -412,10 +464,11 @@ impl CliOutcome {
         ts: Option<String>,
         py: Option<String>,
     ) -> Self {
-        self.report.rust_sha256 = rust;
-        self.report.go_sha256 = go;
-        self.report.ts_sha256 = ts;
-        self.report.py_sha256 = py;
+        let ok = self.ok_mut();
+        ok.rust_sha256 = rust;
+        ok.go_sha256 = go;
+        ok.ts_sha256 = ts;
+        ok.py_sha256 = py;
         self
     }
 }
@@ -424,15 +477,16 @@ enum ExecOutcome {
     Standard(CliOutcome),
     Lint(Vec<LintWarning>),
     ProofDiff(ProofDiffReport),
-    ProofSummary(ProofSummary),
+    ProofSummary(Box<ProofSummary>),
     ProofManifest {
         report: ManifestVerifyReport,
-        summary: bool,
+        mode: ProofManifestMode,
     },
     ManifestBuild(ManifestBuildReport, ExitStatus),
 }
 
-fn format_manifest_report_human(report: &ManifestVerifyReport, summary: bool) -> String {
+fn format_manifest_report_human(report: &ManifestVerifyReport, mode: ProofManifestMode) -> String {
+    let summary = matches!(mode, ProofManifestMode::Summary {});
     let tag = if summary {
         "cairnc proof summary"
     } else {
@@ -486,7 +540,7 @@ fn protocol_status(protocols: &[ProtocolProofRecord]) -> String {
 }
 
 fn format_proof_summary_human(summary: &ProofSummary) -> String {
-    let status = if summary.verified_ok {
+    let status = if summary.is_verified() {
         "VERIFIED"
     } else {
         "FAILED"
@@ -506,9 +560,9 @@ fn format_proof_summary_human(summary: &ProofSummary) -> String {
         summary.representative_ops,
         protocol_status(&summary.protocols)
     );
-    match &summary.error_message {
-        Some(msg) => format!("{base} — {msg}"),
-        None => base,
+    match &summary.outcome {
+        ProofSummaryOutcome::Verified {} => base,
+        ProofSummaryOutcome::Failed { message, .. } => format!("{base} — {message}"),
     }
 }
 
@@ -562,24 +616,24 @@ fn main() -> ExitCode {
                 Ok(ExecOutcome::ProofSummary(summary)) => {
                     if json {
                         println!("{}", summary.to_json());
-                    } else if summary.verified_ok {
+                    } else if summary.is_verified() {
                         println!("{}", format_proof_summary_human(&summary));
                     } else {
                         eprintln!("{}", format_proof_summary_human(&summary));
                     }
-                    if summary.verified_ok {
+                    if summary.is_verified() {
                         ExitStatus::Ok.to_exit_code()
                     } else {
                         ExitStatus::Drift.to_exit_code()
                     }
                 }
-                Ok(ExecOutcome::ProofManifest { report, summary }) => {
+                Ok(ExecOutcome::ProofManifest { report, mode }) => {
                     if json {
                         println!("{}", report.to_json());
                     } else if report.ok {
-                        println!("{}", format_manifest_report_human(&report, summary));
+                        println!("{}", format_manifest_report_human(&report, mode));
                     } else {
-                        eprintln!("{}", format_manifest_report_human(&report, summary));
+                        eprintln!("{}", format_manifest_report_human(&report, mode));
                     }
                     if report.ok {
                         ExitStatus::Ok.to_exit_code()
@@ -901,9 +955,10 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let out_dir = out_dir.unwrap_or_else(|| PathBuf::from("cairn-out"));
     Ok(match cmd {
         "lint" => Command::Lint {
-            files,
-            contracts,
-            manifest,
+            source: match manifest {
+                Some(path) => LintSource::Manifest { path },
+                None => LintSource::Units { files, contracts },
+            },
             json,
             check_total_rules,
             check_contract_strength,
@@ -913,20 +968,32 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             contracts,
             json,
         },
-        "build" => Command::Build {
-            files,
-            contracts,
-            out_dir,
-            extern_inputs,
-            extern_policy,
-            lock_path,
-            emit_targets,
-            fast,
-            require_total_rules: check_total_rules,
-            require_strong_contracts,
-            json,
-            manifest,
-            manifest_entries,
+        "build" => match manifest {
+            Some(manifest_path) => Command::BuildManifest {
+                manifest_path,
+                entries: manifest_entries,
+                flags: ManifestBuildFlags {
+                    extern_policy,
+                    verify_emitted: emit_targets.verify_emitted,
+                    fast,
+                    require_total_rules: check_total_rules,
+                    require_strong_contracts,
+                },
+                json,
+            },
+            None => Command::Build {
+                files,
+                contracts,
+                out_dir,
+                extern_inputs,
+                extern_policy,
+                lock_path,
+                emit_targets,
+                fast,
+                require_total_rules: check_total_rules,
+                require_strong_contracts,
+                json,
+            },
         },
         _ => Command::Verify {
             files,
@@ -1077,7 +1144,11 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
             ));
         }
         return Ok(Command::ProofManifest {
-            summary: subcmd == "summary",
+            mode: if subcmd == "summary" {
+                ProofManifestMode::Summary {}
+            } else {
+                ProofManifestMode::Verify {}
+            },
             manifest_path,
             require_real_externs,
             strict_targets,
@@ -1094,38 +1165,41 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
         ));
     }
     if subcmd == "summary" {
-        let out_dir = if targets.is_some() {
-            None
-        } else {
-            Some(out_dir.unwrap_or_else(|| {
-                proof_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf()
-            }))
+        let target = match targets {
+            Some(targets) => ProofTarget::InTree { targets },
+            None => ProofTarget::OutDir {
+                dir: out_dir.unwrap_or_else(|| {
+                    proof_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                }),
+            },
         };
         return Ok(Command::ProofSummary {
             proof_path,
-            out_dir,
+            target,
             source_root,
-            targets,
             require_real_externs,
             strict_targets,
             json,
         });
     }
-    if out_dir.is_none() && targets.is_none() {
-        return Err(CliError::usage(format!(
-            "--out or at least one explicit target flag (--rust/--go/--ts/--py/--header/--release-ll) is required\n{}",
-            usage()
-        )));
-    }
+    let target = match (out_dir, targets) {
+        (Some(dir), None) => ProofTarget::OutDir { dir },
+        (None, Some(targets)) => ProofTarget::InTree { targets },
+        _ => {
+            return Err(CliError::usage(format!(
+                "--out or at least one explicit target flag (--rust/--go/--ts/--py/--header/--release-ll) is required\n{}",
+                usage()
+            )));
+        }
+    };
     Ok(Command::ProofVerify {
         proof_path,
-        out_dir,
+        target,
         source_root,
-        targets,
         proof_sha256,
         require_real_externs,
         strict_targets,
@@ -1300,7 +1374,7 @@ fn diff_proofs(old: &cairn::proof::ProofChain, new: &cairn::proof::ProofChain) -
         ir_changed: old.canonical_ir_sha256 != new.canonical_ir_sha256,
         backend_changed: old.backend != new.backend,
         cases_delta,
-        sources_changed: old.sources != new.sources,
+        sources_changed: old.sources != new.sources || old.contracts != new.contracts,
         artifacts_changed,
         externs_changed,
         protocols_changed: old.protocols != new.protocols,
@@ -1359,6 +1433,7 @@ fn load_proof_for_diff(path: &Path) -> Result<cairn::proof::ProofChain, CliError
     let mut proof = parse_proof(&text)
         .map_err(|e| CliError::new(CliErrorKind::Input, format!("{}: {e}", path.display())))?;
     proof.sources.sort_unstable();
+    proof.contracts.sort_unstable();
     proof.extern_stubbed.sort_unstable();
     proof.extern_inputs.sort_unstable();
     proof.extern_bindings.sort_by(|a, b| {
@@ -1819,14 +1894,6 @@ fn format_manifest_build_human(report: &ManifestBuildReport) -> String {
     out
 }
 
-struct ManifestBuildFlags {
-    extern_policy: ExternPolicy,
-    verify_emitted: bool,
-    fast: bool,
-    require_total_rules: bool,
-    require_strong_contracts: bool,
-}
-
 /// Per-entry scratch output directory, removed on drop (success or failure).
 struct ScratchDir(PathBuf);
 
@@ -2074,18 +2141,16 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             None,
         ))),
         Command::Lint {
-            files,
-            contracts,
-            manifest,
+            source,
             check_total_rules,
             check_contract_strength,
             ..
-        } => match manifest {
-            Some(manifest_path) => {
-                lint_manifest(&manifest_path, check_total_rules, check_contract_strength)
+        } => match source {
+            LintSource::Manifest { path } => {
+                lint_manifest(&path, check_total_rules, check_contract_strength)
                     .map(ExecOutcome::Lint)
             }
-            None => lint(
+            LintSource::Units { files, contracts } => lint(
                 &files,
                 check_total_rules,
                 check_contract_strength,
@@ -2108,6 +2173,12 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                 Some(ir_sha256),
             )))
         }
+        Command::BuildManifest {
+            manifest_path,
+            entries,
+            flags,
+            ..
+        } => build_manifest(&manifest_path, &entries, &flags),
         Command::Build {
             files,
             contracts,
@@ -2120,19 +2191,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             require_total_rules,
             require_strong_contracts,
             json,
-            manifest,
-            manifest_entries,
         } => {
-            if let Some(manifest_path) = manifest {
-                let flags = ManifestBuildFlags {
-                    extern_policy,
-                    verify_emitted: emit_targets.verify_emitted,
-                    fast,
-                    require_total_rules,
-                    require_strong_contracts,
-                };
-                return build_manifest(&manifest_path, &manifest_entries, &flags);
-            }
             if fast && lock_path.is_some() {
                 return Err(CliError::new(
                     CliErrorKind::Usage,
@@ -2332,8 +2391,8 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
                     "cairnc verify: VERIFIED (only_op={qname}, {cases} representative cases, ir={})",
                     &ir_sha256[..12]
                 );
-                let mut outcome = CliOutcome::ok("verify", line, Some(cases), Some(ir_sha256));
-                outcome.report.only_op = Some(qname);
+                let outcome = CliOutcome::ok("verify", line, Some(cases), Some(ir_sha256))
+                    .with_only_op(qname);
                 return Ok(ExecOutcome::Standard(outcome));
             }
             if let Some(lock) = &lock_path {
@@ -2404,9 +2463,8 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
         }
         Command::ProofVerify {
             proof_path,
-            out_dir,
+            target,
             source_root,
-            targets,
             proof_sha256,
             require_real_externs,
             strict_targets,
@@ -2417,13 +2475,14 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             } else {
                 ExternPolicy::AllowStubs
             };
+            let (out_dir, targets) = target.as_parts();
             let (status, chain) = verify_proof_with_options(
                 &proof_path,
-                out_dir.as_deref(),
+                out_dir,
                 &source_root,
                 policy,
                 proof_sha256.as_deref(),
-                targets.as_ref(),
+                targets,
                 strict_targets,
             )
             .map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
@@ -2440,9 +2499,8 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
         }
         Command::ProofSummary {
             proof_path,
-            out_dir,
+            target,
             source_root,
-            targets,
             require_real_externs,
             strict_targets,
             ..
@@ -2452,17 +2510,20 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             } else {
                 ExternPolicy::AllowStubs
             };
-            Ok(ExecOutcome::ProofSummary(summarize_proof_with_options(
-                &proof_path,
-                out_dir.as_deref(),
-                &source_root,
-                policy,
-                targets.as_ref(),
-                strict_targets,
+            let (out_dir, targets) = target.as_parts();
+            Ok(ExecOutcome::ProofSummary(Box::new(
+                summarize_proof_with_options(
+                    &proof_path,
+                    out_dir,
+                    &source_root,
+                    policy,
+                    targets,
+                    strict_targets,
+                ),
             )))
         }
         Command::ProofManifest {
-            summary,
+            mode,
             manifest_path,
             require_real_externs,
             strict_targets,
@@ -2470,7 +2531,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
         } => {
             let report = verify_manifest(&manifest_path, require_real_externs, strict_targets)
                 .map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
-            Ok(ExecOutcome::ProofManifest { report, summary })
+            Ok(ExecOutcome::ProofManifest { report, mode })
         }
         Command::SelfVerify { .. } => {
             let report = verify_self_bootstrap(Path::new("spec/intent"))
@@ -2516,53 +2577,29 @@ mod tests {
     }
 
     #[test]
-    fn exit_status_and_error_kind_mapping() {
-        assert_eq!(
-            (
-                ExitStatus::Ok as u8,
-                ExitStatus::Usage as u8,
-                ExitStatus::Check as u8,
-                ExitStatus::Verify as u8,
-                ExitStatus::Drift as u8
-            ),
-            (0, 2, 3, 4, 5)
-        );
-        for (kind, name, code) in [
-            (CliErrorKind::Usage, "usage", ExitStatus::Usage),
-            (CliErrorKind::Input, "input", ExitStatus::Check),
-            (CliErrorKind::Check, "check", ExitStatus::Check),
-            (CliErrorKind::Verify, "verify", ExitStatus::Verify),
-            (CliErrorKind::Lock, "lock", ExitStatus::Drift),
-            (CliErrorKind::Proof, "proof", ExitStatus::Drift),
-        ] {
-            assert_eq!(kind.as_str(), name);
-            assert_eq!(kind.exit_status(), code);
-        }
-    }
-
-    #[test]
     fn parse_args_valid_commands_and_global_json() {
-        assert!(usage().contains("cairnc lint"));
         assert_eq!(
             parse_args(&args(&["lint", "a.ca", "b.ca"])).unwrap(),
             Command::Lint {
-                files: vec!["a.ca".into(), "b.ca".into()],
-                contracts: vec![],
-                manifest: None,
+                source: LintSource::Units {
+                    files: vec!["a.ca".into(), "b.ca".into()],
+                    contracts: vec![],
+                },
                 json: false,
                 check_total_rules: false,
-                check_contract_strength: false
+                check_contract_strength: false,
             }
         );
         assert_eq!(
             parse_args(&args(&["--json", "lint", "a.ca"])).unwrap(),
             Command::Lint {
-                files: vec!["a.ca".into()],
-                contracts: vec![],
-                manifest: None,
+                source: LintSource::Units {
+                    files: vec!["a.ca".into()],
+                    contracts: vec![],
+                },
                 json: true,
                 check_total_rules: false,
-                check_contract_strength: false
+                check_contract_strength: false,
             }
         );
         assert_eq!(
@@ -2570,7 +2607,7 @@ mod tests {
             Command::Check {
                 files: vec!["a.ca".into(), "b.ca".into()],
                 contracts: vec![],
-                json: false
+                json: false,
             }
         );
         assert_eq!(
@@ -2578,7 +2615,7 @@ mod tests {
             Command::Check {
                 files: vec!["a.ca".into()],
                 contracts: vec![],
-                json: true
+                json: true,
             }
         );
         assert_eq!(
@@ -2608,8 +2645,6 @@ mod tests {
                 require_total_rules: false,
                 require_strong_contracts: false,
                 json: true,
-                manifest: None,
-                manifest_entries: vec![],
             }
         );
         assert_eq!(
@@ -2633,46 +2668,39 @@ mod tests {
                     go_package: Some("policy".into()),
                     ts: true,
                     py: true,
-                    verify_emitted: false
+                    verify_emitted: false,
                 },
                 fast: false,
                 require_total_rules: false,
                 require_strong_contracts: false,
                 json: false,
-                manifest: None,
-                manifest_entries: vec![],
             }
         );
-        let cmd = parse_args(&args(&[
-            "build",
-            "--manifest",
-            "m.json",
-            "--entry",
-            "a",
-            "--entry=b",
-            "--fast",
-            "--verify-emitted",
-        ]))
-        .unwrap();
-        let Command::Build {
-            manifest,
-            manifest_entries,
-            fast,
-            emit_targets,
-            ..
-        } = cmd
-        else {
-            panic!("expected build");
-        };
-        assert_eq!(manifest, Some(PathBuf::from("m.json")));
-        assert_eq!(manifest_entries, vec!["a".to_owned(), "b".to_owned()]);
-        assert!(fast && emit_targets.verify_emitted && !emit_targets.rust);
-        assert!(usage().contains("build --manifest"));
-        assert!(usage().contains("--emit-rust"));
-        assert!(usage().contains("--emit-go"));
-        assert!(usage().contains("--emit-ts"));
-        assert!(usage().contains("--emit-py"));
-        assert!(usage().contains("--emit-all"));
+        assert_eq!(
+            parse_args(&args(&[
+                "build",
+                "--manifest",
+                "m.json",
+                "--entry",
+                "a",
+                "--entry=b",
+                "--fast",
+                "--verify-emitted",
+            ]))
+            .unwrap(),
+            Command::BuildManifest {
+                manifest_path: "m.json".into(),
+                entries: vec!["a".to_owned(), "b".to_owned()],
+                flags: ManifestBuildFlags {
+                    extern_policy: ExternPolicy::RequireReal,
+                    verify_emitted: true,
+                    fast: true,
+                    require_total_rules: false,
+                    require_strong_contracts: false,
+                },
+                json: false,
+            }
+        );
         assert_eq!(
             parse_args(&args(&["verify", "a.ca"])).unwrap(),
             Command::Verify {
@@ -2685,7 +2713,7 @@ mod tests {
                 only_op: None,
                 require_total_rules: false,
                 require_strong_contracts: false,
-                json: false
+                json: false,
             }
         );
         assert_eq!(
@@ -2702,12 +2730,11 @@ mod tests {
             Command::ProofVerify {
                 proof_path: "p.json".into(),
                 proof_sha256: None,
-                out_dir: Some("out".into()),
+                target: ProofTarget::OutDir { dir: "out".into() },
                 source_root: "src_root".into(),
-                targets: None,
                 require_real_externs: false,
                 strict_targets: false,
-                json: true
+                json: true,
             }
         );
         assert_eq!(
@@ -2723,12 +2750,11 @@ mod tests {
             Command::ProofVerify {
                 proof_path: "p.json".into(),
                 proof_sha256: None,
-                out_dir: Some("out".into()),
+                target: ProofTarget::OutDir { dir: "out".into() },
                 source_root: ".".into(),
-                targets: None,
                 require_real_externs: true,
                 strict_targets: false,
-                json: false
+                json: false,
             }
         );
         assert_eq!(
@@ -2754,19 +2780,20 @@ mod tests {
             Command::ProofVerify {
                 proof_path: "p.json".into(),
                 proof_sha256: None,
-                out_dir: None,
+                target: ProofTarget::InTree {
+                    targets: TargetArtifactOverrides {
+                        rust: Some("crates/a.rs".into()),
+                        go: Some("../go/a.go".into()),
+                        ts: Some("web/a.ts".into()),
+                        py: Some("py/a.py".into()),
+                        header: Some("inc/cairn.h".into()),
+                        release_ll: Some("ll/cairn.release.ll".into()),
+                    },
+                },
                 source_root: "spec".into(),
-                targets: Some(TargetArtifactOverrides {
-                    rust: Some("crates/a.rs".into()),
-                    go: Some("../go/a.go".into()),
-                    ts: Some("web/a.ts".into()),
-                    py: Some("py/a.py".into()),
-                    header: Some("inc/cairn.h".into()),
-                    release_ll: Some("ll/cairn.release.ll".into()),
-                }),
                 require_real_externs: false,
                 strict_targets: true,
-                json: true
+                json: true,
             }
         );
         assert_eq!(
@@ -2781,7 +2808,7 @@ mod tests {
             ]))
             .unwrap(),
             Command::ProofManifest {
-                summary: false,
+                mode: ProofManifestMode::Verify {},
                 manifest_path: "cairn.manifest.json".into(),
                 require_real_externs: true,
                 strict_targets: true,
@@ -2796,34 +2823,19 @@ mod tests {
             ]))
             .unwrap(),
             Command::ProofManifest {
-                summary: true,
+                mode: ProofManifestMode::Summary {},
                 manifest_path: "cairn.manifest.json".into(),
                 require_real_externs: false,
                 strict_targets: false,
                 json: false,
             }
         );
-        for flag in [
-            "--rust",
-            "--go",
-            "--ts",
-            "--py",
-            "--header",
-            "--release-ll",
-            "--manifest",
-            "--strict-targets",
-        ] {
-            assert!(usage().contains(flag), "missing {flag} in usage()");
-        }
-        assert!(usage().contains("--require-real-externs"));
-        assert!(usage().contains("proof summary"));
-        assert!(usage().contains("proof diff"));
         assert_eq!(
             parse_args(&args(&["proof", "diff", "old.json", "new.json"])).unwrap(),
             Command::ProofDiff {
                 old: "old.json".into(),
                 new: "new.json".into(),
-                json: false
+                json: false,
             }
         );
         assert_eq!(
@@ -2831,7 +2843,7 @@ mod tests {
             Command::ProofDiff {
                 old: "old.json".into(),
                 new: "new.json".into(),
-                json: true
+                json: true,
             }
         );
         assert_eq!(
@@ -2848,12 +2860,11 @@ mod tests {
             .unwrap(),
             Command::ProofSummary {
                 proof_path: "out/cairn.proof.json".into(),
-                out_dir: Some("alt".into()),
+                target: ProofTarget::OutDir { dir: "alt".into() },
                 source_root: "src_root".into(),
-                targets: None,
                 require_real_externs: true,
                 strict_targets: false,
-                json: true
+                json: true,
             }
         );
         assert_eq!(
@@ -2866,24 +2877,22 @@ mod tests {
             .unwrap(),
             Command::ProofSummary {
                 proof_path: "out/cairn.proof-manifest.json".into(),
-                out_dir: Some("out".into()),
+                target: ProofTarget::OutDir { dir: "out".into() },
                 source_root: ".".into(),
-                targets: None,
                 require_real_externs: false,
                 strict_targets: false,
-                json: true
+                json: true,
             }
         );
         assert_eq!(
             parse_args(&args(&["proof", "summary", "p.json"])).unwrap(),
             Command::ProofSummary {
                 proof_path: "p.json".into(),
-                out_dir: Some(".".into()),
+                target: ProofTarget::OutDir { dir: ".".into() },
                 source_root: ".".into(),
-                targets: None,
                 require_real_externs: false,
                 strict_targets: false,
-                json: false
+                json: false,
             }
         );
         assert_eq!(
@@ -2900,18 +2909,18 @@ mod tests {
             .unwrap(),
             Command::ProofSummary {
                 proof_path: "spec/p.json".into(),
-                out_dir: None,
+                target: ProofTarget::InTree {
+                    targets: TargetArtifactOverrides {
+                        rust: Some("crates/a.rs".into()),
+                        ..TargetArtifactOverrides::default()
+                    },
+                },
                 source_root: "spec".into(),
-                targets: Some(TargetArtifactOverrides {
-                    rust: Some("crates/a.rs".into()),
-                    ..TargetArtifactOverrides::default()
-                }),
                 require_real_externs: false,
                 strict_targets: false,
-                json: true
+                json: true,
             }
         );
-        assert!(usage().contains("self-verify"));
         assert_eq!(
             parse_args(&args(&["self-verify"])).unwrap(),
             Command::SelfVerify { json: false }

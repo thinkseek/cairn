@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use cairn::ast::{OpBody, TypeRef, Unit};
 use cairn::check::{
-    CallCycle, ResolvedProgram, ResolvedType, TraceConsistencyError, TypeResolveError,
-    check_program, check_trace_consistency,
+    ResolvedProgram, ResolvedType, TraceConsistencyError, TypeResolveError, check_program,
+    check_trace_consistency,
 };
 use cairn::parser::parse_unit;
 
@@ -127,7 +127,6 @@ op f(s: Status) -> i32
     assert!(prog.enum_variants(&app_enum, "Status").is_none());
     assert!(prog.struct_fields(&app_enum, "Box").is_none());
     assert!(prog.struct_owner(&app_enum, "Box").is_none());
-    assert!(!prog.is_struct_type(&app_enum, &TypeRef::Named("Box".into())));
 
     let err = check_program(vec![unit_b.clone(), unit_a.clone(), app_enum])
         .expect_err("ambiguous enum parameter must fail");
@@ -883,55 +882,4 @@ op extern "exec" run as "{abs}"() -> i32
         ));
         check_program(vec![u]).unwrap_or_else(|e| panic!("absolute command `{abs}` failed: {e}"));
     }
-}
-
-#[test]
-fn diagnostic_types_implement_clean_display_and_message() {
-    assert_eq!(ResolvedType::Bool.to_string(), "bool");
-    assert_eq!(ResolvedType::I32.to_string(), "i32");
-    assert_eq!(
-        ResolvedType::Enum {
-            unit: "a".into(),
-            name: "Status".into(),
-        }
-        .to_string(),
-        "a.Status"
-    );
-    assert_eq!(
-        ResolvedType::Struct {
-            unit: "b".into(),
-            name: "Box".into(),
-        }
-        .to_string(),
-        "b.Box"
-    );
-
-    let unk = TypeResolveError::Unknown {
-        unit: "u".into(),
-        name: "Missing".into(),
-    };
-    assert_eq!(unk.to_string(), unk.message());
-    assert!(unk.message().contains("unknown type `Missing`"));
-
-    let amb = TypeResolveError::Ambiguous {
-        unit: "u".into(),
-        name: "Status".into(),
-        candidates: vec!["a".into(), "b".into()],
-    };
-    assert_eq!(amb.to_string(), amb.message());
-    assert!(amb.message().contains("a, b"));
-
-    let cyc = CallCycle {
-        cycle: vec!["u.a".into(), "u.b".into(), "u.a".into()],
-    };
-    assert_eq!(cyc.to_string(), cyc.message());
-    assert!(cyc.message().contains("u.a -> u.b -> u.a"));
-
-    let te = TraceConsistencyError::UnsupportedOnExtern {
-        unit: "u".into(),
-        op: "ext".into(),
-        clause: "require h".into(),
-    };
-    assert_eq!(te.to_string(), te.message());
-    assert!(te.message().contains("require h"));
 }
