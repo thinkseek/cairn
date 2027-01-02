@@ -1871,14 +1871,14 @@ fn typed_const_errors_are_crisp() {
             "collides with enum variant",
         ),
         (
-            "struct_type_rejected",
-            "unit e6 v1\ntype P = { a: i32 }\nconst A: P = P { a: 1 };\n",
-            "not bool/i32/i64/enum",
+            "struct_missing_field",
+            "unit e6 v1\ntype P = { a: i32, b: bool }\nconst A: P = P { a: 1 };\n",
+            "missing field `b`",
         ),
         (
-            "struct_literal_rejected",
+            "struct_to_i32_mismatch",
             "unit e6b v1\ntype P = { a: i32 }\nconst A: i32 = P { a: 1 };\n",
-            "non-constant expression",
+            "declared `I32`, got `e6b.P`",
         ),
         (
             "dotted_name",
@@ -2459,9 +2459,9 @@ fn module_consts_diagnostics_fail_closed_with_line_col() {
             vec!["3:", "collides with enum variant"],
         ),
         (
-            "struct_const",
+            "struct_const_type_mismatch",
             "unit d v1\ntype P = { x: i32 }\nconst C: P = 1;\n",
-            vec!["3:", "cannot have struct type"],
+            vec!["3:", "declared `d.P`, got `I32`"],
         ),
         (
             "decl_type_mismatch",
@@ -2489,19 +2489,34 @@ fn module_consts_diagnostics_fail_closed_with_line_col() {
             vec!["3:", "non-const", "f"],
         ),
         (
-            "non_const_if_expr",
-            "unit d v1\nconst X: i32 = if true { 1 } else { 2 };\n",
-            vec!["2:", "non-const `if`"],
+            "if_non_bool_cond",
+            "unit d v1\nconst X: i32 = if 1 { 1 } else { 2 };\n",
+            vec!["2:", "`if` condition", "`Bool`"],
         ),
         (
-            "non_const_match_expr",
-            "unit d v1\ntype E = A | B\nconst X: i32 = match E.A { E.A => 1, E.B => 2 };\n",
-            vec!["3:", "non-const `match`"],
+            "if_branch_mismatch",
+            "unit d v1\nconst X: i32 = if true { 1 } else { false };\n",
+            vec!["2:", "mismatched types"],
         ),
         (
-            "non_const_struct_lit",
+            "match_non_exhaustive",
+            "unit d v1\ntype E = A | B | C\nconst X: i32 = match E.A { E.A => 1, E.B => 2 };\n",
+            vec!["3:", "non-exhaustive match", "E.C"],
+        ),
+        (
+            "match_duplicate_arm",
+            "unit d v1\ntype E = A | B\nconst X: i32 = match E.A { E.A => 1, E.A => 2, E.B => 3 };\n",
+            vec!["3:", "duplicate match pattern"],
+        ),
+        (
+            "match_unreachable_arm",
+            "unit d v1\ntype E = A | B\nconst X: i32 = match E.A { _ => 1, E.A => 2 };\n",
+            vec!["3:", "unreachable match arm"],
+        ),
+        (
+            "struct_lit_type_mismatch",
             "unit d v1\ntype P = { x: i32 }\nconst X: i32 = P { x: 1 };\n",
-            vec!["3:", "struct lit `P`"],
+            vec!["3:", "declared `I32`, got `d.P`"],
         ),
         (
             "unknown_ident",
@@ -2552,4 +2567,459 @@ fn module_consts_diagnostics_fail_closed_with_line_col() {
         nom_err.contains("4:") && nom_err.contains("not visible"),
         "unexpected nominal enum err: {nom_err}"
     );
+}
+
+#[test]
+fn module_consts_struct_if_match_builtins_and_projection_e2e() {
+    let dir = TempDir::new("w9_consts_struct_fold");
+    let pkg_defs_src = r#"unit pkg.defs v1
+type Mode = Fast | Safe | Turbo
+type Cfg = { limit: i64, mode: Mode, tag: i32 }
+
+const Red: i32 = 99;
+const BASE_CFG: Cfg = Cfg { limit: 100i64, mode: Mode.Fast, tag: 7 };
+const TURBO_CFG: Cfg = Cfg { mode: Mode.Turbo, tag: 9, ..BASE_CFG };
+const NESTED_PICK: i64 = TURBO_CFG.limit;
+const FROM_STRUCT_LIT: i32 = BASE_CFG.tag;
+const MATCH_MODE: i64 = match TURBO_CFG.mode {
+  Mode.Fast => 1i64,
+  Mode.Safe | Mode.Turbo => 42i64,
+};
+const MATCH_WILD: i32 = match BASE_CFG.mode {
+  Mode.Safe => 0,
+  _ => 11,
+};
+const IF_CHAIN: i64 = if MATCH_MODE == 42i64 {
+  i64_mul_div_floor(9i64, 7i64, 4i64)
+} else if false {
+  0i64
+} else {
+  -1i64
+};
+const MD_CEIL: i64 = i64_mul_div_ceil(9i64, 7i64, 4i64);
+const MD_ZERO: i64 = i64_mul_div_floor(9i64, 7i64, 0i64);
+const MIN64: i64 = i64_min(10i64, -3i64);
+const MAX64: i64 = i64_max(10i64, -3i64);
+const CLAMP64_LO_GT_HI: i64 = i64_clamp(5i64, 10i64, 2i64);
+const CLAMP32: i32 = i32_clamp(99, 0, 50);
+const MIN32: i32 = i32_min(4, 9);
+const MAX32: i32 = i32_max(4, 9);
+const ADDSAT64: i64 = i64_add_sat(0x7fff_ffff_ffff_ffffi64, 10i64);
+const SUBSAT64: i64 = i64_sub_sat(-9223372036854775808i64, 10i64);
+const NEGSAT64: i64 = i64_neg_sat(-9223372036854775808i64);
+const ABSSAT64: i64 = i64_abs_sat(-9223372036854775808i64);
+const ADDSAT32: i32 = i32_add_sat(2147483647, 5);
+const SUBSAT32: i32 = i32_sub_sat(-2147483648, 5);
+const NEGSAT32: i32 = i32_neg_sat(-2147483648);
+const ABSSAT32: i32 = i32_abs_sat(-2147483648);
+const UADDSAT64: i64 = i64_uadd_sat(-1i64, 5i64);
+const USUBSAT64: i64 = i64_usub_sat(3i64, 10i64);
+const UCMP64: bool = i64_ult(1i64, -1i64) && i64_ule(-1i64, -1i64) && i64_ugt(-1i64, 5i64) && i64_uge(5i64, 5i64);
+const UCMP32: bool = i32_ult(1, -1) && i32_ule(-1, -1) && i32_ugt(-1, 5) && i32_uge(5, 5);
+"#;
+    let defs_src = r#"unit defs v1
+uses pkg.defs
+const LOCAL_CFG: Cfg = Cfg { tag: 13, ..pkg.defs.BASE_CFG };
+"#;
+    let app_src = r#"unit app v1
+uses defs, pkg.defs
+type Color = Red | Blue
+const SHADOW_MATCH: i32 = match Color.Red {
+  Red => 1,
+  Blue => 2,
+};
+
+op check_folded(x: i64) -> i64
+  budget auto
+  rule when x >= 0i64 && x <= pkg.defs.TURBO_CFG.limit => out == x + 15i64 + 16i64 + 100i64
+{
+  let bonus = defs.LOCAL_CFG.tag + pkg.defs.TURBO_CFG.tag + SHADOW_MATCH;
+  return x + pkg.defs.IF_CHAIN + pkg.defs.MD_CEIL + pkg.defs.NESTED_PICK + i64(bonus - 23);
+}
+
+op local_color(c: Color) -> i32
+  budget auto
+  rule when c == Red => out == 1
+  rule when c == Blue => out == 2
+{
+  return match c {
+    Red => 1,
+    Blue => 2,
+  };
+}
+
+op override_cfg() -> Cfg
+  budget auto
+{
+  return Cfg { limit: 200i64, ..pkg.defs.TURBO_CFG };
+}
+
+op init_cfg() -> Cfg
+  budget auto
+{
+  return pkg.defs.TURBO_CFG;
+}
+
+op step_cfg(c: Cfg) -> Cfg
+  budget auto
+{
+  return Cfg { tag: defs.LOCAL_CFG.tag, ..c };
+}
+
+protocol StructConstProto {
+  state: Cfg
+  init: init_cfg
+  bound: 2
+  step: step_cfg
+  invariant limit_ok: state.limit == pkg.defs.TURBO_CFG.limit && state.mode == pkg.defs.BASE_CFG.mode || state.mode == pkg.defs.TURBO_CFG.mode
+}
+"#;
+    fs::write(dir.path().join("pkg_defs.ca"), pkg_defs_src).unwrap();
+    fs::write(dir.path().join("defs.ca"), defs_src).unwrap();
+    fs::write(dir.path().join("app.ca"), app_src).unwrap();
+
+    let prog = check_program(vec![
+        parse_unit(pkg_defs_src).unwrap(),
+        parse_unit(defs_src).unwrap(),
+        parse_unit(app_src).unwrap(),
+    ])
+    .expect("check struct/if/match/builtin consts");
+
+    let pkg_unit = prog.units.iter().find(|u| u.name == "pkg.defs").unwrap();
+    let pconst = |n: &str| &pkg_unit.consts.iter().find(|c| c.name == n).unwrap().expr;
+    for (name, want) in [
+        ("NESTED_PICK", cairn::ast::Expr::Int64(100)),
+        ("FROM_STRUCT_LIT", cairn::ast::Expr::Int(7)),
+        ("MATCH_MODE", cairn::ast::Expr::Int64(42)),
+        ("MATCH_WILD", cairn::ast::Expr::Int(11)),
+        ("IF_CHAIN", cairn::ast::Expr::Int64(15)),
+        ("MD_CEIL", cairn::ast::Expr::Int64(16)),
+        ("MD_ZERO", cairn::ast::Expr::Int64(0)),
+        ("MIN64", cairn::ast::Expr::Int64(-3)),
+        ("MAX64", cairn::ast::Expr::Int64(10)),
+        ("CLAMP64_LO_GT_HI", cairn::ast::Expr::Int64(10)),
+        ("CLAMP32", cairn::ast::Expr::Int(50)),
+        ("MIN32", cairn::ast::Expr::Int(4)),
+        ("MAX32", cairn::ast::Expr::Int(9)),
+        ("ADDSAT64", cairn::ast::Expr::Int64(i64::MAX)),
+        ("SUBSAT64", cairn::ast::Expr::Int64(i64::MIN)),
+        ("NEGSAT64", cairn::ast::Expr::Int64(i64::MAX)),
+        ("ABSSAT64", cairn::ast::Expr::Int64(i64::MAX)),
+        ("ADDSAT32", cairn::ast::Expr::Int(i32::MAX)),
+        ("SUBSAT32", cairn::ast::Expr::Int(i32::MIN)),
+        ("NEGSAT32", cairn::ast::Expr::Int(i32::MAX)),
+        ("ABSSAT32", cairn::ast::Expr::Int(i32::MAX)),
+        ("UADDSAT64", cairn::ast::Expr::Int64(-1)),
+        ("USUBSAT64", cairn::ast::Expr::Int64(0)),
+        ("UCMP64", cairn::ast::Expr::Bool(true)),
+        ("UCMP32", cairn::ast::Expr::Bool(true)),
+    ] {
+        assert_eq!(pconst(name), &want, "folded const {name}");
+    }
+
+    // Verify struct-const field projections fold directly to scalar literals,
+    // never `(StructLit).field`.
+    let app_unit = prog.units.iter().find(|u| u.name == "app").unwrap();
+    let check_op = app_unit.ops.iter().find(|o| o.name == "check_folded").unwrap();
+    assert!(matches!(
+        &check_op.rules[0].when,
+        cairn::ast::Expr::Binary {
+            rhs,
+            ..
+        } if matches!(
+            rhs.as_ref(),
+            cairn::ast::Expr::Binary { rhs, .. } if matches!(rhs.as_ref(), cairn::ast::Expr::Int64(100))
+        )
+    ));
+    let solver = find_smt_solver().expect("z3 required");
+    verify_program_smt(&prog, &solver).expect("SMT must pass");
+
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "pkg_defs.ca",
+            "defs.ca",
+            "app.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build, "w9 consts build --emit-all --fast --verify-emitted");
+    let pv = run_cairnc(
+        dir.path(),
+        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--json"],
+    );
+    assert_ok(&pv, "w9 consts proof verify");
+    let lint = run_cairnc(dir.path(), &["lint", "pkg_defs.ca", "defs.ca", "app.ca", "--json"]);
+    assert_ok(&lint, "w9 consts lint");
+
+    // Nominal struct visibility shadowing rejection.
+    let s_other = parse_unit("unit other v1\ntype Box = { x: i32 }\nconst B: Box = Box { x: 1 };\n").unwrap();
+    let s_main = parse_unit("unit main v1\nuses other\ntype Box = { y: i32 }\nop f() -> Box budget auto { return other.B; }\n").unwrap();
+    let err = check_program(vec![s_other, s_main]).expect_err("shadowed struct const must fail");
+    assert!(err.contains("4:") && err.contains("not visible"), "{err}");
+}
+
+#[test]
+fn const_repeat_and_protocol_bounds_e2e_and_diagnostics() {
+    let dir = TempDir::new("w9_const_bounds");
+    let defs_src = r#"unit pkg.bdefs v1
+type Lim = { rounds: i32, proto: i64 }
+const LIM: Lim = Lim { rounds: 3, proto: 2i64 };
+const ZERO_R: i32 = 0;
+const INNER_R: i32 = 2;
+const PROTO_MAX: i32 = 32;
+const PROTO_MIN: i64 = 1i64;
+"#;
+    let main_src = r#"unit bmain v1
+uses pkg.bdefs
+const LOCAL_R: i32 = 4;
+
+op sum_rounds(x: i32) -> i32
+  budget auto
+  rule when x >= 0 && x <= 100 => out == x + 10
+{
+  let mut acc = x;
+  repeat LOCAL_R {
+    acc = acc + 1;
+  }
+  repeat pkg.bdefs.LIM.rounds {
+    repeat pkg.bdefs.INNER_R {
+      acc = acc + 1;
+    }
+  }
+  repeat pkg.bdefs.ZERO_R {
+    acc = acc + 99;
+  }
+  return acc;
+}
+
+op init_s() -> i32 budget auto { return 0; }
+op step_s(s: i32) -> i32 budget auto { return if s < 2 { s + 1 } else { s }; }
+
+protocol P1 {
+  state: i32
+  init: init_s
+  bound: pkg.bdefs.LIM.proto
+  step: step_s
+  invariant ok: state >= 0 && state <= 2
+}
+
+protocol P2 {
+  state: i32
+  init: init_s
+  bound: pkg.bdefs.PROTO_MIN
+  step: step_s
+  invariant ok: state >= 0 && state <= 2
+}
+
+protocol P3 {
+  state: i32
+  init: init_s
+  bound: pkg.bdefs.PROTO_MAX
+  step: step_s
+  invariant ok: state >= 0 && state <= 2
+}
+"#;
+    fs::write(dir.path().join("defs.ca"), defs_src).unwrap();
+    fs::write(dir.path().join("main.ca"), main_src).unwrap();
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "defs.ca",
+            "main.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build, "const bounds build");
+    let pv = run_cairnc(
+        dir.path(),
+        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--json"],
+    );
+    assert_ok(&pv, "const bounds proof verify");
+
+    // External --contract protocol bound const checks (equivalence, injection, mismatch).
+    let ctr_src = r#"unit bc v1
+const MIN_B: i32 = 3;
+op init_b() -> i32 budget auto;
+op step_b(s: i32) -> i32 budget auto;
+protocol BP {
+  state: i32
+  init: init_b
+  bound: MIN_B
+  step: step_b
+  invariant ok: state >= 0 && state <= 2
+}
+"#;
+    let impl_ok = r#"unit bc v1
+const IMPL_B: i64 = 4i64;
+op init_b() -> i32 budget auto { return 0; }
+op step_b(s: i32) -> i32 budget auto { return if s < 2 { s + 1 } else { s }; }
+protocol BP {
+  state: i32
+  init: init_b
+  bound: IMPL_B
+  step: step_b
+  invariant ok: state >= 0 && state <= 2
+}
+"#;
+    let impl_omit = r#"unit bc v1
+op init_b() -> i32 budget auto { return 0; }
+op step_b(s: i32) -> i32 budget auto { return if s < 2 { s + 1 } else { s }; }
+"#;
+    let impl_low = r#"unit bc v1
+const LOW_B: i32 = 2;
+op init_b() -> i32 budget auto { return 0; }
+op step_b(s: i32) -> i32 budget auto { return if s < 2 { s + 1 } else { s }; }
+protocol BP {
+  state: i32
+  init: init_b
+  bound: LOW_B
+  step: step_b
+  invariant ok: state >= 0 && state <= 2
+}
+"#;
+    fs::write(dir.path().join("ctr.ca"), ctr_src).unwrap();
+    fs::write(dir.path().join("impl_ok.ca"), impl_ok).unwrap();
+    fs::write(dir.path().join("impl_omit.ca"), impl_omit).unwrap();
+    fs::write(dir.path().join("impl_low.ca"), impl_low).unwrap();
+    assert_ok(&run_cairnc(dir.path(), &["lint", "--contract", "ctr.ca", "--json"]), "lint contract");
+    assert_ok(&run_cairnc(dir.path(), &["verify", "impl_ok.ca", "--contract", "ctr.ca", "--json"]), "contract bound ok");
+    assert_ok(&run_cairnc(dir.path(), &["verify", "impl_omit.ca", "--contract", "ctr.ca", "--json"]), "contract bound inject");
+    let low_res = run_cairnc(dir.path(), &["verify", "impl_low.ca", "--contract", "ctr.ca"]);
+    assert!(!low_res.status.success());
+    assert!(combined(&low_res).contains("bound 2 is below contract bound 3"), "{}", combined(&low_res));
+
+    // Fail-closed line:col diagnostics for bad repeat/protocol const bounds.
+    for (label, src, needle) in [
+        ("bound_zero", "unit e v1\nconst B: i32 = 0;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n", "in 1..=32"),
+        ("bound_33", "unit e v1\nconst B: i64 = 33i64;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n", "in 1..=32"),
+        ("bound_bool", "unit e v1\nconst B: bool = true;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n", "integer type"),
+        ("bound_unknown_no_consts", "unit e v1\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: NOPE step: s invariant ok: state >= 0 }\n", "unknown const `NOPE`"),
+        ("repeat_neg", "unit e v1\nconst R: i32 = -1;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n", "in 0..=4294967295"),
+        ("repeat_over_u32", "unit e v1\nconst R: i64 = 4294967296i64;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n", "in 0..=4294967295"),
+        ("repeat_bool", "unit e v1\nconst R: bool = false;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n", "integer type"),
+        ("repeat_unknown_no_consts", "unit e v1\nop f() -> i32 budget auto { repeat NOPE { return 1; } return 0; }\n", "unknown const `NOPE`"),
+    ] {
+        let err = check_program(vec![parse_unit(src).expect(label)]).expect_err(label);
+        assert!(err.contains(':') && err.contains(needle), "{label}: {err}");
+    }
+    for (label, src) in [
+        ("repeat_true", "unit e v1\nop f() -> i32 budget auto { repeat true { return 1; } return 0; }\n"),
+        ("bound_true", "unit e v1\nprotocol P { state: i32 init: i bound: true step: s invariant ok: state >= 0 }\n"),
+        ("repeat_shadowed", "unit e v1\nconst R: i32 = 2;\nop f(R: i32) -> i32 budget auto { repeat R { return 1; } return 0; }\n"),
+    ] {
+        let err = parse_unit(src).expect_err(&format!("{label} must fail to parse"));
+        if label == "repeat_shadowed" {
+            assert!(err.contains(':') && err.contains("repeat bound"), "{label}: {err}");
+        }
+    }
+    // Qualified const stays valid when a parameter shares the leaf name, and an
+    // inner-block `let` must not shadow a subsequent `repeat` outside that block.
+    check_program(vec![
+        parse_unit(
+            "unit e v1\nconst R: i32 = 2;\nop f(R: i32) -> i32 budget auto {\n  let mut acc = R;\n  repeat e.R { acc = acc + 1; }\n  return acc;\n}\nop g() -> i32 budget auto {\n  let mut acc = 0;\n  if true { let R: i32 = 1; acc = R; }\n  repeat R { acc = acc + 1; }\n  return acc;\n}\n",
+        )
+        .expect("parse scoped repeat bounds"),
+    ])
+    .expect("qualified and non-shadowed repeat bounds must check");
+}
+
+#[test]
+fn canonical_folded_const_decl_exprs_after_check_program() {
+    let src = r#"unit canon v1
+type Mode = A | B
+type Cfg = { n: i32, m: Mode }
+const BASE: Cfg = Cfg { n: 2 + 3, m: Mode.A };
+const DERIVED: Cfg = Cfg { m: Mode.B, ..BASE };
+const FLAG: bool = i64_ult(1i64, -1i64);
+const VAL32: i32 = if FLAG { DERIVED.n } else { 0 };
+const VAL64: i64 = i64_mul_div_ceil(9i64, 7i64, 4i64);
+const PICK: Mode = match BASE.m { Mode.A => Mode.B, Mode.B => Mode.A };
+"#;
+    let prog = check_program(vec![parse_unit(src).unwrap()]).expect("check canon");
+    let cs = &prog.units[0].consts;
+    let by = |name: &str| &cs.iter().find(|c| c.name == name).unwrap().expr;
+    assert_eq!(by("FLAG"), &cairn::ast::Expr::Bool(true));
+    assert_eq!(by("VAL32"), &cairn::ast::Expr::Int(5));
+    assert_eq!(by("VAL64"), &cairn::ast::Expr::Int64(16));
+    assert_eq!(
+        by("PICK"),
+        &cairn::ast::Expr::Field {
+            base: Box::new(cairn::ast::Expr::Ident("Mode".into())),
+            field: "B".into(),
+        }
+    );
+    match by("DERIVED") {
+        cairn::ast::Expr::StructLit { name, fields, spread } => {
+            assert_eq!(name, "Cfg");
+            assert!(spread.is_none());
+            assert_eq!(fields.len(), 2);
+            assert!(fields.contains(&("n".into(), cairn::ast::Expr::Int(5))));
+            assert!(fields.contains(&(
+                "m".into(),
+                cairn::ast::Expr::Field {
+                    base: Box::new(cairn::ast::Expr::Ident("Mode".into())),
+                    field: "B".into(),
+                }
+            )));
+        }
+        other => panic!("expected canonical StructLit, got {other:?}"),
+    }
+
+    // Verify ConstEval also folds `(expr).field` AST shapes (if-expr and struct literal base).
+    let mut ast_unit = parse_unit(
+        "unit astproj v1\ntype Cfg = { a: i32, b: bool }\nconst P1: i32 = 0;\nconst P2: i32 = 0;\n",
+    )
+    .unwrap();
+    ast_unit.consts[0].expr = cairn::ast::Expr::Field {
+        base: Box::new(cairn::ast::Expr::StructLit {
+            name: "Cfg".into(),
+            fields: vec![
+                ("a".into(), cairn::ast::Expr::Int(42)),
+                ("b".into(), cairn::ast::Expr::Bool(true)),
+            ],
+            spread: None,
+        }),
+        field: "a".into(),
+    };
+    ast_unit.consts[1].expr = cairn::ast::Expr::Field {
+        base: Box::new(cairn::ast::Expr::Call {
+            callee: "__cairn_if".into(),
+            args: vec![
+                cairn::ast::Expr::Bool(false),
+                cairn::ast::Expr::StructLit {
+                    name: "Cfg".into(),
+                    fields: vec![
+                        ("a".into(), cairn::ast::Expr::Int(1)),
+                        ("b".into(), cairn::ast::Expr::Bool(false)),
+                    ],
+                    spread: None,
+                },
+                cairn::ast::Expr::StructLit {
+                    name: "Cfg".into(),
+                    fields: vec![
+                        ("a".into(), cairn::ast::Expr::Int(77)),
+                        ("b".into(), cairn::ast::Expr::Bool(true)),
+                    ],
+                    spread: None,
+                },
+            ],
+        }),
+        field: "a".into(),
+    };
+    let ap = check_program(vec![ast_unit]).expect("check (expr).field AST");
+    assert_eq!(ap.units[0].consts[0].expr, cairn::ast::Expr::Int(42));
+    assert_eq!(ap.units[0].consts[1].expr, cairn::ast::Expr::Int(77));
 }

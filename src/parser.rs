@@ -10,6 +10,8 @@ pub fn parse_unit(src: &str) -> Result<Unit, String> {
         pos: 0,
         depth: 0,
         contract: false,
+        repeat_const_bounds: Vec::new(),
+        local_scopes: Vec::new(),
     };
     p.parse_unit()
 }
@@ -23,6 +25,8 @@ pub fn parse_contract_unit(src: &str) -> Result<Unit, String> {
         pos: 0,
         depth: 0,
         contract: true,
+        repeat_const_bounds: Vec::new(),
+        local_scopes: Vec::new(),
     };
     p.parse_unit()
 }
@@ -37,6 +41,8 @@ struct Parser {
     pos: usize,
     depth: usize,
     contract: bool,
+    repeat_const_bounds: Vec<(Span, Vec<String>)>,
+    local_scopes: Vec<Vec<String>>,
 }
 
 impl Parser {
@@ -185,6 +191,7 @@ impl Parser {
             types,
             ops,
             protocols,
+            repeat_const_bounds: std::mem::take(&mut self.repeat_const_bounds),
         })
     }
 
@@ -210,6 +217,7 @@ impl Parser {
         let mut init_op: Option<String> = None;
         let mut step_ops: Vec<String> = Vec::new();
         let mut bound: u32 = 6;
+        let mut bound_const: Option<(Vec<String>, Span)> = None;
         let mut invariants: Vec<ProtocolInvariant> = Vec::new();
         while self.peek_kind() != &TokenKind::RBrace {
             if self.eat_kw("state") {
@@ -243,10 +251,18 @@ impl Parser {
                             ));
                         }
                         bound = n as u32;
+                        bound_const = None;
+                    }
+                    Token {
+                        kind: TokenKind::Ident(s),
+                        span: bspan,
+                    } if s != "true" && s != "false" => {
+                        bound = 0;
+                        bound_const = Some((s.split('.').map(str::to_string).collect(), bspan));
                     }
                     other => {
                         return Err(format!(
-                            "{}:{}: expected integer for protocol `bound`, found `{:?}`",
+                            "{}:{}: expected integer or const identifier for protocol `bound`, found `{:?}`",
                             other.span.line, other.span.col, other.kind
                         ));
                     }
@@ -301,6 +317,7 @@ impl Parser {
             init_op,
             step_ops,
             bound,
+            bound_const,
             invariants,
             span,
         })
@@ -501,7 +518,13 @@ impl Parser {
                 is_contract_stub = true;
                 OpBody::Native(Vec::new())
             }
-            _ => OpBody::Native(self.parse_block()?),
+            _ => {
+                self.local_scopes
+                    .push(params.iter().map(|p| p.name.clone()).collect());
+                let body = self.parse_block();
+                self.local_scopes.pop();
+                OpBody::Native(body?)
+            }
         };
 
         Ok(OpDecl {
@@ -625,12 +648,17 @@ impl Parser {
 
     fn parse_block_inner(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect(&TokenKind::LBrace)?;
-        let mut stmts = Vec::new();
-        while self.peek_kind() != &TokenKind::RBrace {
-            stmts.push(self.parse_stmt()?);
-        }
-        self.expect(&TokenKind::RBrace)?;
-        Ok(stmts)
+        self.local_scopes.push(Vec::new());
+        let res = (|| {
+            let mut stmts = Vec::new();
+            while self.peek_kind() != &TokenKind::RBrace {
+                stmts.push(self.parse_stmt()?);
+            }
+            self.expect(&TokenKind::RBrace)?;
+            Ok(stmts)
+        })();
+        self.local_scopes.pop();
+        res
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
@@ -657,6 +685,9 @@ impl Parser {
                     ));
                 }
                 self.next();
+                if let Some(frame) = self.local_scopes.last_mut() {
+                    frame.push(name.clone());
+                }
                 return Ok(Stmt::Let {
                     name,
                     ty,
@@ -670,6 +701,9 @@ impl Parser {
             self.expect(&TokenKind::Eq)?;
             let expr = self.parse_expr()?;
             self.expect(&TokenKind::Semi)?;
+            if let Some(frame) = self.local_scopes.last_mut() {
+                frame.push(name.clone());
+            }
             return Ok(Stmt::Let {
                 name,
                 ty,
@@ -678,7 +712,7 @@ impl Parser {
             });
         }
         if self.eat_kw("repeat") {
-            let count = self.parse_repeat_count()?;
+            let count = self.parse_repeat_count(span)?;
             let body = self.parse_block()?;
             return Ok(Stmt::Repeat { count, body, span });
         }
@@ -783,9 +817,10 @@ impl Parser {
     }
 
     /// Parse the static upper bound of a `repeat` loop: a non-negative `u32`
-    /// literal. Negative literals arrive as `Minus Int` and are rejected by the
-    /// token match; values above `u32::MAX` are rejected explicitly.
-    fn parse_repeat_count(&mut self) -> Result<u32, String> {
+    /// literal or a const identifier (dotted or unqualified). Negative literals
+    /// arrive as `Minus Int` and are rejected by the token match; values above
+    /// `u32::MAX` are rejected explicitly.
+    fn parse_repeat_count(&mut self, stmt_span: Span) -> Result<u32, String> {
         let tok = self.next();
         match tok.kind {
             TokenKind::Int(v) if v <= u64::from(u32::MAX) => Ok(v as u32),
@@ -795,8 +830,24 @@ impl Parser {
                 tok.span.col,
                 u32::MAX
             )),
+            TokenKind::Ident(s) if s != "true" && s != "false" => {
+                if !s.contains('.')
+                    && self
+                        .local_scopes
+                        .iter()
+                        .any(|f| f.iter().any(|v| v == &s))
+                {
+                    return Err(format!(
+                        "{}:{}: non-constant repeat bound `{s}` refers to a local or parameter (expected `u32` literal or module `const`)",
+                        tok.span.line, tok.span.col
+                    ));
+                }
+                self.repeat_const_bounds
+                    .push((stmt_span, s.split('.').map(str::to_string).collect()));
+                Ok(0)
+            }
             other => Err(format!(
-                "{}:{}: expected constant non-negative `u32` repeat bound, found `{other:?}`",
+                "{}:{}: expected constant non-negative `u32` or const identifier for `repeat` bound, found `{other:?}`",
                 tok.span.line, tok.span.col
             )),
         }

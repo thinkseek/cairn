@@ -16,6 +16,7 @@ pub struct Unit {
     pub types: Vec<TypeDecl>,
     pub ops: Vec<OpDecl>,
     pub protocols: Vec<ProtocolDecl>,
+    pub repeat_const_bounds: Vec<(Span, Vec<String>)>,
 }
 
 /// Module-level typed constant (`const NAME: T = <const_expr>;`).
@@ -44,6 +45,7 @@ pub struct ProtocolDecl {
     pub init_op: String,
     pub step_ops: Vec<String>,
     pub bound: u32,
+    pub bound_const: Option<(Vec<String>, Span)>,
     pub invariants: Vec<ProtocolInvariant>,
     pub span: Span,
 }
