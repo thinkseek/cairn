@@ -613,14 +613,26 @@ fn parse_proto_record_cache(
     })
 }
 
+fn proto_cache_key(script: &str) -> String {
+    format!("kind-v1\0{script}")
+}
+
+fn plan_cache_key(solver: &SmtSolver, timeout_ms: u64, plan: &JobPlan) -> String {
+    let (single, _) = build_plan_script(solver, timeout_ms, &[plan.script()]);
+    match plan {
+        JobPlan::Op(_) => single,
+        JobPlan::Proto(_) => proto_cache_key(&single),
+    }
+}
+
 fn cache_store_ok(solver: &SmtSolver, timeout_ms: u64, plan: &JobPlan, result: &JobResult) {
     let body = match (plan, result) {
         (JobPlan::Op(_), Ok(None)) => String::new(),
         (JobPlan::Proto(_), Ok(Some(rec))) => proto_record_cache(rec),
         _ => return,
     };
-    let (text, _) = build_plan_script(solver, timeout_ms, &[plan.script()]);
-    smt_cache_put(solver, &text, &body);
+    let key = plan_cache_key(solver, timeout_ms, plan);
+    smt_cache_put(solver, &key, &body);
 }
 
 fn run_smt_shard(
@@ -653,8 +665,8 @@ fn run_smt_shard(
     let timeout_ms = smt_timeout_ms();
     let mut misses: Vec<(usize, JobPlan)> = Vec::new();
     for (ji, plan) in plans {
-        let (single, _) = build_plan_script(solver, timeout_ms, &[plan.script()]);
-        let cached = smt_cache_get(solver, &single);
+        let key = plan_cache_key(solver, timeout_ms, &plan);
+        let cached = smt_cache_get(solver, &key);
         let hit = match (&jobs[ji], &plan, cached) {
             (JobKind::Op { .. }, JobPlan::Op(_), Some(body)) if body.is_empty() => Some(Ok(None)),
             (
@@ -692,8 +704,8 @@ fn run_smt_shard(
                 (JobKind::Op { unit, op, logic }, JobPlan::Op(p)) => {
                     finish_op_smt(prog, unit, op, solver, *logic, p, slice).map(|()| None)
                 }
-                (JobKind::Proto { unit, proto, logic }, JobPlan::Proto(p)) => {
-                    finish_proto_smt(prog, unit, proto, solver, *logic, p, slice).map(Some)
+                (JobKind::Proto { unit, proto, .. }, JobPlan::Proto(p)) => {
+                    finish_proto_smt(prog, unit, proto, solver, p, slice).map(Some)
                 }
                 _ => continue,
             };
@@ -719,6 +731,53 @@ fn run_smt_shard(
     out
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn race_nia_bv<T: Send>(
+    z3: &SmtSolver,
+    bv: &SmtSolver,
+    is_fatal: fn(&str) -> bool,
+    run: impl Fn(&SmtSolver, SmtLogic, &AtomicBool) -> Result<T, String> + Sync,
+) -> Result<T, String> {
+    let cancel = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel();
+    let mut out: [Option<Result<T, String>>; 2] = [None, None];
+    std::thread::scope(|scope| {
+        for (idx, (solver, logic)) in [(z3, SmtLogic::Nia), (bv, SmtLogic::Bv)]
+            .into_iter()
+            .enumerate()
+        {
+            let tx = tx.clone();
+            let cancel = &cancel;
+            let run = &run;
+            scope.spawn(move || {
+                let res = run(solver, logic, cancel);
+                if res.is_ok() || res.as_ref().is_err_and(|e| is_fatal(e)) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                let _ = tx.send((idx, res));
+            });
+        }
+        drop(tx);
+        for _ in 0..2 {
+            if let Ok((idx, res)) = rx.recv() {
+                out[idx] = Some(res);
+            }
+        }
+    });
+    let [nia, bv_res] = out;
+    let nia = nia.unwrap_or_else(|| Err("SMT race missing Z3 result".to_string()));
+    let bv_res = bv_res.unwrap_or_else(|| Err("SMT race missing BV result".to_string()));
+    match (nia, bv_res) {
+        (Err(e), _) if is_fatal(&e) => Err(e),
+        (_, Err(e)) if is_fatal(&e) => Err(e),
+        (Ok(v), _) | (_, Ok(v)) => Ok(v),
+        (Err(e), _) => Err(e),
+    }
+}
+
 fn race_op_nia_bv(
     prog: &ResolvedProgram,
     unit: &Unit,
@@ -726,40 +785,21 @@ fn race_op_nia_bv(
     z3: &SmtSolver,
     bv: &SmtSolver,
 ) -> Result<(), String> {
-    let cancel = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel();
-    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
-        for (idx, (solver, logic)) in [(z3, SmtLogic::Nia), (bv, SmtLogic::Bv)].into_iter().enumerate() {
-            let tx = tx.clone();
-            let cancel = &cancel;
-            scope.spawn(move || {
-                let res = verify_op_smt_exact(prog, unit, op, solver, logic, Some(cancel));
-                if res.is_ok() || res.as_ref().is_err_and(|e| is_fatal_op_err(e)) {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                let _ = tx.send((idx, res));
-            });
-        }
-        drop(tx);
-        let mut out: Vec<Option<Result<(), String>>> = vec![None, None];
-        for _ in 0..2 {
-            if let Ok((idx, res)) = rx.recv() {
-                out[idx] = Some(res);
-            }
-        }
-        out.into_iter()
-            .map(|r| r.unwrap_or_else(|| Err("SMT race worker returned no result".to_string())))
-            .collect()
-    });
-    let mut it = results.into_iter();
-    let nia = it.next().unwrap_or_else(|| Err("SMT race missing Z3 result".to_string()));
-    let bv_res = it.next().unwrap_or_else(|| Err("SMT race missing BV result".to_string()));
-    match (nia, bv_res) {
-        (Err(e), _) if is_fatal_op_err(&e) => Err(e),
-        (_, Err(e)) if is_fatal_op_err(&e) => Err(e),
-        (Ok(()), _) | (_, Ok(())) => Ok(()),
-        (Err(e), _) => Err(e),
-    }
+    race_nia_bv(z3, bv, is_fatal_op_err, |solver, logic, cancel| {
+        verify_op_smt_exact(prog, unit, op, solver, logic, Some(cancel))
+    })
+}
+
+fn race_proto_nia_bv(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    z3: &SmtSolver,
+    bv: &SmtSolver,
+) -> Result<ProtocolProofRecord, String> {
+    race_nia_bv(z3, bv, is_fatal_proto_err, |solver, logic, cancel| {
+        verify_protocol_smt_with_logic_cancel(prog, unit, proto, solver, logic, Some(cancel))
+    })
 }
 
 /// Verify one SMT fallback step; `QF_BV` steps route to the secondary
@@ -877,32 +917,74 @@ fn run_smt_jobs(
         return Ok(Vec::new());
     }
     let bv_solver = find_bv_solver(solver);
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let shard_count = if solver.name == "z3" {
-        workers.min(jobs.len())
-    } else {
-        jobs.len()
-    };
-    let mut shards: Vec<Vec<usize>> = vec![Vec::new(); shard_count.max(1)];
-    let n_shards = shards.len();
-    for ji in 0..jobs.len() {
-        shards[ji % n_shards].push(ji);
-    }
-    let shard_results: Vec<Vec<(usize, JobResult)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for shard in &shards {
-            handles.push(scope.spawn(move || run_smt_shard(prog, solver, jobs, shard)));
+    let mut proto_races: Vec<usize> = Vec::new();
+    let mut shard_jobs: Vec<usize> = Vec::new();
+    for (ji, job) in jobs.iter().enumerate() {
+        if bv_solver.is_some()
+            && matches!(
+                job,
+                JobKind::Proto {
+                    logic: SmtLogic::Nia,
+                    ..
+                }
+            )
+        {
+            proto_races.push(ji);
+        } else {
+            shard_jobs.push(ji);
         }
-        handles
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let shards: Vec<Vec<usize>> = if shard_jobs.is_empty() {
+        Vec::new()
+    } else {
+        let shard_count = if solver.name == "z3" {
+            workers.min(shard_jobs.len())
+        } else {
+            shard_jobs.len()
+        };
+        let mut s: Vec<Vec<usize>> = vec![Vec::new(); shard_count.max(1)];
+        let n_shards = s.len();
+        for (pos, ji) in shard_jobs.into_iter().enumerate() {
+            s[pos % n_shards].push(ji);
+        }
+        s
+    };
+    let bv_ref = bv_solver.as_ref();
+    let (shard_results, race_results) = std::thread::scope(|scope| {
+        let mut shard_handles = Vec::with_capacity(shards.len());
+        for shard in &shards {
+            shard_handles.push(scope.spawn(move || run_smt_shard(prog, solver, jobs, shard)));
+        }
+        let mut race_handles = Vec::with_capacity(proto_races.len());
+        for &ji in &proto_races {
+            if let (JobKind::Proto { unit, proto, .. }, Some(bv)) = (&jobs[ji], bv_ref) {
+                race_handles.push(scope.spawn(move || {
+                    (
+                        ji,
+                        race_proto_nia_bv(prog, unit, proto, solver, bv).map(Some),
+                    )
+                }));
+            }
+        }
+        let sr: Vec<_> = shard_handles
             .into_iter()
             .map(|h| h.join().expect("SMT worker thread panicked"))
-            .collect()
+            .collect();
+        let rr: Vec<_> = race_handles
+            .into_iter()
+            .map(|h| h.join().expect("SMT proto race thread panicked"))
+            .collect();
+        (sr, rr)
     });
     let mut outcomes: Vec<Option<JobResult>> = (0..jobs.len()).map(|_| None).collect();
     for resc in shard_results {
         for (ji, res) in resc {
             outcomes[ji] = Some(res);
         }
+    }
+    for (ji, res) in race_results {
+        outcomes[ji] = Some(res);
     }
     let allow_lia = smt_timeout_ms() >= 5000;
     let mut fbs: Vec<(usize, u8)> = Vec::new();
@@ -917,7 +999,8 @@ fn run_smt_jobs(
                 _ => 0,
             },
             JobKind::Proto { logic, .. } if !is_fatal_proto_err(e) => match logic {
-                SmtLogic::Nia | SmtLogic::Lia if allow_lia || *logic == SmtLogic::Nia => 3,
+                SmtLogic::Nia if bv_solver.is_none() => 3,
+                SmtLogic::Lia if allow_lia => 3,
                 _ => 0,
             },
             _ => 0,
@@ -3916,6 +3999,7 @@ fn conjoin_syms(syms: &[String]) -> String {
 
 struct ProtoSmtPlan {
     script: SmtScript,
+    logic: SmtLogic,
     checks: Vec<(usize, usize, String)>,
     pre_syms: Vec<String>,
     post_syms: Vec<String>,
@@ -3926,6 +4010,160 @@ struct ProtoSmtPlan {
 }
 
 type ProtoOpRef<'a> = (&'a Unit, &'a OpDecl);
+
+fn encode_proto_transition(
+    builder: &mut SmtBuilder<'_>,
+    header: &mut String,
+    steps: &[ProtoOpRef<'_>],
+    cur_state: &SmtVal,
+    tags: (&str, &str, &str),
+    mut arg_leaves: Option<&mut Vec<Vec<ParamLeaf>>>,
+) -> Result<(String, SmtVal), String> {
+    let (act_name, label_prefix, sym_prefix) = tags;
+    let prog = builder.prog;
+    let logic = builder.logic;
+    let act_sym = {
+        let mut w = SmtWriter::new(header, &mut builder.caps);
+        declare_action_sym(act_name, steps.len(), logic, &mut w)?
+    };
+    let mut cands: Vec<SmtVal> = Vec::with_capacity(steps.len());
+    for (si, (su, so)) in steps.iter().enumerate() {
+        let mut senv = BTreeMap::new();
+        senv.insert(so.params[0].name.clone(), cur_state.clone());
+        let mut sleaves = Vec::new();
+        for p in so.params.iter().skip(1) {
+            let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
+            let mut w = SmtWriter::new(header, &mut builder.caps);
+            let pv = declare_param(
+                prog,
+                su,
+                &format!("{label_prefix}s{si}_{}", p.name),
+                &[format!("{sym_prefix}$s{si}"), p.name.clone()],
+                &pty,
+                logic,
+                &mut w,
+                arg_leaves.is_some().then_some(&mut sleaves),
+            )?;
+            senv.insert(p.name.clone(), pv);
+        }
+        cands.push(builder.eval_op_body(su, so, senv));
+        if let Some(out) = arg_leaves.as_deref_mut() {
+            out.push(sleaves);
+        }
+    }
+    let mut next_s = cands[steps.len() - 1].clone();
+    for si in (0..steps.len() - 1).rev() {
+        let cond = builder.def_bool(&format!("(= {act_sym} {})", builder.i32_const(si as i32)));
+        next_s = builder.ite_val(&cond, &cands[si], &next_s);
+    }
+    if let Some(err) = builder.take_error() {
+        return Err(err);
+    }
+    Ok((act_sym, next_s))
+}
+
+fn encode_proto_k_induction(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+    k: usize,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let (_, steps) = resolve_protocol_parts(prog, unit, proto)?;
+    let state_ty = prog.resolve_type(unit, &proto.state_ty).expect("state ty");
+    let state_leaves = count_smt_leaves(prog, unit, &state_ty) as u128;
+    let step_leaves: u128 = steps
+        .iter()
+        .map(|(su, so)| {
+            so.params
+                .iter()
+                .map(|p| {
+                    let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
+                    count_smt_leaves(prog, su, &pty) as u128
+                })
+                .sum::<u128>()
+        })
+        .sum();
+    let n_steps = steps.len() as u128;
+    let projected = state_leaves
+        .saturating_add(
+            (k as u128)
+                .saturating_mul(n_steps)
+                .saturating_mul(step_leaves.max(1)),
+        )
+        .saturating_add((k as u128).saturating_mul(n_steps))
+        .saturating_add(step_leaves);
+    if projected > MAX_SMT_FRESH_VARS as u128
+        || projected.saturating_mul(32) > MAX_SMT_DECLS_BYTES as u128
+    {
+        return Err(format!(
+            "k-induction unroll (k={k}) needs ~{projected} declarations (hard cap {MAX_SMT_FRESH_VARS} fresh vars / {MAX_SMT_DECLS_BYTES} decl bytes)"
+        ));
+    }
+    let mut header = smt_header_for_logic(logic);
+    let mut builder = SmtBuilder::new(prog, logic);
+    let u0 = {
+        let mut w = SmtWriter::new(&mut header, &mut builder.caps);
+        declare_param(
+            prog,
+            unit,
+            &format!("kind{k}_u0"),
+            &[format!("$kind{k}$u0")],
+            &state_ty,
+            logic,
+            &mut w,
+            None,
+        )?
+    };
+    let mut u_states: Vec<SmtVal> = Vec::with_capacity(k + 1);
+    u_states.push(u0);
+    for j in 0..k {
+        let act_name = format!("_act_kind{k}_{j}");
+        let label_prefix = format!("kind{k}_j{j}_");
+        let sym_prefix = format!("$kind{k}$j{j}");
+        let (_, next_u) = encode_proto_transition(
+            &mut builder,
+            &mut header,
+            &steps,
+            &u_states[j],
+            (&act_name, &label_prefix, &sym_prefix),
+            None,
+        )?;
+        u_states.push(next_u);
+    }
+    let mut all_syms: Vec<String> = Vec::with_capacity(k + 1);
+    for u in &u_states {
+        let mut env = BTreeMap::new();
+        env.insert("state".to_string(), u.clone());
+        let mut inv_syms = Vec::with_capacity(proto.invariants.len());
+        for inv in &proto.invariants {
+            inv_syms.push(
+                builder
+                    .eval_expr(unit, &env, &inv.expr)
+                    .as_scalar()
+                    .to_string(),
+            );
+        }
+        if let Some(err) = builder.take_error() {
+            return Err(err);
+        }
+        all_syms.push(conjoin_syms(&inv_syms));
+    }
+    let mut script = String::with_capacity(header.len() + builder.decls.len() + 256);
+    script.push_str(&header);
+    script.push_str(&builder.decls);
+    let mut conjuncts = all_syms[..k].to_vec();
+    conjuncts.push(format!("(not {})", all_syms[k]));
+    let _ = writeln!(script, "(assert (and {}))", conjuncts.join(" "));
+    if logic == SmtLogic::Bv && solver.name == "z3" {
+        emit_tactic_check_sat(&mut script, solver, timeout_ms);
+    } else {
+        emit_check_sat(&mut script, solver, timeout_ms);
+    }
+    Ok(script)
+}
 
 fn resolve_protocol_parts<'a>(
     prog: &'a ResolvedProgram,
@@ -4030,51 +4268,22 @@ fn encode_proto_smt(
         Vec::with_capacity(proto.bound as usize);
 
     for t in 0..proto.bound as usize {
-        let act_sym = {
-            let mut w = SmtWriter::new(&mut header, &mut builder.caps);
-            declare_action_sym(&format!("_act_{t}"), steps.len(), logic, &mut w)
-                .map_err(&proto_err)?
-        };
-        let mut cands: Vec<SmtVal> = Vec::with_capacity(steps.len());
+        let act_name = format!("_act_{t}");
+        let label_prefix = format!("t{t}_");
+        let sym_prefix = format!("$step$t{t}");
         let mut per_step_leaves = Vec::with_capacity(steps.len());
-
-        for (si, (su, so)) in steps.iter().enumerate() {
-            let mut senv = BTreeMap::new();
-            senv.insert(so.params[0].name.clone(), states[t].clone());
-            let mut sleaves = Vec::new();
-            for p in so.params.iter().skip(1) {
-                let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
-                let pv = {
-                    let mut w = SmtWriter::new(&mut header, &mut builder.caps);
-                    declare_param(
-                        prog,
-                        su,
-                        &format!("t{t}_s{si}_{}", p.name),
-                        &[format!("$step$t{t}$s{si}"), p.name.clone()],
-                        &pty,
-                        logic,
-                        &mut w,
-                        Some(&mut sleaves),
-                    )
-                    .map_err(&proto_err)?
-                };
-                senv.insert(p.name.clone(), pv);
-            }
-            cands.push(builder.eval_op_body(su, so, senv));
-            per_step_leaves.push(sleaves);
-        }
-
-        let mut next_s = cands[steps.len() - 1].clone();
-        for si in (0..steps.len() - 1).rev() {
-            let cond = builder.def_bool(&format!("(= {act_sym} {})", builder.i32_const(si as i32)));
-            next_s = builder.ite_val(&cond, &cands[si], &next_s);
-        }
+        let (act_sym, next_s) = encode_proto_transition(
+            &mut builder,
+            &mut header,
+            &steps,
+            &states[t],
+            (&act_name, &label_prefix, &sym_prefix),
+            Some(&mut per_step_leaves),
+        )
+        .map_err(&proto_err)?;
         states.push(next_s);
         act_syms.push(act_sym);
         step_arg_leaves.push(per_step_leaves);
-        if let Some(err) = builder.take_error() {
-            return Err(proto_err(err));
-        }
     }
 
     // Evaluate all invariants at every depth t = 0..=bound.
@@ -4108,42 +4317,15 @@ fn encode_proto_smt(
         )
         .map_err(&proto_err)?
     };
-    let act_ind = {
-        let mut w = SmtWriter::new(&mut header, &mut builder.caps);
-        declare_action_sym("_act_ind", steps.len(), logic, &mut w).map_err(&proto_err)?
-    };
-    let mut ind_cands = Vec::with_capacity(steps.len());
-    for (si, (su, so)) in steps.iter().enumerate() {
-        let mut senv = BTreeMap::new();
-        senv.insert(so.params[0].name.clone(), s_ind.clone());
-        for p in so.params.iter().skip(1) {
-            let pty = prog.resolve_type(su, &p.ty).expect("step param ty");
-            let pv = {
-                let mut w = SmtWriter::new(&mut header, &mut builder.caps);
-                declare_param(
-                    prog,
-                    su,
-                    &format!("ind_s{si}_{}", p.name),
-                    &[format!("$ind$s{si}"), p.name.clone()],
-                    &pty,
-                    logic,
-                    &mut w,
-                    Some(&mut ind_leaves),
-                )
-                .map_err(&proto_err)?
-            };
-            senv.insert(p.name.clone(), pv);
-        }
-        ind_cands.push(builder.eval_op_body(su, so, senv));
-    }
-    let mut s_ind_next = ind_cands[steps.len() - 1].clone();
-    for si in (0..steps.len() - 1).rev() {
-        let cond = builder.def_bool(&format!("(= {act_ind} {})", builder.i32_const(si as i32)));
-        s_ind_next = builder.ite_val(&cond, &ind_cands[si], &s_ind_next);
-    }
-    if let Some(err) = builder.take_error() {
-        return Err(proto_err(err));
-    }
+    let (_, s_ind_next) = encode_proto_transition(
+        &mut builder,
+        &mut header,
+        &steps,
+        &s_ind,
+        ("_act_ind", "ind_", "$ind"),
+        None,
+    )
+    .map_err(&proto_err)?;
     let mut ind_pre_env = BTreeMap::new();
     ind_pre_env.insert("state".to_string(), s_ind);
     let mut ind_post_env = BTreeMap::new();
@@ -4196,6 +4378,7 @@ fn encode_proto_smt(
             bv_tactic: logic == SmtLogic::Bv,
             top_level: false,
         },
+        logic,
         checks,
         pre_syms,
         post_syms,
@@ -4211,10 +4394,22 @@ fn finish_proto_smt(
     unit: &Unit,
     proto: &ProtocolDecl,
     solver: &SmtSolver,
-    logic: SmtLogic,
     plan: &ProtoSmtPlan,
     statuses: &[String],
 ) -> Result<ProtocolProofRecord, String> {
+    finish_proto_smt_cancel(prog, unit, proto, solver, plan, statuses, None)
+}
+
+fn finish_proto_smt_cancel(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    solver: &SmtSolver,
+    plan: &ProtoSmtPlan,
+    statuses: &[String],
+    cancel: Option<&AtomicBool>,
+) -> Result<ProtocolProofRecord, String> {
+    let logic = plan.logic;
     let timeout_ms = smt_timeout_ms();
     let header = &plan.script.header;
     let decls = &plan.script.decls;
@@ -4388,7 +4583,39 @@ fn finish_proto_smt(
         }
     }
 
-    let inductive = statuses.get(plan.checks.len()).map_or("", |s| s.as_str()) == "unsat";
+    let joint_st = statuses.get(plan.checks.len()).map_or("", String::as_str);
+    let mut inductive = joint_st == "unsat";
+    // Escalate to sound k-induction only when 1-step joint induction returned
+    // `sat`; BMC already proved I_all on steps 0..=proto.bound >= 0..=k-1.
+    if joint_st == "sat" && proto.bound >= 2 {
+        for k in 2..=(proto.bound as usize).min(4) {
+            if is_cancelled(cancel) {
+                return Err("SMT protocol verification cancelled".to_string());
+            }
+            let Ok(k_script) =
+                encode_proto_k_induction(prog, unit, proto, solver, logic, k, timeout_ms)
+            else {
+                break;
+            };
+            match run_smt_solver_raw_cancel(solver, &k_script, timeout_ms, cancel) {
+                Ok(raw) => match smt_statuses(&raw).first().map(String::as_str) {
+                    Some("unsat") => {
+                        inductive = true;
+                        break;
+                    }
+                    _ if is_cancelled(cancel) => {
+                        return Err("SMT protocol verification cancelled".to_string());
+                    }
+                    Some("sat") => continue,
+                    _ => break,
+                },
+                Err(_) if is_cancelled(cancel) => {
+                    return Err("SMT protocol verification cancelled".to_string());
+                }
+                Err(_) => break,
+            }
+        }
+    }
     // Joint induction proves every conjunct. Only split the postcondition
     // when the joint query did not close, retaining the full precondition.
     let mut invariants: Vec<_> = proto
@@ -4401,6 +4628,9 @@ fn finish_proto_smt(
         })
         .collect();
     if !inductive {
+        if is_cancelled(cancel) {
+            return Err("SMT protocol verification cancelled".to_string());
+        }
         let pre_all = conjoin_syms(&plan.pre_syms);
         let mut split = String::with_capacity(header.len() + decls.len() + 160);
         split.push_str(header);
@@ -4411,7 +4641,7 @@ fn finish_proto_smt(
             emit_check_sat(&mut split, solver, timeout_ms);
             let _ = writeln!(split, "(pop 1)");
         }
-        let answers = run_smt_solver_raw(solver, &split, timeout_ms)?;
+        let answers = run_smt_solver_raw_cancel(solver, &split, timeout_ms, cancel)?;
         for (inv, status) in invariants
             .iter_mut()
             .zip(answers.lines().map(str::trim).filter(|s| !s.is_empty()))
@@ -4439,23 +4669,38 @@ fn verify_protocol_smt_with_logic(
     solver: &SmtSolver,
     logic: SmtLogic,
 ) -> Result<ProtocolProofRecord, String> {
+    verify_protocol_smt_with_logic_cancel(prog, unit, proto, solver, logic, None)
+}
+
+fn verify_protocol_smt_with_logic_cancel(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    proto: &ProtocolDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+    cancel: Option<&AtomicBool>,
+) -> Result<ProtocolProofRecord, String> {
+    if is_cancelled(cancel) {
+        return Err("SMT protocol verification cancelled".to_string());
+    }
     let plan = encode_proto_smt(prog, unit, proto, logic)?;
     let timeout_ms = smt_timeout_ms();
     let (text, _) = build_plan_script(solver, timeout_ms, &[&plan.script]);
-    if let Some(body) = smt_cache_get(solver, &text)
+    let cache_key = proto_cache_key(&text);
+    if let Some(body) = smt_cache_get(solver, &cache_key)
         && let Some(rec) = parse_proto_record_cache(&body, unit, proto, solver, logic)
     {
         return Ok(rec);
     }
-    let raw = run_smt_solver_raw(solver, &text, timeout_ms).map_err(|e| {
+    let raw = run_smt_solver_raw_cancel(solver, &text, timeout_ms, cancel).map_err(|e| {
         format!(
             "{e} (while verifying protocol `{}.{}`)",
             unit.name, proto.name
         )
     })?;
     let statuses = smt_statuses(&raw);
-    let rec = finish_proto_smt(prog, unit, proto, solver, logic, &plan, &statuses)?;
-    smt_cache_put(solver, &text, &proto_record_cache(&rec));
+    let rec = finish_proto_smt_cancel(prog, unit, proto, solver, &plan, &statuses, cancel)?;
+    smt_cache_put(solver, &cache_key, &proto_record_cache(&rec));
     Ok(rec)
 }
 

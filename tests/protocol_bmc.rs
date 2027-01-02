@@ -141,27 +141,28 @@ fn fixed_spawn_lease_protocol_passes_bmc_and_unbounded_induction() {
 
 #[test]
 fn bounded_protocol_reports_each_induction_result_and_rejects_tampering() {
-    // An armed state is unreachable from start, but allowed by both invariants.
-    // The next transition from it breaks safe while preserving stable.
+    // `step_count` grows monotonically from 0 so BMC passes for 0..=4, `stable`
+    // is 1-inductive (`unsat`), and `safe` fails for every k <= 4 because
+    // 96 -> 97 -> 98 -> 99 -> 100 satisfies I(u_0)..I(u_3) and violates I(u_4).
     let src = r#"unit demo.partial v1
-type Flags = { armed: bool, error: bool, ready: bool }
-op start() -> Flags
+type State = { step_count: i32, ready: bool }
+op start() -> State
   budget mem <= 16, steps <= 8
 {
-  return Flags { armed: false, error: false, ready: true };
+  return State { step_count: 0, ready: true };
 }
-op advance(s: Flags) -> Flags
+op advance(s: State) -> State
   budget mem <= 16, steps <= 8
 {
-  return Flags { error: s.armed, ..s };
+  return State { step_count: s.step_count + 1, ready: s.ready };
 }
 protocol Partial {
-  state: Flags
+  state: State
   init: start
   bound: 4
   step: advance
   invariant stable: state.ready
-  invariant safe: !state.error
+  invariant safe: state.step_count != 100
 }
 "#;
     let dir = tmp_dir("partial");
@@ -405,24 +406,24 @@ fn proof_verify_rejects_forged_protocol_statuses_with_solver_recheck() {
         "an SMT solver (z3/bitwuzla) is required for protocol proof re-verification"
     );
     let src = r#"unit demo.forged v1
-type Flags = { armed: bool, error: bool, ready: bool }
-op start() -> Flags
+type State = { step_count: i32, ready: bool }
+op start() -> State
   budget mem <= 16, steps <= 8
 {
-  return Flags { armed: false, error: false, ready: true };
+  return State { step_count: 0, ready: true };
 }
-op advance(s: Flags) -> Flags
+op advance(s: State) -> State
   budget mem <= 16, steps <= 8
 {
-  return Flags { error: s.armed, ..s };
+  return State { step_count: s.step_count + 1, ready: s.ready };
 }
 protocol Partial {
-  state: Flags
+  state: State
   init: start
   bound: 4
   step: advance
   invariant stable: state.ready
-  invariant safe: !state.error
+  invariant safe: state.step_count != 100
 }
 "#;
     let dir = tmp_dir("forged_status");
@@ -496,4 +497,515 @@ protocol Partial {
     );
     fs::write(&path, proof).unwrap();
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn check_proto_src(src: &str) -> cairn::check::ResolvedProgram {
+    check_program(vec![parse_unit(src).expect("parse protocol")]).expect("check protocol")
+}
+
+fn build_and_verify_proto(tag: &str, src: &str) -> cairn::smt::ProtocolProofRecord {
+    let dir = tmp_dir(tag);
+    fs::write(dir.join("proto.ca"), src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(&dir)
+        .args(["build", "proto.ca", "--out", ".", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{tag} build failed: {out:?}");
+    let proof = fs::read_to_string(dir.join("cairn.proof.json")).unwrap();
+    assert_proof_commands(&dir, &proof);
+    let chain = parse_proof(&proof).unwrap();
+    let [rec] = &chain.protocols[..] else {
+        panic!("{tag}: expected one protocol record");
+    };
+    let rec = rec.clone();
+    let _ = fs::remove_dir_all(&dir);
+    rec
+}
+
+#[cfg(unix)]
+fn write_exec_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(pos) = stat.rfind(')') else {
+        return false;
+    };
+    !matches!(
+        stat.as_bytes().get(pos + 2).copied(),
+        Some(b'Z') | Some(b'X')
+    )
+}
+
+#[cfg(unix)]
+fn assert_pid_terminated(pid_file: &Path, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let pid: u32 = fs::read_to_string(pid_file)
+        .unwrap_or_else(|e| panic!("{label}: missing pid file: {e}"))
+        .trim()
+        .parse()
+        .expect("parse pid");
+    while pid_alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!pid_alive(pid), "{label}: loser process {pid} survived cancellation");
+}
+
+#[test]
+fn k_induction_upgrades_delayed_arm_and_two_round_gc_fence_to_unbounded() {
+    let solver = find_smt_solver().expect("SMT solver required for k-induction test");
+
+    let delayed_arm = |bound: u32| {
+        format!(
+            r#"unit demo.delayed_arm v1
+type Flags = {{ armed: bool, error: bool, ready: bool }}
+op start() -> Flags
+  budget auto
+{{
+  return Flags {{ armed: false, error: false, ready: true }};
+}}
+op advance(s: Flags) -> Flags
+  budget auto
+{{
+  return Flags {{ error: s.armed, ..s }};
+}}
+protocol DelayedArm {{
+  state: Flags
+  init: start
+  bound: {bound}
+  step: advance
+  invariant stable: state.ready
+  invariant safe: !state.error
+}}
+"#
+        )
+    };
+    let r1 = verify_program_smt(&check_proto_src(&delayed_arm(1)), &solver).unwrap();
+    assert_eq!(r1.inductive_protocols, 0, "delayed-arm fails 1-step induction");
+    let rec_arm = build_and_verify_proto("kind_delayed_arm", &delayed_arm(4));
+    assert!(rec_arm.inductive, "delayed-arm must upgrade at k=2");
+    assert!(rec_arm.invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+
+    let gc_fence = |bound: u32| {
+        format!(
+            r#"unit demo.gc_fence v1
+type GcPhase = Live | Round1Fence | Round2Ready | Reclaimed
+type GcState = {{ phase: GcPhase, reader_active: bool, uaf: bool }}
+op init_gc() -> GcState
+  budget auto
+{{
+  return GcState {{ phase: GcPhase.Live, reader_active: false, uaf: false }};
+}}
+op step_gc_tick(s: GcState, start_gc: bool, new_reader: bool) -> GcState
+  budget auto
+{{
+  match s.phase {{
+    GcPhase.Live => {{
+      if start_gc {{
+        return GcState {{ phase: GcPhase.Round1Fence, ..s }};
+      }}
+      return GcState {{ reader_active: new_reader, ..s }};
+    }}
+    GcPhase.Round1Fence => {{
+      return GcState {{ phase: GcPhase.Round2Ready, reader_active: false, ..s }};
+    }}
+    GcPhase.Round2Ready => {{
+      return GcState {{ phase: GcPhase.Reclaimed, uaf: s.uaf || s.reader_active, ..s }};
+    }}
+    GcPhase.Reclaimed => {{
+      return GcState {{ phase: GcPhase.Live, reader_active: false, ..s }};
+    }}
+  }}
+}}
+protocol GcFence {{
+  state: GcState
+  init: init_gc
+  bound: {bound}
+  step: step_gc_tick
+  invariant no_uaf: !state.uaf
+}}
+"#
+        )
+    };
+    let g1 = verify_program_smt(&check_proto_src(&gc_fence(1)), &solver).unwrap();
+    assert_eq!(g1.inductive_protocols, 0, "2-round GC fence fails 1-step induction");
+    let rec_gc = build_and_verify_proto("kind_gc_fence", &gc_fence(4));
+    assert!(rec_gc.inductive, "2-round GC fence must upgrade at k=2");
+    assert!(rec_gc.invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+}
+
+#[test]
+fn k_induction_upgrades_three_stage_pipeline_at_k3() {
+    let solver = find_smt_solver().expect("SMT solver required for 3-induction test");
+    let pipe = |bound: u32| {
+        format!(
+            r#"unit demo.pipe3 v1
+type Stage = Idle | Fetch | Validate | Commit
+type Pipeline = {{ stage: Stage, token_valid: bool, corrupted: bool }}
+op init_pipe() -> Pipeline
+  budget auto
+{{
+  return Pipeline {{ stage: Stage.Idle, token_valid: false, corrupted: false }};
+}}
+op step_pipe(s: Pipeline, start: bool) -> Pipeline
+  budget auto
+{{
+  match s.stage {{
+    Stage.Idle => {{
+      if start {{
+        return Pipeline {{ stage: Stage.Fetch, token_valid: false, corrupted: s.corrupted }};
+      }}
+      return Pipeline {{ stage: Stage.Idle, token_valid: false, corrupted: s.corrupted }};
+    }}
+    Stage.Fetch => {{
+      return Pipeline {{ stage: Stage.Validate, token_valid: true, corrupted: s.corrupted }};
+    }}
+    Stage.Validate => {{
+      return Pipeline {{ stage: Stage.Commit, token_valid: s.token_valid, corrupted: s.corrupted }};
+    }}
+    Stage.Commit => {{
+      return Pipeline {{ stage: Stage.Idle, token_valid: false, corrupted: s.corrupted || !s.token_valid }};
+    }}
+  }}
+}}
+protocol Pipe3 {{
+  state: Pipeline
+  init: init_pipe
+  bound: {bound}
+  step: step_pipe
+  invariant no_corruption: !state.corrupted
+}}
+"#
+        )
+    };
+    let r2 = verify_program_smt(&check_proto_src(&pipe(2)), &solver).unwrap();
+    assert_eq!(r2.inductive_protocols, 0, "3-stage pipeline must fail k=1 and k=2");
+    let rec = build_and_verify_proto("kind_pipe3", &pipe(4));
+    assert!(rec.inductive, "3-stage pipeline must upgrade at k=3");
+    assert_eq!(rec.invariants[0].inductive, "unsat");
+}
+
+#[test]
+fn k_induction_soundness_never_proves_step_3_violation_at_bound_2() {
+    let solver = find_smt_solver().expect("SMT solver required for soundness boundary test");
+    let src = |bound: u32| {
+        format!(
+            r#"unit demo.unsafe_step3 v1
+type Phase = S0 | S1 | S2 | Bad
+type StepState = {{ phase: Phase }}
+op start() -> StepState
+  budget auto
+{{
+  return StepState {{ phase: Phase.S0 }};
+}}
+op advance(s: StepState) -> StepState
+  budget auto
+{{
+  match s.phase {{
+    Phase.S0 => {{ return StepState {{ phase: Phase.S1 }}; }}
+    Phase.S1 => {{ return StepState {{ phase: Phase.S2 }}; }}
+    Phase.S2 => {{ return StepState {{ phase: Phase.Bad }}; }}
+    Phase.Bad => {{ return StepState {{ phase: Phase.Bad }}; }}
+  }}
+}}
+protocol Unsafe3 {{
+  state: StepState
+  init: start
+  bound: {bound}
+  step: advance
+  invariant safe: state.phase != Phase.Bad
+}}
+"#
+        )
+    };
+    let r2 = verify_program_smt(&check_proto_src(&src(2)), &solver).unwrap();
+    assert_eq!(r2.inductive_protocols, 0, "bound=2 must never prove step-3 violation");
+    assert_eq!(r2.protocols[0].invariants[0].inductive, "sat");
+
+    let err = verify_program_smt(&check_proto_src(&src(3)), &solver)
+        .expect_err("bound=3 must catch reachable step-3 violation");
+    assert!(
+        err.contains("PROTOCOL COUNTEREXAMPLE:") && err.contains("violated at step 3"),
+        "expected step-3 counterexample, got:\n{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn k_induction_unknown_falls_back_gracefully_without_failing_bmc() {
+    let dir = tmp_dir("kind_unknown");
+    let cache = dir.join("cache");
+    let log = dir.join("calls.log");
+    let fake_z3 = dir.join("z3");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"${{1:-}}\" = \"--version\" ]; then echo \"fake-z3 1.0\"; exit 0; fi\n\
+         q=$(cat)\n\
+         if printf '%s' \"$q\" | grep -q '_act_kind3_0'; then\n\
+           echo k3 >> \"{log}\"\n\
+           echo unsat\n\
+         elif printf '%s' \"$q\" | grep -q '_act_kind2_0'; then\n\
+           echo k2 >> \"{log}\"\n\
+           echo unknown\n\
+         else\n\
+           n=$(printf '%s\\n' \"$q\" | grep -c '^(check-sat)$')\n\
+           if [ \"$n\" -eq 7 ]; then\n\
+             echo base >> \"{log}\"\n\
+             printf 'unsat\\nunsat\\nunsat\\nunsat\\nsat\\nsat\\nsat\\n'\n\
+           else\n\
+             echo split >> \"{log}\"\n\
+             echo sat\n\
+           fi\n\
+         fi\n",
+        log = log.display()
+    );
+    write_exec_script(&fake_z3, &script);
+    let src = r#"unit demo.kind_unknown v1
+type State = { step_count: i32 }
+op start() -> State
+  budget auto
+{ return State { step_count: 0 }; }
+op advance(s: State) -> State
+  budget auto
+{ return State { step_count: s.step_count + 1 }; }
+protocol UnknownK {
+  state: State
+  init: start
+  bound: 3
+  step: advance
+  invariant safe: state.step_count != 100
+}
+"#;
+    fs::write(dir.join("proto.ca"), src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(&dir)
+        .env("CAIRN_SMT_BIN", &fake_z3)
+        .env("CAIRN_SMT_CACHE_DIR", &cache)
+        .args(["build", "proto.ca", "--out", ".", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "k=2 unknown must not fail valid BMC: {out:?}");
+    let proof = fs::read_to_string(dir.join("cairn.proof.json")).unwrap();
+    let chain = parse_proof(&proof).unwrap();
+    let [rec] = &chain.protocols[..] else {
+        panic!("expected one protocol");
+    };
+    assert!(!rec.inductive);
+    assert_eq!(rec.invariants[0].inductive, "sat");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("k2") && calls.contains("split"), "calls: {calls}");
+    assert!(!calls.contains("k3"), "must stop escalating after unknown: {calls}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nonlinear_qf_nia_protocol_verifies_and_passes_proof_verify() {
+    let solver = find_smt_solver().expect("SMT solver required for nonlinear protocol test");
+    let src = r#"unit demo.nonlinear_vault v1
+type Vault = { balance: i64, fee_bps: i64, fees_collected: i64 }
+op init_vault() -> Vault
+  budget auto
+{
+  return Vault { balance: 0i64, fee_bps: 25i64, fees_collected: 0i64 };
+}
+op deposit(s: Vault, amount: i64) -> Vault
+  budget auto
+{
+  if amount <= 0i64 || amount > 1000000000i64 { return s; }
+  if s.balance > 1000000000000i64 || s.fees_collected > 1000000000000i64 { return s; }
+  if s.fee_bps < 0i64 || s.fee_bps > 10000i64 { return s; }
+  let fee: i64 = i64_mul_div_floor(amount, s.fee_bps, 10000i64);
+  let net: i64 = amount - fee;
+  return Vault {
+    balance: s.balance + net,
+    fee_bps: s.fee_bps,
+    fees_collected: s.fees_collected + fee
+  };
+}
+protocol NonlinearVault {
+  state: Vault
+  init: init_vault
+  bound: 3
+  step: deposit
+  invariant fee_bps_bounded: state.fee_bps >= 0i64 && state.fee_bps <= 10000i64
+  invariant nonneg_totals: state.balance >= 0i64 && state.fees_collected >= 0i64
+}
+"#;
+    let report = verify_program_smt(&check_proto_src(src), &solver)
+        .expect("nonlinear QF_NIA protocol must verify");
+    assert_eq!(report.proved_protocols, 1);
+    assert_eq!(report.inductive_protocols, 1);
+    assert!(matches!(report.protocols[0].logic.as_str(), "QF_NIA" | "QF_BV"));
+    let rec = build_and_verify_proto("nonlinear_vault", src);
+    assert!(rec.inductive);
+    assert!(rec.invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+}
+
+#[cfg(unix)]
+#[test]
+fn nonlinear_proto_races_z3_and_bitwuzla_with_cancellation() {
+    let src = r#"unit demo.nl_race v1
+type Acc = { total: i64 }
+op init_acc() -> Acc
+  budget auto
+{ return Acc { total: 0i64 }; }
+op add_fee(s: Acc, amount: i64, bps: i64) -> Acc
+  budget auto
+{
+  if amount <= 0i64 || amount > 1000000i64 || bps < 0i64 || bps > 10000i64 { return s; }
+  if s.total > 1000000000i64 { return s; }
+  let fee: i64 = i64_mul_div_floor(amount, bps, 10000i64);
+  return Acc { total: s.total + fee };
+}
+protocol NlRace {
+  state: Acc
+  init: init_acc
+  bound: 2
+  step: add_fee
+  invariant nonneg: state.total >= 0i64
+}
+"#;
+    let run_case = |tag: &str, z3_body: &str, bv_body: &str, pin_z3: bool| -> (Output, PathBuf) {
+        let dir = tmp_dir(tag);
+        let bin = dir.join("bin");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&bin).unwrap();
+        let z3 = bin.join("z3");
+        let bv = dir.join("bitwuzla");
+        write_exec_script(&z3, z3_body);
+        write_exec_script(&bv, bv_body);
+        fs::write(dir.join("race.ca"), src).unwrap();
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairnc"));
+        cmd.current_dir(&dir)
+            .env("PATH", format!("{}:{old_path}", bin.display()))
+            .env("CAIRN_BV_SMT_BIN", &bv)
+            .env("CAIRN_SMT_CACHE_DIR", &cache)
+            .env_remove("CAIRN_DISABLE_BITWUZLA")
+            .env_remove("CAIRN_DISABLE_SMT");
+        if pin_z3 {
+            cmd.env("CAIRN_SMT_BIN", &z3);
+        } else {
+            cmd.env_remove("CAIRN_SMT_BIN");
+        }
+        let out = cmd
+            .args(["build", "race.ca", "--out", ".", "--json"])
+            .output()
+            .unwrap();
+        (out, dir)
+    };
+
+    let slow_script = |name: &str, pid_file: &Path| {
+        format!(
+            "#!/bin/sh\n\
+             if [ \"${{1:-}}\" = \"--version\" ]; then echo \"{name} 1.0\"; exit 0; fi\n\
+             echo $$ > \"{}\"\n\
+             cat > /dev/null\n\
+             sleep 10\n\
+             printf 'unknown\\n'\n",
+            pid_file.display()
+        )
+    };
+    let fast_ok_script = |name: &str, stdin_log: Option<&Path>| {
+        let save = stdin_log
+            .map(|p| format!("cat > \"{}\"\n", p.display()))
+            .unwrap_or_else(|| "cat > /dev/null\n".to_string());
+        format!(
+            "#!/bin/sh\n\
+             if [ \"${{1:-}}\" = \"--version\" ]; then echo \"{name} 1.0\"; exit 0; fi\n\
+             {save}\
+             printf 'unsat\\nunsat\\nunsat\\nunsat\\nsat\\nsat\\n'\n"
+        )
+    };
+
+    // 1. Slow Z3 vs fast Bitwuzla: Bitwuzla wins with QF_BV and cancels Z3.
+    let tmp1 = tmp_dir("race_bv_meta");
+    let z3_pid = tmp1.join("z3.pid");
+    let bv_stdin = tmp1.join("bv.smt2");
+    let t0 = std::time::Instant::now();
+    let (out1, dir1) = run_case(
+        "race_bv_wins",
+        &slow_script("slow-z3", &z3_pid),
+        &fast_ok_script("fast-bv", Some(&bv_stdin)),
+        false,
+    );
+    assert!(t0.elapsed() < std::time::Duration::from_secs(3), "bv race took {:?}", t0.elapsed());
+    assert!(out1.status.success(), "bv win failed: {out1:?}");
+    let rec1 = &parse_proof(&fs::read_to_string(dir1.join("cairn.proof.json")).unwrap())
+        .unwrap()
+        .protocols[0];
+    assert_eq!((rec1.solver.as_str(), rec1.logic.as_str(), rec1.inductive), ("bitwuzla", "QF_BV", true));
+    assert!(fs::read_to_string(&bv_stdin).unwrap().contains("(set-logic QF_BV)"));
+    assert_pid_terminated(&z3_pid, "slow z3");
+    let _ = fs::remove_dir_all(&dir1);
+    let _ = fs::remove_dir_all(&tmp1);
+
+    // 2. Fast Z3 vs slow Bitwuzla: Z3 wins with QF_NIA and cancels Bitwuzla.
+    let tmp2 = tmp_dir("race_z3_meta");
+    let bv_pid = tmp2.join("bv.pid");
+    let t1 = std::time::Instant::now();
+    let (out2, dir2) = run_case(
+        "race_z3_wins",
+        &fast_ok_script("fast-z3", None),
+        &slow_script("slow-bv", &bv_pid),
+        false,
+    );
+    assert!(t1.elapsed() < std::time::Duration::from_secs(3), "z3 race took {:?}", t1.elapsed());
+    assert!(out2.status.success(), "z3 win failed: {out2:?}");
+    let rec2 = &parse_proof(&fs::read_to_string(dir2.join("cairn.proof.json")).unwrap())
+        .unwrap()
+        .protocols[0];
+    assert_eq!((rec2.solver.as_str(), rec2.logic.as_str(), rec2.inductive), ("z3", "QF_NIA", true));
+    assert_pid_terminated(&bv_pid, "slow bitwuzla");
+    let _ = fs::remove_dir_all(&dir2);
+    let _ = fs::remove_dir_all(&tmp2);
+
+    // 3. Fatal counterexample from fast Bitwuzla cancels slow Z3 immediately.
+    let tmp3 = tmp_dir("race_fatal_meta");
+    let z3_pid3 = tmp3.join("z3.pid");
+    let bv_sat = "#!/bin/sh\n\
+        if [ \"${1:-}\" = \"--version\" ]; then echo \"fast-bv 1.0\"; exit 0; fi\n\
+        cat > /dev/null\n\
+        printf 'sat\\n'\n";
+    let t2 = std::time::Instant::now();
+    let (out3, dir3) = run_case("race_bv_fatal", &slow_script("slow-z3", &z3_pid3), bv_sat, false);
+    assert!(t2.elapsed() < std::time::Duration::from_secs(3), "fatal race took {:?}", t2.elapsed());
+    assert_eq!(out3.status.code(), Some(4), "fatal counterexample must exit 4: {out3:?}");
+    let out3_msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out3.stdout),
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    assert!(out3_msg.contains("PROTOCOL COUNTEREXAMPLE:"), "got: {out3_msg}");
+    assert_pid_terminated(&z3_pid3, "slow z3 fatal");
+    let _ = fs::remove_dir_all(&dir3);
+    let _ = fs::remove_dir_all(&tmp3);
+
+    // 4. CAIRN_SMT_BIN pinning single solver disables racing.
+    let tmp4 = tmp_dir("race_pin_meta");
+    let bv_marker = tmp4.join("bv.called");
+    let z3_unknown = "#!/bin/sh\n\
+        if [ \"${1:-}\" = \"--version\" ]; then echo \"pin-z3 1.0\"; exit 0; fi\n\
+        cat > /dev/null\n\
+        printf 'unknown\\n'\n";
+    let bv_mark = format!(
+        "#!/bin/sh\n\
+         if [ \"${{1:-}}\" = \"--version\" ]; then echo \"bv 1.0\"; exit 0; fi\n\
+         echo called > \"{}\"\n\
+         cat > /dev/null\n\
+         printf 'unsat\\nunsat\\nunsat\\nunsat\\nsat\\nsat\\n'\n",
+        bv_marker.display()
+    );
+    let (out4, dir4) = run_case("race_pinned", z3_unknown, &bv_mark, true);
+    assert!(!out4.status.success(), "pinned unknown z3 must fail: {out4:?}");
+    assert!(!bv_marker.exists(), "CAIRN_SMT_BIN must disable Bitwuzla racing");
+    let _ = fs::remove_dir_all(&dir4);
+    let _ = fs::remove_dir_all(&tmp4);
 }
