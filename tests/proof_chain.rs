@@ -1796,3 +1796,330 @@ op hole(x: i32) -> i32
         );
     }
 }
+
+#[test]
+fn build_manifest_bootstrap_legacy_subset_and_atomicity() {
+    let tmp = TempDir::new("build_manifest");
+    let root = tmp.path();
+    let spec_sub = root.join("spec/sub");
+    fs::create_dir_all(&spec_sub).unwrap();
+
+    fs::write(
+        spec_sub.join("defs.ca"),
+        "unit defs v1\ntype Mode = Ready | Hold\nconst LIMIT: i32 = 10;\n",
+    )
+    .unwrap();
+    fs::write(
+        spec_sub.join("logic.ca"),
+        r#"unit logic v1
+uses defs
+op decide(x: i32) -> Mode
+  budget auto
+  rule when x >= LIMIT => out == Ready
+  rule when x < LIMIT => out == Hold
+{
+  if x >= LIMIT { return Ready; }
+  return Hold;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        spec_sub.join("logic_contract.ca"),
+        r#"unit logic v1
+uses defs
+op decide(x: i32) -> Mode
+  budget mem <= 256B, steps <= 64
+  rule when x >= 10 => out == Ready
+  rule when x < 10 => out == Hold;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("spec/proto.ca"),
+        r#"unit proto_k v1
+type St = { n: i32 }
+op init_st() -> St
+  budget auto
+{ return St { n: 0 }; }
+op step_st(s: St) -> St
+  budget auto
+{
+  if s.n < 2 { return St { n: s.n + 1 }; }
+  return s;
+}
+protocol StProto {
+  state: St
+  init: init_st
+  bound: 2
+  step: step_st
+  invariant safe: state.n >= 0 && state.n <= 2
+}
+"#,
+    )
+    .unwrap();
+
+    let bootstrap_manifest = r#"{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {
+      "name": "multi_poly",
+      "proof": "spec/multi_poly.proof.json",
+      "source_root": "spec",
+      "sources": ["sub/defs.ca", "sub/logic.ca"],
+      "contracts": ["sub/logic_contract.ca"],
+      "go_package": "custompkg",
+      "rust": "out/multi.rs",
+      "go": "out/multi.go",
+      "ts": "out/multi.ts",
+      "py": "out/multi.py",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "proto_k",
+      "proof": "spec/proto.proof.json",
+      "source_root": "spec",
+      "sources": ["proto.ca"],
+      "rust": "out/proto.rs",
+      "strict_targets": true
+    }
+  ]
+}"#;
+    fs::write(root.join("cairn.manifest.json"), bootstrap_manifest).unwrap();
+
+    // 1. lint --manifest works before any .proof.json exists when `sources` is declared.
+    let pre_lint = run_cairnc(
+        root,
+        &[
+            "lint",
+            "--manifest",
+            "cairn.manifest.json",
+            "--require-total-rules",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        pre_lint.status.code(),
+        Some(0),
+        "pre-build lint failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pre_lint.stdout),
+        String::from_utf8_lossy(&pre_lint.stderr)
+    );
+
+    // 2. Bootstrap build from scratch (--fast --verify-emitted) -> proof verify --strict-targets.
+    let build = run_cairnc(
+        root,
+        &[
+            "build",
+            "--manifest",
+            "cairn.manifest.json",
+            "--fast",
+            "--verify-emitted",
+            "--require-total-rules",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        build.status.code(),
+        Some(0),
+        "bootstrap build failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let brep = parse_json(String::from_utf8_lossy(&build.stdout).trim()).unwrap();
+    assert_eq!(brep.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(brep.get("total").and_then(Json::as_u64), Some(2));
+    assert_eq!(brep.get("built").and_then(Json::as_u64), Some(2));
+    assert_eq!(brep.get("failed").and_then(Json::as_u64), Some(0));
+    assert_eq!(brep.get("protocols_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        brep.get("protocols_inductive").and_then(Json::as_u64),
+        Some(1)
+    );
+    assert!(
+        fs::read_to_string(root.join("out/multi.go"))
+            .unwrap()
+            .contains("package custompkg")
+    );
+    let multi_proof =
+        parse_json(&fs::read_to_string(root.join("spec/multi_poly.proof.json")).unwrap()).unwrap();
+    assert_eq!(
+        multi_proof.get("go_package").and_then(Json::as_str),
+        Some("custompkg")
+    );
+    let src_paths: Vec<&str> = multi_proof
+        .get("sources")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.get("path").and_then(Json::as_str))
+        .collect();
+    assert_eq!(src_paths, vec!["sub/defs.ca", "sub/logic.ca"]);
+    let contract_paths: Vec<&str> = multi_proof
+        .get("contracts")
+        .and_then(Json::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|c| c.get("path").and_then(Json::as_str))
+        .collect();
+    assert_eq!(contract_paths, vec!["sub/logic_contract.ca"]);
+
+    let verify = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "--manifest",
+            "cairn.manifest.json",
+            "--strict-targets",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "verify after bootstrap failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let vrep = parse_json(String::from_utf8_lossy(&verify.stdout).trim()).unwrap();
+    assert_eq!(vrep.get("verified").and_then(Json::as_u64), Some(2));
+    assert_eq!(
+        vrep.get("protocols_inductive").and_then(Json::as_u64),
+        Some(1)
+    );
+
+    // 3. Legacy manifest (no `sources`/`contracts`/`go_package`) + `--entry` subset rebuild.
+    let legacy_manifest = r#"{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {
+      "name": "multi_poly",
+      "proof": "spec/multi_poly.proof.json",
+      "source_root": "spec",
+      "rust": "out/multi.rs",
+      "go": "out/multi.go",
+      "ts": "out/multi.ts",
+      "py": "out/multi.py",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "proto_k",
+      "proof": "spec/proto.proof.json",
+      "source_root": "spec",
+      "rust": "out/proto.rs",
+      "strict_targets": true
+    }
+  ]
+}"#;
+    fs::write(root.join("legacy.manifest.json"), legacy_manifest).unwrap();
+    let subset = run_cairnc(
+        root,
+        &[
+            "build",
+            "--manifest",
+            "legacy.manifest.json",
+            "--entry",
+            "multi_poly",
+            "--fast",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        subset.status.code(),
+        Some(0),
+        "legacy subset build failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&subset.stdout),
+        String::from_utf8_lossy(&subset.stderr)
+    );
+    let srep = parse_json(String::from_utf8_lossy(&subset.stdout).trim()).unwrap();
+    assert_eq!(srep.get("total").and_then(Json::as_u64), Some(1));
+    assert_eq!(srep.get("built").and_then(Json::as_u64), Some(1));
+    assert!(
+        fs::read_to_string(root.join("out/multi.go"))
+            .unwrap()
+            .contains("package custompkg")
+    );
+
+    // 4. All-or-nothing atomicity: failing entry #2 leaves entry #1 untouched on disk.
+    let sentinel = b"// sentinel must survive failed manifest build\n";
+    fs::write(root.join("out/proto.rs"), sentinel).unwrap();
+    let orig_proto_proof = fs::read(root.join("spec/proto.proof.json")).unwrap();
+    fs::write(
+        root.join("spec/bad.ca"),
+        "unit bad v1\nop broken(x: i32) -> i32\n  budget auto\n  rule when x > 0 => out == 0\n{\n  return x;\n}\n",
+    )
+    .unwrap();
+    let atom_manifest = r#"{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {"name": "good", "proof": "spec/proto.proof.json", "source_root": "spec", "sources": ["proto.ca"], "rust": "out/proto.rs"},
+    {"name": "bad", "proof": "spec/bad.proof.json", "source_root": "spec", "sources": ["bad.ca"], "rust": "out/bad.rs"}
+  ]
+}"#;
+    fs::write(root.join("atom.manifest.json"), atom_manifest).unwrap();
+    let atom = run_cairnc(
+        root,
+        &[
+            "build",
+            "--manifest",
+            "atom.manifest.json",
+            "--fast",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(atom.status.code(), Some(4));
+    let arep = parse_json(String::from_utf8_lossy(&atom.stdout).trim()).unwrap();
+    assert_eq!(arep.get("ok"), Some(&Json::Bool(false)));
+    assert_eq!(arep.get("built").and_then(Json::as_u64), Some(1));
+    assert_eq!(arep.get("failed").and_then(Json::as_u64), Some(1));
+    assert_eq!(fs::read(root.join("out/proto.rs")).unwrap(), sentinel);
+    assert_eq!(
+        fs::read(root.join("spec/proto.proof.json")).unwrap(),
+        orig_proto_proof
+    );
+    assert!(!root.join("out/bad.rs").exists());
+    assert!(!root.join("spec/bad.proof.json").exists());
+
+    // 5. Reject --allow-extern-stubs on require_real_externs entry (exit 2) and contracts without sources (exit 3).
+    let stubs_conflict = run_cairnc(
+        root,
+        &[
+            "build",
+            "--manifest",
+            "cairn.manifest.json",
+            "--allow-extern-stubs",
+            "--fast",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(stubs_conflict.status.code(), Some(2));
+
+    let bad_contracts = r#"{"schema":"cairn.manifest.v1","entries":[{"name":"badc","proof":"spec/proto.proof.json","source_root":"spec","contracts":["sub/logic_contract.ca"],"rust":"out/proto.rs"}]}"#;
+    fs::write(root.join("bad_contracts.manifest.json"), bad_contracts).unwrap();
+    let badc = run_cairnc(
+        root,
+        &[
+            "build",
+            "--manifest",
+            "bad_contracts.manifest.json",
+            "--fast",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(badc.status.code(), Some(3));
+}

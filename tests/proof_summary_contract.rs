@@ -1446,3 +1446,143 @@ protocol SumProto {
         "expected protocol counts in human summary: {human}"
     );
 }
+
+#[test]
+fn build_manifest_json_and_human_contract_and_usage_errors() {
+    let tmp = TempDir::new("build_manifest_contract");
+    let root = tmp.path();
+    let spec = root.join("spec");
+    fs::create_dir_all(&spec).unwrap();
+    fs::write(
+        spec.join("proto.ca"),
+        r#"unit bmc_proto v1
+type St = { n: i32 }
+op init_st() -> St
+  budget auto
+{ return St { n: 0 }; }
+op step_st(s: St) -> St
+  budget auto
+{
+  if s.n < 2 { return St { n: s.n + 1 }; }
+  return s;
+}
+protocol BmcProto {
+  state: St
+  init: init_st
+  bound: 2
+  step: step_st
+  invariant safe: state.n >= 0 && state.n <= 2
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("cairn.manifest.json"),
+        r#"{"schema":"cairn.manifest.v1","entries":[{"name":"proto_entry","proof":"spec/proto.proof.json","source_root":"spec","sources":["proto.ca"],"rust":"rust/proto_verified.rs"}]}"#,
+    )
+    .unwrap();
+
+    let json_ok = run_cairnc(
+        root,
+        &[
+            "build",
+            "--manifest",
+            "cairn.manifest.json",
+            "--fast",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(json_ok.status.code(), Some(0), "{}", stderr_str(&json_ok));
+    assert!(stderr_str(&json_ok).is_empty());
+    let out = stdout_str(&json_ok);
+    assert_eq!(out.lines().count(), 1, "expected 1 JSON line: {out}");
+    let rep = parse_json(out.trim()).unwrap();
+    assert_no_nulls(&rep, &out);
+    assert_eq!(
+        rep.get("schema").and_then(Json::as_str),
+        Some("cairn.manifest.v1")
+    );
+    assert_eq!(rep.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(rep.get("built").and_then(Json::as_u64), Some(1));
+    assert_eq!(rep.get("failed").and_then(Json::as_u64), Some(0));
+    assert_eq!(rep.get("protocols_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        rep.get("protocols_inductive").and_then(Json::as_u64),
+        Some(1)
+    );
+
+    let human_ok = run_cairnc(
+        root,
+        &["build", "--manifest", "cairn.manifest.json", "--fast"],
+        None,
+        None,
+    );
+    assert_eq!(human_ok.status.code(), Some(0));
+    assert!(stderr_str(&human_ok).is_empty());
+    let h = stdout_str(&human_ok);
+    assert!(
+        h.contains("BUILT")
+            && h.contains("protocols=1 (inductive=1/1)")
+            && h.contains("proto_entry"),
+        "unexpected human build output: {h}"
+    );
+
+    // Human failure prints FAILED (no files written) to stderr.
+    fs::write(
+        spec.join("bad.ca"),
+        "unit bad v1\nop f(x: i32) -> i32\n  budget auto\n  rule when x > 0 => out == 0\n{ return x; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("bad.manifest.json"),
+        r#"{"schema":"cairn.manifest.v1","entries":[{"name":"bad_entry","proof":"spec/bad.proof.json","source_root":"spec","sources":["bad.ca"],"rust":"rust/bad.rs"}]}"#,
+    )
+    .unwrap();
+    let human_fail = run_cairnc(
+        root,
+        &["build", "--manifest", "bad.manifest.json", "--fast"],
+        None,
+        None,
+    );
+    assert_eq!(human_fail.status.code(), Some(4));
+    assert!(stdout_str(&human_fail).is_empty());
+    assert!(stderr_str(&human_fail).contains("FAILED (no files written)"));
+
+    // Usage errors return exit 2.
+    for bad_args in [
+        &[
+            "build",
+            "--manifest",
+            "cairn.manifest.json",
+            "spec/proto.ca",
+        ][..],
+        &["build", "--manifest", "cairn.manifest.json", "--out", "out"][..],
+        &["build", "--manifest", "cairn.manifest.json", "--emit-rust"][..],
+        &[
+            "build",
+            "--manifest",
+            "cairn.manifest.json",
+            "--go-package",
+            "pkg",
+        ][..],
+        &[
+            "build",
+            "--manifest",
+            "cairn.manifest.json",
+            "--entry",
+            "unknown_entry",
+        ][..],
+        &["build", "spec/proto.ca", "--entry", "proto_entry"][..],
+    ] {
+        let res = run_cairnc(root, bad_args, None, None);
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "args={bad_args:?} stdout={} stderr={}",
+            stdout_str(&res),
+            stderr_str(&res)
+        );
+    }
+}

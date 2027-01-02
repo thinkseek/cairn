@@ -1,5 +1,6 @@
 {
   "id": 42,
+  "owner_judged": true,
   "title": "Wave 9 042 [proof+cli]: Declarative `cairnc build --manifest` with atomic in-tree target sync and optional manifest sources/go_package",
   "feature": "cap-cairn-compiler",
   "files": [
