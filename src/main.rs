@@ -1,5 +1,5 @@
 //! `cairnc` CLI:
-//!   cairnc lint <file.ca...> [--json]
+//!   cairnc lint <file.ca...> [--manifest <cairn.manifest.json>] [--json]
 //!   cairnc check <file.ca...> [--json]
 //!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]
 //!   cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
@@ -25,8 +25,9 @@ use cairn::json::Json;
 use cairn::parser::parse_contract_unit;
 use cairn::proof::{
     ManifestVerifyReport, PROOF_SCHEMA, ProofStatus, ProofSummary, TargetArtifactOverrides,
-    parse_proof, protocols_json, summarize_proof_with_options, verify_manifest,
-    verify_proof_with_options, verify_self_bootstrap,
+    parse_proof, protocols_json, read_manifest, resolve_manifest_entry_sources,
+    summarize_proof_with_options, verify_manifest, verify_proof_with_options,
+    verify_self_bootstrap,
 };
 use cairn::sha256::sha256_hex;
 use cairn::smt::{
@@ -118,6 +119,7 @@ pub enum Command {
     Lint {
         files: Vec<PathBuf>,
         contracts: Vec<PathBuf>,
+        manifest: Option<PathBuf>,
         json: bool,
         check_total_rules: bool,
         check_contract_strength: bool,
@@ -430,8 +432,16 @@ fn format_manifest_report_human(report: &ManifestVerifyReport, summary: bool) ->
         "cairnc proof"
     };
     let status = if report.ok { "VALID" } else { "FAILED" };
+    let proto_summary = if report.protocols_total > 0 {
+        format!(
+            ", protocols={} (inductive={}/{})",
+            report.protocols_total, report.protocols_inductive, report.protocols_total
+        )
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "{tag}: {status} (schema={}, verified={}/{}, failed={}, cases={})",
+        "{tag}: {status} (schema={}, verified={}/{}, failed={}, cases={}{proto_summary})",
         report.schema, report.verified, report.total, report.failed, report.verified_cases
     );
     if summary || !report.ok {
@@ -442,8 +452,16 @@ fn format_manifest_report_human(report: &ManifestVerifyReport, summary: bool) ->
                 .as_deref()
                 .map(|s| if s.len() > 12 { &s[..12] } else { s })
                 .unwrap_or("none");
+            let row_proto = if r.protocols_total > 0 {
+                format!(
+                    ", protocols={} (inductive={}/{})",
+                    r.protocols_total, r.protocols_inductive, r.protocols_total
+                )
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "\n  [{mark}] {} ({}, ir={}): {}",
+                "\n  [{mark}] {} ({}, ir={}{row_proto}): {}",
                 r.name, r.status, ir, r.message
             ));
         }
@@ -722,7 +740,7 @@ fn parse_self_verify_args(args: &[String], mut json: bool) -> Result<Command, Cl
 
 fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Command, CliError> {
     let (mut files, mut extern_inputs, mut contracts) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut out_dir, mut lock_path) = (None, None);
+    let (mut out_dir, mut lock_path, mut manifest) = (None, None, None);
     let mut extern_policy = ExternPolicy::RequireReal;
     let mut emit_targets = EmitTargets::default();
     let mut fast = false;
@@ -755,6 +773,14 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         } else if let Some(v) = take_or_eq(args, &mut i, "--contract", "a contract file path")? {
             validate_safe_path(&v, "--contract").map_err(CliError::usage)?;
             contracts.push(v);
+        } else if cmd == "lint"
+            && let Some(v) = take_or_eq(args, &mut i, "--manifest", "a manifest file path")?
+        {
+            if manifest.is_some() {
+                return Err(CliError::usage("duplicate --manifest flag"));
+            }
+            validate_safe_path(&v, "--manifest").map_err(CliError::usage)?;
+            manifest = Some(v);
         } else if build_flags && arg == "--allow-extern-stubs" {
             extern_policy = ExternPolicy::AllowStubs;
         } else if cmd == "verify"
@@ -806,7 +832,12 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         }
         i += 1;
     }
-    if files.is_empty() && (cmd != "lint" || contracts.is_empty()) {
+    if manifest.is_some() && (!files.is_empty() || !contracts.is_empty()) {
+        return Err(CliError::usage(
+            "--manifest cannot be combined with positional `.ca` files or --contract flags",
+        ));
+    }
+    if manifest.is_none() && files.is_empty() && (cmd != "lint" || contracts.is_empty()) {
         return Err(CliError::usage(format!(
             "no `.ca` input files provided\n{}",
             usage()
@@ -825,6 +856,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         "lint" => Command::Lint {
             files,
             contracts,
+            manifest,
             json,
             check_total_rules,
             check_contract_strength,
@@ -1294,6 +1326,58 @@ fn load_proof_for_diff(path: &Path) -> Result<cairn::proof::ProofChain, CliError
     Ok(proof)
 }
 
+fn lint_manifest(
+    manifest_path: &Path,
+    check_total_rules: bool,
+    check_contract_strength: bool,
+) -> Result<Vec<LintWarning>, CliError> {
+    let manifest =
+        read_manifest(manifest_path).map_err(|e| CliError::new(CliErrorKind::Check, e))?;
+    let entries = manifest.entries;
+    let results: Vec<(String, Result<Vec<LintWarning>, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                scope.spawn(move || {
+                    let res = (|| -> Result<Vec<LintWarning>, String> {
+                        let (sources, contracts) = resolve_manifest_entry_sources(entry)?;
+                        lint(&sources, check_total_rules, check_contract_strength, &contracts)
+                            .map_err(|e| e.message)
+                    })();
+                    (entry.name.clone(), res)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("manifest lint worker panicked"))
+            .collect()
+    });
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    for (name, res) in results {
+        match res {
+            Ok(ws) => warnings.extend(ws.into_iter().map(|w| LintWarning {
+                op: format!("{name}:{}", w.op),
+                code: w.code,
+                message: w.message,
+            })),
+            Err(e) => errors.push((name, e)),
+        }
+    }
+    warnings.sort_by(|a, b| (&a.op, a.code, &a.message).cmp(&(&b.op, b.code, &b.message)));
+    errors.sort_by(|a, b| a.0.cmp(&b.0));
+    if !errors.is_empty() {
+        let msg = errors
+            .into_iter()
+            .map(|(name, e)| format!("manifest entry `{name}`: {e}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(CliError::new(CliErrorKind::Check, msg));
+    }
+    Ok(warnings)
+}
+
 fn report_lint(warnings: Vec<LintWarning>, json: bool) -> ExitStatus {
     let ok = warnings.is_empty();
     if json {
@@ -1660,16 +1744,23 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
         Command::Lint {
             files,
             contracts,
+            manifest,
             check_total_rules,
             check_contract_strength,
             ..
-        } => lint(
-            &files,
-            check_total_rules,
-            check_contract_strength,
-            &contracts,
-        )
-        .map(ExecOutcome::Lint),
+        } => match manifest {
+            Some(manifest_path) => {
+                lint_manifest(&manifest_path, check_total_rules, check_contract_strength)
+                    .map(ExecOutcome::Lint)
+            }
+            None => lint(
+                &files,
+                check_total_rules,
+                check_contract_strength,
+                &contracts,
+            )
+            .map(ExecOutcome::Lint),
+        },
         Command::Check {
             files, contracts, ..
         } => {
@@ -2067,7 +2158,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint [<file.ca...> | --contract <file.ca>] [--contract <file.ca>] [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h | --version | -V".to_string()
+    "usage:\n  cairnc lint [<file.ca...> | --contract <file.ca>] [--contract <file.ca>] [--manifest <cairn.manifest.json>] [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h | --version | -V".to_string()
 }
 
 #[cfg(test)]
@@ -2113,6 +2204,7 @@ mod tests {
             Command::Lint {
                 files: vec!["a.ca".into(), "b.ca".into()],
                 contracts: vec![],
+                manifest: None,
                 json: false,
                 check_total_rules: false,
                 check_contract_strength: false
@@ -2123,6 +2215,7 @@ mod tests {
             Command::Lint {
                 files: vec!["a.ca".into()],
                 contracts: vec![],
+                manifest: None,
                 json: true,
                 check_total_rules: false,
                 check_contract_strength: false

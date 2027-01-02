@@ -2698,6 +2698,8 @@ pub struct ManifestEntryResult {
     pub status: String,
     pub verified_cases: Option<u64>,
     pub ir_sha256: Option<String>,
+    pub protocols_total: usize,
+    pub protocols_inductive: usize,
     pub message: String,
 }
 
@@ -2709,6 +2711,8 @@ pub struct ManifestVerifyReport {
     pub verified: usize,
     pub failed: usize,
     pub verified_cases: u64,
+    pub protocols_total: usize,
+    pub protocols_inductive: usize,
     pub results: Vec<ManifestEntryResult>,
 }
 
@@ -2733,6 +2737,8 @@ impl ManifestVerifyReport {
                 if let Some(ir) = &r.ir_sha256 {
                     fields.push(("ir_sha256".to_owned(), Json::String(ir.clone())));
                 }
+                fields.push(("protocols_total".to_owned(), jnum(r.protocols_total as u64)));
+                fields.push(("protocols_inductive".to_owned(), jnum(r.protocols_inductive as u64)));
                 fields.push(("message".to_owned(), Json::String(r.message.clone())));
                 Json::Object(fields)
             })
@@ -2744,6 +2750,8 @@ impl ManifestVerifyReport {
             ("verified".to_owned(), jnum(self.verified as u64)),
             ("failed".to_owned(), jnum(self.failed as u64)),
             ("verified_cases".to_owned(), jnum(self.verified_cases)),
+            ("protocols_total".to_owned(), jnum(self.protocols_total as u64)),
+            ("protocols_inductive".to_owned(), jnum(self.protocols_inductive as u64)),
             ("results".to_owned(), Json::Array(rows)),
         ])
         .to_json()
@@ -2914,20 +2922,107 @@ pub fn parse_manifest(text: &str, manifest_path: &Path) -> Result<ProofManifest,
     Ok(ProofManifest { entries })
 }
 
+pub fn read_manifest(manifest_path: &Path) -> Result<ProofManifest, String> {
+    let bytes = match read_regular_bytes(manifest_path, MAX_PROOF_INPUT_BYTES)? {
+        Ok(b) => b,
+        Err(status) => return Err(format_proof_status_error(status, "manifest")),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("manifest `{}` is not valid UTF-8: {e}", manifest_path.display()))?;
+    parse_manifest(&text, manifest_path)
+}
+
+pub fn resolve_manifest_entry_sources(
+    entry: &ManifestEntry,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    let bytes = match read_regular_bytes(&entry.proof, MAX_PROOF_INPUT_BYTES)? {
+        Ok(b) => b,
+        Err(status) => return Err(format_proof_status_error(status, "proof")),
+    };
+    if let Some(pin) = &entry.proof_sha256 {
+        let got = sha256_hex(&bytes);
+        if &got != pin {
+            return Err(format!(
+                "manifest entry `{}` proof digest mismatch: expected {pin}, got {got}",
+                entry.name
+            ));
+        }
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("manifest entry `{}` proof is not valid UTF-8: {e}", entry.name))?;
+    let chain = parse_proof(&text)
+        .map_err(|reason| format!("manifest entry `{}` proof malformed: {reason}", entry.name))?;
+    let root = fs::canonicalize(&entry.source_root).map_err(|e| {
+        format!(
+            "manifest entry `{}` resolve source_root `{}`: {e}",
+            entry.name,
+            entry.source_root.display()
+        )
+    })?;
+    let resolve = |items: &[(String, String)], kind: &str| -> Result<Vec<PathBuf>, String> {
+        let mut out = Vec::with_capacity(items.len());
+        for (rel, _) in items {
+            let full = entry.source_root.join(rel);
+            let meta = fs::symlink_metadata(&full)
+                .map_err(|e| format!("manifest entry `{}` {kind} `{rel}`: {e}", entry.name))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "manifest entry `{}` {kind} `{rel}` refuses symlink",
+                    entry.name
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "manifest entry `{}` {kind} `{rel}` is not a regular file",
+                    entry.name
+                ));
+            }
+            let canon = fs::canonicalize(&full)
+                .map_err(|e| format!("manifest entry `{}` resolve {kind} `{rel}`: {e}", entry.name))?;
+            if !canon.starts_with(&root) {
+                return Err(format!(
+                    "manifest entry `{}` {kind} `{rel}` escapes source_root `{}`",
+                    entry.name,
+                    entry.source_root.display()
+                ));
+            }
+            out.push(full);
+        }
+        Ok(out)
+    };
+    let sources = resolve(&chain.sources, "source")?;
+    let contracts = resolve(&chain.contracts, "contract")?;
+    Ok((sources, contracts))
+}
+
 fn manifest_entry_result(
     name: String,
     res: Result<(ProofStatus, Option<ProofChain>), String>,
 ) -> ManifestEntryResult {
+    let counts = |chain: Option<&ProofChain>| -> (usize, usize) {
+        chain.map_or((0, 0), |c| {
+            (
+                c.protocols.len(),
+                c.protocols.iter().filter(|p| p.inductive).count(),
+            )
+        })
+    };
     match res {
-        Ok((ProofStatus::Valid { verified_cases, canonical_ir_sha256 }, _)) => ManifestEntryResult {
-            name,
-            ok: true,
-            status: "valid".to_owned(),
-            verified_cases: Some(verified_cases),
-            ir_sha256: Some(canonical_ir_sha256),
-            message: format!("valid ({verified_cases} cases)"),
-        },
+        Ok((ProofStatus::Valid { verified_cases, canonical_ir_sha256 }, chain)) => {
+            let (protocols_total, protocols_inductive) = counts(chain.as_ref());
+            ManifestEntryResult {
+                name,
+                ok: true,
+                status: "valid".to_owned(),
+                verified_cases: Some(verified_cases),
+                ir_sha256: Some(canonical_ir_sha256),
+                protocols_total,
+                protocols_inductive,
+                message: format!("valid ({verified_cases} cases)"),
+            }
+        }
         Ok((st, chain)) => {
+            let (protocols_total, protocols_inductive) = counts(chain.as_ref());
             let status = match &st {
                 ProofStatus::MissingArtifact { .. } => "missing_artifact",
                 ProofStatus::DigestMismatch { .. } => "digest_mismatch",
@@ -2940,6 +3035,8 @@ fn manifest_entry_result(
                 status: status.to_owned(),
                 verified_cases: chain.as_ref().map(|c| c.verified_cases),
                 ir_sha256: chain.map(|c| c.canonical_ir_sha256),
+                protocols_total,
+                protocols_inductive,
                 message: format_proof_status_error(st, "proof"),
             }
         }
@@ -2949,6 +3046,8 @@ fn manifest_entry_result(
             status: "error".to_owned(),
             verified_cases: None,
             ir_sha256: None,
+            protocols_total: 0,
+            protocols_inductive: 0,
             message,
         },
     }
@@ -2959,13 +3058,7 @@ pub fn verify_manifest(
     require_real_externs: bool,
     strict_targets: bool,
 ) -> Result<ManifestVerifyReport, String> {
-    let bytes = match read_regular_bytes(manifest_path, MAX_PROOF_INPUT_BYTES)? {
-        Ok(b) => b,
-        Err(status) => return Err(format_proof_status_error(status, "manifest")),
-    };
-    let text = String::from_utf8(bytes)
-        .map_err(|e| format!("manifest `{}` is not valid UTF-8: {e}", manifest_path.display()))?;
-    let manifest = parse_manifest(&text, manifest_path)?;
+    let manifest = read_manifest(manifest_path)?;
     let mut results: Vec<ManifestEntryResult> = std::thread::scope(|scope| {
         let handles: Vec<_> = manifest
             .entries
@@ -3003,6 +3096,8 @@ pub fn verify_manifest(
         .filter(|r| r.ok)
         .filter_map(|r| r.verified_cases)
         .fold(0u64, u64::saturating_add);
+    let protocols_total = results.iter().map(|r| r.protocols_total).sum();
+    let protocols_inductive = results.iter().map(|r| r.protocols_inductive).sum();
     Ok(ManifestVerifyReport {
         schema: PROOF_MANIFEST_SCHEMA,
         ok: verified == total,
@@ -3010,6 +3105,8 @@ pub fn verify_manifest(
         verified,
         failed: total - verified,
         verified_cases,
+        protocols_total,
+        protocols_inductive,
         results,
     })
 }
