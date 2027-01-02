@@ -1497,3 +1497,186 @@ op inc1(x: i32) -> i32
         assert_eq!(sym_res.status.code(), Some(5));
     }
 }
+
+#[test]
+fn lint_manifest_parallel_total_rules_and_protocol_counts() {
+    let tmp = TempDir::new("lint_manifest");
+    let root = tmp.path();
+    let spec = root.join("spec");
+    let rust_out = root.join("rust");
+    fs::create_dir_all(&spec).unwrap();
+    fs::create_dir_all(&rust_out).unwrap();
+    let clean_ca = r#"unit clean_k v1
+op flip(x: bool) -> bool
+  budget auto
+  rule when x => out == true
+  rule when !x => out == false
+{
+  return x;
+}
+"#;
+    let proto_ca = r#"unit proto_k v1
+type St = { n: i32 }
+op init_st() -> St
+  budget auto
+{
+  return St { n: 0 };
+}
+op step_st(s: St) -> St
+  budget auto
+{
+  if s.n < 2 {
+    return St { n: s.n + 1 };
+  }
+  return s;
+}
+protocol StProto {
+  state: St
+  init: init_st
+  bound: 2
+  step: step_st
+  invariant safe: state.n >= 0 && state.n <= 2
+}
+"#;
+    let hole_ca = r#"unit hole_k v1
+op hole(x: i32) -> i32
+  budget auto
+  rule when x >= 0 => out >= 0
+{
+  return x;
+}
+"#;
+    fs::write(spec.join("clean.ca"), clean_ca).unwrap();
+    fs::write(spec.join("proto.ca"), proto_ca).unwrap();
+    fs::write(spec.join("hole.ca"), hole_ca).unwrap();
+    for (name, out) in [("clean", "out_clean"), ("proto", "out_proto"), ("hole", "out_hole")] {
+        let build = run_cairnc(
+            &spec,
+            &["build", &format!("{name}.ca"), "--out", out, "--emit-rust", "--fast", "--json"],
+            None,
+            None,
+        );
+        assert_eq!(
+            build.status.code(),
+            Some(0),
+            "build {name} failed: {}",
+            String::from_utf8_lossy(&build.stdout)
+        );
+        fs::copy(
+            spec.join(out).join("cairn.proof.json"),
+            spec.join(format!("{name}.proof.json")),
+        )
+        .unwrap();
+        fs::copy(
+            spec.join(out).join("cairn_verified.rs"),
+            rust_out.join(format!("{name}_verified.rs")),
+        )
+        .unwrap();
+    }
+    let clean_manifest = r#"{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {"name": "z_proto", "proof": "spec/proto.proof.json", "source_root": "spec", "rust": "rust/proto_verified.rs"},
+    {"name": "a_clean", "proof": "spec/clean.proof.json", "source_root": "spec", "rust": "rust/clean_verified.rs"}
+  ]
+}"#;
+    fs::write(root.join("clean.manifest.json"), clean_manifest).unwrap();
+    let lint = run_cairnc(
+        root,
+        &[
+            "lint",
+            "--manifest",
+            "clean.manifest.json",
+            "--check-total-rules",
+            "--check-contract-strength",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        lint.status.code(),
+        Some(0),
+        "clean manifest lint failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
+    let lrep = parse_json(String::from_utf8_lossy(&lint.stdout).trim()).unwrap();
+    assert_eq!(lrep.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(
+        lrep.get("warnings").and_then(Json::as_array).map(|w| w.len()),
+        Some(0)
+    );
+
+    // Protocol-bearing manifest entry surfaces induction counts.
+    let verify = run_cairnc(
+        root,
+        &["proof", "verify", "--manifest", "clean.manifest.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "proof verify manifest failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&verify.stdout),
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let vrep = parse_json(String::from_utf8_lossy(&verify.stdout).trim()).unwrap();
+    assert_eq!(vrep.get("protocols_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(vrep.get("protocols_inductive").and_then(Json::as_u64), Some(1));
+    let rows = vrep.get("results").and_then(Json::as_array).unwrap();
+    assert_eq!(rows[0].get("name").and_then(Json::as_str), Some("a_clean"));
+    assert_eq!(rows[0].get("protocols_total").and_then(Json::as_u64), Some(0));
+    assert_eq!(rows[1].get("name").and_then(Json::as_str), Some("z_proto"));
+    assert_eq!(rows[1].get("protocols_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        rows[1].get("protocols_inductive").and_then(Json::as_u64),
+        Some(1)
+    );
+
+    // Uncovered rule caught through --manifest exits 3 like single-file lint.
+    let hole_manifest = r#"{"schema":"cairn.manifest.v1","entries":[{"name":"hole_entry","proof":"spec/hole.proof.json","source_root":"spec","rust":"rust/hole_verified.rs"}]}"#;
+    fs::write(root.join("hole.manifest.json"), hole_manifest).unwrap();
+    let hole_lint = run_cairnc(
+        root,
+        &["lint", "--manifest", "hole.manifest.json", "--require-total-rules", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(hole_lint.status.code(), Some(3), "{}", String::from_utf8_lossy(&hole_lint.stdout));
+    let hrep = parse_json(String::from_utf8_lossy(&hole_lint.stdout).trim()).unwrap();
+    assert_eq!(hrep.get("ok"), Some(&Json::Bool(false)));
+    let warns = hrep.get("warnings").and_then(Json::as_array).unwrap();
+    assert!(!warns.is_empty());
+    assert!(
+        warns.iter().any(|w| w.get("code").and_then(Json::as_str) == Some("uncovered_rule")
+            && w.get("op").and_then(Json::as_str).is_some_and(|op| op.starts_with("hole_entry:"))),
+        "expected uncovered_rule prefixed by entry name: {}",
+        hrep.to_json()
+    );
+    let single = run_cairnc(
+        &spec,
+        &["lint", "hole.ca", "--check-total-rules", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(single.status.code(), Some(3));
+    let srep = parse_json(String::from_utf8_lossy(&single.stdout).trim()).unwrap();
+    let swarns = srep.get("warnings").and_then(Json::as_array).unwrap();
+    assert_eq!(swarns[0].get("code").and_then(Json::as_str), Some("uncovered_rule"));
+
+    // Mixing --manifest with positional files or --contract is a usage error (exit 2).
+    for args in [
+        vec!["lint", "--manifest", "clean.manifest.json", "spec/clean.ca"],
+        vec!["lint", "--manifest", "clean.manifest.json", "--contract", "spec/clean.ca"],
+    ] {
+        let bad = run_cairnc(root, &args, None, None);
+        assert_eq!(bad.status.code(), Some(2), "args={args:?}");
+        assert!(
+            String::from_utf8_lossy(&bad.stderr).contains("--manifest cannot be combined"),
+            "args={args:?}: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+    }
+}

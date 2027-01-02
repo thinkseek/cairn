@@ -1281,3 +1281,87 @@ fn proof_summary_manifest_contract_and_mutually_exclusive_flags() {
         assert_eq!(res.status.code(), Some(2), "args={bad_args:?} stderr={}", stderr_str(&res));
     }
 }
+
+#[test]
+fn proof_summary_manifest_reports_protocol_induction_counts() {
+    let tmp = TempDir::new("summary_manifest_proto");
+    let root = tmp.path();
+    let spec = root.join("spec");
+    fs::create_dir_all(&spec).unwrap();
+    fs::write(
+        spec.join("proto.ca"),
+        r#"unit sum_proto v1
+type St = { n: i32 }
+op init_st() -> St
+  budget auto
+{
+  return St { n: 0 };
+}
+op step_st(s: St) -> St
+  budget auto
+{
+  if s.n < 2 {
+    return St { n: s.n + 1 };
+  }
+  return s;
+}
+protocol SumProto {
+  state: St
+  init: init_st
+  bound: 2
+  step: step_st
+  invariant safe: state.n >= 0 && state.n <= 2
+}
+"#,
+    )
+    .unwrap();
+    let build = run_cairnc(
+        &spec,
+        &["build", "proto.ca", "--out", "out", "--emit-rust", "--fast", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(build.status.code(), Some(0), "{}", stdout_str(&build));
+    fs::copy(
+        spec.join("out/cairn.proof.json"),
+        spec.join("proto.proof.json"),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("rust")).unwrap();
+    fs::copy(
+        spec.join("out/cairn_verified.rs"),
+        root.join("rust/proto_verified.rs"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("cairn.manifest.json"),
+        r#"{"schema":"cairn.manifest.v1","entries":[{"name":"proto_entry","proof":"spec/proto.proof.json","source_root":"spec","rust":"rust/proto_verified.rs"}]}"#,
+    )
+    .unwrap();
+    let json_out = run_cairnc(
+        root,
+        &["proof", "summary", "--manifest", "cairn.manifest.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(json_out.status.code(), Some(0), "{}", stdout_str(&json_out));
+    let rep = parse_json(stdout_str(&json_out).trim()).unwrap();
+    assert_eq!(rep.get("protocols_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(rep.get("protocols_inductive").and_then(Json::as_u64), Some(1));
+    let rows = rep.get("results").and_then(Json::as_array).unwrap();
+    assert_eq!(rows[0].get("name").and_then(Json::as_str), Some("proto_entry"));
+    assert_eq!(rows[0].get("protocols_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(rows[0].get("protocols_inductive").and_then(Json::as_u64), Some(1));
+    let human_out = run_cairnc(
+        root,
+        &["proof", "summary", "--manifest", "cairn.manifest.json"],
+        None,
+        None,
+    );
+    assert_eq!(human_out.status.code(), Some(0), "{}", stderr_str(&human_out));
+    let human = stdout_str(&human_out);
+    assert!(
+        human.contains("protocols=1 (inductive=1/1)") && human.contains("proto_entry"),
+        "expected protocol counts in human summary: {human}"
+    );
+}
