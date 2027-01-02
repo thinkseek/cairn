@@ -499,3 +499,131 @@ for a, b in [
         );
     }
 }
+
+#[test]
+fn hex_literals_and_unsigned_i64_builtins_smt_protocol_and_polyglot() {
+    let src = r#"unit unsigned64 v1
+
+type UState = { seq: i64, cap: i64 }
+
+op u_cmp_mask(a: i64, b: i64) -> i32
+  budget auto
+  rule when a == b => out == 10
+  rule when i64_ult(a, b) => out == 3
+  rule when i64_ugt(a, b) => out == 12
+{
+  let lt = i64_ult(a, b);
+  let le = i64_ule(a, b);
+  let gt = i64_ugt(a, b);
+  let ge = i64_uge(a, b);
+  let mut mask: i32 = 0x0;
+  if lt { mask = mask + 0x1; }
+  if le { mask = mask + 0x2; }
+  if gt { mask = mask + 0x4; }
+  if ge { mask = mask + 0x8; }
+  return mask;
+}
+
+op u_add_sat_op(a: i64, b: i64) -> i64
+  budget auto
+  rule when a == 0x0i64 => out == b
+  rule when b == 0x0i64 => out == a
+  rule when a == 0xffff_ffff_ffff_ffffi64 => out == 0xffff_ffff_ffff_ffffi64
+  rule when a == 0x8000_0000_0000_0000i64 && b == 0x8000_0000_0000_0000i64 => out == 0xffff_ffff_ffff_ffffi64
+  rule when a == 0x7fff_ffff_ffff_ffffi64 && b == 0x1i64 => out == 0x8000_0000_0000_0000i64
+  rule when true => i64_uge(out, a) && i64_uge(out, b)
+{
+  return i64_uadd_sat(a, b);
+}
+
+op u_sub_sat_op(a: i64, b: i64) -> i64
+  budget auto
+  rule when i64_ult(a, b) => out == 0x0i64
+  rule when a == b => out == 0x0i64
+  rule when a == 0x8000_0000_0000_0000i64 && b == 0x1i64 => out == 0x7fff_ffff_ffff_ffffi64
+  rule when a == 0xffff_ffff_ffff_ffffi64 && b == 0x0i64 => out == 0xffff_ffff_ffff_ffffi64
+  rule when true => i64_ule(out, a)
+{
+  return i64_usub_sat(a, b);
+}
+
+op init_state() -> UState
+  budget auto
+{
+  return UState { seq: 0x7fff_ffff_ffff_fffei64, cap: 0xffff_ffff_ffff_ffffi64 };
+}
+
+op step_bump(s: UState, delta: i64) -> UState
+  budget auto
+{
+  if i64_ule(delta, 0x10i64) {
+    let next = i64_uadd_sat(s.seq, delta);
+    if i64_ule(next, s.cap) {
+      return UState { seq: next, cap: s.cap };
+    }
+  }
+  return s;
+}
+
+op step_rewind(s: UState, delta: i64) -> UState
+  budget auto
+{
+  if i64_ule(delta, 0x2i64) {
+    let next = i64_usub_sat(s.seq, delta);
+    if i64_uge(next, 0x7fff_ffff_ffff_fffei64) {
+      return UState { seq: next, cap: s.cap };
+    }
+  }
+  return s;
+}
+
+protocol UnsignedCounter {
+  state: UState
+  init: init_state
+  bound: 3
+  step: step_bump
+  step: step_rewind
+  invariant bounded_high: i64_uge(state.seq, 0x7fff_ffff_ffff_fffei64) && i64_ule(state.seq, state.cap) && state.cap == 0xffff_ffff_ffff_ffffi64
+}
+"#;
+    let tmp = TempDir::new("unsigned64_w7");
+    let src_path = tmp.path().join("unsigned64.ca");
+    fs::write(&src_path, src).unwrap();
+    let out_dir = tmp.path().join("out");
+    let unit = parse_unit(src).expect("parse unsigned64");
+    let prog = check_program(vec![unit]).expect("check unsigned64");
+    let targets = EmitTargets {
+        rust: true,
+        go: true,
+        go_package: Some("unsigned64".into()),
+        ts: true,
+        py: true,
+        verify_emitted: true,
+    };
+    let report = verify_and_build_with_targets(
+        &prog,
+        &BuildOptions {
+            out_dir: out_dir.clone(),
+            source_digests: vec![("unsigned64.ca".into(), sha256_hex(src.as_bytes()))],
+            extern_inputs: Vec::new(),
+        },
+        ExternPolicy::RequireReal,
+        &targets,
+    )
+    .expect("unsigned64 SMT + --emit-all --verify-emitted must pass");
+    assert_eq!(report.protocols.len(), 1);
+    assert!(
+        report.protocols[0].inductive,
+        "UnsignedCounter protocol must be inductively proved"
+    );
+    assert!(matches!(
+        verify_proof_with_policy(
+            &report.proof_path,
+            &out_dir,
+            tmp.path(),
+            ExternPolicy::RequireReal,
+        )
+        .expect("proof verify"),
+        ProofStatus::Valid { .. }
+    ));
+}

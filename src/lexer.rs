@@ -149,28 +149,66 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         }
         if b.is_ascii_digit() {
             let start = i;
+            let is_hex = b == b'0'
+                && i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'x' | b'X');
             let mut digits = String::new();
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c.is_ascii_digit() {
-                    digits.push(c as char);
-                    i += 1;
-                    col += 1;
-                } else if c == b'_' {
-                    if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit() {
-                        return Err(format!(
-                            "{line}:{col}: invalid numeric literal underscore placement: `_` must separate two digits"
-                        ));
+            if is_hex {
+                i += 2;
+                col += 2;
+                if i >= bytes.len() || !bytes[i].is_ascii_hexdigit() {
+                    let msg = if bytes.get(i) == Some(&b'_') {
+                        format!(
+                            "{line}:{col}: invalid numeric literal underscore placement: `_` must separate two hex digits"
+                        )
+                    } else {
+                        format!(
+                            "{}:{}: invalid hex literal: expected hex digit after `0x`",
+                            span.line, span.col
+                        )
+                    };
+                    return Err(msg);
+                }
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if c.is_ascii_hexdigit() {
+                        digits.push(c as char);
+                        i += 1;
+                        col += 1;
+                    } else if c == b'_' {
+                        if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_hexdigit() {
+                            return Err(format!(
+                                "{line}:{col}: invalid numeric literal underscore placement: `_` must separate two hex digits"
+                            ));
+                        }
+                        i += 1;
+                        col += 1;
+                    } else {
+                        break;
                     }
-                    i += 1;
-                    col += 1;
-                } else {
-                    break;
+                }
+            } else {
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if c.is_ascii_digit() {
+                        digits.push(c as char);
+                        i += 1;
+                        col += 1;
+                    } else if c == b'_' {
+                        if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit() {
+                            return Err(format!(
+                                "{line}:{col}: invalid numeric literal underscore placement: `_` must separate two digits"
+                            ));
+                        }
+                        i += 1;
+                        col += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
             let raw = &src[start..i];
-            let val: u64 = digits
-                .parse()
+            let val: u64 = u64::from_str_radix(&digits, if is_hex { 16 } else { 10 })
                 .map_err(|_| format!("{}:{}: invalid integer `{raw}`", span.line, span.col))?;
             let is_i64_suffix = i + 3 <= bytes.len()
                 && &bytes[i..i + 3] == b"i64"
@@ -179,8 +217,33 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
             if is_i64_suffix {
                 i += 3;
                 col += 3;
+                if is_hex && val > i64::MAX as u64 {
+                    out.push(Token {
+                        kind: TokenKind::Minus,
+                        span,
+                    });
+                    out.push(Token {
+                        kind: TokenKind::Int64(val.wrapping_neg()),
+                        span,
+                    });
+                } else {
+                    out.push(Token {
+                        kind: TokenKind::Int64(val),
+                        span,
+                    });
+                }
+            } else if is_hex && val > u64::from(u32::MAX) {
+                return Err(format!(
+                    "{}:{}: hex i32 literal `{raw}` exceeds 32-bit range (add `i64` suffix)",
+                    span.line, span.col
+                ));
+            } else if is_hex && val > i32::MAX as u64 {
                 out.push(Token {
-                    kind: TokenKind::Int64(val),
+                    kind: TokenKind::Minus,
+                    span,
+                });
+                out.push(Token {
+                    kind: TokenKind::Int(u64::from((val as u32).wrapping_neg())),
                     span,
                 });
             } else {

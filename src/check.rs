@@ -829,12 +829,14 @@ pub fn is_i64_mul_div_builtin(name: &str) -> bool {
     matches!(name, "i64_mul_div_floor" | "i64_mul_div_ceil")
 }
 
-/// Built-in `i64_min`/`i64_max`/`i64_clamp`/`i64_{add,sub,abs}_sat` and their
-/// `i32` counterparts: `(arity, scalar type)`. Desugared into `Stmt::If` in op
-/// bodies (and shadowable by user-defined ops of the same name).
+/// Built-in `i64_min`/`i64_max`/`i64_clamp`/`i64_{add,sub,abs,uadd,usub}_sat`
+/// and their `i32` counterparts: `(arity, scalar type)`. Desugared into
+/// `Stmt::If` in op bodies (and shadowable by user-defined ops of the same name).
 fn desugared_body_builtin(name: &str) -> Option<(usize, ResolvedType)> {
     match name {
-        "i64_min" | "i64_max" | "i64_add_sat" | "i64_sub_sat" => Some((2, ResolvedType::I64)),
+        "i64_min" | "i64_max" | "i64_add_sat" | "i64_sub_sat" | "i64_uadd_sat" | "i64_usub_sat" => {
+            Some((2, ResolvedType::I64))
+        }
         "i64_clamp" => Some((3, ResolvedType::I64)),
         "i64_abs_sat" => Some((1, ResolvedType::I64)),
         "i32_min" | "i32_max" | "i32_add_sat" | "i32_sub_sat" => Some((2, ResolvedType::I32)),
@@ -842,6 +844,60 @@ fn desugared_body_builtin(name: &str) -> Option<(usize, ResolvedType)> {
         "i32_abs_sat" => Some((1, ResolvedType::I32)),
         _ => None,
     }
+}
+
+/// Built-in unsigned bit-pattern comparison builtins (`(BinOp, arg scalar type)`).
+/// Usable in op bodies, `rule` predicates, `trace when` conditions, and
+/// `protocol` invariants; shadowable by user-defined ops of the same name.
+fn unsigned_cmp_builtin(name: &str) -> Option<(BinOp, ResolvedType)> {
+    match name {
+        "i64_ult" => Some((BinOp::Lt, ResolvedType::I64)),
+        "i64_ule" => Some((BinOp::Le, ResolvedType::I64)),
+        "i64_ugt" => Some((BinOp::Gt, ResolvedType::I64)),
+        "i64_uge" => Some((BinOp::Ge, ResolvedType::I64)),
+        "i32_ult" => Some((BinOp::Lt, ResolvedType::I32)),
+        "i32_ule" => Some((BinOp::Le, ResolvedType::I32)),
+        "i32_ugt" => Some((BinOp::Gt, ResolvedType::I32)),
+        "i32_uge" => Some((BinOp::Ge, ResolvedType::I32)),
+        _ => None,
+    }
+}
+
+/// Lower unsigned two's-complement comparison on `lhs`, `rhs` to pure linear QF_LIA.
+fn build_unsigned_cmp_expr(cmp_op: BinOp, arg_ty: &ResolvedType, lhs: Expr, rhs: Expr) -> Expr {
+    let zero = if matches!(arg_ty, ResolvedType::I32) {
+        Expr::Int(0)
+    } else {
+        Expr::Int64(0)
+    };
+    let bin = |op: BinOp, l: Expr, r: Expr| Expr::Binary {
+        op,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+    };
+    let sign_diff = match cmp_op {
+        BinOp::Lt | BinOp::Le => bin(
+            BinOp::And,
+            bin(BinOp::Ge, lhs.clone(), zero.clone()),
+            bin(BinOp::Lt, rhs.clone(), zero.clone()),
+        ),
+        BinOp::Gt | BinOp::Ge => bin(
+            BinOp::And,
+            bin(BinOp::Lt, lhs.clone(), zero.clone()),
+            bin(BinOp::Ge, rhs.clone(), zero.clone()),
+        ),
+        _ => unreachable!("unsigned comparison op"),
+    };
+    let same_sign = bin(
+        BinOp::Eq,
+        bin(BinOp::Lt, lhs.clone(), zero.clone()),
+        bin(BinOp::Lt, rhs.clone(), zero),
+    );
+    bin(
+        BinOp::Or,
+        sign_diff,
+        bin(BinOp::And, same_sign, bin(cmp_op, lhs, rhs)),
+    )
 }
 
 const C_RESERVED_ORDINARY: &[&str] = &[
@@ -1947,6 +2003,87 @@ fn s_if(cond: Expr, then_body: Vec<Stmt>, else_body: Vec<Stmt>, span: Span) -> S
     }
 }
 
+fn desugar_pred_unsigned_cmps(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    env: &BTreeMap<String, ResolvedType>,
+    expr: &mut Expr,
+    span: Span,
+) -> Result<(), String> {
+    match expr {
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => {}
+        Expr::Unary { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Field { base: inner, .. } => {
+            desugar_pred_unsigned_cmps(prog, unit, env, inner, span)?;
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            desugar_pred_unsigned_cmps(prog, unit, env, lhs, span)?;
+            desugar_pred_unsigned_cmps(prog, unit, env, rhs, span)?;
+        }
+        Expr::StructLit { fields, spread, .. } => {
+            for (_, v) in fields {
+                desugar_pred_unsigned_cmps(prog, unit, env, v, span)?;
+            }
+            if let Some(base) = spread {
+                desugar_pred_unsigned_cmps(prog, unit, env, base, span)?;
+            }
+        }
+        Expr::Call { callee, args } => {
+            for arg in args.iter_mut() {
+                desugar_pred_unsigned_cmps(prog, unit, env, arg, span)?;
+            }
+            if prog.resolve_callee(unit, callee).is_none()
+                && let Some((cmp_op, arg_ty)) = unsigned_cmp_builtin(callee)
+            {
+                if args.len() != 2 {
+                    return Err(format!(
+                        "{}:{}: call to `{callee}` expected 2 args, got {}",
+                        span.line,
+                        span.col,
+                        args.len()
+                    ));
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let at = check_expr_collecting(prog, unit, env, arg, &mut Vec::new())
+                        .map_err(|e| format!("{}:{}: {e}", span.line, span.col))?;
+                    if at != arg_ty {
+                        return Err(format!(
+                            "{}:{}: arg {i} of `{callee}` expected `{}`, got `{}`",
+                            span.line,
+                            span.col,
+                            diag_type(&arg_ty),
+                            diag_type(&at)
+                        ));
+                    }
+                }
+                *expr = build_unsigned_cmp_expr(cmp_op, &arg_ty, args[0].clone(), args[1].clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn desugar_trace_unsigned_cmps(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    env: &BTreeMap<String, ResolvedType>,
+    clauses: &mut [TraceClause],
+) -> Result<(), String> {
+    for clause in clauses {
+        if let TraceClause::When {
+            cond,
+            clauses: inner,
+            span,
+        } = clause
+        {
+            desugar_pred_unsigned_cmps(prog, unit, env, cond, *span)?;
+            desugar_trace_unsigned_cmps(prog, unit, env, inner)?;
+        }
+    }
+    Ok(())
+}
+
 fn desugar_program_if_exprs(prog: &mut ResolvedProgram) -> Result<(), String> {
     for ui in 0..prog.units.len() {
         let unit = prog.units[ui].clone();
@@ -1957,8 +2094,41 @@ fn desugar_program_if_exprs(prog: &mut ResolvedProgram) -> Result<(), String> {
                 let out = d.desugar_block(stmts)?;
                 op.body = OpBody::Native(out);
             }
+            if (!op.rules.is_empty() || !op.traces.is_empty())
+                && let Ok(ret_ty) = prog.resolve_type(&unit, &op.ret)
+            {
+                let mut rule_env = BTreeMap::new();
+                let mut ok = true;
+                for p in &op.params {
+                    if let Ok(pty) = prog.resolve_type(&unit, &p.ty) {
+                        rule_env.insert(p.name.clone(), pty);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    rule_env.insert("out".to_string(), ret_ty);
+                    for r in &mut op.rules {
+                        desugar_pred_unsigned_cmps(prog, &unit, &rule_env, &mut r.when, r.span)?;
+                        desugar_pred_unsigned_cmps(prog, &unit, &rule_env, &mut r.assert, r.span)?;
+                    }
+                    desugar_trace_unsigned_cmps(prog, &unit, &rule_env, &mut op.traces)?;
+                }
+            }
+        }
+        let mut protos = unit.protocols.clone();
+        for proto in &mut protos {
+            if let Ok(state_ty) = prog.resolve_type(&unit, &proto.state_ty) {
+                let mut inv_env = BTreeMap::new();
+                inv_env.insert("state".to_string(), state_ty);
+                for inv in &mut proto.invariants {
+                    desugar_pred_unsigned_cmps(prog, &unit, &inv_env, &mut inv.expr, inv.span)?;
+                }
+            }
         }
         prog.units[ui].ops = ops;
+        prog.units[ui].protocols = protos;
     }
     Ok(())
 }
@@ -2089,15 +2259,65 @@ impl<'a> IfDesugarer<'a> {
             }
             if let Expr::Call { callee, args } = e
                 && self.prog.resolve_callee(self.unit, callee).is_none()
-                && desugared_body_builtin(callee).is_some()
             {
-                let repl = self.hoist_builtin(callee, args, prep)?;
-                *e = repl;
-                return Ok(true);
+                if desugared_body_builtin(callee).is_some() {
+                    let repl = self.hoist_builtin(callee, args, prep)?;
+                    *e = repl;
+                    return Ok(true);
+                }
+                if unsigned_cmp_builtin(callee).is_some() {
+                    let repl = self.hoist_unsigned_cmp(callee, args, prep)?;
+                    *e = repl;
+                    return Ok(true);
+                }
             }
             Ok(false)
         })?;
         Ok(out)
+    }
+
+    fn hoist_unsigned_cmp(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        prep: &mut Vec<Stmt>,
+    ) -> Result<Expr, String> {
+        let span = self.cur_span;
+        let (cmp_op, arg_ty) = unsigned_cmp_builtin(callee).expect("unsigned cmp builtin");
+        if args.len() != 2 {
+            return Err(format!(
+                "{}:{}: call to `{callee}` expected 2 args, got {}",
+                span.line,
+                span.col,
+                args.len()
+            ));
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let at = self.infer_type(arg)?;
+            if at != arg_ty {
+                return Err(format!(
+                    "{}:{}: arg {i} of `{callee}` expected `{}`, got `{}`",
+                    span.line,
+                    span.col,
+                    diag_type(&arg_ty),
+                    diag_type(&at)
+                ));
+            }
+        }
+        let tref = resolved_type_to_type_ref(&arg_ty);
+        let mut temps = Vec::with_capacity(2);
+        for arg in args {
+            let value = self.rewrite_expr(arg, prep)?;
+            let temp = self.fresh_builtin_temp();
+            prep.push(s_let(temp.clone(), tref.clone(), value, span));
+            temps.push(temp);
+        }
+        Ok(build_unsigned_cmp_expr(
+            cmp_op,
+            &arg_ty,
+            Expr::Ident(temps[0].clone()),
+            Expr::Ident(temps[1].clone()),
+        ))
     }
 
     fn fresh_builtin_temp(&mut self) -> String {
@@ -2201,6 +2421,52 @@ impl<'a> IfDesugarer<'a> {
                 cmp(op, &temps[0], &temps[1]),
                 vec![assign(&result, ident(&temps[0]))],
                 vec![assign(&result, ident(&temps[1]))],
+                span,
+            )
+        } else if callee == "i64_uadd_sat" {
+            let (a, b) = (ident(&temps[0]), ident(&temps[1]));
+            let sum = bin(BinOp::Add, a.clone(), b.clone());
+            let u64_max = Expr::Int64(-1);
+            let both_neg = bin(
+                BinOp::And,
+                bin(BinOp::Lt, a.clone(), kconst(0)),
+                bin(BinOp::Lt, b.clone(), kconst(0)),
+            );
+            let both_nonneg = bin(
+                BinOp::And,
+                bin(BinOp::Ge, a, kconst(0)),
+                bin(BinOp::Ge, b, kconst(0)),
+            );
+            let mixed = s_if(
+                bin(BinOp::Ge, sum.clone(), kconst(0)),
+                vec![assign(&result, u64_max.clone())],
+                vec![assign(&result, sum.clone())],
+                span,
+            );
+            let nonneg_or_mixed = s_if(
+                both_nonneg,
+                vec![assign(&result, sum)],
+                vec![mixed],
+                span,
+            );
+            s_if(
+                both_neg,
+                vec![assign(&result, u64_max)],
+                vec![nonneg_or_mixed],
+                span,
+            )
+        } else if callee == "i64_usub_sat" {
+            let (a, b) = (ident(&temps[0]), ident(&temps[1]));
+            let cond_lt = build_unsigned_cmp_expr(
+                BinOp::Lt,
+                &ResolvedType::I64,
+                a.clone(),
+                b.clone(),
+            );
+            s_if(
+                cond_lt,
+                vec![assign(&result, kconst(0))],
+                vec![assign(&result, bin(BinOp::Sub, a, b))],
                 span,
             )
         } else if callee.ends_with("_add_sat") || callee.ends_with("_sub_sat") {
@@ -3576,6 +3842,27 @@ fn check_expr_collecting(
                 }
                 return Ok(ty);
             }
+            if prog.resolve_callee(unit, callee).is_none()
+                && let Some((_, arg_ty)) = unsigned_cmp_builtin(callee)
+            {
+                if args.len() != 2 {
+                    return Err(format!(
+                        "call to `{callee}` expected 2 args, got {}",
+                        args.len()
+                    ));
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let at = check_expr_collecting(prog, unit, env, arg, callees)?;
+                    if at != arg_ty {
+                        return Err(format!(
+                            "arg {i} of `{callee}` expected `{}`, got `{}`",
+                            diag_type(&arg_ty),
+                            diag_type(&at)
+                        ));
+                    }
+                }
+                return Ok(ResolvedType::Bool);
+            }
             if prog.resolve_callee(unit, callee).is_none() && is_i64_mul_div_builtin(callee) {
                 if args.len() != 3 {
                     return Err(format!(
@@ -4134,6 +4421,11 @@ pub(crate) fn resolve_nonscalar_expr_type<'a>(
         Expr::Ident(name) => lookup(name).cloned(),
         Expr::StructLit { name, .. } => prog.resolve_type(unit, &TypeRef::Named(name.clone())).ok(),
         Expr::Call { callee, .. } => {
+            if prog.resolve_callee(unit, callee).is_none()
+                && unsigned_cmp_builtin(callee).is_some()
+            {
+                return Some(ResolvedType::Bool);
+            }
             if prog.resolve_callee(unit, callee).is_none() && is_i64_mul_div_builtin(callee) {
                 return Some(ResolvedType::I64);
             }

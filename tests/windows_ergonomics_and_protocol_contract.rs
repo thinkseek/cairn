@@ -1349,3 +1349,142 @@ op f() -> i32
         );
     }
 }
+
+#[test]
+fn hex_literals_and_i32_unsigned_cmp_diagnostics_and_shadowing() {
+    let valid_src = r#"unit hex_u32 v1
+
+op u32_order(a: i32, b: i32) -> i32
+  budget auto
+  rule when i32_ult(a, b) => out == -0x1
+  rule when a == b => out == 0x0
+  rule when i32_ugt(a, b) => out == 0x1
+{
+  if i32_ult(a, b) {
+    return 0xffff_ffff;
+  }
+  if i32_ule(a, b) && i32_uge(a, b) {
+    return 0x0;
+  }
+  return 0x1;
+}
+
+op hex_corners() -> i32
+  budget auto
+  rule when true => out == 0x0 && i32_ult(0x7fff_ffff, 0x8000_0000) && i32_ult(0x8000_0000, 0xffff_ffff) && 0xFF_FF == 65535 && -0x8000_0000 == 0x8000_0000
+{
+  let lo: i32 = 0x7fff_ffff;
+  let mid: i32 = 0x8000_0000;
+  let hi: i32 = 0xffff_ffff;
+  if i32_ult(lo, mid) && i32_ult(mid, hi) && i32_ugt(hi, lo) {
+    return 0x0;
+  }
+  return 0x1;
+}
+"#;
+    let dir = TempDir::new("hex_u32_diag");
+    fs::write(dir.path().join("hex_u32.ca"), valid_src).unwrap();
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "hex_u32.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build, "hex + i32 unsigned cmp fast build");
+
+    // User-defined op shadowing of unsigned comparison and uadd_sat builtins.
+    let shadow_src = r#"unit shadow_u v1
+op i32_ult(a: i32, b: i32) -> bool
+  budget auto
+{
+  return a == b;
+}
+op i64_uadd_sat(a: i64, b: i64) -> i64
+  budget auto
+{
+  return a;
+}
+op caller(x: i32, y: i64) -> i64
+  budget auto
+  rule when x == 0 => out == y
+{
+  if i32_ult(x, 0) {
+    return i64_uadd_sat(y, 1i64);
+  }
+  return 0i64;
+}
+"#;
+    let u = parse_unit(shadow_src).expect("parse shadow");
+    let p = check_program(vec![u]).expect("user op shadowing must succeed");
+    let solver = find_smt_solver().expect("z3 required");
+    verify_program_smt(&p, &solver).expect("shadowed op SMT must pass");
+
+    // Body-only rejection for i64_uadd_sat / i64_usub_sat in rules.
+    for builtin in ["i64_uadd_sat", "i64_usub_sat"] {
+        let bad_rule = format!(
+            r#"unit bad_r v1
+op f(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == {builtin}(a, b)
+{{
+  return a;
+}}
+"#
+        );
+        let err = check_program(vec![parse_unit(&bad_rule).unwrap()])
+            .expect_err("unsigned sat in rule must fail");
+        assert!(
+            err.contains(builtin) && err.contains("only supported inside op bodies"),
+            "unexpected error for {builtin}: {err}"
+        );
+    }
+
+    // Wrong arity / type diagnostics for unsigned cmp builtins in body & rule.
+    for (label, snippet, needle) in [
+        (
+            "wrong_arity_rule",
+            "unit e1 v1\nop f(a: i64) -> bool budget auto rule when i64_ult(a) => out == true { return true; }\n",
+            "expected 2 args",
+        ),
+        (
+            "wrong_type_rule",
+            "unit e2 v1\nop f(a: i32, b: i32) -> bool budget auto rule when i64_ult(a, b) => out == true { return true; }\n",
+            "expected `I64`, got `I32`",
+        ),
+        (
+            "wrong_type_body",
+            "unit e3 v1\nop f(a: i64, b: i64) -> bool budget auto { return i32_ult(a, b); }\n",
+            "expected `I32`, got `I64`",
+        ),
+    ] {
+        let err = check_program(vec![parse_unit(snippet).unwrap()])
+            .expect_err(&format!("{label} must fail"));
+        assert!(err.contains(needle), "{label}: {err}");
+    }
+
+    // Malformed hex literals rejected with line:col errors.
+    for (bad_lit, needle) in [
+        ("0x", "invalid hex literal"),
+        ("0X", "invalid hex literal"),
+        ("0x_1", "invalid numeric literal underscore placement"),
+        ("0x1_", "invalid numeric literal underscore placement"),
+        ("0x1__2", "invalid numeric literal underscore placement"),
+        ("0x1_i64", "invalid numeric literal underscore placement"),
+        ("0x1_0000_0000", "exceeds 32-bit range"),
+        ("0x1_0000_0000_0000_0000i64", "invalid integer"),
+    ] {
+        let src = format!("unit bh v1\nop f() -> i32 budget auto {{ return {bad_lit}; }}\n");
+        let err = parse_unit(&src).expect_err(&format!("{bad_lit} must fail"));
+        assert!(
+            err.contains("2:") && err.contains(needle),
+            "bad_lit={bad_lit}: {err}"
+        );
+    }
+}
