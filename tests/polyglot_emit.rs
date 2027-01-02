@@ -1278,3 +1278,86 @@ op div32(x: i32) -> i32
         assert!(err.contains("DIFFERENTIAL ORACLE FAILED") && err.contains("backend: py"));
     }
 }
+
+#[test]
+fn go_emit_operator_spacing_is_gofmt_exact() {
+    let src = r#"unit gofmt_spacing v1
+
+type Pair = { sum: i64, prod: i64 }
+
+op helper2(x: i64, y: i64) -> i64
+  budget auto
+{
+  return x + y;
+}
+
+op helper1(x: i64) -> i64
+  budget auto
+{
+  return x;
+}
+
+op helper_bool(ok: bool, x: i64) -> i64
+  budget auto
+{
+  if ok { return x; }
+  return 0i64;
+}
+
+op spacing_cases(a: i64, b: i64, c: i64, d: i32, e: i32) -> Pair
+  budget auto
+{
+  let div64: i64 = (9223372036854775807i64 - a) / 1000i64;
+  let rem32: i32 = (d + e) % (e + 1);
+  let nested: i64 = helper2(a + b, c * a);
+  let grouped: i64 = helper2((a + b) * c, helper1(a - b));
+  let unary_sub: i64 = helper2(a - -b, a + -b);
+  let bool_arg: i64 = helper_bool(a == b && c < a, a + b);
+  let top_grouped: i64 = (a + b) * c;
+  let single_call: i64 = helper1(a + b);
+  if (a + b) * c == div64 {
+    return Pair { sum: nested + grouped + unary_sub + bool_arg + i64(rem32), prod: top_grouped + single_call };
+  }
+  return Pair { sum: div64 + i64(rem32), prod: nested + grouped + unary_sub + bool_arg + top_grouped + single_call };
+}
+"#;
+    let prog = check_program(vec![parse_unit(src).expect("parse")]).expect("check");
+    let go_src = cairn::go_emit::emit_go_module(&prog, "spacing").expect("emit go");
+    assert!(
+        go_src.contains("cairnI64Div(int64(9223372036854775807)-a, int64(1000))"),
+        "expected gofmt-exact tight subtraction in cairnI64Div:\n{go_src}"
+    );
+    assert!(
+        go_src.contains("cairnI32Rem(d+e, e+int32(1))"),
+        "expected gofmt-exact tight addition in cairnI32Rem:\n{go_src}"
+    );
+    assert!(
+        go_src.contains("a - -b"),
+        "must preserve space before unary minus:\n{go_src}"
+    );
+    assert!(
+        go_src.contains("(a+b)*c"),
+        "expected tight grouped mul inside multi-arg call / comparison:\n{go_src}"
+    );
+    assert!(
+        go_src.contains("a == b && c < a"),
+        "comparison/logical operators stay spaced:\n{go_src}"
+    );
+    if let Ok(mut child) = Command::new("gofmt")
+        .arg("-d")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(go_src.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "gofmt failed: {:?}", out);
+        assert!(
+            out.stdout.is_empty(),
+            "gofmt -d must be empty, got:\n{}\nsource:\n{go_src}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

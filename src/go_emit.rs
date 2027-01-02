@@ -21,7 +21,6 @@ const PREC_TOP: u8 = 0;
 const PREC_OR: u8 = 1;
 const PREC_AND: u8 = 2;
 const PREC_CMP: u8 = 3;
-const PREC_CMP_RHS: u8 = 4;
 const PREC_ADD: u8 = 5;
 const PREC_MUL: u8 = 6;
 const PREC_UNARY: u8 = 7;
@@ -737,7 +736,7 @@ impl GoFnGen<'_> {
                         .resolve_type(self.unit, ty)
                         .expect("checked let type");
                     let init_val = if init_live {
-                        Some(self.emit_expr(expr, locals, PREC_TOP, false))
+                        Some(self.emit_expr(expr, locals, PREC_TOP, false, false))
                     } else {
                         None
                     };
@@ -756,7 +755,7 @@ impl GoFnGen<'_> {
                     if !live {
                         continue;
                     }
-                    let val = self.emit_expr(expr, locals, PREC_TOP, false);
+                    let val = self.emit_expr(expr, locals, PREC_TOP, false, false);
                     let _ = writeln!(out, "{pad}{name} = {val}");
                 }
                 (Stmt::Repeat { count, body, .. }, StmtLiveness::Repeat { body: body_live }) => {
@@ -791,7 +790,7 @@ impl GoFnGen<'_> {
                     let mut cur_else_live = else_block;
                     let mut first = true;
                     loop {
-                        let c = self.emit_expr(cur_cond, locals, PREC_TOP, true);
+                        let c = self.emit_expr(cur_cond, locals, PREC_TOP, true, false);
                         if first {
                             let _ = writeln!(out, "{pad}if {c} {{");
                             first = false;
@@ -856,7 +855,7 @@ impl GoFnGen<'_> {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
                             .expect("checked match scrutinee is enum");
-                    let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false);
+                    let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false, false);
                     let _ = writeln!(out, "{pad}switch {sc} {{");
                     let last_idx = arms.len().saturating_sub(1);
                     for (idx, (arm, arm_live)) in arms.iter().zip(arm_lives).enumerate() {
@@ -896,7 +895,7 @@ impl GoFnGen<'_> {
                     let _ = writeln!(out, "{pad}}}");
                 }
                 (Stmt::Return { expr, .. }, StmtLiveness::Return) => {
-                    let val = self.emit_expr(expr, locals, PREC_TOP, false);
+                    let val = self.emit_expr(expr, locals, PREC_TOP, false, false);
                     let _ = writeln!(out, "{pad}return {val}");
                     break;
                 }
@@ -915,6 +914,7 @@ impl GoFnGen<'_> {
         locals: &BTreeMap<String, ResolvedType>,
         parent_prec: u8,
         in_if_cond: bool,
+        tight_ctx: bool,
     ) -> String {
         if let Some(n) = const_i32(expr) {
             return format!("int32({n})");
@@ -945,7 +945,7 @@ impl GoFnGen<'_> {
                 let wrap = PREC_UNARY < parent_prec;
                 let s = format!(
                     "!{}",
-                    self.emit_expr(expr, locals, PREC_ATOM, !wrap && in_if_cond)
+                    self.emit_expr(expr, locals, PREC_ATOM, !wrap && in_if_cond, tight_ctx)
                 );
                 if wrap { format!("({s})") } else { s }
             }
@@ -954,11 +954,14 @@ impl GoFnGen<'_> {
                 expr,
             } => {
                 let wrap = PREC_UNARY < parent_prec;
-                let s = format!("-{}", self.emit_expr(expr, locals, PREC_ATOM, false));
+                let s = format!(
+                    "-{}",
+                    self.emit_expr(expr, locals, PREC_ATOM, false, tight_ctx)
+                );
                 if wrap { format!("({s})") } else { s }
             }
             Expr::Cast { target, expr } => {
-                let inner = self.emit_expr(expr, locals, PREC_TOP, false);
+                let inner = self.emit_expr(expr, locals, PREC_TOP, false, tight_ctx);
                 match target {
                     CastTarget::I64 => format!("int64({inner})"),
                     CastTarget::I32 => format!("int32({inner})"),
@@ -979,8 +982,8 @@ impl GoFnGen<'_> {
                 };
                 format!(
                     "{f}({}, {})",
-                    self.emit_expr(lhs, locals, PREC_TOP, false),
-                    self.emit_expr(rhs, locals, PREC_TOP, false)
+                    self.emit_expr(lhs, locals, PREC_TOP, false, true),
+                    self.emit_expr(rhs, locals, PREC_TOP, false, true)
                 )
             }
             Expr::Binary { op, lhs, rhs } => {
@@ -1000,12 +1003,11 @@ impl GoFnGen<'_> {
                 };
                 let wrap = own < parent_prec;
                 let cc = !wrap && in_if_cond;
-                let lhs_s = self.emit_expr(lhs, locals, lp, cc);
-                let rhs_s = self.emit_expr(rhs, locals, rp, cc);
-                let tight = !wrap
-                    && ((matches!(op, BinOp::Mul) && parent_prec > 0)
-                        || (matches!(op, BinOp::Add | BinOp::Sub)
-                            && matches!(parent_prec, PREC_CMP | PREC_CMP_RHS)))
+                let child_tight = tight_ctx || own == PREC_CMP;
+                let lhs_s = self.emit_expr(lhs, locals, lp, cc, child_tight);
+                let rhs_s = self.emit_expr(rhs, locals, rp, cc, child_tight);
+                let tight = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    && (tight_ctx || (!wrap && matches!(op, BinOp::Mul) && parent_prec > 0))
                     && !(sym == "-" && rhs_s.starts_with('-'));
                 let s = if tight {
                     format!("{lhs_s}{sym}{rhs_s}")
@@ -1015,9 +1017,10 @@ impl GoFnGen<'_> {
                 if wrap { format!("({s})") } else { s }
             }
             Expr::Call { callee, args } => {
+                let arg_tight = tight_ctx || args.len() > 1;
                 let rendered: Vec<String> = args
                     .iter()
-                    .map(|a| self.emit_expr(a, locals, PREC_TOP, false))
+                    .map(|a| self.emit_expr(a, locals, PREC_TOP, false, arg_tight))
                     .collect();
                 if self.prog.resolve_callee(self.unit, callee).is_none() {
                     let f = match callee.as_str() {
@@ -1039,10 +1042,6 @@ impl GoFnGen<'_> {
                     .find(|u| &u.name == owner)
                     .and_then(|u| u.ops.get(*idx))
                     .expect("checked op");
-                let rendered: Vec<String> = args
-                    .iter()
-                    .map(|a| self.emit_expr(a, locals, PREC_TOP, false))
-                    .collect();
                 format!(
                     "{}({})",
                     self.names.op_name(owner, &target.name),
@@ -1070,7 +1069,7 @@ impl GoFnGen<'_> {
                         format!(
                             "{}: {}",
                             field_names[&fd.name],
-                            self.emit_expr(fe, locals, PREC_TOP, false)
+                            self.emit_expr(fe, locals, PREC_TOP, false, false)
                         )
                     })
                     .collect();
@@ -1098,7 +1097,7 @@ impl GoFnGen<'_> {
                     .unwrap_or_else(|| go_field_name(field));
                 format!(
                     "{}.{}",
-                    self.emit_expr(base, locals, PREC_ATOM, in_if_cond),
+                    self.emit_expr(base, locals, PREC_ATOM, in_if_cond, tight_ctx),
                     fname
                 )
             }

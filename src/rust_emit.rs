@@ -1128,6 +1128,43 @@ impl<'a> RustFnGen<'a> {
             .unwrap_or_else(|| rust_variant_base(variant))
     }
 
+    fn emit_and_conds(
+        &self,
+        conds: &[&Expr],
+        locals: &BTreeMap<String, ResolvedType>,
+        in_if_cond: bool,
+    ) -> String {
+        if let [single] = conds {
+            self.emit_expr(single, locals, PREC_TOP, in_if_cond)
+        } else {
+            conds
+                .iter()
+                .map(|c| self.emit_expr(c, locals, PREC_AND, in_if_cond))
+                .collect::<Vec<_>>()
+                .join(" && ")
+        }
+    }
+
+    fn emit_negated_conds(
+        &self,
+        conds: &[&Expr],
+        locals: &BTreeMap<String, ResolvedType>,
+    ) -> String {
+        if let [single] = conds {
+            if let Expr::Unary {
+                op: UnOp::Not,
+                expr: inner,
+            } = single
+            {
+                self.emit_expr(inner, locals, PREC_TOP, false)
+            } else {
+                format!("!{}", self.emit_expr(single, locals, PREC_UNARY, false))
+            }
+        } else {
+            format!("!({})", self.emit_and_conds(conds, locals, false))
+        }
+    }
+
     fn emit_stmts(
         &self,
         out: &mut String,
@@ -1138,7 +1175,7 @@ impl<'a> RustFnGen<'a> {
         liveness: &BlockLiveness,
     ) {
         let pad = "    ".repeat(indent);
-        for (stmt, info) in stmts.iter().zip(&liveness.stmts) {
+        for (stmt_idx, (stmt, info)) in stmts.iter().zip(&liveness.stmts).enumerate() {
             match (stmt, info) {
                 (
                     Stmt::Let { name, ty, expr, .. },
@@ -1212,8 +1249,59 @@ impl<'a> RustFnGen<'a> {
                     let mut cur_then_live = then_block;
                     let mut cur_else_live = else_block;
                     let mut first = true;
+                    let mut folded_return = false;
                     loop {
-                        let c = self.emit_expr(cur_cond, locals, PREC_TOP, true);
+                        let mut conds = vec![cur_cond];
+                        while cur_else.is_empty() {
+                            if let (
+                                [
+                                    Stmt::If {
+                                        cond: ic,
+                                        then_body: it,
+                                        else_body: ie,
+                                        ..
+                                    },
+                                ],
+                                [StmtLiveness::If { then_block: itl, .. }],
+                            ) = (cur_then.as_slice(), cur_then_live.stmts.as_slice())
+                                && ie.is_empty()
+                            {
+                                conds.push(ic);
+                                cur_then = it;
+                                cur_then_live = itl;
+                                continue;
+                            }
+                            break;
+                        }
+                        if first
+                            && let [Stmt::Return { expr: Expr::Bool(b1), .. }] = cur_then.as_slice()
+                        {
+                            let else_bool = match cur_else.as_slice() {
+                                [Stmt::Return { expr: Expr::Bool(b2), .. }] => Some(*b2),
+                                [] => match stmts.get(stmt_idx + 1) {
+                                    Some(Stmt::Return { expr: Expr::Bool(b2), .. }) => Some(*b2),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(b2) = else_bool
+                                && *b1 != b2
+                            {
+                                let val = if *b1 {
+                                    self.emit_and_conds(&conds, locals, false)
+                                } else {
+                                    self.emit_negated_conds(&conds, locals)
+                                };
+                                if is_tail {
+                                    let _ = writeln!(out, "{pad}{val}");
+                                } else {
+                                    let _ = writeln!(out, "{pad}return {val};");
+                                }
+                                folded_return = true;
+                                break;
+                            }
+                        }
+                        let c = self.emit_and_conds(&conds, locals, true);
                         if first {
                             let _ = writeln!(out, "{pad}if {c} {{");
                             first = false;
@@ -1268,7 +1356,7 @@ impl<'a> RustFnGen<'a> {
                         let _ = writeln!(out, "{pad}}}");
                         break;
                     }
-                    if chain_returns {
+                    if folded_return || chain_returns {
                         break;
                     }
                 }
@@ -1602,11 +1690,13 @@ impl<'a> RustFnGen<'a> {
                             .find(|(n, _)| n == &fd.name)
                             .map(|(_, e)| e)
                             .expect("checked field");
-                        format!(
-                            "{}: {}",
-                            rust_ident(&fd.name),
-                            self.emit_expr(fe, locals, PREC_TOP, false)
-                        )
+                        let fname = rust_ident(&fd.name);
+                        let val = self.emit_expr(fe, locals, PREC_TOP, false);
+                        if matches!(fe, Expr::Ident(v) if locals.contains_key(v) && val == fname) {
+                            fname
+                        } else {
+                            format!("{fname}: {val}")
+                        }
                     })
                     .collect();
                 let lit = format!("{} {{ {} }}", self.type_name(owner, name), inits.join(", "));

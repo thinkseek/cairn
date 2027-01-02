@@ -1144,3 +1144,135 @@ op f(c: bool) -> i32
     );
     compile_rust_both_editions(&tmp.path().join("out/cairn_verified.rs"), tmp.path());
 }
+
+#[test]
+fn rust_emit_clippy_clean_shorthand_collapsible_if_and_needless_bool() {
+    let tmp = TempDir::new("rust_clippy_clean");
+    fs::write(
+        tmp.path().join("clean.ca"),
+        r#"unit clippy_clean v1
+
+type Verdict = { should_evict: bool, count: i32, r_code: i32 }
+
+op make_verdict(should_evict: bool, count: i32) -> Verdict
+  budget auto
+{
+  let r_code: i32 = count + 1;
+  return Verdict { should_evict: should_evict, count: count, r_code: r_code };
+}
+
+op make_shadowed(should_evict: bool, count: i32) -> Verdict
+  budget auto
+{
+  let mut x: i32 = count;
+  if should_evict {
+    let count: i32 = count + 2;
+    x = count;
+  }
+  return Verdict { should_evict: should_evict, count: x, r_code: count };
+}
+
+op nested_guard(a: bool, b: bool, c: bool, d: bool) -> i32
+  budget auto
+{
+  if a || d {
+    if b {
+      if c || d {
+        return 42;
+      }
+    }
+  }
+  return 0;
+}
+
+op needless_bool_false_true(a: bool, b: bool) -> bool
+  budget auto
+{
+  if a || b {
+    return false;
+  }
+  return true;
+}
+
+op needless_bool_true_false(a: bool, b: bool) -> bool
+  budget auto
+{
+  if a && b {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+op needless_bool_neg_cond(a: bool) -> bool
+  budget auto
+{
+  if !a {
+    return false;
+  }
+  return true;
+}
+
+op needless_bool_nested(a: bool, b: bool) -> bool
+  budget auto
+{
+  if a {
+    if b {
+      return false;
+    }
+  }
+  return true;
+}
+"#,
+    )
+    .unwrap();
+    let out = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            "clean.ca",
+            "--out",
+            "out",
+            "--emit-rust",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&out, "build clippy_clean --emit-rust --fast --verify-emitted");
+    let rust_path = tmp.path().join("out/cairn_verified.rs");
+    let emitted = fs::read_to_string(&rust_path).unwrap();
+    assert!(
+        emitted.contains("ClippyCleanVerdict { should_evict, count, r_code }"),
+        "expected struct field shorthand:\n{emitted}"
+    );
+    assert!(
+        !emitted.contains("should_evict: should_evict"),
+        "redundant field name must not appear:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("if (a || d) && b && (c || d) {"),
+        "expected collapsed 3-deep if preserving || precedence:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("!(a || b)") && !emitted.contains("return false;"),
+        "expected simplified needless_bool returns:\n{emitted}"
+    );
+    compile_rust_both_editions(&rust_path, tmp.path());
+
+    // Verify self-bootstrap rust_sha256 remains byte-for-byte identical.
+    let self_ver = run_cairnc(
+        &repo_root(),
+        &["self-verify", "--json"],
+        None,
+        None,
+    );
+    assert_ok(&self_ver, "self-verify zero drift");
+    let self_stdout = String::from_utf8_lossy(&self_ver.stdout);
+    assert!(
+        self_stdout.contains("555e0cc10884f3157082bf973fbe0d2d68717d6bf0f4628206f08689038c2eae"),
+        "self-bootstrap rust_sha256 drifted: {self_stdout}"
+    );
+}
