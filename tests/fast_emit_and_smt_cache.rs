@@ -1126,7 +1126,11 @@ fn fast_verify_emitted_catches_tampering_and_cleans_up_on_failure() {
     .expect_err("empty sources must fail");
     assert!(empty_err.contains("requires at least one emitted target"));
 
-    let mut_rs = rs_src.replacen("bonus = 0i32;", "bonus = 1i32;", 1);
+    let mut_rs = rs_src.replacen(
+        "FastOracleTier::Low => {\n            0i32\n        }",
+        "FastOracleTier::Low => {\n            1i32\n        }",
+        1,
+    );
     let mut_go = go_src.replacen("bonus = int32(0)", "bonus = int32(1)", 1);
     let mut_ts = ts_src.replacen("bonus = 0;", "bonus = 1;", 1);
     let mut_py = py_src.replacen("bonus = 0", "bonus = 1", 1);

@@ -1522,3 +1522,547 @@ op no_fold_else(a: bool, x: i32, out: bool) -> bool
         Err(e) => panic!("failed to run clippy-driver: {e}"),
     }
 }
+
+fn run_clippy_lib_if_present(rust_path: &Path, out_dir: &Path, label: &str) {
+    match Command::new("clippy-driver")
+        .args(["--crate-type=lib", "--edition=2024", "-D", "warnings"])
+        .arg(rust_path)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .output()
+    {
+        Ok(out) => assert_ok(&out, label),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("failed to run clippy-driver: {e}"),
+    }
+}
+
+#[test]
+fn rust_emit_late_init_folding_builtins_if_match_and_mut() {
+    let tmp = TempDir::new("rust_late_init_fold");
+    fs::write(
+        tmp.path().join("late_init.ca"),
+        r#"unit late_init v1
+
+type Mode = Alpha | Beta | Gamma | Delta
+
+op uadd_sat_op(a: i64, b: i64) -> i64
+  budget auto
+{
+  return i64_uadd_sat(a, b);
+}
+
+op usub_sat_op(a: i64, b: i64) -> i64
+  budget auto
+{
+  return i64_usub_sat(a, b);
+}
+
+op add_sat_op(a: i64, b: i64) -> i64
+  budget auto
+{
+  return i64_add_sat(a, b);
+}
+
+op sub_sat_op(a: i64, b: i64) -> i64
+  budget auto
+{
+  return i64_sub_sat(a, b);
+}
+
+op abs_sat_op(a: i64) -> i64
+  budget auto
+{
+  return i64_abs_sat(a);
+}
+
+op clamp_i64_op(x: i64, lo: i64, hi: i64) -> i64
+  budget auto
+{
+  return i64_clamp(x, lo, hi);
+}
+
+op clamp_i32_op(x: i32, lo: i32, hi: i32) -> i32
+  budget auto
+{
+  return i32_clamp(x, lo, hi);
+}
+
+op min_max_op(a: i64, b: i64) -> i64
+  budget auto
+{
+  return i64_min(a, b) + i64_max(a, b);
+}
+
+op nested_if_let(c1: bool, c2: bool, a: i64, b: i64, d: i64) -> i64
+  budget auto
+{
+  let r: i64 = if c1 { if c2 { a } else { b } } else { d };
+  return r + 1i64;
+}
+
+op nested_if_cond(a: i64, b: i64, x: i64, y: i64) -> i64
+  budget auto
+{
+  let r: i64 = if i64_uadd_sat(a, b) > 10i64 { x } else { y };
+  return r + 1i64;
+}
+
+op two_hoisted_ifs(c1: bool, c2: bool, a: i64, b: i64, c: i64, d: i64) -> i64
+  budget auto
+{
+  return (if c1 { a } else { b }) + (if c2 { c } else { d });
+}
+
+op hoisted_match_let(m: Mode, c: bool, a: i64, b: i64) -> i64
+  budget auto
+{
+  let r: i64 = match m {
+    Alpha | Beta => if c { a } else { b },
+    Gamma => a + b,
+    _ => 0i64,
+  };
+  return r + 1i64;
+}
+
+op hoisted_match_expr(c: bool, m: Mode, a: i64, b: i64) -> i64
+  budget auto
+{
+  return (if c { match m { Alpha => a, _ => b } } else { a - b }) + 1i64;
+}
+
+op user_imm_if(c: bool, a: i64, b: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  if c {
+    x = a;
+  } else {
+    x = b;
+  }
+  return x;
+}
+
+op user_mut_if(c: bool, a: i64, b: i64) -> i64
+  budget auto
+{
+  let mut x: i64;
+  if c {
+    x = a;
+  } else {
+    x = b;
+  }
+  x = x + 1i64;
+  return x;
+}
+
+op user_dead_reassign_if(c: bool, a: i64, b: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  if c {
+    x = a;
+  } else {
+    x = b;
+  }
+  let y: i64 = x;
+  x = 99i64;
+  return y;
+}
+
+op simple_late_assign(a: i64, b: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  x = i64_uadd_sat(a, b);
+  return x;
+}
+
+op early_ret_if_else(bad: bool, a: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  if bad {
+    return 0i64;
+  } else {
+    x = a;
+  }
+  return x + 1i64;
+}
+
+op early_ret_nested(c: bool, bad: bool, a: i64, b: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  if c {
+    if bad {
+      return 0i64;
+    }
+    x = a;
+  } else {
+    x = b;
+  }
+  return x + 1i64;
+}
+
+op early_ret_match(m: Mode, a: i64, b: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  match m {
+    Alpha => { return 0i64; }
+    Beta => { x = a; }
+    _ => { x = b; }
+  }
+  return x + 1i64;
+}
+
+op bool_if_expr(a: i64, c: i64) -> bool
+  budget auto
+{
+  let b: bool = if a == c { false } else { true };
+  return b;
+}
+
+op bool_elseif_expr(c1: bool, c2: bool, v: bool) -> bool
+  budget auto
+{
+  let b: bool = if c1 { v } else if c2 { false } else { true };
+  return b;
+}
+"#,
+    )
+    .unwrap();
+
+    let out = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            "late_init.ca",
+            "--out",
+            "out",
+            "--emit-rust",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&out, "build late_init --emit-rust --fast --verify-emitted");
+    let rust_path = tmp.path().join("out/cairn_verified.rs");
+    let emitted = fs::read_to_string(&rust_path).unwrap();
+    assert_clean_zero_unsafe_header(&emitted);
+    assert!(
+        !emitted.contains("#[allow("),
+        "must not emit #[allow(...)]:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("let __b_2: i64 = if "),
+        "expected folded __b_2:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("let __b_3: i64 = if "),
+        "expected folded __b_3:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("let x: i64 = if "),
+        "expected immutable folded x:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("let mut x: i64 = if "),
+        "expected mutable folded x:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("= match "),
+        "expected folded match expression:\n{emitted}"
+    );
+    for forbidden in [
+        "let __b_2: i64;\n    if ",
+        "let __b_3: i64;\n    if ",
+        "let r: i64;\n",
+        "let x: i64;\n",
+        "let mut x: i64;\n",
+    ] {
+        assert!(
+            !emitted.contains(forbidden),
+            "found uninitialized late-init `{forbidden}`:\n{emitted}"
+        );
+    }
+
+    let rlib = compile_rust_both_editions(&rust_path, tmp.path());
+    run_clippy_lib_if_present(&rust_path, tmp.path(), "clippy-driver late_init");
+
+    let harness_rs = tmp.path().join("late_init_harness.rs");
+    let harness_bin = tmp.path().join("late_init_harness");
+    fs::write(
+        &harness_rs,
+        r#"
+use cairn_verified::*;
+
+fn main() {
+    assert_eq!(late_init_uadd_sat_op(u64::MAX as i64, 1), -1);
+    assert_eq!(late_init_uadd_sat_op(10, 20), 30);
+    assert_eq!(late_init_uadd_sat_op(i64::MAX, 1), i64::MIN);
+    assert_eq!(late_init_uadd_sat_op(-10, 20), -1);
+    assert_eq!(late_init_uadd_sat_op(-10, 5), -5);
+
+    assert_eq!(late_init_usub_sat_op(5, 10), 0);
+    assert_eq!(late_init_usub_sat_op(10, 5), 5);
+    assert_eq!(late_init_usub_sat_op(-1, 0), -1);
+    assert_eq!(late_init_usub_sat_op(0, -1), 0);
+
+    assert_eq!(late_init_add_sat_op(i64::MAX, 1), i64::MAX);
+    assert_eq!(late_init_add_sat_op(i64::MIN, -1), i64::MIN);
+    assert_eq!(late_init_add_sat_op(12, -5), 7);
+
+    assert_eq!(late_init_sub_sat_op(i64::MIN, 1), i64::MIN);
+    assert_eq!(late_init_sub_sat_op(i64::MAX, -1), i64::MAX);
+    assert_eq!(late_init_abs_sat_op(i64::MIN), i64::MAX);
+    assert_eq!(late_init_abs_sat_op(-5), 5);
+
+    assert_eq!(late_init_clamp_i64_op(i64::MIN, -10, 10), -10);
+    assert_eq!(late_init_clamp_i64_op(i64::MAX, -10, 10), 10);
+    assert_eq!(late_init_clamp_i64_op(3, -10, 10), 3);
+    assert_eq!(late_init_clamp_i32_op(-99, -10, 10), -10);
+    assert_eq!(late_init_min_max_op(i64::MIN, i64::MAX), -1);
+
+    assert_eq!(late_init_nested_if_let(true, true, 10, 20, 30), 11);
+    assert_eq!(late_init_nested_if_let(true, false, 10, 20, 30), 21);
+    assert_eq!(late_init_nested_if_let(false, true, 10, 20, 30), 31);
+
+    assert_eq!(late_init_nested_if_cond(5, 6, 100, 200), 101);
+    assert_eq!(late_init_nested_if_cond(5, 5, 100, 200), 201);
+    assert_eq!(late_init_nested_if_cond(-1, -1, 100, 200), 201);
+    assert_eq!(late_init_two_hoisted_ifs(true, false, 1, 2, 10, 20), 21);
+
+    assert_eq!(late_init_hoisted_match_let(LateInitMode::Alpha, true, 5, 9), 6);
+    assert_eq!(late_init_hoisted_match_let(LateInitMode::Beta, false, 5, 9), 10);
+    assert_eq!(late_init_hoisted_match_let(LateInitMode::Gamma, false, 5, 9), 15);
+    assert_eq!(late_init_hoisted_match_let(LateInitMode::Delta, true, 5, 9), 1);
+
+    assert_eq!(late_init_hoisted_match_expr(true, LateInitMode::Alpha, 5, 9), 6);
+    assert_eq!(late_init_hoisted_match_expr(true, LateInitMode::Delta, 5, 9), 10);
+    assert_eq!(late_init_hoisted_match_expr(false, LateInitMode::Alpha, 5, 9), -3);
+
+    assert_eq!(late_init_user_imm_if(true, 10, 20), 10);
+    assert_eq!(late_init_user_imm_if(false, 10, 20), 20);
+    assert_eq!(late_init_user_mut_if(true, 10, 20), 11);
+    assert_eq!(late_init_user_mut_if(false, 10, 20), 21);
+    assert_eq!(late_init_user_dead_reassign_if(true, 10, 20), 10);
+    assert_eq!(late_init_simple_late_assign(i64::MAX, i64::MAX), -2);
+    assert_eq!(late_init_early_ret_if_else(true, 7), 0);
+    assert_eq!(late_init_early_ret_if_else(false, 7), 8);
+    assert_eq!(late_init_early_ret_nested(true, true, 7, 9), 0);
+    assert_eq!(late_init_early_ret_nested(true, false, 7, 9), 8);
+    assert_eq!(late_init_early_ret_nested(false, true, 7, 9), 10);
+    assert_eq!(late_init_early_ret_match(LateInitMode::Alpha, 7, 9), 0);
+    assert_eq!(late_init_early_ret_match(LateInitMode::Beta, 7, 9), 8);
+    assert_eq!(late_init_early_ret_match(LateInitMode::Gamma, 7, 9), 10);
+
+    assert!(!late_init_bool_if_expr(3, 3));
+    assert!(late_init_bool_if_expr(3, 4));
+    assert!(late_init_bool_elseif_expr(true, true, true));
+    assert!(!late_init_bool_elseif_expr(false, true, true));
+    assert!(late_init_bool_elseif_expr(false, false, false));
+}
+"#,
+    )
+    .unwrap();
+    let compile = Command::new(find_rustc())
+        .args(["--edition", "2024", "-D", "warnings"])
+        .arg(&harness_rs)
+        .arg("--extern")
+        .arg(format!("cairn_verified={}", rlib.display()))
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile late_init harness");
+    assert_ok(&compile, "compile late_init harness");
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run late_init harness");
+    assert_ok(&run, "run late_init harness");
+
+    // Verify self-bootstrap rust_sha256 and verified_cases remain unchanged.
+    let self_ver = run_cairnc(&repo_root(), &["self-verify", "--json"], None, None);
+    assert_ok(&self_ver, "self-verify zero drift (late_init)");
+    let self_json = parse_single_json_line(&self_ver);
+    assert_eq!(
+        self_json.get("rust_sha256").and_then(Json::as_str),
+        Some("555e0cc10884f3157082bf973fbe0d2d68717d6bf0f4628206f08689038c2eae")
+    );
+    assert_eq!(
+        self_json.get("verified_cases").and_then(Json::as_u64),
+        Some(697)
+    );
+}
+
+#[test]
+fn rust_emit_late_init_nonfoldable_guards_and_shadowing() {
+    let tmp = TempDir::new("rust_late_init_guards");
+    fs::write(
+        tmp.path().join("guards.ca"),
+        r#"unit late_init_guards v1
+
+op read_zero_in_branch(c: bool) -> i64
+  budget auto
+{
+  let x: i64;
+  if c {
+    x = 1i64;
+  } else {
+    x = x + 1i64;
+  }
+  return x;
+}
+
+op assign_and_read_before_early_ret(c: bool, a: i64, b: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  if c {
+    x = a;
+    if x < 0i64 {
+      return x;
+    }
+    x = x + 1i64;
+  } else {
+    x = b;
+  }
+  return x;
+}
+
+op non_exhaustive_if(c: bool, a: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  if c {
+    x = a;
+  }
+  return x;
+}
+
+op same_block_shadow(c: bool, a: i64, b: i64) -> i64
+  budget auto
+{
+  let x: i64 = a;
+  let y: i64 = x;
+  let x: i64;
+  if c {
+    x = b;
+  } else {
+    x = a + 1i64;
+  }
+  return x + y;
+}
+
+op inner_branch_shadow(c: bool, a: i64) -> i64
+  budget auto
+{
+  let x: i64;
+  if c {
+    let x: i64 = 9i64;
+    return x;
+  } else {
+    x = a;
+  }
+  return x;
+}
+"#,
+    )
+    .unwrap();
+
+    let out = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            "guards.ca",
+            "--out",
+            "out",
+            "--emit-rust",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&out, "build guards --emit-rust --fast --verify-emitted");
+    let rust_path = tmp.path().join("out/cairn_verified.rs");
+    let emitted = fs::read_to_string(&rust_path).unwrap();
+    assert_clean_zero_unsafe_header(&emitted);
+
+    let fn_block = |name: &str| -> &str {
+        let start = emitted
+            .find(&format!("pub fn {name}("))
+            .unwrap_or_else(|| panic!("missing fn {name}:\n{emitted}"));
+        let rest = &emitted[start..];
+        let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    let read_zero = fn_block("late_init_guards_read_zero_in_branch");
+    assert!(
+        read_zero.contains("let mut x: i64 = 0i64;"),
+        "branch reading initial zero must keep zero init:\n{read_zero}"
+    );
+    let non_exh = fn_block("late_init_guards_non_exhaustive_if");
+    assert!(
+        non_exh.contains("let mut x: i64 = 0i64;"),
+        "non-exhaustive if reading default zero must keep zero init:\n{non_exh}"
+    );
+    let shadow = fn_block("late_init_guards_same_block_shadow");
+    assert!(
+        shadow.contains("let x: i64 = a;")
+            && shadow.contains("let y: i64 = x;")
+            && shadow.contains("let x: i64 = if c {"),
+        "outer shadow must be preserved while inner late-init folds:\n{shadow}"
+    );
+    let inner_shadow = fn_block("late_init_guards_inner_branch_shadow");
+    assert!(
+        inner_shadow.contains("let x: i64 = if c {"),
+        "diverging branch that only shadows x must still fold cleanly:\n{inner_shadow}"
+    );
+
+    let rlib = compile_rust_both_editions(&rust_path, tmp.path());
+    run_clippy_lib_if_present(&rust_path, tmp.path(), "clippy-driver late_init_guards");
+
+    let harness_rs = tmp.path().join("guards_harness.rs");
+    let harness_bin = tmp.path().join("guards_harness");
+    fs::write(
+        &harness_rs,
+        r#"
+use cairn_verified::*;
+
+fn main() {
+    assert_eq!(late_init_guards_read_zero_in_branch(true), 1);
+    assert_eq!(late_init_guards_read_zero_in_branch(false), 1);
+    assert_eq!(late_init_guards_assign_and_read_before_early_ret(true, -5, 9), -5);
+    assert_eq!(late_init_guards_assign_and_read_before_early_ret(true, 5, 9), 6);
+    assert_eq!(late_init_guards_assign_and_read_before_early_ret(false, 5, 9), 9);
+    assert_eq!(late_init_guards_non_exhaustive_if(true, 42), 42);
+    assert_eq!(late_init_guards_non_exhaustive_if(false, 42), 0);
+    assert_eq!(late_init_guards_same_block_shadow(true, 10, 20), 30);
+    assert_eq!(late_init_guards_same_block_shadow(false, 10, 20), 21);
+    assert_eq!(late_init_guards_inner_branch_shadow(true, 3), 9);
+    assert_eq!(late_init_guards_inner_branch_shadow(false, 3), 3);
+}
+"#,
+    )
+    .unwrap();
+    let compile = Command::new(find_rustc())
+        .args(["--edition", "2024", "-D", "warnings"])
+        .arg(&harness_rs)
+        .arg("--extern")
+        .arg(format!("cairn_verified={}", rlib.display()))
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("compile guards harness");
+    assert_ok(&compile, "compile guards harness");
+    let run = Command::new(&harness_bin)
+        .output()
+        .expect("run guards harness");
+    assert_ok(&run, "run guards harness");
+}

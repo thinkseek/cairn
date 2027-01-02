@@ -902,6 +902,203 @@ fn collect_expr_uses(expr: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
+fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) => false,
+        Expr::Ident(name) => name == target,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            expr_mentions_ident(expr, target)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_mentions_ident(lhs, target) || expr_mentions_ident(rhs, target)
+        }
+        Expr::Call { args, .. } => args.iter().any(|a| expr_mentions_ident(a, target)),
+        Expr::StructLit { fields, .. } => {
+            fields.iter().any(|(_, e)| expr_mentions_ident(e, target))
+        }
+    }
+}
+
+fn stmts_mention_ident(stmts: &[Stmt], target: &str, allow_shadow: bool) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, expr, .. } => {
+                if expr_mentions_ident(expr, target) {
+                    return true;
+                }
+                if name == target {
+                    return !allow_shadow;
+                }
+            }
+            Stmt::Assign { name, expr, .. } => {
+                if name == target || expr_mentions_ident(expr, target) {
+                    return true;
+                }
+            }
+            Stmt::Return { expr, .. } => {
+                if expr_mentions_ident(expr, target) {
+                    return true;
+                }
+            }
+            Stmt::Repeat { body, .. } => {
+                if stmts_mention_ident(body, target, allow_shadow) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if expr_mentions_ident(cond, target)
+                    || stmts_mention_ident(then_body, target, allow_shadow)
+                    || stmts_mention_ident(else_body, target, allow_shadow)
+                {
+                    return true;
+                }
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                if expr_mentions_ident(scrutinee, target)
+                    || arms
+                        .iter()
+                        .any(|a| stmts_mention_ident(&a.body, target, allow_shadow))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_dead_stmt(stmt: &Stmt, info: &StmtLiveness) -> bool {
+    matches!(
+        (stmt, info),
+        (
+            Stmt::Let { .. },
+            StmtLiveness::Let {
+                init_live: false,
+                writes_in_rest: 0,
+            }
+        ) | (Stmt::Assign { .. }, StmtLiveness::Assign { live: false })
+    )
+}
+
+fn effective_branch_len(body: &[Stmt], block_live: &BlockLiveness) -> usize {
+    let mut len = block_live.stmts.len();
+    while len > 0 && is_dead_stmt(&body[len - 1], &block_live.stmts[len - 1]) {
+        len -= 1;
+    }
+    len
+}
+
+fn single_live_stmt<'a>(
+    body: &'a [Stmt],
+    block_live: &'a BlockLiveness,
+) -> Option<(&'a Stmt, &'a StmtLiveness)> {
+    let mut found = None;
+    for (stmt, info) in body.iter().zip(&block_live.stmts) {
+        if is_dead_stmt(stmt, info) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((stmt, info));
+    }
+    found
+}
+
+fn branch_bool_literal(body: &[Stmt], block_live: &BlockLiveness, target: &str) -> Option<bool> {
+    if block_live.always_returns {
+        return None;
+    }
+    match single_live_stmt(body, block_live) {
+        Some((
+            Stmt::Assign {
+                name,
+                expr: Expr::Bool(b),
+                ..
+            },
+            StmtLiveness::Assign { live: true },
+        )) if name == target => Some(*b),
+        _ => None,
+    }
+}
+
+fn can_fold_init_stmt(stmt: &Stmt, info: &StmtLiveness, target: &str) -> bool {
+    match (stmt, info) {
+        (Stmt::Assign { name, expr, .. }, StmtLiveness::Assign { live: true }) => {
+            name == target && !expr_mentions_ident(expr, target)
+        }
+        (
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            },
+            StmtLiveness::If {
+                then_block,
+                else_block,
+            },
+        ) => {
+            if else_body.is_empty() || (then_block.always_returns && else_block.always_returns) {
+                return false;
+            }
+            !expr_mentions_ident(cond, target)
+                && can_fold_init_branch(then_body, then_block, target)
+                && can_fold_init_branch(else_body, else_block, target)
+        }
+        (
+            Stmt::Match {
+                scrutinee, arms, ..
+            },
+            StmtLiveness::Match { arms: arm_lives },
+        ) => {
+            !arms.is_empty()
+                && !arm_lives.iter().all(|a| a.always_returns)
+                && !expr_mentions_ident(scrutinee, target)
+                && arms
+                    .iter()
+                    .zip(arm_lives)
+                    .all(|(arm, arm_live)| can_fold_init_branch(&arm.body, arm_live, target))
+        }
+        _ => false,
+    }
+}
+
+fn can_fold_init_branch(body: &[Stmt], block_live: &BlockLiveness, target: &str) -> bool {
+    if block_live.always_returns {
+        return !stmts_mention_ident(&body[..block_live.stmts.len()], target, true);
+    }
+    let eff_len = effective_branch_len(body, block_live);
+    if eff_len == 0 || stmts_mention_ident(&body[..eff_len - 1], target, false) {
+        return false;
+    }
+    can_fold_init_stmt(&body[eff_len - 1], &block_live.stmts[eff_len - 1], target)
+}
+
+fn find_late_init_target(
+    stmts: &[Stmt],
+    stmt_lives: &[StmtLiveness],
+    start_idx: usize,
+    target: &str,
+) -> Option<usize> {
+    for idx in start_idx..stmt_lives.len() {
+        if can_fold_init_stmt(&stmts[idx], &stmt_lives[idx], target) {
+            return Some(idx);
+        }
+        if stmts_mention_ident(std::slice::from_ref(&stmts[idx]), target, false) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Precomputed single-pass backward liveness and live-write-count summary for a
 /// reachable statement prefix, shared by all four zero-FFI emitters.
 pub(crate) struct BlockLiveness {
@@ -1189,6 +1386,196 @@ impl<'a> RustFnGen<'a> {
         }
     }
 
+    fn format_match_pats(
+        &self,
+        enum_unit: &str,
+        enum_name: &str,
+        r_enum: &str,
+        patterns: &[MatchPat],
+    ) -> String {
+        patterns
+            .iter()
+            .map(|pat| {
+                match self
+                    .prog
+                    .resolve_match_pattern(self.unit, enum_unit, enum_name, pat)
+                {
+                    Ok(None) => "_".to_string(),
+                    Ok(Some((_, vname))) => {
+                        format!(
+                            "{r_enum}::{}",
+                            self.variant_name(enum_unit, enum_name, &vname)
+                        )
+                    }
+                    Err(_) => panic!("checked match pattern"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
+    fn emit_init_stmt(
+        &self,
+        out: &mut String,
+        stmt: &Stmt,
+        info: &StmtLiveness,
+        target: &str,
+        locals: &BTreeMap<String, ResolvedType>,
+        indent: usize,
+    ) {
+        match (stmt, info) {
+            (Stmt::Assign { expr, .. }, _) => {
+                out.push_str(&self.emit_expr(expr, locals, PREC_TOP, false));
+            }
+            (
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                },
+                StmtLiveness::If {
+                    then_block,
+                    else_block,
+                },
+            ) => {
+                let pad = "    ".repeat(indent);
+                let mut cur_cond = cond;
+                let mut cur_then = then_body;
+                let mut cur_else = else_body;
+                let mut cur_then_live = then_block;
+                let mut cur_else_live = else_block;
+                let mut first = true;
+                loop {
+                    if let (Some(b1), Some(b2)) = (
+                        branch_bool_literal(cur_then, cur_then_live, target),
+                        branch_bool_literal(cur_else, cur_else_live, target),
+                    ) && b1 != b2
+                    {
+                        let val = if b1 {
+                            self.emit_expr(cur_cond, locals, PREC_TOP, false)
+                        } else {
+                            self.emit_negated_conds(&[cur_cond], locals)
+                        };
+                        if first {
+                            out.push_str(&val);
+                        } else {
+                            let _ = write!(out, "{pad}}} else {{\n{pad}    {val}\n{pad}}}");
+                        }
+                        return;
+                    }
+                    let c = self.emit_expr(cur_cond, locals, PREC_TOP, true);
+                    if first {
+                        let _ = writeln!(out, "if {c} {{");
+                        first = false;
+                    } else {
+                        let _ = writeln!(out, "{pad}}} else if {c} {{");
+                    }
+                    self.emit_init_branch(
+                        out,
+                        cur_then,
+                        cur_then_live,
+                        target,
+                        locals,
+                        indent + 1,
+                    );
+                    if let Some((
+                        Stmt::If {
+                            cond: nc,
+                            then_body: nt,
+                            else_body: ne,
+                            ..
+                        },
+                        StmtLiveness::If {
+                            then_block: ntl,
+                            else_block: nel,
+                        },
+                    )) = single_live_stmt(cur_else, cur_else_live)
+                        && !ne.is_empty()
+                    {
+                        cur_cond = nc;
+                        cur_then = nt;
+                        cur_else = ne;
+                        cur_then_live = ntl;
+                        cur_else_live = nel;
+                        continue;
+                    }
+                    let _ = writeln!(out, "{pad}}} else {{");
+                    self.emit_init_branch(
+                        out,
+                        cur_else,
+                        cur_else_live,
+                        target,
+                        locals,
+                        indent + 1,
+                    );
+                    let _ = write!(out, "{pad}}}");
+                    break;
+                }
+            }
+            (
+                Stmt::Match {
+                    scrutinee, arms, ..
+                },
+                StmtLiveness::Match { arms: arm_lives },
+            ) => {
+                let pad = "    ".repeat(indent);
+                let (enum_unit, enum_name) =
+                    crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
+                        .expect("checked match scrutinee is enum");
+                let r_enum = self.type_name(&enum_unit, &enum_name);
+                let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false);
+                let _ = writeln!(out, "match {sc} {{");
+                for (arm, arm_live) in arms.iter().zip(arm_lives) {
+                    let pats =
+                        self.format_match_pats(&enum_unit, &enum_name, &r_enum, &arm.patterns);
+                    let _ = writeln!(out, "{pad}    {pats} => {{");
+                    self.emit_init_branch(out, &arm.body, arm_live, target, locals, indent + 2);
+                    let _ = writeln!(out, "{pad}    }}");
+                }
+                let _ = write!(out, "{pad}}}");
+            }
+            _ => unreachable!("can_fold_init_stmt ensures Assign/If/Match"),
+        }
+    }
+
+    fn emit_init_branch(
+        &self,
+        out: &mut String,
+        body: &[Stmt],
+        block_live: &BlockLiveness,
+        target: &str,
+        locals: &BTreeMap<String, ResolvedType>,
+        indent: usize,
+    ) {
+        let mut branch_locals = locals.clone();
+        if block_live.always_returns {
+            self.emit_stmt_slice(out, body, &block_live.stmts, &mut branch_locals, indent, false);
+            return;
+        }
+        let eff_len = effective_branch_len(body, block_live);
+        if eff_len > 1 {
+            self.emit_stmt_slice(
+                out,
+                &body[..eff_len - 1],
+                &block_live.stmts[..eff_len - 1],
+                &mut branch_locals,
+                indent,
+                false,
+            );
+        }
+        out.push_str(&"    ".repeat(indent));
+        self.emit_init_stmt(
+            out,
+            &body[eff_len - 1],
+            &block_live.stmts[eff_len - 1],
+            target,
+            &branch_locals,
+            indent,
+        );
+        out.push('\n');
+    }
+
     fn emit_stmts(
         &self,
         out: &mut String,
@@ -1198,8 +1585,34 @@ impl<'a> RustFnGen<'a> {
         is_tail: bool,
         liveness: &BlockLiveness,
     ) {
+        self.emit_stmt_slice(out, stmts, &liveness.stmts, locals, indent, is_tail);
+    }
+
+    fn emit_stmt_slice(
+        &self,
+        out: &mut String,
+        stmts: &[Stmt],
+        stmt_lives: &[StmtLiveness],
+        locals: &mut BTreeMap<String, ResolvedType>,
+        indent: usize,
+        is_tail: bool,
+    ) {
         let pad = "    ".repeat(indent);
-        for (stmt_idx, (stmt, info)) in stmts.iter().zip(&liveness.stmts).enumerate() {
+        let mut pending_inits: BTreeMap<usize, (&str, ResolvedType, bool)> = BTreeMap::new();
+        for (stmt_idx, (stmt, info)) in stmts.iter().zip(stmt_lives).enumerate() {
+            if let Some((name, rty, needs_mut)) = pending_inits.remove(&stmt_idx) {
+                let lname = self.local_name(name);
+                let kw = if needs_mut { "mut " } else { "" };
+                let _ = write!(
+                    out,
+                    "{pad}let {kw}{lname}: {} = ",
+                    rust_type_for_resolved(&rty, self.type_names)
+                );
+                self.emit_init_stmt(out, stmt, info, name, locals, indent);
+                out.push_str(";\n");
+                locals.insert(name.to_string(), rty);
+                continue;
+            }
             match (stmt, info) {
                 (
                     Stmt::Let { name, ty, expr, .. },
@@ -1220,10 +1633,20 @@ impl<'a> RustFnGen<'a> {
                     } else {
                         None
                     };
-                    locals.insert(name.clone(), rty.clone());
                     if !init_live && writes_in_rest == 0 {
+                        locals.insert(name.clone(), rty);
                         continue;
                     }
+                    if !init_live
+                        && let Some(target_idx) =
+                            find_late_init_target(stmts, stmt_lives, stmt_idx + 1, name)
+                        && !pending_inits.contains_key(&target_idx)
+                    {
+                        let needs_mut = writes_in_rest >= 2;
+                        pending_inits.insert(target_idx, (name.as_str(), rty, needs_mut));
+                        continue;
+                    }
+                    locals.insert(name.clone(), rty.clone());
                     let lname = self.local_name(name);
                     let needs_mut = (u8::from(init_live) + writes_in_rest) >= 2;
                     let kw = if needs_mut { "mut " } else { "" };
@@ -1399,25 +1822,9 @@ impl<'a> RustFnGen<'a> {
                     let arm_tail = is_tail && all_return;
                     let _ = writeln!(out, "{pad}match {sc} {{");
                     for (arm, arm_live) in arms.iter().zip(arm_lives) {
-                        let pats: Vec<String> =
-                            arm.patterns
-                                .iter()
-                                .map(|pat| {
-                                    match self.prog.resolve_match_pattern(
-                                        self.unit, &enum_unit, &enum_name, pat,
-                                    ) {
-                                        Ok(None) => "_".to_string(),
-                                        Ok(Some((_, vname))) => {
-                                            format!(
-                                                "{r_enum}::{}",
-                                                self.variant_name(&enum_unit, &enum_name, &vname)
-                                            )
-                                        }
-                                        Err(_) => panic!("checked match pattern"),
-                                    }
-                                })
-                                .collect();
-                        let _ = writeln!(out, "{pad}    {} => {{", pats.join(" | "));
+                        let pats =
+                            self.format_match_pats(&enum_unit, &enum_name, &r_enum, &arm.patterns);
+                        let _ = writeln!(out, "{pad}    {pats} => {{");
                         self.emit_stmts(
                             out,
                             &arm.body,
