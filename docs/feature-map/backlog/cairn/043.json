@@ -1,5 +1,6 @@
 {
   "id": 43,
+  "owner_judged": true,
   "title": "Wave 9 043 [smt]: Batched contract-strength SMT sharding, enum-decoded contract witnesses, and sound fixpoint lemma-guided k-induction",
   "feature": "cap-cairn-compiler",
   "files": [
