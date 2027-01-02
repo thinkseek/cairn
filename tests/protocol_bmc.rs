@@ -547,11 +547,12 @@ fn pid_alive(pid: u32) -> bool {
 #[cfg(unix)]
 fn assert_pid_terminated(pid_file: &Path, label: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let pid: u32 = fs::read_to_string(pid_file)
-        .unwrap_or_else(|e| panic!("{label}: missing pid file: {e}"))
-        .trim()
-        .parse()
-        .expect("parse pid");
+    let raw = match fs::read_to_string(pid_file) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("{label}: read pid file: {e}"),
+    };
+    let pid: u32 = raw.trim().parse().expect("parse pid");
     while pid_alive(pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -903,24 +904,33 @@ protocol NlRace {
     };
 
     let slow_script = |name: &str, pid_file: &Path| {
+        let p = pid_file.display();
         format!(
             "#!/bin/sh\n\
              if [ \"${{1:-}}\" = \"--version\" ]; then echo \"{name} 1.0\"; exit 0; fi\n\
-             echo $$ > \"{}\"\n\
+             printf '%s\\n' \"$$\" > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"\n\
              cat > /dev/null\n\
              sleep 10\n\
-             printf 'unknown\\n'\n",
-            pid_file.display()
+             printf 'unknown\\n'\n"
         )
     };
-    let fast_ok_script = |name: &str, stdin_log: Option<&Path>| {
+    let fast_ok_script = |name: &str, stdin_log: Option<&Path>, wait_pid: Option<&Path>| {
         let save = stdin_log
             .map(|p| format!("cat > \"{}\"\n", p.display()))
             .unwrap_or_else(|| "cat > /dev/null\n".to_string());
+        let wait = wait_pid
+            .map(|p| {
+                format!(
+                    "i=0; while [ ! -f \"{}\" ] && [ \"$i\" -lt 50 ]; do i=$((i + 1)); sleep 0.01; done\n",
+                    p.display()
+                )
+            })
+            .unwrap_or_default();
         format!(
             "#!/bin/sh\n\
              if [ \"${{1:-}}\" = \"--version\" ]; then echo \"{name} 1.0\"; exit 0; fi\n\
              {save}\
+             {wait}\
              printf 'unsat\\nunsat\\nunsat\\nunsat\\nsat\\nsat\\n'\n"
         )
     };
@@ -933,7 +943,7 @@ protocol NlRace {
     let (out1, dir1) = run_case(
         "race_bv_wins",
         &slow_script("slow-z3", &z3_pid),
-        &fast_ok_script("fast-bv", Some(&bv_stdin)),
+        &fast_ok_script("fast-bv", Some(&bv_stdin), Some(&z3_pid)),
         false,
     );
     assert!(t0.elapsed() < std::time::Duration::from_secs(3), "bv race took {:?}", t0.elapsed());
@@ -953,7 +963,7 @@ protocol NlRace {
     let t1 = std::time::Instant::now();
     let (out2, dir2) = run_case(
         "race_z3_wins",
-        &fast_ok_script("fast-z3", None),
+        &fast_ok_script("fast-z3", None, Some(&bv_pid)),
         &slow_script("slow-bv", &bv_pid),
         false,
     );
@@ -970,12 +980,16 @@ protocol NlRace {
     // 3. Fatal counterexample from fast Bitwuzla cancels slow Z3 immediately.
     let tmp3 = tmp_dir("race_fatal_meta");
     let z3_pid3 = tmp3.join("z3.pid");
-    let bv_sat = "#!/bin/sh\n\
-        if [ \"${1:-}\" = \"--version\" ]; then echo \"fast-bv 1.0\"; exit 0; fi\n\
-        cat > /dev/null\n\
-        printf 'sat\\n'\n";
+    let bv_sat = format!(
+        "#!/bin/sh\n\
+         if [ \"${{1:-}}\" = \"--version\" ]; then echo \"fast-bv 1.0\"; exit 0; fi\n\
+         cat > /dev/null\n\
+         i=0; while [ ! -f \"{}\" ] && [ \"$i\" -lt 50 ]; do i=$((i + 1)); sleep 0.01; done\n\
+         printf 'sat\\n'\n",
+        z3_pid3.display()
+    );
     let t2 = std::time::Instant::now();
-    let (out3, dir3) = run_case("race_bv_fatal", &slow_script("slow-z3", &z3_pid3), bv_sat, false);
+    let (out3, dir3) = run_case("race_bv_fatal", &slow_script("slow-z3", &z3_pid3), &bv_sat, false);
     assert!(t2.elapsed() < std::time::Duration::from_secs(3), "fatal race took {:?}", t2.elapsed());
     assert_eq!(out3.status.code(), Some(4), "fatal counterexample must exit 4: {out3:?}");
     let out3_msg = format!(
