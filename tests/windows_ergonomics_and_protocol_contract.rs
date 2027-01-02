@@ -150,7 +150,7 @@ fn version_flags_print_package_version_and_exit_zero() {
     for flag in ["--version", "-V"] {
         let out = run_cairnc(dir.path(), &[flag]);
         assert_ok(&out, flag);
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cairnc 0.3.1");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "cairnc 0.4.0");
         assert!(
             out.stderr.is_empty(),
             "{flag} wrote unexpected stderr: {}",
