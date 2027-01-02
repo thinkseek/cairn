@@ -829,14 +829,17 @@ pub fn is_i64_mul_div_builtin(name: &str) -> bool {
     matches!(name, "i64_mul_div_floor" | "i64_mul_div_ceil")
 }
 
-/// Built-in `i64_min`/`i64_max`/`i64_clamp`/`i32_min`/`i32_max`/`i32_clamp`
-/// signature `(arity, scalar type)`; desugared into `Stmt::If` in op bodies.
-fn minmax_clamp_builtin(name: &str) -> Option<(usize, ResolvedType)> {
+/// Built-in `i64_min`/`i64_max`/`i64_clamp`/`i64_{add,sub,abs}_sat` and their
+/// `i32` counterparts: `(arity, scalar type)`. Desugared into `Stmt::If` in op
+/// bodies (and shadowable by user-defined ops of the same name).
+fn desugared_body_builtin(name: &str) -> Option<(usize, ResolvedType)> {
     match name {
-        "i64_min" | "i64_max" => Some((2, ResolvedType::I64)),
+        "i64_min" | "i64_max" | "i64_add_sat" | "i64_sub_sat" => Some((2, ResolvedType::I64)),
         "i64_clamp" => Some((3, ResolvedType::I64)),
-        "i32_min" | "i32_max" => Some((2, ResolvedType::I32)),
+        "i64_abs_sat" => Some((1, ResolvedType::I64)),
+        "i32_min" | "i32_max" | "i32_add_sat" | "i32_sub_sat" => Some((2, ResolvedType::I32)),
         "i32_clamp" => Some((3, ResolvedType::I32)),
+        "i32_abs_sat" => Some((1, ResolvedType::I32)),
         _ => None,
     }
 }
@@ -1106,12 +1109,15 @@ fn trace_clause_eq(a: &TraceClause, b: &TraceClause) -> bool {
 /// or omitted implementation cannot bypass the contract.
 pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Result<(), String> {
     for cu in contract_units {
-        let iu = impl_units.iter_mut().find(|u| u.name == cu.name).ok_or_else(|| {
-            format!(
-                "CONTRACT MISMATCH: missing unit `{}` required by contract",
-                cu.name
-            )
-        })?;
+        let iu = impl_units
+            .iter_mut()
+            .find(|u| u.name == cu.name)
+            .ok_or_else(|| {
+                format!(
+                    "CONTRACT MISMATCH: missing unit `{}` required by contract",
+                    cu.name
+                )
+            })?;
         for ct in &cu.types {
             let it = iu.types.iter().find(|t| t.name == ct.name).ok_or_else(|| {
                 format!(
@@ -1127,12 +1133,16 @@ pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Resu
             }
         }
         for cop in &cu.ops {
-            let iop = iu.ops.iter_mut().find(|o| o.name == cop.name).ok_or_else(|| {
-                format!(
-                    "CONTRACT MISMATCH: missing op `{}.{}` required by contract",
-                    cu.name, cop.name
-                )
-            })?;
+            let iop = iu
+                .ops
+                .iter_mut()
+                .find(|o| o.name == cop.name)
+                .ok_or_else(|| {
+                    format!(
+                        "CONTRACT MISMATCH: missing op `{}.{}` required by contract",
+                        cu.name, cop.name
+                    )
+                })?;
             if iop.is_contract_stub {
                 return Err(format!(
                     "CONTRACT MISMATCH: op `{}.{}` has no implementation body",
@@ -1842,6 +1852,26 @@ fn unpack_if_expr(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
     (callee == "__cairn_if" && args.len() == 3).then(|| (&args[0], &args[1], &args[2]))
 }
 
+/// Split a parsed match expression `__cairn_match(scrutinee, arm...)` into its
+/// scrutinee and arm expressions.
+fn unpack_match_expr(expr: &Expr) -> Option<(&Expr, &[Expr])> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    (callee == "__cairn_match" && !args.is_empty()).then(|| (&args[0], &args[1..]))
+}
+
+/// Split a parsed match arm `__cairn_arm(pat..., value)` into patterns and value.
+fn unpack_arm_expr(expr: &Expr) -> Option<(&[Expr], &Expr)> {
+    let Expr::Call { callee, args } = expr else {
+        return None;
+    };
+    if callee != "__cairn_arm" || args.is_empty() {
+        return None;
+    }
+    Some((&args[..args.len() - 1], &args[args.len() - 1]))
+}
+
 fn zero_expr_for(prog: &ResolvedProgram, unit: &Unit, ty: &ResolvedType) -> Result<Expr, String> {
     Ok(match ty {
         ResolvedType::Bool => Expr::Bool(false),
@@ -1938,6 +1968,7 @@ struct IfDesugarer<'a> {
     unit: &'a Unit,
     env: BTreeMap<String, ResolvedType>,
     next_if: usize,
+    next_match: usize,
     next_builtin: usize,
     cur_span: Span,
 }
@@ -1963,6 +1994,7 @@ impl<'a> IfDesugarer<'a> {
             unit,
             env,
             next_if: 0,
+            next_match: 0,
             next_builtin: 0,
             cur_span: op.span,
         })
@@ -1970,9 +2002,35 @@ impl<'a> IfDesugarer<'a> {
 
     fn infer_type(&self, expr: &Expr) -> Result<ResolvedType, String> {
         let mut flat = expr.clone();
+        let span = self.cur_span;
         walk_expr(&mut flat, &mut |e| {
-            while let Some((_, t, _)) = unpack_if_expr(e) {
-                *e = t.clone();
+            loop {
+                if let Some((_, t, _)) = unpack_if_expr(e) {
+                    *e = t.clone();
+                    continue;
+                }
+                if let Some((_, arms)) = unpack_match_expr(e) {
+                    let value = match arms.first() {
+                        None => {
+                            return Err(format!(
+                                "{}:{}: `match` expression must have at least one arm",
+                                span.line, span.col
+                            ));
+                        }
+                        Some(arm) => match unpack_arm_expr(arm) {
+                            Some((_, value)) => value.clone(),
+                            None => {
+                                return Err(format!(
+                                    "{}:{}: malformed match arm",
+                                    span.line, span.col
+                                ));
+                            }
+                        },
+                    };
+                    *e = value;
+                    continue;
+                }
+                break;
             }
             Ok(false)
         })?;
@@ -1995,6 +2053,27 @@ impl<'a> IfDesugarer<'a> {
         Ok(Expr::Ident(temp))
     }
 
+    fn fresh_match_temp(&mut self) -> String {
+        loop {
+            let name = format!("__match_tmp_{}", self.next_match);
+            self.next_match += 1;
+            if !self.env.contains_key(&name) {
+                return name;
+            }
+        }
+    }
+
+    fn hoist_match(&mut self, expr: &Expr, prep: &mut Vec<Stmt>) -> Result<Expr, String> {
+        let ty = self.infer_type(expr)?;
+        let temp = self.fresh_match_temp();
+        let span = self.cur_span;
+        let tref = resolved_type_to_type_ref(&ty);
+        let zero = zero_expr_for(self.prog, self.unit, &ty)?;
+        prep.push(s_let(temp.clone(), tref, zero, span));
+        prep.extend(self.branch(Branch::Assign(&temp), expr)?);
+        Ok(Expr::Ident(temp))
+    }
+
     fn rewrite_expr(&mut self, expr: &Expr, prep: &mut Vec<Stmt>) -> Result<Expr, String> {
         let mut out = expr.clone();
         walk_expr(&mut out, &mut |e| {
@@ -2003,9 +2082,14 @@ impl<'a> IfDesugarer<'a> {
                 *e = repl;
                 return Ok(true);
             }
+            if unpack_match_expr(e).is_some() {
+                let repl = self.hoist_match(e, prep)?;
+                *e = repl;
+                return Ok(true);
+            }
             if let Expr::Call { callee, args } = e
                 && self.prog.resolve_callee(self.unit, callee).is_none()
-                && minmax_clamp_builtin(callee).is_some()
+                && desugared_body_builtin(callee).is_some()
             {
                 let repl = self.hoist_builtin(callee, args, prep)?;
                 *e = repl;
@@ -2033,7 +2117,7 @@ impl<'a> IfDesugarer<'a> {
         prep: &mut Vec<Stmt>,
     ) -> Result<Expr, String> {
         let span = self.cur_span;
-        let (arity, ty) = minmax_clamp_builtin(callee).expect("builtin call");
+        let (arity, ty) = desugared_body_builtin(callee).expect("builtin call");
         if args.len() != arity {
             return Err(format!(
                 "{}:{}: call to `{callee}` expected {arity} args, got {}",
@@ -2076,6 +2160,24 @@ impl<'a> IfDesugarer<'a> {
             lhs: Box::new(ident(lhs)),
             rhs: Box::new(ident(rhs)),
         };
+        let bin = |op: BinOp, lhs: Expr, rhs: Expr| Expr::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        };
+        let is_i32 = matches!(ty, ResolvedType::I32);
+        let kconst = |v: i64| {
+            if is_i32 {
+                Expr::Int(v as i32)
+            } else {
+                Expr::Int64(v)
+            }
+        };
+        let (min_v, max_v) = if is_i32 {
+            (i64::from(i32::MIN), i64::from(i32::MAX))
+        } else {
+            (i64::MIN, i64::MAX)
+        };
         let body = if callee.ends_with("_clamp") {
             let inner = s_if(
                 cmp(BinOp::Gt, &temps[0], &temps[2]),
@@ -2089,7 +2191,7 @@ impl<'a> IfDesugarer<'a> {
                 vec![inner],
                 span,
             )
-        } else {
+        } else if callee.ends_with("_min") || callee.ends_with("_max") {
             let op = if callee.ends_with("_min") {
                 BinOp::Lt
             } else {
@@ -2101,9 +2203,100 @@ impl<'a> IfDesugarer<'a> {
                 vec![assign(&result, ident(&temps[1]))],
                 span,
             )
+        } else if callee.ends_with("_add_sat") || callee.ends_with("_sub_sat") {
+            let is_add = callee.ends_with("_add_sat");
+            let (a, b) = (ident(&temps[0]), ident(&temps[1]));
+            let (max_guard_op, min_guard_op) = if is_add {
+                (BinOp::Gt, BinOp::Lt)
+            } else {
+                (BinOp::Lt, BinOp::Gt)
+            };
+            let max_guard = bin(max_guard_op, b.clone(), kconst(0));
+            let min_guard = bin(min_guard_op, b.clone(), kconst(0));
+            let (max_bound_op, min_bound_op) = if is_add {
+                (BinOp::Sub, BinOp::Sub)
+            } else {
+                (BinOp::Add, BinOp::Add)
+            };
+            let cond_max = bin(
+                BinOp::And,
+                max_guard,
+                bin(
+                    BinOp::Gt,
+                    a.clone(),
+                    bin(max_bound_op, kconst(max_v), b.clone()),
+                ),
+            );
+            let cond_min = bin(
+                BinOp::And,
+                min_guard,
+                bin(
+                    BinOp::Lt,
+                    a.clone(),
+                    bin(min_bound_op, kconst(min_v), b.clone()),
+                ),
+            );
+            let normal_op = if is_add { BinOp::Add } else { BinOp::Sub };
+            let inner = s_if(
+                cond_min,
+                vec![assign(&result, kconst(min_v))],
+                vec![assign(&result, bin(normal_op, a, b))],
+                span,
+            );
+            s_if(
+                cond_max,
+                vec![assign(&result, kconst(max_v))],
+                vec![inner],
+                span,
+            )
+        } else {
+            let a = ident(&temps[0]);
+            let cond_min = bin(BinOp::Eq, a.clone(), kconst(min_v));
+            let cond_neg = bin(BinOp::Lt, a.clone(), kconst(0));
+            let neg = Expr::Unary {
+                op: UnOp::Neg,
+                expr: Box::new(a.clone()),
+            };
+            let inner = s_if(
+                cond_neg,
+                vec![assign(&result, neg)],
+                vec![assign(&result, a)],
+                span,
+            );
+            s_if(
+                cond_min,
+                vec![assign(&result, kconst(max_v))],
+                vec![inner],
+                span,
+            )
         };
         prep.push(body);
         Ok(ident(&result))
+    }
+
+    fn match_patterns_from_exprs(&self, exprs: &[Expr]) -> Result<Vec<MatchPat>, String> {
+        let span = self.cur_span;
+        let invalid = || format!("{}:{}: invalid match pattern", span.line, span.col);
+        exprs
+            .iter()
+            .map(|expr| match expr {
+                Expr::Ident(name) if name == "_" => Ok(MatchPat::Wildcard { span }),
+                Expr::Ident(name) => Ok(MatchPat::Variant {
+                    type_name: None,
+                    variant: name.clone(),
+                    span,
+                }),
+                Expr::Field { base, field } => match base.as_ref() {
+                    Expr::Ident(ty) => Ok(MatchPat::Variant {
+                        type_name: Some(ty.clone()),
+                        variant: field.clone(),
+                        span,
+                    }),
+                    _ => Err(invalid()),
+                },
+                _ => Err(invalid()),
+            })
+            .collect()
     }
 
     fn branch(&mut self, target: Branch<'_>, expr: &Expr) -> Result<Vec<Stmt>, String> {
@@ -2114,6 +2307,33 @@ impl<'a> IfDesugarer<'a> {
             let tb = self.branch(target, t)?;
             let eb = self.branch(target, e)?;
             prep.push(s_if(cond, tb, eb, span));
+            return Ok(prep);
+        }
+        if let Some((scrutinee, arm_exprs)) = unpack_match_expr(expr) {
+            if arm_exprs.is_empty() {
+                return Err(format!(
+                    "{}:{}: `match` expression must have at least one arm",
+                    span.line, span.col
+                ));
+            }
+            let scrutinee = self.rewrite_expr(scrutinee, &mut prep)?;
+            let mut arms = Vec::with_capacity(arm_exprs.len());
+            for arm_expr in arm_exprs {
+                let (pat_exprs, value) = unpack_arm_expr(arm_expr)
+                    .ok_or_else(|| format!("{}:{}: malformed match arm", span.line, span.col))?;
+                let patterns = self.match_patterns_from_exprs(pat_exprs)?;
+                let body = self.branch(target, value)?;
+                arms.push(MatchArm {
+                    patterns,
+                    body,
+                    span,
+                });
+            }
+            prep.push(Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            });
             return Ok(prep);
         }
         let expr = self.rewrite_expr(expr, &mut prep)?;
@@ -2157,7 +2377,8 @@ impl<'a> IfDesugarer<'a> {
                 };
                 let tref = resolved_type_to_type_ref(&resolved);
                 let out_ty = if inferred { tref } else { ty.clone() };
-                if matches!(expr, Expr::Call { callee, args } if callee == "__cairn_zero" && args.is_empty()) {
+                if matches!(expr, Expr::Call { callee, args } if callee == "__cairn_zero" && args.is_empty())
+                {
                     let zero = zero_expr_for(self.prog, self.unit, &resolved)?;
                     out.push(s_let(name.clone(), out_ty, zero, span));
                 } else if let Some((c, t, e)) = unpack_if_expr(expr) {
@@ -2167,6 +2388,10 @@ impl<'a> IfDesugarer<'a> {
                     let tb = self.branch(Branch::Assign(name), t)?;
                     let eb = self.branch(Branch::Assign(name), e)?;
                     out.push(s_if(cond, tb, eb, span));
+                } else if unpack_match_expr(expr).is_some() {
+                    let zero = zero_expr_for(self.prog, self.unit, &resolved)?;
+                    out.push(s_let(name.clone(), out_ty, zero, span));
+                    out.extend(self.branch(Branch::Assign(name), expr)?);
                 } else {
                     let expr = self.rewrite_expr(expr, &mut out)?;
                     out.push(s_let(name.clone(), out_ty, expr, span));
@@ -3153,7 +3378,7 @@ fn reject_body_only_builtins(
     visit_expr_callees(expr, &mut |callee| {
         if body_only.is_none()
             && prog.resolve_callee(unit, callee).is_none()
-            && minmax_clamp_builtin(callee).is_some()
+            && desugared_body_builtin(callee).is_some()
         {
             body_only = Some(callee.to_string());
         }
@@ -3319,6 +3544,11 @@ fn check_expr_collecting(
                         .to_string(),
                 );
             }
+            if callee == "__cairn_match" || callee == "__cairn_arm" {
+                return Err(format!(
+                    "`{callee}` is a reserved compiler intrinsic; match expressions are only allowed inside op bodies (use a `match` statement or helper `op` in rules/traces)"
+                ));
+            }
             if callee == "__cairn_zero" {
                 return Err(
                     "`__cairn_zero` is a reserved compiler intrinsic and is only valid as the initializer of a typed `let name: T;` statement"
@@ -3326,7 +3556,7 @@ fn check_expr_collecting(
                 );
             }
             if prog.resolve_callee(unit, callee).is_none()
-                && let Some((arity, ty)) = minmax_clamp_builtin(callee)
+                && let Some((arity, ty)) = desugared_body_builtin(callee)
             {
                 if args.len() != arity {
                     return Err(format!(
@@ -3644,8 +3874,7 @@ pub fn expr_budget(
                     steps: op.budget.steps,
                 };
                 total = total.checked_add(callee_cost, &unit.name, op_name)?;
-            } else if prog.resolve_callee(unit, callee).is_none()
-                && is_i64_mul_div_builtin(callee)
+            } else if prog.resolve_callee(unit, callee).is_none() && is_i64_mul_div_builtin(callee)
             {
                 total = total.checked_add_steps(4, &unit.name, op_name)?;
             }

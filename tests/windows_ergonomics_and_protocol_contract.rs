@@ -220,7 +220,10 @@ fn uninitialized_typed_lets_pass_all_targets_and_untyped_is_rejected() {
     let verified = json_of(&verify);
     assert_eq!(verified.get("ok"), Some(&Json::Bool(true)));
     assert_eq!(
-        verified.get("message").and_then(Json::as_str).map(|m| m.contains("VALID")),
+        verified
+            .get("message")
+            .and_then(Json::as_str)
+            .map(|m| m.contains("VALID")),
         Some(true)
     );
 
@@ -664,10 +667,7 @@ fn external_contract_protocol_passes_and_buggy_impl_rejected_with_trace() {
     let chain = parse_proof(&proof_text).expect("parse contract protocol proof");
     assert_eq!(
         chain.contracts,
-        vec![(
-            "spec.ca".to_string(),
-            sha256_hex(PROTOCOL_SPEC.as_bytes())
-        )]
+        vec![("spec.ca".to_string(), sha256_hex(PROTOCOL_SPEC.as_bytes()))]
     );
     let [proto] = &chain.protocols[..] else {
         panic!("expected one protocol record, got {:?}", chain.protocols);
@@ -888,7 +888,10 @@ fn strict_smtlib2_bitwuzla_only_build_and_proof_verify() {
     };
     assert_eq!(proto.name, "CounterProtocol");
     assert_eq!(proto.bound, 3);
-    assert!(proto.inductive, "protocol must be 1-step inductive under bitwuzla");
+    assert!(
+        proto.inductive,
+        "protocol must be 1-step inductive under bitwuzla"
+    );
     assert_eq!(proto.solver, "bitwuzla");
     assert_eq!(proto.logic, "QF_BV");
     assert_eq!(proto.invariants.len(), 1);
@@ -919,4 +922,430 @@ fn strict_smtlib2_bitwuzla_only_build_and_proof_verify() {
         elapsed.as_secs() < 5,
         "bitwuzla-only strict build took too long: {elapsed:?}"
     );
+}
+
+const SAT_BUILTINS_CA: &str = r#"unit demo.sat v1
+
+op add_sat64(a: i64, b: i64) -> i64
+  budget auto
+  rule when b > 0i64 && a > 9223372036854775807i64 - b => out == 9223372036854775807i64
+  rule when b < 0i64 && a < -9223372036854775808i64 - b => out == -9223372036854775808i64
+  rule when b > 0i64 && a <= 9223372036854775807i64 - b => out == a + b
+  rule when b < 0i64 && a >= -9223372036854775808i64 - b => out == a + b
+  rule when b == 0i64 => out == a
+{
+  return i64_add_sat(a, b);
+}
+
+op sub_sat64(a: i64, b: i64) -> i64
+  budget auto
+  rule when b < 0i64 && a > 9223372036854775807i64 + b => out == 9223372036854775807i64
+  rule when b > 0i64 && a < -9223372036854775808i64 + b => out == -9223372036854775808i64
+  rule when b < 0i64 && a <= 9223372036854775807i64 + b => out == a - b
+  rule when b > 0i64 && a >= -9223372036854775808i64 + b => out == a - b
+  rule when b == 0i64 => out == a
+{
+  return i64_sub_sat(a, b);
+}
+
+op abs_sat64(a: i64) -> i64
+  budget auto
+  rule when a == -9223372036854775808i64 => out == 9223372036854775807i64
+  rule when a > -9223372036854775808i64 && a < 0i64 => out == -a
+  rule when a >= 0i64 => out == a
+{
+  return i64_abs_sat(a);
+}
+
+op add_sat32(a: i32, b: i32) -> i32
+  budget auto
+  rule when b > 0 && a > 2147483647 - b => out == 2147483647
+  rule when b < 0 && a < -2147483648 - b => out == -2147483648
+  rule when b > 0 && a <= 2147483647 - b => out == a + b
+  rule when b < 0 && a >= -2147483648 - b => out == a + b
+  rule when b == 0 => out == a
+{
+  return i32_add_sat(a, b);
+}
+
+op sub_sat32(a: i32, b: i32) -> i32
+  budget auto
+  rule when b < 0 && a > 2147483647 + b => out == 2147483647
+  rule when b > 0 && a < -2147483648 + b => out == -2147483648
+  rule when b < 0 && a <= 2147483647 + b => out == a - b
+  rule when b > 0 && a >= -2147483648 + b => out == a - b
+  rule when b == 0 => out == a
+{
+  return i32_sub_sat(a, b);
+}
+
+op abs_sat32(a: i32) -> i32
+  budget auto
+  rule when a == -2147483648 => out == 2147483647
+  rule when a > -2147483648 && a < 0 => out == -a
+  rule when a >= 0 => out == a
+{
+  return i32_abs_sat(a);
+}
+
+op corners64(a: i64, b: i64) -> i64
+  budget auto
+  rule when a == 9223372036854775807i64 && b == 1i64 => out == 9223372036854775807i64
+  rule when a == -9223372036854775808i64 && b == -1i64 => out == -9223372036854775808i64
+  rule when a == 0i64 && b == 0i64 => out == 0i64
+{
+  return i64_add_sat(a, b);
+}
+
+op corners32(a: i32, b: i32) -> i32
+  budget auto
+  rule when a == 2147483647 && b == 1 => out == 2147483647
+  rule when a == -2147483648 && b == -1 => out == -2147483648
+  rule when a == 0 && b == 0 => out == 0
+{
+  return i32_add_sat(a, b);
+}
+"#;
+
+#[test]
+fn saturating_builtins_full_smt_proofs_and_parity() {
+    let solver = find_smt_solver().expect("z3 required for saturating builtin SMT proof test");
+    let unit = parse_unit(SAT_BUILTINS_CA).expect("parse saturating builtins fixture");
+    let prog = check_program(vec![unit]).expect("check saturating builtins fixture");
+    let smt = verify_program_smt(&prog, &solver)
+        .expect("all saturating builtin rules must prove via SMT");
+    assert_eq!(smt.proved_protocols, 0);
+
+    let dir = TempDir::new("sat_builtins");
+    fs::write(dir.path().join("sat.ca"), SAT_BUILTINS_CA).unwrap();
+
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "sat.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(
+        &build,
+        "build saturating builtins --emit-all --verify-emitted",
+    );
+    let report = json_of(&build);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+    assert!(
+        report
+            .get("verified_cases")
+            .and_then(Json::as_u64)
+            .unwrap_or(0)
+            >= 100
+    );
+
+    let out_dir = dir.path().join("out");
+    let proof_text = fs::read_to_string(out_dir.join("cairn.proof.json")).unwrap();
+    let chain = parse_proof(&proof_text).expect("parse saturating builtins proof");
+    assert!(chain.rust_sha256.is_some());
+    assert!(chain.go_sha256.is_some());
+    assert!(chain.ts_sha256.is_some());
+    assert!(chain.py_sha256.is_some());
+    for artifact in [
+        "cairn.h",
+        "cairn_verified.rs",
+        "cairn_verified.go",
+        "cairn_verified.ts",
+        "cairn_verified.py",
+        "cairn.ir.json",
+    ] {
+        assert!(
+            out_dir.join(artifact).is_file(),
+            "missing emitted artifact `{artifact}`"
+        );
+    }
+
+    let verify = run_cairnc(
+        dir.path(),
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
+    );
+    assert_ok(&verify, "proof verify saturating builtins");
+    assert_eq!(json_of(&verify).get("ok"), Some(&Json::Bool(true)));
+}
+
+#[test]
+fn saturating_builtins_shadowing_and_rejections_are_crisp() {
+    let dir = TempDir::new("sat_shadow");
+    fs::write(
+        dir.path().join("provider.ca"),
+        r#"unit provider v1
+op i64_add_sat(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == a
+{
+  return a;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("consumer.ca"),
+        r#"unit consumer v1
+uses provider
+op shadowed(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == a
+{
+  return i64_add_sat(a, b);
+}
+
+op builtin_sub(a: i64, b: i64) -> i64
+  budget auto
+  rule when b < 0i64 && a > 9223372036854775807i64 + b => out == 9223372036854775807i64
+  rule when b > 0i64 && a < -9223372036854775808i64 + b => out == -9223372036854775808i64
+  rule when b < 0i64 && a <= 9223372036854775807i64 + b => out == a - b
+  rule when b > 0i64 && a >= -9223372036854775808i64 + b => out == a - b
+  rule when b == 0i64 => out == a
+{
+  return i64_sub_sat(a, b);
+}
+"#,
+    )
+    .unwrap();
+    let shadow = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "provider.ca",
+            "consumer.ca",
+            "--out",
+            "out_shadow",
+            "--emit-all",
+            "--json",
+        ],
+    );
+    assert_ok(&shadow, "cross-unit saturating builtin shadow build");
+    assert_eq!(json_of(&shadow).get("ok"), Some(&Json::Bool(true)));
+
+    let write_and_check = |name: &str, src: &str| -> Output {
+        fs::write(dir.path().join(name), src).unwrap();
+        run_cairnc(dir.path(), &["check", name, "--json"])
+    };
+
+    let arity = write_and_check(
+        "arity.ca",
+        r#"unit arity v1
+op f(a: i64) -> i64
+  budget auto
+  rule when true => out == a
+{
+  return i64_add_sat(a);
+}
+"#,
+    );
+    assert_eq!(arity.status.code(), Some(3), "{}", combined(&arity));
+    assert!(
+        combined(&arity).contains("call to `i64_add_sat` expected 2 args, got 1"),
+        "{}",
+        combined(&arity)
+    );
+
+    let arg_ty = write_and_check(
+        "arg_ty.ca",
+        r#"unit arg_ty v1
+op f(a: i32, b: i64) -> i64
+  budget auto
+  rule when true => out == b
+{
+  return i32_add_sat(a, b);
+}
+"#,
+    );
+    assert_eq!(arg_ty.status.code(), Some(3), "{}", combined(&arg_ty));
+    assert!(
+        combined(&arg_ty).contains("arg 1 of `i32_add_sat` expected `I32`, got `I64`"),
+        "{}",
+        combined(&arg_ty)
+    );
+
+    let in_rule_add = write_and_check(
+        "in_rule_add.ca",
+        r#"unit in_rule_add v1
+op f(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == i64_add_sat(a, b)
+{
+  return a;
+}
+"#,
+    );
+    assert_eq!(
+        in_rule_add.status.code(),
+        Some(3),
+        "{}",
+        combined(&in_rule_add)
+    );
+    assert!(
+        combined(&in_rule_add).contains("`i64_add_sat` is only supported inside op bodies"),
+        "{}",
+        combined(&in_rule_add)
+    );
+
+    let in_rule_abs = write_and_check(
+        "in_rule_abs.ca",
+        r#"unit in_rule_abs v1
+op f(a: i32) -> i32
+  budget auto
+  rule when true => out == i32_abs_sat(a)
+{
+  return a;
+}
+"#,
+    );
+    assert_eq!(
+        in_rule_abs.status.code(),
+        Some(3),
+        "{}",
+        combined(&in_rule_abs)
+    );
+    assert!(
+        combined(&in_rule_abs).contains("`i32_abs_sat` is only supported inside op bodies"),
+        "{}",
+        combined(&in_rule_abs)
+    );
+}
+
+const UNDERSCORE_CA: &str = r#"unit demo.under v1
+
+op million() -> i32
+  budget auto
+  rule when true => out == 1000000
+{
+  return 1_000_000;
+}
+
+op big63() -> i64
+  budget auto
+  rule when true => out == 700000000000000000i64
+{
+  return 700_000_000_000_000_000i64;
+}
+
+op min64() -> i64
+  budget auto
+  rule when true => out == -9223372036854775808i64
+{
+  return -9_223_372_036_854_775_808i64;
+}
+
+op min32() -> i32
+  budget auto
+  rule when true => out == -2147483648
+{
+  return -2_147_483_648;
+}
+
+op add_under(a: i64, b: i64) -> i64
+  budget auto
+  rule when a == 1_000_000i64 && b == 300_000i64 => out == 1_300_000i64
+  rule when a == 1_000i64 && b == 2_000i64 => out == 3_000i64
+{
+  return a + b;
+}
+"#;
+
+#[test]
+fn numeric_literal_underscores_e2e_and_malformed_rejection() {
+    let solver = find_smt_solver().expect("z3 required for underscore literal SMT proof test");
+    let unit = parse_unit(UNDERSCORE_CA).expect("parse underscore fixture");
+    let prog = check_program(vec![unit]).expect("check underscore fixture");
+    let smt = verify_program_smt(&prog, &solver).expect("underscore rules must prove via SMT");
+    assert_eq!(smt.proved_protocols, 0);
+
+    let dir = TempDir::new("underscores");
+    fs::write(dir.path().join("under.ca"), UNDERSCORE_CA).unwrap();
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "under.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(
+        &build,
+        "build underscore literals --emit-all --verify-emitted",
+    );
+    let report = json_of(&build);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+    assert!(
+        report
+            .get("verified_cases")
+            .and_then(Json::as_u64)
+            .unwrap_or(0)
+            > 0
+    );
+    let out_dir = dir.path().join("out");
+    for artifact in [
+        "cairn.h",
+        "cairn_verified.rs",
+        "cairn_verified.go",
+        "cairn_verified.ts",
+        "cairn_verified.py",
+        "cairn.proof.json",
+    ] {
+        assert!(
+            out_dir.join(artifact).is_file(),
+            "missing emitted artifact `{artifact}`"
+        );
+    }
+    let verify = run_cairnc(
+        dir.path(),
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
+    );
+    assert_ok(&verify, "proof verify underscore literals");
+
+    for (name, lit) in [
+        ("bad_double.ca", "1__0"),
+        ("bad_trail.ca", "1_"),
+        ("bad_suffix.ca", "1_i64"),
+    ] {
+        let src = format!(
+            r#"unit bad v1
+op f() -> i32
+  budget auto
+{{
+  return {lit};
+}}
+"#
+        );
+        fs::write(dir.path().join(name), src).unwrap();
+        let out = run_cairnc(dir.path(), &["check", name, "--json"]);
+        assert_eq!(out.status.code(), Some(3), "{}", combined(&out));
+        assert!(
+            combined(&out).contains("5:11:")
+                && combined(&out).contains("invalid numeric literal underscore placement"),
+            "unexpected error for {lit}: {}",
+            combined(&out)
+        );
+    }
 }

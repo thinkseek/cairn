@@ -149,12 +149,27 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         }
         if b.is_ascii_digit() {
             let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-                col += 1;
+            let mut digits = String::new();
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c.is_ascii_digit() {
+                    digits.push(c as char);
+                    i += 1;
+                    col += 1;
+                } else if c == b'_' {
+                    if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit() {
+                        return Err(format!(
+                            "{line}:{col}: invalid numeric literal underscore placement: `_` must separate two digits"
+                        ));
+                    }
+                    i += 1;
+                    col += 1;
+                } else {
+                    break;
+                }
             }
             let raw = &src[start..i];
-            let val: u64 = raw
+            let val: u64 = digits
                 .parse()
                 .map_err(|_| format!("{}:{}: invalid integer `{raw}`", span.line, span.col))?;
             let is_i64_suffix = i + 3 <= bytes.len()
@@ -240,6 +255,32 @@ mod tests {
     }
 
     #[test]
+    fn numeric_literal_underscore_separators() {
+        let ok = lex("1_000_000 300_000i64 700_000_000_000_000_000i64 -2_147_483_648 x")
+            .expect("valid underscored decimal literals");
+        assert_eq!(ok[0].kind, TokenKind::Int(1_000_000));
+        assert_eq!(ok[1].kind, TokenKind::Int64(300_000));
+        assert_eq!(ok[2].kind, TokenKind::Int64(700_000_000_000_000_000));
+        assert_eq!(ok[3].kind, TokenKind::Minus);
+        assert_eq!(ok[4].kind, TokenKind::Int(2_147_483_648));
+        assert_eq!(ok[5].kind, TokenKind::Ident("x".to_string()));
+        assert_eq!(ok[5].span, Span { line: 1, col: 64 });
+
+        let min = lex("-9_223_372_036_854_775_808i64").expect("MIN literal with underscores");
+        assert_eq!(min[0].kind, TokenKind::Minus);
+        assert_eq!(min[1].kind, TokenKind::Int64(9_223_372_036_854_775_808));
+        assert_eq!(min[2].kind, TokenKind::Eof);
+
+        for bad in ["1__0", "1_", "1_i64", "0_x"] {
+            let err = lex(bad).expect_err("malformed numeric underscore must fail");
+            assert!(
+                err.contains("1:") && err.contains("invalid numeric literal underscore placement"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn string_rejects_raw_control_chars_and_unterminated() {
         for ctrl in ['\0', '\t', '\r', '\x1f', '\x7f'] {
             let src = format!("\"a{ctrl}b\"");
@@ -299,6 +340,9 @@ mod tests {
     #[test]
     fn integer_overflow_returns_clean_error() {
         let err = lex("99999999999999999999999").expect_err("u64 overflow must fail");
-        assert!(err.contains("1:1:") && err.contains("invalid integer"), "{err}");
+        assert!(
+            err.contains("1:1:") && err.contains("invalid integer"),
+            "{err}"
+        );
     }
 }

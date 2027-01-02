@@ -1044,6 +1044,63 @@ impl Parser {
         })
     }
 
+    fn parse_match_expr_rest(&mut self) -> Result<Expr, String> {
+        let scrutinee = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut args = vec![scrutinee];
+        while self.peek_kind() != &TokenKind::RBrace {
+            let mut pats = Vec::new();
+            loop {
+                let pat_span = self.peek().span;
+                let (raw, _) = self.expect_ident()?;
+                let pat = if raw == "_" {
+                    Expr::Ident("_".to_string())
+                } else if let Some((ty, var)) = raw.split_once('.') {
+                    if var.contains('.') {
+                        return Err(format!(
+                            "{}:{}: invalid match pattern `{raw}` (expected `Variant` or `Enum.Variant`)",
+                            pat_span.line, pat_span.col
+                        ));
+                    }
+                    Expr::Field {
+                        base: Box::new(Expr::Ident(ty.to_string())),
+                        field: var.to_string(),
+                    }
+                } else {
+                    Expr::Ident(raw)
+                };
+                pats.push(pat);
+                if self.peek_kind() == &TokenKind::Pipe {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::FatArrow)?;
+            let value = if self.peek_kind() == &TokenKind::LBrace {
+                self.expect(&TokenKind::LBrace)?;
+                let value = self.parse_expr()?;
+                self.expect(&TokenKind::RBrace)?;
+                value
+            } else {
+                self.parse_expr()?
+            };
+            pats.push(value);
+            args.push(Expr::Call {
+                callee: "__cairn_arm".to_string(),
+                args: pats,
+            });
+            if self.peek_kind() == &TokenKind::Comma {
+                self.next();
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(Expr::Call {
+            callee: "__cairn_match".to_string(),
+            args,
+        })
+    }
+
     fn parse_primary_inner(&mut self) -> Result<Expr, String> {
         let tok = self.next();
         match tok.kind {
@@ -1069,9 +1126,13 @@ impl Parser {
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
                 "if" => self.parse_if_expr_rest(),
+                "match" => self.parse_match_expr_rest(),
                 _ => {
                     if self.peek_kind() == &TokenKind::LParen {
-                        if s == "__cairn_if" || s == "__cairn_zero" {
+                        if matches!(
+                            s.as_str(),
+                            "__cairn_if" | "__cairn_zero" | "__cairn_match" | "__cairn_arm"
+                        ) {
                             return Err(format!(
                                 "{}:{}: `{s}` is a reserved compiler intrinsic and cannot be called explicitly",
                                 tok.span.line, tok.span.col
