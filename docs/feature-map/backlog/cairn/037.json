@@ -1,5 +1,6 @@
 {
   "id": 37,
+  "owner_judged": true,
   "title": "Wave 8 037 [codegen]: Eliminate Rust 1.98 clippy::needless_late_init on hoisted branch temps with zero bootstrap drift",
   "feature": "cap-cairn-compiler",
   "files": [
