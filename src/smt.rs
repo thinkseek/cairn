@@ -627,7 +627,7 @@ fn parse_proto_record_cache(
 }
 
 fn proto_cache_key(script: &str) -> String {
-    format!("kind-v3\0{script}")
+    format!("kind-v4\0{script}")
 }
 
 fn plan_cache_key(solver: &SmtSolver, timeout_ms: u64, plan: &JobPlan) -> String {
@@ -4398,9 +4398,9 @@ fn encode_proto_k_induction(
     solver: &SmtSolver,
     logic: SmtLogic,
     timeout_ms: u64,
-    depth: (usize, Option<usize>),
+    depth: (usize, Option<usize>, &[usize]),
 ) -> Result<String, String> {
-    let (k, target_inv) = depth;
+    let (k, target_inv, lemmas) = depth;
     let (_, steps) = resolve_protocol_parts(prog, unit, proto)?;
     let state_ty = prog.resolve_type(unit, &proto.state_ty).expect("state ty");
     let state_leaves = count_smt_leaves(prog, unit, &state_ty) as u128;
@@ -4463,18 +4463,19 @@ fn encode_proto_k_induction(
         )?;
         u_states.push(next_u);
     }
+    // Premise states assume `lemmas + {target}` (all invariants when no
+    // target); the final state only checks the target (or all).
     let mut all_syms: Vec<String> = Vec::with_capacity(k + 1);
-    for u in &u_states {
+    for (t, u) in u_states.iter().enumerate() {
         let mut env = BTreeMap::new();
         env.insert("state".to_string(), u.clone());
-        let step_sym = if let Some(ii) = target_inv {
-            builder
-                .eval_expr(unit, &env, &proto.invariants[ii].expr)
-                .as_scalar()
-                .to_string()
-        } else {
-            let mut inv_syms = Vec::with_capacity(proto.invariants.len());
-            for inv in &proto.invariants {
+        let mut inv_syms = Vec::with_capacity(proto.invariants.len());
+        for (j, inv) in proto.invariants.iter().enumerate() {
+            let wanted = match target_inv {
+                None => true,
+                Some(ii) => j == ii || (t < k && lemmas.contains(&j)),
+            };
+            if wanted {
                 inv_syms.push(
                     builder
                         .eval_expr(unit, &env, &inv.expr)
@@ -4482,8 +4483,8 @@ fn encode_proto_k_induction(
                         .to_string(),
                 );
             }
-            conjoin_syms(&inv_syms)
-        };
+        }
+        let step_sym = conjoin_syms(&inv_syms);
         if let Some(err) = builder.take_error() {
             return Err(err);
         }
@@ -4921,36 +4922,42 @@ fn finish_proto_smt_cancel(
         }
     }
 
+    let cancelled = || "SMT protocol verification cancelled".to_string();
+    // `Some(true)` = unsat (closed), `Some(false)` = sat, `None` = stop.
+    let try_kind = |k: usize, target: Option<usize>, lemmas: &[usize]| {
+        if is_cancelled(cancel) {
+            return Err(cancelled());
+        }
+        let depth = (k, target, lemmas);
+        let Ok(script) =
+            encode_proto_k_induction(prog, unit, proto, solver, logic, timeout_ms, depth)
+        else {
+            return Ok(None);
+        };
+        match run_smt_solver_raw_cancel(solver, &script, timeout_ms, cancel) {
+            _ if is_cancelled(cancel) => Err(cancelled()),
+            Ok(raw) => Ok(match smt_statuses(&raw).first().map(String::as_str) {
+                Some("unsat") => Some(true),
+                Some("sat") => Some(false),
+                _ => None,
+            }),
+            Err(_) => Ok(None),
+        }
+    };
+    let max_k = (proto.bound as usize).min(6);
     let joint_st = statuses.get(plan.checks.len()).map_or("", String::as_str);
     let mut inductive = joint_st == "unsat";
     // Escalate to sound k-induction only when 1-step joint induction returned
     // `sat`; BMC already proved I_all on steps 0..=proto.bound >= 0..=k-1.
-    if joint_st == "sat" && proto.bound >= 2 {
-        for k in 2..=(proto.bound as usize).min(6) {
-            if is_cancelled(cancel) {
-                return Err("SMT protocol verification cancelled".to_string());
-            }
-            let Ok(k_script) =
-                encode_proto_k_induction(prog, unit, proto, solver, logic, timeout_ms, (k, None))
-            else {
-                break;
-            };
-            match run_smt_solver_raw_cancel(solver, &k_script, timeout_ms, cancel) {
-                Ok(raw) => match smt_statuses(&raw).first().map(String::as_str) {
-                    Some("unsat") => {
-                        inductive = true;
-                        break;
-                    }
-                    _ if is_cancelled(cancel) => {
-                        return Err("SMT protocol verification cancelled".to_string());
-                    }
-                    Some("sat") => continue,
-                    _ => break,
-                },
-                Err(_) if is_cancelled(cancel) => {
-                    return Err("SMT protocol verification cancelled".to_string());
+    if joint_st == "sat" {
+        for k in 2..=max_k {
+            match try_kind(k, None, &[])? {
+                Some(true) => {
+                    inductive = true;
+                    break;
                 }
-                Err(_) => break,
+                Some(false) => continue,
+                None => break,
             }
         }
     }
@@ -4967,7 +4974,7 @@ fn finish_proto_smt_cancel(
         .collect();
     if !inductive {
         if is_cancelled(cancel) {
-            return Err("SMT protocol verification cancelled".to_string());
+            return Err(cancelled());
         }
         let pre_all = conjoin_syms(&plan.pre_syms);
         let mut split = String::with_capacity(header.len() + decls.len() + 160);
@@ -4988,51 +4995,52 @@ fn finish_proto_smt_cancel(
                 inv.inductive = status.into();
             }
         }
-        // Sound per-invariant standalone k-induction fallback when joint
-        // induction left one or more invariants unclosed (only uses the
-        // target invariant's own history; never assumes unproved siblings).
-        if proto.invariants.len() > 1 && proto.bound >= 2 {
-            for (ii, inv) in invariants.iter_mut().enumerate() {
-                if inv.inductive == "unsat" {
-                    continue;
-                }
-                for k in 2..=(proto.bound as usize).min(6) {
-                    if is_cancelled(cancel) {
-                        return Err("SMT protocol verification cancelled".to_string());
+        // Sound fixpoint lemma-guided k-induction: `proved` only ever holds
+        // invariants closed from `proved + {ii}` (never from the `split`
+        // precondition over unproved siblings). Each lemma holds for every
+        // reachable t by strong induction (BMC base 0..=bound >= 0..k-1), so
+        // later invariants may soundly assume it on all k premise states.
+        let mut proved: BTreeSet<usize> = BTreeSet::new();
+        if proto.invariants.len() > 1 {
+            let mut tried_with: Vec<Option<usize>> = vec![None; invariants.len()];
+            for _ in 0..invariants.len() {
+                let mut progressed = false;
+                for ii in 0..invariants.len() {
+                    if proved.contains(&ii) || tried_with[ii] == Some(proved.len()) {
+                        continue;
                     }
-                    let Ok(k_script) = encode_proto_k_induction(
-                        prog,
-                        unit,
-                        proto,
-                        solver,
-                        logic,
-                        timeout_ms,
-                        (k, Some(ii)),
-                    ) else {
-                        break;
-                    };
-                    match run_smt_solver_raw_cancel(solver, &k_script, timeout_ms, cancel) {
-                        Ok(raw) => match smt_statuses(&raw).first().map(String::as_str) {
-                            Some("unsat") => {
-                                inv.inductive = "unsat".into();
+                    tried_with[ii] = Some(proved.len());
+                    let lemmas: Vec<usize> = proved.iter().copied().collect();
+                    for k in 1..=max_k {
+                        match try_kind(k, Some(ii), &lemmas)? {
+                            Some(true) => {
+                                proved.insert(ii);
+                                invariants[ii].inductive = "unsat".into();
+                                progressed = true;
                                 break;
                             }
-                            _ if is_cancelled(cancel) => {
-                                return Err("SMT protocol verification cancelled".to_string());
-                            }
-                            Some("sat") => continue,
-                            _ => break,
-                        },
-                        Err(_) if is_cancelled(cancel) => {
-                            return Err("SMT protocol verification cancelled".to_string());
+                            Some(false) => continue,
+                            None => break,
                         }
-                        Err(_) => break,
                     }
+                }
+                if !progressed {
+                    break;
                 }
             }
         }
+        // All lemmas hold unconditionally and every remaining invariant is
+        // 1-step inductive under `pre_all`, so simultaneous induction closes.
         if invariants.iter().all(|inv| inv.inductive == "unsat") {
             inductive = true;
+        } else {
+            // Without closure a `split`-only result rests on unproved
+            // siblings, so it must not be reported as an induction proof.
+            for (ii, inv) in invariants.iter_mut().enumerate() {
+                if inv.inductive == "unsat" && !proved.contains(&ii) {
+                    inv.inductive = "unknown".into();
+                }
+            }
         }
     }
     Ok(ProtocolProofRecord {
@@ -5662,9 +5670,9 @@ fn contract_witness(
 ) -> String {
     let vals = parse_smt_values(stdout);
     let mut diffs = Vec::new();
-    for ((la, sa, _), (_, sb, _)) in out_a.iter().zip(out_b) {
-        let va = vals.get(sa).map(String::as_str).unwrap_or("?");
-        let vb = vals.get(sb).map(String::as_str).unwrap_or("?");
+    for ((la, sa, ea), (_, sb, eb)) in out_a.iter().zip(out_b) {
+        let va = format_typed_atom(prog, vals.get(sa).map_or("?", String::as_str), ea);
+        let vb = format_typed_atom(prog, vals.get(sb).map_or("?", String::as_str), eb);
         if va != vb {
             let la = la.trim_start_matches("out_a");
             diffs.push(format!("out{la} ({va} vs {vb})"));
@@ -5679,6 +5687,41 @@ fn contract_witness(
     )
 }
 
+struct ContractJob<'a> {
+    unit: &'a Unit,
+    op: &'a OpDecl,
+    logic: SmtLogic,
+    query: Result<ContractQuery, String>,
+}
+
+type ContractOutcome = (usize, Result<Option<String>, String>);
+
+fn finish_contract_status(
+    prog: &ResolvedProgram,
+    sol: &SmtSolver,
+    (query, params, la, lb): &ContractQuery,
+    status: &str,
+    timeout: u64,
+) -> Result<Option<String>, String> {
+    match status {
+        "unsat" => {
+            smt_cache_put(sol, query, "");
+            Ok(None)
+        }
+        "sat" => {
+            let mut syms: Vec<&str> = params.iter().map(|(_, s, _)| s.as_str()).collect();
+            syms.extend(la.iter().chain(lb).map(|(_, s, _)| s.as_str()));
+            let q = format!("{query}(get-value ({}))\n", syms.join(" "));
+            let out = run_smt_solver(sol, &q, timeout).unwrap_or_default();
+            Ok(Some(contract_witness(prog, &out, params, la, lb)))
+        }
+        _ => Err(format!(
+            "SMT solver `{}` returned `{status}` (contract strength)",
+            sol.name
+        )),
+    }
+}
+
 fn run_contract_strength_once_cancel(
     prog: &ResolvedProgram,
     unit: &Unit,
@@ -5691,31 +5734,89 @@ fn run_contract_strength_once_cancel(
         return Err(format!("SMT contract strength cancelled (`{}`)", op.name));
     }
     let timeout = smt_timeout_ms();
-    let (query, params, la, lb) = encode_contract_query(prog, unit, op, sol, logic, timeout)?;
-    if smt_cache_get(sol, &query).is_some_and(|b| b.is_empty()) {
+    let cq = encode_contract_query(prog, unit, op, sol, logic, timeout)?;
+    if smt_cache_get(sol, &cq.0).is_some_and(|b| b.is_empty()) {
         return Ok(None);
     }
-    let raw = run_smt_solver_raw_cancel(sol, &query, timeout, cancel)
+    let raw = run_smt_solver_raw_cancel(sol, &cq.0, timeout, cancel)
         .map_err(|e| format!("{e} (contract strength `{}`)", op.name))?;
     if is_cancelled(cancel) {
         return Err(format!("SMT contract strength cancelled (`{}`)", op.name));
     }
     let status = smt_statuses(&raw).into_iter().next().unwrap_or_default();
-    if status == "unsat" {
-        smt_cache_put(sol, &query, "");
-        return Ok(None);
+    finish_contract_status(prog, sol, &cq, &status, timeout)
+}
+
+fn race_contract_nia_bv(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    z3: &SmtSolver,
+    bv: &SmtSolver,
+) -> Result<Option<String>, String> {
+    race_nia_bv(
+        z3,
+        bv,
+        |_| false,
+        |sol, log, cancel| {
+            run_contract_strength_once_cancel(prog, unit, op, sol, log, Some(cancel))
+        },
+    )
+}
+
+fn run_contract_job(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+    job: &ContractJob<'_>,
+    timeout: u64,
+) -> Result<Option<String>, String> {
+    let cq = job.query.as_ref().map_err(String::clone)?;
+    let raw = run_smt_solver_raw(solver, &cq.0, timeout)
+        .map_err(|e| format!("{e} (contract strength `{}`)", job.op.name))?;
+    let status = smt_statuses(&raw).into_iter().next().unwrap_or_default();
+    finish_contract_status(prog, solver, cq, &status, timeout)
+}
+
+/// Run one worker shard: Z3 answers every encoded query in one `(reset)`
+/// separated script; any status-count mismatch falls back per job.
+fn run_contract_shard(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+    jobs: &[ContractJob<'_>],
+    shard: &[usize],
+    timeout: u64,
+) -> Vec<ContractOutcome> {
+    let batch: Vec<(usize, &ContractQuery)> = shard
+        .iter()
+        .filter_map(|&ji| jobs[ji].query.as_ref().ok().map(|q| (ji, q)))
+        .collect();
+    let mut out: Vec<ContractOutcome> = Vec::with_capacity(shard.len());
+    if solver.name == "z3" && batch.len() > 1 {
+        let mut combined = String::new();
+        for (pos, (_, cq)) in batch.iter().enumerate() {
+            if pos > 0 {
+                combined.push_str("(reset)\n");
+            }
+            combined.push_str(&cq.0);
+        }
+        if let Ok(raw) = run_smt_solver_raw(solver, &combined, timeout) {
+            let statuses = smt_statuses(&raw);
+            if statuses.len() == batch.len() {
+                for ((ji, cq), status) in batch.iter().zip(statuses) {
+                    out.push((
+                        *ji,
+                        finish_contract_status(prog, solver, cq, &status, timeout),
+                    ));
+                }
+            }
+        }
     }
-    if status == "sat" {
-        let mut syms: Vec<&str> = params.iter().map(|(_, s, _)| s.as_str()).collect();
-        syms.extend(la.iter().chain(&lb).map(|(_, s, _)| s.as_str()));
-        let q = format!("{query}(get-value ({}))\n", syms.join(" "));
-        let out = run_smt_solver(sol, &q, timeout).unwrap_or_default();
-        return Ok(Some(contract_witness(prog, &out, &params, &la, &lb)));
+    for &ji in shard {
+        if !out.iter().any(|(done, _)| *done == ji) {
+            out.push((ji, run_contract_job(prog, solver, &jobs[ji], timeout)));
+        }
     }
-    Err(format!(
-        "SMT solver `{}` returned `{status}` (contract strength)",
-        sol.name
-    ))
+    out
 }
 
 /// Check whether `op`'s `rule` clauses uniquely determine every output field
@@ -5734,14 +5835,7 @@ pub fn check_op_contract_strength(
     if logic == SmtLogic::Nia
         && let Some(bv) = find_bv_solver(solver)
     {
-        return race_nia_bv(
-            solver,
-            &bv,
-            |_| false,
-            |sol, log, cancel| {
-                run_contract_strength_once_cancel(prog, unit, op, sol, log, Some(cancel))
-            },
-        );
+        return race_contract_nia_bv(prog, unit, op, solver, &bv);
     }
     match run_contract_strength_once_cancel(prog, unit, op, solver, logic, None) {
         Err(e) if logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
@@ -5751,39 +5845,99 @@ pub fn check_op_contract_strength(
     }
 }
 
-/// Check contract uniqueness for every eligible op in `prog` in parallel
-/// across ops, with per-op SMT cache. Returns deterministic sorted
-/// `(unit.op, witness)` pairs.
+/// Check contract uniqueness for every eligible op in `prog`: SMT-cached
+/// `unsat` ops are skipped up front, nonlinear `QF_NIA` ops race Z3 against
+/// the BV solver, and the rest run on at most `available_parallelism()`
+/// workers, each answering its shard in one Z3 `(reset)` batch. Returns
+/// deterministic sorted `(unit.op, witness)` pairs.
 pub fn check_program_contract_strength(
     prog: &ResolvedProgram,
     solver: &SmtSolver,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut ops: Vec<_> = prog
-        .units
-        .iter()
-        .flat_map(|u| {
-            u.ops
-                .iter()
-                .filter(|o| !o.rules.is_empty())
-                .map(move |o| (u, o))
-        })
-        .collect();
-    ops.sort_by(|a, b| (&a.0.name, &a.1.name).cmp(&(&b.0.name, &b.1.name)));
-    let results = std::thread::scope(|scope| -> Result<Vec<Option<(String, String)>>, String> {
-        let hs: Vec<_> = ops
+    let mut eligible: Vec<(&Unit, &OpDecl)> = Vec::new();
+    for unit in &prog.units {
+        for op in &unit.ops {
+            if !op.rules.is_empty() && op_is_smt_eligible(prog, unit, op) {
+                eligible.push((unit, op));
+            }
+        }
+    }
+    eligible.sort_by(|a, b| (&a.0.name, &a.1.name).cmp(&(&b.0.name, &b.1.name)));
+    let timeout = smt_timeout_ms();
+    let mut lia_memo = BTreeMap::new();
+    let mut jobs: Vec<ContractJob<'_>> = Vec::new();
+    for (unit, op) in eligible {
+        let logic = op_preferred_logic(prog, unit, op, solver, &mut lia_memo);
+        let query = match encode_contract_query(prog, unit, op, solver, logic, timeout) {
+            Ok(cq) if smt_cache_get(solver, &cq.0).is_some_and(|b| b.is_empty()) => continue,
+            Err(e) if logic != SmtLogic::Nia || is_fatal_op_err(&e) => return Err(e),
+            other => other,
+        };
+        jobs.push(ContractJob {
+            unit,
+            op,
+            logic,
+            query,
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bv_solver = find_bv_solver(solver);
+    let (race_indices, shard_indices): (Vec<usize>, Vec<usize>) =
+        (0..jobs.len()).partition(|&ji| jobs[ji].logic == SmtLogic::Nia && bv_solver.is_some());
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(shard_indices.len().max(1));
+    let mut shards: Vec<Vec<usize>> = vec![Vec::new(); workers];
+    for (pos, &ji) in shard_indices.iter().enumerate() {
+        shards[pos % workers].push(ji);
+    }
+    let results: Vec<Vec<ContractOutcome>> = std::thread::scope(|scope| {
+        let jobs = &jobs;
+        let mut handles: Vec<_> = shards
             .iter()
-            .map(|(u, o)| {
-                scope.spawn(move || {
-                    check_op_contract_strength(prog, u, o, solver)
-                        .map(|w| w.map(|w| (format!("{}.{}", u.name, o.name), w)))
-                })
+            .filter(|s| !s.is_empty())
+            .map(|shard| {
+                scope.spawn(move || run_contract_shard(prog, solver, jobs, shard, timeout))
             })
             .collect();
-        hs.into_iter()
+        if let Some(bv) = bv_solver.as_ref() {
+            for &ji in &race_indices {
+                handles.push(scope.spawn(move || {
+                    let job = &jobs[ji];
+                    vec![(ji, race_contract_nia_bv(prog, job.unit, job.op, solver, bv))]
+                }));
+            }
+        }
+        handles
+            .into_iter()
             .map(|h| h.join().expect("contract worker panicked"))
             .collect()
-    })?;
-    Ok(results.into_iter().flatten().collect())
+    });
+    let mut ordered: Vec<ContractOutcome> = results.into_iter().flatten().collect();
+    ordered.sort_by_key(|(ji, _)| *ji);
+    let mut weak = Vec::new();
+    for (ji, res) in ordered {
+        let job = &jobs[ji];
+        let res = match res {
+            Err(e) if job.logic == SmtLogic::Nia && bv_solver.is_none() && !is_fatal_op_err(&e) => {
+                run_contract_strength_once_cancel(
+                    prog,
+                    job.unit,
+                    job.op,
+                    solver,
+                    SmtLogic::Bv,
+                    None,
+                )
+            }
+            other => other,
+        };
+        if let Some(witness) = res? {
+            weak.push((format!("{}.{}", job.unit.name, job.op.name), witness));
+        }
+    }
+    Ok(weak)
 }
 
 #[cfg(test)]

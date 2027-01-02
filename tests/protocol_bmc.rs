@@ -1316,3 +1316,184 @@ protocol Unsafe6 {{
         "expected step-6 counterexample, got:\n{err}"
     );
 }
+
+fn inv_status<'a>(rec: &'a cairn::smt::ProtocolProofRecord, name: &str) -> &'a str {
+    rec.invariants
+        .iter()
+        .find(|i| i.name == name)
+        .map(|i| i.inductive.as_str())
+        .unwrap_or_else(|| panic!("missing invariant `{name}`: {rec:?}"))
+}
+
+#[test]
+fn lemma_guided_k_induction_closes_b_via_lemma_a_despite_non_inductive_c() {
+    let solver = find_smt_solver().expect("SMT solver required for lemma k-induction test");
+    // `guarded` is 1-step inductive on its own. `no_err` fails standalone
+    // k-induction (with `guarded` false, `armed` follows the free input), and
+    // fails k=1 even with lemma `guarded`, but closes at k=2 using it.
+    // `below_cap` holds only up to the BMC bound (counter reaches 50 later).
+    let src = |bound: u32, name: &str| {
+        format!(
+            r#"unit demo.lemma_abc v1
+type LState = {{ guard: bool, armed: bool, err: bool, n: i32 }}
+op init_l() -> LState
+  budget auto
+{{
+  return LState {{ guard: true, armed: false, err: false, n: 0 }};
+}}
+op step_l(s: LState, x: bool) -> LState
+  budget auto
+{{
+  return LState {{ guard: s.guard, armed: x && !s.guard, err: s.armed, n: s.n + 1 }};
+}}
+protocol {name} {{
+  state: LState
+  init: init_l
+  bound: {bound}
+  step: step_l
+  invariant guarded: state.guard
+  invariant no_err: !state.err
+  invariant below_cap: state.n != 50
+}}
+"#
+        )
+    };
+    let report = verify_program_smt(&check_proto_src(&src(3, "LemmaAbc")), &solver).unwrap();
+    let [rec] = &report.protocols[..] else {
+        panic!("expected one protocol");
+    };
+    assert!(
+        !rec.inductive,
+        "non-inductive `below_cap` blocks closure: {rec:?}"
+    );
+    assert_eq!(report.inductive_protocols, 0);
+    assert!(rec.invariants.iter().all(|i| i.bmc == "unsat"));
+    assert_eq!(inv_status(rec, "guarded"), "unsat", "{rec:?}");
+    assert_eq!(
+        inv_status(rec, "no_err"),
+        "unsat",
+        "lemma `guarded` + k=2 must close `no_err`: {rec:?}"
+    );
+    assert_eq!(inv_status(rec, "below_cap"), "sat", "{rec:?}");
+    let built = build_and_verify_proto("lemma_abc", &src(3, "LemmaAbcBuild"));
+    assert!(!built.inductive);
+    assert!(
+        built
+            .invariants
+            .iter()
+            .map(|i| (i.name.as_str(), i.inductive.as_str()))
+            .eq([
+                ("guarded", "unsat"),
+                ("no_err", "unsat"),
+                ("below_cap", "sat")
+            ]),
+        "{built:?}"
+    );
+}
+
+#[test]
+fn lemma_guided_k2_chain_promotes_protocol_inductive() {
+    let solver = find_smt_solver().expect("SMT solver required for lemma k=2 chain test");
+    // `no_err` closes at standalone k=2 (`hot` is cleared every step);
+    // `no_flag` closes at k=2 only with lemma `no_err` (standalone needs k=3).
+    let src = |bound: u32, name: &str| {
+        format!(
+            r#"unit demo.lemma_chain v1
+type CState = {{ armed: bool, hot: bool, err: bool, pend: bool, flag: bool }}
+op init_c() -> CState
+  budget auto
+{{
+  return CState {{ armed: false, hot: false, err: false, pend: false, flag: false }};
+}}
+op step_c(s: CState, x: bool) -> CState
+  budget auto
+{{
+  return CState {{ armed: x, hot: false, err: s.armed && s.hot, pend: false, flag: s.err || s.pend }};
+}}
+protocol {name} {{
+  state: CState
+  init: init_c
+  bound: {bound}
+  step: step_c
+  invariant no_err: !state.err
+  invariant no_flag: !state.flag
+}}
+"#
+        )
+    };
+    let r1 = verify_program_smt(&check_proto_src(&src(1, "LemmaChain1")), &solver).unwrap();
+    assert_eq!(r1.inductive_protocols, 0, "bound=1 caps k at 1");
+    let r2 = verify_program_smt(&check_proto_src(&src(2, "LemmaChain2")), &solver).unwrap();
+    assert_eq!(r2.inductive_protocols, 1, "{:?}", r2.protocols);
+    assert!(
+        r2.protocols[0]
+            .invariants
+            .iter()
+            .all(|i| i.bmc == "unsat" && i.inductive == "unsat")
+    );
+    let rec = build_and_verify_proto("lemma_chain", &src(2, "LemmaChainBuild"));
+    assert!(rec.inductive);
+    assert!(rec.invariants.iter().all(|i| i.inductive == "unsat"));
+}
+
+#[test]
+fn lemma_guided_k_induction_never_promotes_bound_plus_one_violation() {
+    let solver = find_smt_solver().expect("SMT solver required for lemma soundness test");
+    // `not_bad` is BMC-valid to bound=2 but violated at step 3. If it were
+    // (unsoundly) used as a lemma, `no_alarm` (violated at step 4) would close
+    // at k=1; `steady` is a genuine lemma that must still be reported.
+    let src = |bound: u32| {
+        format!(
+            r#"unit demo.lemma_unsound v1
+type Ph = S0 | S1 | S2 | Bad
+type UState = {{ phase: Ph, alarm: bool, ok: bool }}
+op init_u() -> UState
+  budget auto
+{{
+  return UState {{ phase: Ph.S0, alarm: false, ok: true }};
+}}
+op step_u(s: UState) -> UState
+  budget auto
+{{
+  match s.phase {{
+    Ph.S0 => {{ return UState {{ phase: Ph.S1, alarm: false, ok: s.ok }}; }}
+    Ph.S1 => {{ return UState {{ phase: Ph.S2, alarm: false, ok: s.ok }}; }}
+    Ph.S2 => {{ return UState {{ phase: Ph.Bad, alarm: false, ok: s.ok }}; }}
+    Ph.Bad => {{ return UState {{ phase: Ph.Bad, alarm: true, ok: s.ok }}; }}
+  }}
+}}
+protocol LemmaUnsound {{
+  state: UState
+  init: init_u
+  bound: {bound}
+  step: step_u
+  invariant steady: state.ok
+  invariant not_bad: state.phase != Ph.Bad
+  invariant no_alarm: !state.alarm
+}}
+"#
+        )
+    };
+    let report = verify_program_smt(&check_proto_src(&src(2)), &solver).unwrap();
+    let [rec] = &report.protocols[..] else {
+        panic!("expected one protocol");
+    };
+    assert!(!rec.inductive, "{rec:?}");
+    assert_eq!(inv_status(rec, "steady"), "unsat", "{rec:?}");
+    assert_ne!(
+        inv_status(rec, "not_bad"),
+        "unsat",
+        "step-3 violation must never be promoted: {rec:?}"
+    );
+    assert_ne!(
+        inv_status(rec, "no_alarm"),
+        "unsat",
+        "invariant provable only from unproved `not_bad` must not be promoted: {rec:?}"
+    );
+    let err = verify_program_smt(&check_proto_src(&src(3)), &solver)
+        .expect_err("bound=3 must catch the reachable step-3 violation");
+    assert!(
+        err.contains("PROTOCOL COUNTEREXAMPLE:") && err.contains("violated at step 3"),
+        "expected step-3 counterexample, got:\n{err}"
+    );
+}

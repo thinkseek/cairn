@@ -1232,3 +1232,172 @@ op mul(a: i64, b: i64) -> i64
         "slow z3 process {pid} survived cancellation"
     );
 }
+
+#[cfg(unix)]
+const BATCH_CONTRACTS_CA: &str = r#"unit batch.contracts v1
+type Mode = Idle | Busy | Done
+type Pair = { lo: i64, hi: i64 }
+op clamp(x: i64) -> i64
+budget auto
+rule when x < 0i64 => out == 0i64
+rule when x >= 0i64 => out == x;
+op loose_add(a: i64, b: i64) -> i64
+budget auto
+rule when a >= 0i64 && b >= 0i64 && a <= 1000i64 && b <= 1000i64 => out >= a;
+op next_mode(m: Mode, go: bool) -> Mode
+budget auto
+rule when go => out == Mode.Busy
+rule when !go => out == m;
+op loose_mode(go: bool) -> Mode
+budget auto
+rule when go => out != Mode.Idle;
+op make_pair(a: i64) -> Pair
+budget auto
+rule when a >= 0i64 => out.lo == 0i64 && out.hi == a
+rule when a < 0i64 => out.lo == a && out.hi == 0i64;
+op loose_pair(a: i64) -> Pair
+budget auto
+rule when a >= 0i64 => out.lo == a;
+op sign_flag(x: i32) -> bool
+budget auto
+rule when x > 0 => out
+rule when x <= 0 => !out;
+"#;
+
+#[cfg(unix)]
+#[test]
+fn contract_strength_batches_sorted_cached_and_decodes_enum_witnesses() {
+    use cairn::json::{Json, parse as parse_json};
+    let Some(solver) = find_smt_solver().filter(|s| s.name == "z3") else {
+        eprintln!("skipping contract batching test: z3 not found");
+        return;
+    };
+    let dir = TempDir::new("contract_batch");
+    let log = dir.path().join("calls.log");
+    let cache = dir.path().join("cache");
+    let wrapper = dir.path().join("z3");
+    write_exec_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"${{1:-}}\" = \"--version\" ]; then exec \"{real}\" \"$@\"; fi\n\
+             q=$(cat)\n\
+             c=$(printf '%s\\n' \"$q\" | grep -c 'check-sat')\n\
+             r=$(printf '%s\\n' \"$q\" | grep -c '^(reset)$')\n\
+             g=$(printf '%s\\n' \"$q\" | grep -c 'get-value')\n\
+             echo \"$c $r $g\" >> \"{log}\"\n\
+             printf '%s\\n' \"$q\" | exec \"{real}\" \"$@\"\n",
+            real = solver.path.display(),
+            log = log.display()
+        ),
+    );
+    fs::write(dir.path().join("batch.contract.ca"), BATCH_CONTRACTS_CA).unwrap();
+    // Pin to two CPUs when possible so `available_parallelism()` forces
+    // several ops into each `(reset)` shard.
+    let pinned = Command::new("taskset")
+        .args(["-c", "0,1", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let run = || {
+        let _ = fs::remove_file(&log);
+        let mut cmd = if pinned {
+            let mut c = Command::new("taskset");
+            c.args(["-c", "0,1", env!("CARGO_BIN_EXE_cairnc")]);
+            c
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        };
+        let out = cmd
+            .current_dir(dir.path())
+            .env("CAIRN_SMT_BIN", &wrapper)
+            .env("CAIRN_SMT_CACHE_DIR", &cache)
+            .env_remove("CAIRN_DISABLE_SMT")
+            .env_remove("CAIRN_SMT_CACHE")
+            .args([
+                "lint",
+                "--contract",
+                "batch.contract.ca",
+                "--check-contract-strength",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        let report = parse_json(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+        let warnings = report
+            .get("warnings")
+            .and_then(Json::as_array)
+            .unwrap()
+            .to_vec();
+        let calls: Vec<[usize; 3]> = fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                let v: Vec<usize> = l.split_whitespace().map(|n| n.parse().unwrap()).collect();
+                [v[0], v[1], v[2]]
+            })
+            .collect();
+        (warnings, calls)
+    };
+    let (warnings, calls) = run();
+    let ops: Vec<&str> = warnings
+        .iter()
+        .map(|w| w.get("op").and_then(Json::as_str).unwrap())
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            "batch.contracts.loose_add",
+            "batch.contracts.loose_mode",
+            "batch.contracts.loose_pair"
+        ],
+        "only under-constrained ops, in sorted order"
+    );
+    let msg = |op: &str| {
+        warnings
+            .iter()
+            .find(|w| w.get("op").and_then(Json::as_str) == Some(op))
+            .and_then(|w| w.get("message").and_then(Json::as_str))
+            .unwrap()
+            .to_string()
+    };
+    let mode = msg("batch.contracts.loose_mode");
+    let line = mode
+        .lines()
+        .find(|l| l.starts_with("differing outputs:"))
+        .unwrap_or_else(|| panic!("missing differing outputs:\n{mode}"));
+    assert!(
+        line == "differing outputs: out (Mode.Busy vs Mode.Done)"
+            || line == "differing outputs: out (Mode.Done vs Mode.Busy)",
+        "enum witness must decode variant names: {line}"
+    );
+    assert!(mode.contains("input witness:") && mode.contains("out_a:") && mode.contains("out_b:"));
+    assert!(msg("batch.contracts.loose_pair").contains("differing outputs: out.hi ("));
+    assert!(msg("batch.contracts.loose_add").contains("differing outputs: out ("));
+
+    // Seven encoded queries plus three witness re-queries; queries run on at
+    // most `available_parallelism()` solver processes, batched via `(reset)`.
+    let par = if pinned {
+        2
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    };
+    let queries: Vec<_> = calls.iter().filter(|c| c[2] == 0).collect();
+    let witness = calls.iter().filter(|c| c[2] > 0).count();
+    assert_eq!(queries.iter().map(|c| c[0]).sum::<usize>(), 7, "{calls:?}");
+    assert_eq!(witness, 3, "{calls:?}");
+    assert!(queries.len() <= par.min(7), "{calls:?} (par={par})");
+    if par < 7 {
+        assert!(
+            queries.iter().any(|c| c[1] > 0),
+            "expected (reset) batch: {calls:?}"
+        );
+    }
+
+    // Second run: the four proven-unique ops hit the SMT cache and are never
+    // re-sent; results are identical.
+    let (warnings2, calls2) = run();
+    assert_eq!(warnings2, warnings, "deterministic results across runs");
+    let queries2: usize = calls2.iter().filter(|c| c[2] == 0).map(|c| c[0]).sum();
+    assert_eq!(queries2, 3, "cached unsat ops must be skipped: {calls2:?}");
+}
