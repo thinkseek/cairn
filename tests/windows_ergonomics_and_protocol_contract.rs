@@ -1641,3 +1641,265 @@ protocol ShP {
         assert!(err.contains("2:"), "expected line:col in {bad}: {err}");
     }
 }
+
+const CONST_BASE_CA: &str = r#"unit cbase v1
+type BaseMode = On | Off
+const LIMIT: i64 = 0x10i64 + 6i64;
+const DOUBLE: i64 = LIMIT * 2i64;
+const NEG_DIV: i32 = i32(-7) / 2;
+const REM_MIN: i64 = -9223372036854775808i64 % -1i64;
+const DIV_MIN: i64 = -9223372036854775808i64 / -1i64;
+const ENABLED: bool = LIMIT > 10i64 && !false;
+const DEFAULT_MODE: BaseMode = BaseMode.On;
+op base_add(x: i64) -> i64
+  budget auto
+{
+  return x + LIMIT;
+}
+op base_pick(m: BaseMode) -> i64
+  budget auto
+{
+  if m == BaseMode.On {
+    return LIMIT;
+  }
+  return DOUBLE;
+}
+"#;
+
+const CONST_MAIN_CA: &str = r#"unit cmain v1
+uses cbase
+const ALIAS: i64 = cbase.DOUBLE;
+const COMBINED: i64 = cbase.LIMIT + ALIAS;
+const DIVCHECK: i64 = cbase.DIV_MIN;
+op helper_io() -> i32
+  budget auto
+{
+  return 1;
+}
+op f(x: i64, m: BaseMode) -> i64
+  budget auto
+  rule when x >= 0i64 && x <= 1_000_000i64 => out == x + COMBINED + i64(cbase.NEG_DIV)
+  rule when x < 0i64 => out == COMBINED + i64(cbase.NEG_DIV)
+  rule when m == cbase.DEFAULT_MODE && x >= 0i64 && x <= 1_000_000i64 => out >= 0i64
+  trace when cbase.ENABLED => forbid helper_io
+{
+  let mut COMBINED: i64 = 0i64;
+  if x >= 0i64 {
+    COMBINED = x + 66i64;
+  } else {
+    COMBINED = 66i64;
+  }
+  return COMBINED - 3i64;
+}
+op pick(m: BaseMode) -> i64
+  budget auto
+  rule when m == cbase.DEFAULT_MODE => out == 22i64
+  rule when m != cbase.DEFAULT_MODE => out == 44i64
+{
+  if m == cbase.DEFAULT_MODE {
+    return 22i64;
+  }
+  return 44i64;
+}
+op init_c() -> i64
+  budget auto
+{
+  return 0i64;
+}
+op step_c(x: i64) -> i64
+  budget auto
+{
+  if x < 2i64 {
+    return x + 1i64;
+  }
+  return x;
+}
+protocol COnly {
+  state: i64
+  init: init_c
+  bound: 2
+  step: step_c
+  invariant bounds: state >= 0i64 && state <= 2i64 && 2i64 < COMBINED && cbase.REM_MIN == 0i64
+}
+"#;
+
+#[test]
+fn typed_consts_fold_across_units_backends_and_protocol_proofs() {
+    let dir = TempDir::new("consts_e2e");
+    fs::write(dir.path().join("cbase.ca"), CONST_BASE_CA).unwrap();
+    fs::write(dir.path().join("cmain.ca"), CONST_MAIN_CA).unwrap();
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "cbase.ca",
+            "cmain.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build, "const --emit-all --fast --verify-emitted");
+    let report = json_of(&build);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+    assert!(report.get("rust_sha256").is_some());
+    assert!(report.get("go_sha256").is_some());
+    assert!(report.get("ts_sha256").is_some());
+    assert!(report.get("py_sha256").is_some());
+    let out_dir = dir.path().join("out");
+    let chain = parse_proof(&fs::read_to_string(out_dir.join("cairn.proof.json")).unwrap()).unwrap();
+    let [proto] = &chain.protocols[..] else {
+        panic!("expected one protocol record");
+    };
+    assert!(proto.inductive);
+    let verify = run_cairnc(
+        dir.path(),
+        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--json"],
+    );
+    assert_ok(&verify, "proof verify consts");
+    // Folded constants substitute cleanly into canonical IR + all emitters.
+    let rust = fs::read_to_string(out_dir.join("cairn_verified.rs")).unwrap();
+    assert!(rust.contains("66") || rust.contains("+ 66"), "{rust}");
+}
+
+#[test]
+fn typed_const_shadowing_and_contract_injection() {
+    let dir = TempDir::new("consts_contract");
+    fs::write(
+        dir.path().join("spec.ca"),
+        r#"unit csettle v1
+type CMode = Fast | Slow
+const STEP: i32 = 3;
+const DEFAULT_MODE: CMode = CMode.Fast
+op csettle(amount: i32) -> i32
+  budget auto
+  rule when amount > 0 => out == amount + STEP
+  rule when amount <= 0 => out == STEP
+;
+"#,
+    )
+    .unwrap();
+    let impl_omit = r#"unit csettle v1
+type CMode = Fast | Slow
+op csettle(amount: i32) -> i32
+  budget auto
+{
+  if amount > 0 {
+    return amount + 3;
+  }
+  return 3;
+}
+"#;
+    fs::write(dir.path().join("omit.ca"), impl_omit).unwrap();
+    let good = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "omit.ca",
+            "--contract",
+            "spec.ca",
+            "--out",
+            "out_ok",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&good, "contract const injection build");
+    let bad = impl_omit.replace("amount + 3", "amount + 4").replace("return 3;", "return 4;");
+    let bad = format!("{}\nconst STEP: i32 = 4;\n", bad);
+    fs::write(dir.path().join("bad.ca"), bad).unwrap();
+    let out = run_cairnc(dir.path(), &["check", "bad.ca", "--contract", "spec.ca"]);
+    assert_eq!(out.status.code(), Some(3), "{}", combined(&out));
+    assert!(
+        combined(&out).contains("CONTRACT MISMATCH: const `csettle.STEP`"),
+        "{}",
+        combined(&out)
+    );
+
+    // Parameter and local shadowing must not rewrite identifiers to consts.
+    let p = check_program(vec![
+        parse_unit(
+            "unit psh v1\nconst X: i32 = 7;\nop f(X: i32) -> i32\n  budget auto\n  rule when X > 0 => out == X + 1\n{\n  let X: i32 = X + 1;\n  return X;\n}\n",
+        )
+        .unwrap(),
+    ])
+    .expect("param/local shadow const");
+    let f = &p.units[0].ops[0];
+    assert!(matches!(f.rules[0].assert, cairn::ast::Expr::Binary { .. }));
+    match &f.body {
+        cairn::ast::OpBody::Native(stmts) => match &stmts[0] {
+            cairn::ast::Stmt::Let { expr, .. } => {
+                assert!(matches!(expr, cairn::ast::Expr::Binary { .. }))
+            }
+            other => panic!("expected let, got {other:?}"),
+        },
+        other => panic!("expected native body, got {other:?}"),
+    }
+}
+
+#[test]
+fn typed_const_errors_are_crisp() {
+    for (label, src, needle) in [
+        (
+            "duplicate",
+            "unit e1 v1\nconst A: i32 = 1;\nconst A: i32 = 2;\n",
+            "duplicate const `A`",
+        ),
+        (
+            "type_mismatch",
+            "unit e2 v1\nconst A: i64 = 1;\n",
+            "type mismatch",
+        ),
+        (
+            "cycle",
+            "unit e3 v1\nconst A: i32 = B;\nconst B: i32 = A;\n",
+            "cyclic const definition: A -> B -> A",
+        ),
+        (
+            "non_const_call",
+            "unit e4 v1\nop h() -> i32 budget auto { return 1; }\nconst A: i32 = h();\n",
+            "non-constant expression",
+        ),
+        (
+            "enum_collision",
+            "unit e5 v1\ntype E = A | B\nconst A: i32 = 1;\n",
+            "collides with enum variant",
+        ),
+        (
+            "struct_type_rejected",
+            "unit e6 v1\ntype P = { a: i32 }\nconst A: P = P { a: 1 };\n",
+            "not bool/i32/i64/enum",
+        ),
+        (
+            "struct_literal_rejected",
+            "unit e6b v1\ntype P = { a: i32 }\nconst A: i32 = P { a: 1 };\n",
+            "non-constant expression",
+        ),
+        (
+            "dotted_name",
+            "unit e7 v1\nconst A.B: i32 = 1;\n",
+            "invalid const name",
+        ),
+    ] {
+        let err = check_program(vec![parse_unit(src).expect("parse err case")])
+            .expect_err(&format!("{label} must fail"));
+        assert!(
+            err.contains(":") && err.contains(needle),
+            "{label}: expected line:col + {needle}, got {err}"
+        );
+        assert!(err.split(':').next().unwrap().chars().all(|c| c.is_ascii_digit()));
+    }
+    let u1 = parse_unit("unit u1 v1\nconst X: i32 = 1;\n").unwrap();
+    let u2 = parse_unit("unit u2 v1\nconst X: i32 = 2;\n").unwrap();
+    let uc = parse_unit("unit uc v1\nuses u1, u2\nconst Y: i32 = X;\n").unwrap();
+    let err = check_program(vec![u1, u2, uc]).expect_err("ambiguous const must fail");
+    assert!(
+        err.contains("ambiguous const `X`") && err.starts_with("3:"),
+        "{err}"
+    );
+}

@@ -12,9 +12,19 @@ pub struct Unit {
     pub name: String,
     pub version: u32,
     pub uses: Vec<String>,
+    pub consts: Vec<ConstDecl>,
     pub types: Vec<TypeDecl>,
     pub ops: Vec<OpDecl>,
     pub protocols: Vec<ProtocolDecl>,
+}
+
+/// Module-level typed constant (`const NAME: T = <const_expr>;`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDecl {
+    pub name: String,
+    pub ty: TypeRef,
+    pub expr: Expr,
+    pub span: Span,
 }
 
 /// Multi-step protocol safety invariant (`invariant <name>: <bool_expr>`).

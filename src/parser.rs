@@ -156,11 +156,14 @@ impl Parser {
             }
         }
 
+        let mut consts = Vec::new();
         let mut types = Vec::new();
         let mut ops = Vec::new();
         let mut protocols = Vec::new();
         while self.peek_kind() != &TokenKind::Eof {
-            if self.eat_kw("type") {
+            if self.eat_kw("const") {
+                consts.push(self.parse_const_decl()?);
+            } else if self.eat_kw("type") {
                 types.push(self.parse_type_decl()?);
             } else if self.eat_kw("op") {
                 ops.push(self.parse_op_decl()?);
@@ -168,7 +171,7 @@ impl Parser {
                 protocols.push(self.parse_protocol_decl()?);
             } else {
                 return Err(self.err(&format!(
-                    "expected `type`, `op`, or `protocol`, found `{:?}`",
+                    "expected `const`, `type`, `op`, or `protocol`, found `{:?}`",
                     self.peek_kind()
                 )));
             }
@@ -178,9 +181,25 @@ impl Parser {
             name,
             version,
             uses,
+            consts,
             types,
             ops,
             protocols,
+        })
+    }
+
+    fn parse_const_decl(&mut self) -> Result<ConstDecl, String> {
+        let (name, span) = self.expect_ident()?;
+        self.expect(&TokenKind::Colon)?;
+        let ty = self.parse_type_ref()?;
+        self.expect(&TokenKind::Eq)?;
+        let expr = self.parse_expr()?;
+        self.eat_semi();
+        Ok(ConstDecl {
+            name,
+            ty,
+            expr,
+            span,
         })
     }
 
