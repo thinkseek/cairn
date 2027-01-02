@@ -384,13 +384,7 @@ for line in sys.stdin:
     )
 "#;
 
-fn build_native_backend(
-    out_dir: &Path,
-    driver_c: &Path,
-    bin: &Path,
-    label: &str,
-    portable: bool,
-) {
+fn build_native_backend(out_dir: &Path, driver_c: &Path, bin: &Path, label: &str, portable: bool) {
     let mut cmd = Command::new(tool("clang"));
     if portable {
         cmd.args(["-std=c99", "-O1", "-U__SIZEOF_INT128__", "-I"])
@@ -456,7 +450,9 @@ fn all_backends_match_oracle_on_edge_vectors() {
     );
     assert_ok(&build_c99, "c99 build --emit-all --verify-emitted");
     assert_eq!(
-        json_of(&build_llvm).get("verified_cases").and_then(Json::as_u64),
+        json_of(&build_llvm)
+            .get("verified_cases")
+            .and_then(Json::as_u64),
         Some(500)
     );
 
@@ -578,14 +574,7 @@ fn all_backends_match_oracle_on_edge_vectors() {
 }
 
 fn oracle_program_source() -> String {
-    let vals = [
-        i64::MIN,
-        -1,
-        0,
-        1,
-        i64::MAX,
-        3_037_000_500,
-    ];
+    let vals = [i64::MIN, -1, 0, 1, i64::MAX, 3_037_000_500];
     let mut src = String::from("unit oracle v1\n\n");
     for (name, ceil) in [("fast_floor", false), ("fast_ceil", true)] {
         src.push_str(&format!(
@@ -634,12 +623,7 @@ fn fast_interpreter_matches_oracle_on_216_edge_vectors_and_detects_mutant() {
     assert_ok(&ok, "fast interpreter oracle build");
     let j = json_of(&ok);
     assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
-    assert!(
-        j.get("verified_cases")
-            .and_then(Json::as_u64)
-            .unwrap_or(0)
-            >= 216
-    );
+    assert!(j.get("verified_cases").and_then(Json::as_u64).unwrap_or(0) >= 216);
 
     let needle = "rule when a == -1i64 && b == 1i64 && c == 1i64 => out == -1i64";
     let mutant = src.replacen(
@@ -663,7 +647,12 @@ fn fast_interpreter_matches_oracle_on_216_edge_vectors_and_detects_mutant() {
         ],
         &envs,
     );
-    assert_eq!(bad.status.code(), Some(4), "mutant build: {}", combined(&bad));
+    assert_eq!(
+        bad.status.code(),
+        Some(4),
+        "mutant build: {}",
+        combined(&bad)
+    );
     assert!(
         combined(&bad).contains("COUNTEREXAMPLE:"),
         "mutant must fail with COUNTEREXAMPLE: {}",
@@ -671,12 +660,7 @@ fn fast_interpreter_matches_oracle_on_216_edge_vectors_and_detects_mutant() {
     );
 }
 
-fn cold_only_op(
-    cwd: &Path,
-    file: &str,
-    op: &str,
-    solver_env: Option<&str>,
-) -> (Output, f64) {
+fn cold_only_op(cwd: &Path, file: &str, op: &str, solver_env: Option<&str>) -> (Output, f64) {
     let mut envs = vec![
         ("CAIRN_SMT_CACHE", "0"),
         ("CAIRN_EVAL_CACHE", "0"),
@@ -686,11 +670,7 @@ fn cold_only_op(
         envs.push(("CAIRN_SMT_BIN", bin));
     }
     let start = Instant::now();
-    let out = run_cairnc(
-        cwd,
-        &["verify", file, "--only-op", op, "--json"],
-        &envs,
-    );
+    let out = run_cairnc(cwd, &["verify", file, "--only-op", op, "--json"], &envs);
     (out, start.elapsed().as_secs_f64() * 1000.0)
 }
 
@@ -839,19 +819,21 @@ fn qf_bv_and_qf_nia_agree_on_builtins_for_good_and_buggy_rules() {
         );
     }
 
-    let buggy_src = BUGGY_CA.replace("unit buggy v1", &format!("unit buggy{} v1", std::process::id()));
+    let buggy_src = BUGGY_CA.replace(
+        "unit buggy v1",
+        &format!("unit buggy{} v1", std::process::id()),
+    );
     let buggy = check_program(vec![parse_unit(&buggy_src).unwrap()]).unwrap();
     let bunit = &buggy.units[0];
     for op in &bunit.ops {
-        let z3_err = verify_op_smt(&buggy, bunit, op, &z3)
-            .expect_err("z3 must reject buggy rule");
+        let z3_err = verify_op_smt(&buggy, bunit, op, &z3).expect_err("z3 must reject buggy rule");
         assert!(
             z3_err.contains("COUNTEREXAMPLE:"),
             "z3 buggy op `{}` error missing COUNTEREXAMPLE: {z3_err}",
             op.name
         );
-        let bv_err = verify_op_smt(&buggy, bunit, op, &bv)
-            .expect_err("bitwuzla must reject buggy rule");
+        let bv_err =
+            verify_op_smt(&buggy, bunit, op, &bv).expect_err("bitwuzla must reject buggy rule");
         assert!(
             bv_err.contains("COUNTEREXAMPLE:"),
             "bitwuzla buggy op `{}` error missing COUNTEREXAMPLE: {bv_err}",
@@ -866,12 +848,13 @@ fn shadowing_and_type_errors_and_trace_rule_predicates() {
 
     let bad_arity = "unit tbad v1\n\nop f(a: i64, b: i64, c: i64) -> i64\n  budget auto\n{\n  return i64_mul_div_floor(a, b);\n}\n";
     fs::write(root.path().join("arity.ca"), bad_arity).unwrap();
-    let arity = run_cairnc(
-        root.path(),
-        &["check", "arity.ca", "--json"],
-        &[],
+    let arity = run_cairnc(root.path(), &["check", "arity.ca", "--json"], &[]);
+    assert_eq!(
+        arity.status.code(),
+        Some(3),
+        "wrong arity: {}",
+        combined(&arity)
     );
-    assert_eq!(arity.status.code(), Some(3), "wrong arity: {}", combined(&arity));
     assert!(
         combined(&arity).contains("expected 3 args"),
         "arity diagnostic: {}",
@@ -880,11 +863,7 @@ fn shadowing_and_type_errors_and_trace_rule_predicates() {
 
     let bad_type = "unit ttype v1\n\nop f(a: i64, b: i64, c: i32) -> i64\n  budget auto\n{\n  return i64_mul_div_ceil(a, b, c);\n}\n";
     fs::write(root.path().join("type.ca"), bad_type).unwrap();
-    let ty = run_cairnc(
-        root.path(),
-        &["check", "type.ca", "--json"],
-        &[],
-    );
+    let ty = run_cairnc(root.path(), &["check", "type.ca", "--json"], &[]);
     assert_eq!(ty.status.code(), Some(3), "wrong type: {}", combined(&ty));
     assert!(
         combined(&ty).contains("expected `I64`"),
@@ -905,11 +884,14 @@ op with_preds(a: i64, b: i64, c: i64) -> i64
     fs::write(root.path().join("preds.ca"), preds).unwrap();
     let pred_check = run_cairnc(
         root.path(),
-        &["verify", "preds.ca", "--only-op", "preds.with_preds", "--json"],
         &[
-            ("CAIRN_SMT_CACHE", "0"),
-            ("CAIRN_EVAL_CACHE", "0"),
+            "verify",
+            "preds.ca",
+            "--only-op",
+            "preds.with_preds",
+            "--json",
         ],
+        &[("CAIRN_SMT_CACHE", "0"), ("CAIRN_EVAL_CACHE", "0")],
     );
     assert_ok(&pred_check, "rule/trace predicate builtins");
 
@@ -931,7 +913,13 @@ op use_user(a: i64, b: i64, c: i64) -> i64
     fs::write(root.path().join("shadow.ca"), shadow_src).unwrap();
     let shadow_verify = run_cairnc(
         root.path(),
-        &["verify", "shadow.ca", "--only-op", "shadow.use_user", "--json"],
+        &[
+            "verify",
+            "shadow.ca",
+            "--only-op",
+            "shadow.use_user",
+            "--json",
+        ],
         &[
             ("CAIRN_SMT_CACHE", "0"),
             ("CAIRN_EVAL_CACHE", "0"),

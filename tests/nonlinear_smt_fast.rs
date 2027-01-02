@@ -280,22 +280,41 @@ fn lint_check_total_rules_catches_single_rule_partial_ops() {
     fs::write(&total, TOTAL_ONE_RULE_CA).expect("write total");
 
     let strict = Command::new(env!("CARGO_BIN_EXE_cairnc"))
-        .args(["lint", partial.to_str().unwrap(), "--check-total-rules", "--json"])
+        .args([
+            "lint",
+            partial.to_str().unwrap(),
+            "--check-total-rules",
+            "--json",
+        ])
         .output()
         .expect("run totality lint on one-rule partial op");
-    assert_eq!(strict.status.code(), Some(3), "partial one-rule op must fail strict totality lint");
+    assert_eq!(
+        strict.status.code(),
+        Some(3),
+        "partial one-rule op must fail strict totality lint"
+    );
     let report = parse_json(std::str::from_utf8(&strict.stdout).unwrap()).expect("json");
-    let warnings = report.get("warnings").and_then(Json::as_array).expect("warnings");
+    let warnings = report
+        .get("warnings")
+        .and_then(Json::as_array)
+        .expect("warnings");
     assert!(
         warnings.iter().any(|w| {
             w.get("code").and_then(Json::as_str) == Some("uncovered_rule")
-                && w.get("message").and_then(Json::as_str).is_some_and(|m| m.contains("param x ="))
+                && w.get("message")
+                    .and_then(Json::as_str)
+                    .is_some_and(|m| m.contains("param x ="))
         }),
         "expected uncovered_rule witness for single-rule partial op, got: {report:?}"
     );
 
     let ok = Command::new(env!("CARGO_BIN_EXE_cairnc"))
-        .args(["lint", total.to_str().unwrap(), "--check-total-rules", "--json"])
+        .args([
+            "lint",
+            total.to_str().unwrap(),
+            "--check-total-rules",
+            "--json",
+        ])
         .output()
         .expect("run totality lint on one-rule total op");
     assert!(
@@ -364,7 +383,6 @@ fn multi_obligation_nowrap_requires_all_obligations_to_hold() {
         "wrapping pair rule must report COUNTEREXAMPLE:, got:\n{err}"
     );
 }
-
 
 const MULTI_WRAP_MUL_OK_CA: &str = r#"unit multi_wrap_mul_ok v1
 op big_mul(x: i64, y: i64) -> i64

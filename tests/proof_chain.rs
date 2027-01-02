@@ -759,7 +759,10 @@ fn in_tree_multi_dir_proof_verify_and_fail_closed_checks() {
     assert!(ok_err.is_empty(), "stderr={ok_err}");
     let j = parse_json(ok_out.trim()).unwrap();
     assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
-    assert_eq!(j.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert_eq!(
+        j.get("command").and_then(Json::as_str),
+        Some("proof verify")
+    );
     assert!(
         !fake_log.exists() || fs::read_to_string(&fake_log).unwrap().is_empty(),
         "in-tree proof verify must never spawn clang or ar"
@@ -1119,7 +1122,13 @@ fn in_tree_multi_dir_proof_verify_and_fail_closed_checks() {
             "--rust",
             "crates/foo_verified.rs",
         ][..],
-        &["proof", "verify", "spec/foo.proof.json", "--rust", "-bad.rs"][..],
+        &[
+            "proof",
+            "verify",
+            "spec/foo.proof.json",
+            "--rust",
+            "-bad.rs",
+        ][..],
     ] {
         let out = run_cairnc(root, args, None, None);
         assert_eq!(
@@ -1135,7 +1144,8 @@ fn in_tree_multi_dir_proof_verify_and_fail_closed_checks() {
 fn in_tree_proof_verify_self_bootstrap_spec_intent() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let proof_json =
-        parse_json(&fs::read_to_string(repo.join("spec/intent/cairn.proof.json")).unwrap()).unwrap();
+        parse_json(&fs::read_to_string(repo.join("spec/intent/cairn.proof.json")).unwrap())
+            .unwrap();
     let expected_ir = proof_json
         .get("canonical_ir_sha256")
         .and_then(Json::as_str)
@@ -1173,7 +1183,10 @@ fn in_tree_proof_verify_self_bootstrap_spec_intent() {
     assert_eq!(lines.len(), 1, "stdout={stdout}");
     let j = parse_json(lines[0]).unwrap();
     assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
-    assert_eq!(j.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert_eq!(
+        j.get("command").and_then(Json::as_str),
+        Some("proof verify")
+    );
     assert_eq!(j.get("verified_cases").and_then(Json::as_u64), Some(697));
     assert_eq!(j.get("ir_sha256").and_then(Json::as_str), Some(expected_ir));
 }
@@ -1203,7 +1216,8 @@ op call_pos(x: i32) -> i32
   return ext_pos(x);
 }
 "#;
-    let ext_c = "#include <stdint.h>\nint32_t ext_intree_pos(int32_t x) { return x >= 0 ? x : 0; }\n";
+    let ext_c =
+        "#include <stdint.h>\nint32_t ext_intree_pos(int32_t x) { return x >= 0 ? x : 0; }\n";
     fs::write(spec_dir.join("ext.ca"), ext_ca).unwrap();
     fs::write(proofs_dir.join("ext_impl.c"), ext_c).unwrap();
 
@@ -1351,11 +1365,31 @@ op inc1(x: i32) -> i32
     );
     assert_eq!(b2.status.code(), Some(0), "b2 failed: {:?}", b2);
 
-    fs::copy(out_dual.join("cairn.proof.json"), spec_dir.join("dual.proof.json")).unwrap();
-    fs::copy(out_dual.join("cairn_verified.rs"), rust_dir.join("dual_verified.rs")).unwrap();
-    fs::copy(out_dual.join("cairn_verified.ts"), web_dir.join("dual_verified.ts")).unwrap();
-    fs::copy(out_py.join("cairn.proof.json"), spec_dir.join("pyk.proof.json")).unwrap();
-    fs::copy(out_py.join("cairn_verified.py"), py_dir.join("pyk_verified.py")).unwrap();
+    fs::copy(
+        out_dual.join("cairn.proof.json"),
+        spec_dir.join("dual.proof.json"),
+    )
+    .unwrap();
+    fs::copy(
+        out_dual.join("cairn_verified.rs"),
+        rust_dir.join("dual_verified.rs"),
+    )
+    .unwrap();
+    fs::copy(
+        out_dual.join("cairn_verified.ts"),
+        web_dir.join("dual_verified.ts"),
+    )
+    .unwrap();
+    fs::copy(
+        out_py.join("cairn.proof.json"),
+        spec_dir.join("pyk.proof.json"),
+    )
+    .unwrap();
+    fs::copy(
+        out_py.join("cairn_verified.py"),
+        py_dir.join("pyk_verified.py"),
+    )
+    .unwrap();
     fs::remove_dir_all(&out_dual).unwrap();
     fs::remove_dir_all(&out_py).unwrap();
 
@@ -1402,7 +1436,12 @@ op inc1(x: i32) -> i32
         None,
         None,
     );
-    assert_eq!(both_strict.status.code(), Some(0), "both_strict: {:?}", both_strict);
+    assert_eq!(
+        both_strict.status.code(),
+        Some(0),
+        "both_strict: {:?}",
+        both_strict
+    );
 
     // 2. Multi-entry manifest passes in parallel with deterministic name-sorted output.
     let manifest_json = r#"{
@@ -1449,7 +1488,10 @@ op inc1(x: i32) -> i32
         String::from_utf8_lossy(&ok_manifest.stderr)
     );
     let rep = parse_json(String::from_utf8_lossy(&ok_manifest.stdout).trim()).unwrap();
-    assert_eq!(rep.get("schema").and_then(Json::as_str), Some("cairn.manifest.v1"));
+    assert_eq!(
+        rep.get("schema").and_then(Json::as_str),
+        Some("cairn.manifest.v1")
+    );
     assert_eq!(rep.get("ok"), Some(&Json::Bool(true)));
     assert_eq!(rep.get("total").and_then(Json::as_u64), Some(2));
     assert_eq!(rep.get("verified").and_then(Json::as_u64), Some(2));
@@ -1465,7 +1507,13 @@ op inc1(x: i32) -> i32
     fs::write(py_dir.join("pyk_verified.py"), &bad_py).unwrap();
     let tamper_out = run_cairnc(
         root,
-        &["proof", "verify", "--manifest", "cairn.manifest.json", "--json"],
+        &[
+            "proof",
+            "verify",
+            "--manifest",
+            "cairn.manifest.json",
+            "--json",
+        ],
         None,
         None,
     );
@@ -1479,12 +1527,22 @@ op inc1(x: i32) -> i32
     // 4. Reject duplicate entry names, path traversal (`..`), and symlink escapes.
     let dup_manifest = r#"{"schema":"cairn.manifest.v1","entries":[{"name":"same","proof":"spec/pyk.proof.json","source_root":"spec","py":"py/pyk_verified.py"},{"name":"same","proof":"spec/pyk.proof.json","source_root":"spec","py":"py/pyk_verified.py"}]}"#;
     fs::write(root.join("dup.manifest.json"), dup_manifest).unwrap();
-    let dup_res = run_cairnc(root, &["proof", "verify", "--manifest", "dup.manifest.json"], None, None);
+    let dup_res = run_cairnc(
+        root,
+        &["proof", "verify", "--manifest", "dup.manifest.json"],
+        None,
+        None,
+    );
     assert_eq!(dup_res.status.code(), Some(5));
 
     let esc_manifest = r#"{"schema":"cairn.manifest.v1","entries":[{"name":"esc","proof":"../outside.proof.json","source_root":"spec","py":"py/pyk_verified.py"}]}"#;
     fs::write(root.join("esc.manifest.json"), esc_manifest).unwrap();
-    let esc_res = run_cairnc(root, &["proof", "verify", "--manifest", "esc.manifest.json"], None, None);
+    let esc_res = run_cairnc(
+        root,
+        &["proof", "verify", "--manifest", "esc.manifest.json"],
+        None,
+        None,
+    );
     assert_eq!(esc_res.status.code(), Some(5));
 
     #[cfg(unix)]
@@ -1493,7 +1551,12 @@ op inc1(x: i32) -> i32
         std::os::unix::fs::symlink(py_dir.join("pyk_verified.py"), &link_py).unwrap();
         let sym_manifest = r#"{"schema":"cairn.manifest.v1","entries":[{"name":"sym","proof":"spec/pyk.proof.json","source_root":"spec","py":"py/link.py"}]}"#;
         fs::write(root.join("sym.manifest.json"), sym_manifest).unwrap();
-        let sym_res = run_cairnc(root, &["proof", "verify", "--manifest", "sym.manifest.json"], None, None);
+        let sym_res = run_cairnc(
+            root,
+            &["proof", "verify", "--manifest", "sym.manifest.json"],
+            None,
+            None,
+        );
         assert_eq!(sym_res.status.code(), Some(5));
     }
 }
@@ -1549,10 +1612,22 @@ op hole(x: i32) -> i32
     fs::write(spec.join("clean.ca"), clean_ca).unwrap();
     fs::write(spec.join("proto.ca"), proto_ca).unwrap();
     fs::write(spec.join("hole.ca"), hole_ca).unwrap();
-    for (name, out) in [("clean", "out_clean"), ("proto", "out_proto"), ("hole", "out_hole")] {
+    for (name, out) in [
+        ("clean", "out_clean"),
+        ("proto", "out_proto"),
+        ("hole", "out_hole"),
+    ] {
         let build = run_cairnc(
             &spec,
-            &["build", &format!("{name}.ca"), "--out", out, "--emit-rust", "--fast", "--json"],
+            &[
+                "build",
+                &format!("{name}.ca"),
+                "--out",
+                out,
+                "--emit-rust",
+                "--fast",
+                "--json",
+            ],
             None,
             None,
         );
@@ -1604,14 +1679,22 @@ op hole(x: i32) -> i32
     let lrep = parse_json(String::from_utf8_lossy(&lint.stdout).trim()).unwrap();
     assert_eq!(lrep.get("ok"), Some(&Json::Bool(true)));
     assert_eq!(
-        lrep.get("warnings").and_then(Json::as_array).map(|w| w.len()),
+        lrep.get("warnings")
+            .and_then(Json::as_array)
+            .map(|w| w.len()),
         Some(0)
     );
 
     // Protocol-bearing manifest entry surfaces induction counts.
     let verify = run_cairnc(
         root,
-        &["proof", "verify", "--manifest", "clean.manifest.json", "--json"],
+        &[
+            "proof",
+            "verify",
+            "--manifest",
+            "clean.manifest.json",
+            "--json",
+        ],
         None,
         None,
     );
@@ -1624,12 +1707,21 @@ op hole(x: i32) -> i32
     );
     let vrep = parse_json(String::from_utf8_lossy(&verify.stdout).trim()).unwrap();
     assert_eq!(vrep.get("protocols_total").and_then(Json::as_u64), Some(1));
-    assert_eq!(vrep.get("protocols_inductive").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        vrep.get("protocols_inductive").and_then(Json::as_u64),
+        Some(1)
+    );
     let rows = vrep.get("results").and_then(Json::as_array).unwrap();
     assert_eq!(rows[0].get("name").and_then(Json::as_str), Some("a_clean"));
-    assert_eq!(rows[0].get("protocols_total").and_then(Json::as_u64), Some(0));
+    assert_eq!(
+        rows[0].get("protocols_total").and_then(Json::as_u64),
+        Some(0)
+    );
     assert_eq!(rows[1].get("name").and_then(Json::as_str), Some("z_proto"));
-    assert_eq!(rows[1].get("protocols_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        rows[1].get("protocols_total").and_then(Json::as_u64),
+        Some(1)
+    );
     assert_eq!(
         rows[1].get("protocols_inductive").and_then(Json::as_u64),
         Some(1)
@@ -1640,18 +1732,33 @@ op hole(x: i32) -> i32
     fs::write(root.join("hole.manifest.json"), hole_manifest).unwrap();
     let hole_lint = run_cairnc(
         root,
-        &["lint", "--manifest", "hole.manifest.json", "--require-total-rules", "--json"],
+        &[
+            "lint",
+            "--manifest",
+            "hole.manifest.json",
+            "--require-total-rules",
+            "--json",
+        ],
         None,
         None,
     );
-    assert_eq!(hole_lint.status.code(), Some(3), "{}", String::from_utf8_lossy(&hole_lint.stdout));
+    assert_eq!(
+        hole_lint.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&hole_lint.stdout)
+    );
     let hrep = parse_json(String::from_utf8_lossy(&hole_lint.stdout).trim()).unwrap();
     assert_eq!(hrep.get("ok"), Some(&Json::Bool(false)));
     let warns = hrep.get("warnings").and_then(Json::as_array).unwrap();
     assert!(!warns.is_empty());
     assert!(
-        warns.iter().any(|w| w.get("code").and_then(Json::as_str) == Some("uncovered_rule")
-            && w.get("op").and_then(Json::as_str).is_some_and(|op| op.starts_with("hole_entry:"))),
+        warns.iter().any(
+            |w| w.get("code").and_then(Json::as_str) == Some("uncovered_rule")
+                && w.get("op")
+                    .and_then(Json::as_str)
+                    .is_some_and(|op| op.starts_with("hole_entry:"))
+        ),
         "expected uncovered_rule prefixed by entry name: {}",
         hrep.to_json()
     );
@@ -1664,12 +1771,21 @@ op hole(x: i32) -> i32
     assert_eq!(single.status.code(), Some(3));
     let srep = parse_json(String::from_utf8_lossy(&single.stdout).trim()).unwrap();
     let swarns = srep.get("warnings").and_then(Json::as_array).unwrap();
-    assert_eq!(swarns[0].get("code").and_then(Json::as_str), Some("uncovered_rule"));
+    assert_eq!(
+        swarns[0].get("code").and_then(Json::as_str),
+        Some("uncovered_rule")
+    );
 
     // Mixing --manifest with positional files or --contract is a usage error (exit 2).
     for args in [
         vec!["lint", "--manifest", "clean.manifest.json", "spec/clean.ca"],
-        vec!["lint", "--manifest", "clean.manifest.json", "--contract", "spec/clean.ca"],
+        vec![
+            "lint",
+            "--manifest",
+            "clean.manifest.json",
+            "--contract",
+            "spec/clean.ca",
+        ],
     ] {
         let bad = run_cairnc(root, &args, None, None);
         assert_eq!(bad.status.code(), Some(2), "args={args:?}");

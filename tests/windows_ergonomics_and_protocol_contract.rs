@@ -1489,7 +1489,6 @@ op f(a: i64, b: i64) -> i64
     }
 }
 
-
 #[test]
 fn unsigned_builtins_invariant_trace_rejections_and_shadowing_edges() {
     // Uppercase 0X prefix and underscore separators in rules and invariants,
@@ -1624,8 +1623,8 @@ protocol ShP {
             "expected `I32`, got `I64`",
         ),
     ] {
-        let err = check_program(vec![parse_unit(snippet).expect("parse err case")])
-            .expect_err(label);
+        let err =
+            check_program(vec![parse_unit(snippet).expect("parse err case")]).expect_err(label);
         assert!(err.contains(needle), "{label}: {err}");
     }
 
@@ -1750,14 +1749,22 @@ fn typed_consts_fold_across_units_backends_and_protocol_proofs() {
     assert!(report.get("ts_sha256").is_some());
     assert!(report.get("py_sha256").is_some());
     let out_dir = dir.path().join("out");
-    let chain = parse_proof(&fs::read_to_string(out_dir.join("cairn.proof.json")).unwrap()).unwrap();
+    let chain =
+        parse_proof(&fs::read_to_string(out_dir.join("cairn.proof.json")).unwrap()).unwrap();
     let [proto] = &chain.protocols[..] else {
         panic!("expected one protocol record");
     };
     assert!(proto.inductive);
     let verify = run_cairnc(
         dir.path(),
-        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--json"],
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
     );
     assert_ok(&verify, "proof verify consts");
     // Folded constants substitute cleanly into canonical IR + all emitters.
@@ -1810,7 +1817,9 @@ op csettle(amount: i32) -> i32
         ],
     );
     assert_ok(&good, "contract const injection build");
-    let bad = impl_omit.replace("amount + 3", "amount + 4").replace("return 3;", "return 4;");
+    let bad = impl_omit
+        .replace("amount + 3", "amount + 4")
+        .replace("return 3;", "return 4;");
     let bad = format!("{}\nconst STEP: i32 = 4;\n", bad);
     fs::write(dir.path().join("bad.ca"), bad).unwrap();
     let out = run_cairnc(dir.path(), &["check", "bad.ca", "--contract", "spec.ca"]);
@@ -1892,7 +1901,13 @@ fn typed_const_errors_are_crisp() {
             err.contains(":") && err.contains(needle),
             "{label}: expected line:col + {needle}, got {err}"
         );
-        assert!(err.split(':').next().unwrap().chars().all(|c| c.is_ascii_digit()));
+        assert!(
+            err.split(':')
+                .next()
+                .unwrap()
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        );
     }
     let u1 = parse_unit("unit u1 v1\nconst X: i32 = 1;\n").unwrap();
     let u2 = parse_unit("unit u2 v1\nconst X: i32 = 2;\n").unwrap();
@@ -2067,10 +2082,7 @@ protocol CfgProto {
     assert_ok(&verify, "consts proof verify");
     assert_eq!(json_of(&verify).get("ok"), Some(&Json::Bool(true)));
 
-    let lint = run_cairnc(
-        dir.path(),
-        &["lint", "pa_limits.ca", "policy.ca", "--json"],
-    );
+    let lint = run_cairnc(dir.path(), &["lint", "pa_limits.ca", "policy.ca", "--json"]);
     assert_ok(&lint, "consts lint");
     assert_eq!(json_of(&lint).get("ok"), Some(&Json::Bool(true)));
 }
@@ -2289,14 +2301,8 @@ op step_m(m: Mode) -> Mode
   return m;
 }
 "#;
-    let impl_bad_val_src = format!(
-        "{}\nconst CAP: i64 = 99i64;\n",
-        impl_omit_src
-    );
-    let impl_bad_ty_src = format!(
-        "{}\nconst CAP: i32 = 100;\n",
-        impl_omit_src
-    );
+    let impl_bad_val_src = format!("{}\nconst CAP: i64 = 99i64;\n", impl_omit_src);
+    let impl_bad_ty_src = format!("{}\nconst CAP: i32 = 100;\n", impl_omit_src);
     fs::write(dir.path().join("spec.ca"), spec_src).unwrap();
     fs::write(dir.path().join("impl_omit.ca"), impl_omit_src).unwrap();
     fs::write(dir.path().join("impl_equiv.ca"), impl_equiv_src).unwrap();
@@ -2561,7 +2567,8 @@ fn module_consts_diagnostics_fail_closed_with_line_col() {
 
     // Cross-unit nominal enum shadowing soundness: `main.E` shadows `other.E`.
     let other = "unit other v1\ntype E = X | Y\nconst C: E = E.X;\n";
-    let main_u = "unit main v1\nuses other\ntype E = P | Q\nop f() -> E budget auto { return other.C; }\n";
+    let main_u =
+        "unit main v1\nuses other\ntype E = P | Q\nop f() -> E budget auto { return other.C; }\n";
     let nom_err = check_src(vec![other, main_u]).expect_err("nominal enum shadowing must fail");
     assert!(
         nom_err.contains("4:") && nom_err.contains("not visible"),
@@ -2720,7 +2727,11 @@ protocol StructConstProto {
     // Verify struct-const field projections fold directly to scalar literals,
     // never `(StructLit).field`.
     let app_unit = prog.units.iter().find(|u| u.name == "app").unwrap();
-    let check_op = app_unit.ops.iter().find(|o| o.name == "check_folded").unwrap();
+    let check_op = app_unit
+        .ops
+        .iter()
+        .find(|o| o.name == "check_folded")
+        .unwrap();
     assert!(matches!(
         &check_op.rules[0].when,
         cairn::ast::Expr::Binary {
@@ -2752,14 +2763,25 @@ protocol StructConstProto {
     assert_ok(&build, "w9 consts build --emit-all --fast --verify-emitted");
     let pv = run_cairnc(
         dir.path(),
-        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--json"],
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
     );
     assert_ok(&pv, "w9 consts proof verify");
-    let lint = run_cairnc(dir.path(), &["lint", "pkg_defs.ca", "defs.ca", "app.ca", "--json"]);
+    let lint = run_cairnc(
+        dir.path(),
+        &["lint", "pkg_defs.ca", "defs.ca", "app.ca", "--json"],
+    );
     assert_ok(&lint, "w9 consts lint");
 
     // Nominal struct visibility shadowing rejection.
-    let s_other = parse_unit("unit other v1\ntype Box = { x: i32 }\nconst B: Box = Box { x: 1 };\n").unwrap();
+    let s_other =
+        parse_unit("unit other v1\ntype Box = { x: i32 }\nconst B: Box = Box { x: 1 };\n").unwrap();
     let s_main = parse_unit("unit main v1\nuses other\ntype Box = { y: i32 }\nop f() -> Box budget auto { return other.B; }\n").unwrap();
     let err = check_program(vec![s_other, s_main]).expect_err("shadowed struct const must fail");
     assert!(err.contains("4:") && err.contains("not visible"), "{err}");
@@ -2845,7 +2867,14 @@ protocol P3 {
     assert_ok(&build, "const bounds build");
     let pv = run_cairnc(
         dir.path(),
-        &["proof", "verify", "out/cairn.proof.json", "--out", "out", "--json"],
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
     );
     assert_ok(&pv, "const bounds proof verify");
 
@@ -2894,35 +2923,101 @@ protocol BP {
     fs::write(dir.path().join("impl_ok.ca"), impl_ok).unwrap();
     fs::write(dir.path().join("impl_omit.ca"), impl_omit).unwrap();
     fs::write(dir.path().join("impl_low.ca"), impl_low).unwrap();
-    assert_ok(&run_cairnc(dir.path(), &["lint", "--contract", "ctr.ca", "--json"]), "lint contract");
-    assert_ok(&run_cairnc(dir.path(), &["verify", "impl_ok.ca", "--contract", "ctr.ca", "--json"]), "contract bound ok");
-    assert_ok(&run_cairnc(dir.path(), &["verify", "impl_omit.ca", "--contract", "ctr.ca", "--json"]), "contract bound inject");
-    let low_res = run_cairnc(dir.path(), &["verify", "impl_low.ca", "--contract", "ctr.ca"]);
+    assert_ok(
+        &run_cairnc(dir.path(), &["lint", "--contract", "ctr.ca", "--json"]),
+        "lint contract",
+    );
+    assert_ok(
+        &run_cairnc(
+            dir.path(),
+            &["verify", "impl_ok.ca", "--contract", "ctr.ca", "--json"],
+        ),
+        "contract bound ok",
+    );
+    assert_ok(
+        &run_cairnc(
+            dir.path(),
+            &["verify", "impl_omit.ca", "--contract", "ctr.ca", "--json"],
+        ),
+        "contract bound inject",
+    );
+    let low_res = run_cairnc(
+        dir.path(),
+        &["verify", "impl_low.ca", "--contract", "ctr.ca"],
+    );
     assert!(!low_res.status.success());
-    assert!(combined(&low_res).contains("bound 2 is below contract bound 3"), "{}", combined(&low_res));
+    assert!(
+        combined(&low_res).contains("bound 2 is below contract bound 3"),
+        "{}",
+        combined(&low_res)
+    );
 
     // Fail-closed line:col diagnostics for bad repeat/protocol const bounds.
     for (label, src, needle) in [
-        ("bound_zero", "unit e v1\nconst B: i32 = 0;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n", "in 1..=32"),
-        ("bound_33", "unit e v1\nconst B: i64 = 33i64;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n", "in 1..=32"),
-        ("bound_bool", "unit e v1\nconst B: bool = true;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n", "integer type"),
-        ("bound_unknown_no_consts", "unit e v1\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: NOPE step: s invariant ok: state >= 0 }\n", "unknown const `NOPE`"),
-        ("repeat_neg", "unit e v1\nconst R: i32 = -1;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n", "in 0..=4294967295"),
-        ("repeat_over_u32", "unit e v1\nconst R: i64 = 4294967296i64;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n", "in 0..=4294967295"),
-        ("repeat_bool", "unit e v1\nconst R: bool = false;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n", "integer type"),
-        ("repeat_unknown_no_consts", "unit e v1\nop f() -> i32 budget auto { repeat NOPE { return 1; } return 0; }\n", "unknown const `NOPE`"),
+        (
+            "bound_zero",
+            "unit e v1\nconst B: i32 = 0;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n",
+            "in 1..=32",
+        ),
+        (
+            "bound_33",
+            "unit e v1\nconst B: i64 = 33i64;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n",
+            "in 1..=32",
+        ),
+        (
+            "bound_bool",
+            "unit e v1\nconst B: bool = true;\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: B step: s invariant ok: state >= 0 }\n",
+            "integer type",
+        ),
+        (
+            "bound_unknown_no_consts",
+            "unit e v1\nop i() -> i32 budget auto { return 0; }\nop s(x: i32) -> i32 budget auto { return x; }\nprotocol P { state: i32 init: i bound: NOPE step: s invariant ok: state >= 0 }\n",
+            "unknown const `NOPE`",
+        ),
+        (
+            "repeat_neg",
+            "unit e v1\nconst R: i32 = -1;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n",
+            "in 0..=4294967295",
+        ),
+        (
+            "repeat_over_u32",
+            "unit e v1\nconst R: i64 = 4294967296i64;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n",
+            "in 0..=4294967295",
+        ),
+        (
+            "repeat_bool",
+            "unit e v1\nconst R: bool = false;\nop f() -> i32 budget auto { repeat R { return 1; } return 0; }\n",
+            "integer type",
+        ),
+        (
+            "repeat_unknown_no_consts",
+            "unit e v1\nop f() -> i32 budget auto { repeat NOPE { return 1; } return 0; }\n",
+            "unknown const `NOPE`",
+        ),
     ] {
         let err = check_program(vec![parse_unit(src).expect(label)]).expect_err(label);
         assert!(err.contains(':') && err.contains(needle), "{label}: {err}");
     }
     for (label, src) in [
-        ("repeat_true", "unit e v1\nop f() -> i32 budget auto { repeat true { return 1; } return 0; }\n"),
-        ("bound_true", "unit e v1\nprotocol P { state: i32 init: i bound: true step: s invariant ok: state >= 0 }\n"),
-        ("repeat_shadowed", "unit e v1\nconst R: i32 = 2;\nop f(R: i32) -> i32 budget auto { repeat R { return 1; } return 0; }\n"),
+        (
+            "repeat_true",
+            "unit e v1\nop f() -> i32 budget auto { repeat true { return 1; } return 0; }\n",
+        ),
+        (
+            "bound_true",
+            "unit e v1\nprotocol P { state: i32 init: i bound: true step: s invariant ok: state >= 0 }\n",
+        ),
+        (
+            "repeat_shadowed",
+            "unit e v1\nconst R: i32 = 2;\nop f(R: i32) -> i32 budget auto { repeat R { return 1; } return 0; }\n",
+        ),
     ] {
         let err = parse_unit(src).expect_err(&format!("{label} must fail to parse"));
         if label == "repeat_shadowed" {
-            assert!(err.contains(':') && err.contains("repeat bound"), "{label}: {err}");
+            assert!(
+                err.contains(':') && err.contains("repeat bound"),
+                "{label}: {err}"
+            );
         }
     }
     // Qualified const stays valid when a parameter shares the leaf name, and an
@@ -2962,7 +3057,11 @@ const PICK: Mode = match BASE.m { Mode.A => Mode.B, Mode.B => Mode.A };
         }
     );
     match by("DERIVED") {
-        cairn::ast::Expr::StructLit { name, fields, spread } => {
+        cairn::ast::Expr::StructLit {
+            name,
+            fields,
+            spread,
+        } => {
             assert_eq!(name, "Cfg");
             assert!(spread.is_none());
             assert_eq!(fields.len(), 2);

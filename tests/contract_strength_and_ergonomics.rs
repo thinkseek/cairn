@@ -407,14 +407,7 @@ fn if_expression_inside_match_arm_desugars_and_builds() {
     fs::write(dir.path().join("mi.ca"), MATCH_ARM_IF_CA).unwrap();
     let build = run_cairnc(
         dir.path(),
-        &[
-            "build",
-            "mi.ca",
-            "--out",
-            "out",
-            "--emit-all",
-            "--fast",
-        ],
+        &["build", "mi.ca", "--out", "out", "--emit-all", "--fast"],
     );
     assert_eq!(build.status.code(), Some(0), "{}", combined(&build));
     for artifact in [

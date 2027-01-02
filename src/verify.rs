@@ -3740,7 +3740,10 @@ fn expr_to_c_typed(
                     .iter()
                     .map(|a| expr_to_c(prog, c_names, unit, env, a))
                     .collect();
-                return (format!("{helper}({})", c_args.join(", ")), ResolvedType::I64);
+                return (
+                    format!("{helper}({})", c_args.join(", ")),
+                    ResolvedType::I64,
+                );
             }
             let q = prog
                 .resolve_callee(unit, callee)

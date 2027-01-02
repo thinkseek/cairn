@@ -149,9 +149,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         }
         if b.is_ascii_digit() {
             let start = i;
-            let is_hex = b == b'0'
-                && i + 1 < bytes.len()
-                && matches!(bytes[i + 1], b'x' | b'X');
+            let is_hex = b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X');
             let mut digits = String::new();
             if is_hex {
                 i += 2;

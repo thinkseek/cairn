@@ -126,10 +126,7 @@ fn bodyless_contract_injects_rules_traces_and_binds_proof() {
     let chain = parse_proof(&proof_text).expect("parse proof with contracts");
     assert_eq!(
         chain.contracts,
-        vec![(
-            "spec.ca".to_string(),
-            sha256_hex(SPEC_SETTLE.as_bytes())
-        )]
+        vec![("spec.ca".to_string(), sha256_hex(SPEC_SETTLE.as_bytes()))]
     );
     assert!(proof_text.contains("\"contracts\": ["));
 
@@ -250,15 +247,18 @@ op score(order: Order, bonus: i32) -> i32
             "param type change",
             base.replace("bonus: i32", "bonus: i64"),
         ),
-        ("missing op", base.replace(
-            r#"op score(order: Order, bonus: i32) -> i32
+        (
+            "missing op",
+            base.replace(
+                r#"op score(order: Order, bonus: i32) -> i32
   budget auto
 {
   return order.id + bonus;
 }
 "#,
-            "",
-        )),
+                "",
+            ),
+        ),
     ];
     for (label, src) in variants {
         let file = format!("{}.ca", label.replace(' ', "_"));
@@ -317,7 +317,10 @@ op inc(s: Counter) -> Counter
 "#;
     let bad_impl = good_impl.replace("ok: true };", "ok: false };");
     let dir = TempDir::new("protocol");
-    write_files(dir.path(), &[("spec.ca", SPEC_PROTO), ("good.ca", good_impl)]);
+    write_files(
+        dir.path(),
+        &[("spec.ca", SPEC_PROTO), ("good.ca", good_impl)],
+    );
     let build = run_cairnc(
         dir.path(),
         &[

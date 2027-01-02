@@ -1014,14 +1014,19 @@ fn find_optional_bin(name: &str) -> Option<PathBuf> {
 #[test]
 fn qf_lia_z3_and_qf_bv_bitwuzla_differential_arithmetic_soundness() {
     use cairn::smt::{SmtSolver, verify_program_smt};
-    let (Some(z3_path), Some(bv_path)) =
-        (find_optional_bin("z3"), find_optional_bin("bitwuzla"))
+    let (Some(z3_path), Some(bv_path)) = (find_optional_bin("z3"), find_optional_bin("bitwuzla"))
     else {
         eprintln!("skipping differential QF_LIA/QF_BV suite: z3 or bitwuzla unavailable");
         return;
     };
-    let z3 = SmtSolver { name: "z3", path: z3_path };
-    let bv = SmtSolver { name: "bitwuzla", path: bv_path };
+    let z3 = SmtSolver {
+        name: "z3",
+        path: z3_path,
+    };
+    let bv = SmtSolver {
+        name: "bitwuzla",
+        path: bv_path,
+    };
     let mut cases: Vec<(String, String, String)> = Vec::new();
     let bin_op = |label: &str, ty: &str, lit: &str, rule_expr: &str, body: &str, bad_body: &str| {
         let valid = format!(
@@ -1035,7 +1040,13 @@ fn qf_lia_z3_and_qf_bv_bitwuzla_differential_arithmetic_soundness() {
         ("mul_lhs_pos_i32", "i32", "3 * x", "3 * x", "4 * x"),
         ("mul_rhs_pos_i64", "i64", "x * 5i64", "x * 5i64", "x * 6i64"),
         ("mul_lhs_neg_i32", "i32", "-3 * x", "-3 * x", "-4 * x"),
-        ("mul_rhs_neg_i64", "i64", "x * -5i64", "x * -5i64", "x * -6i64"),
+        (
+            "mul_rhs_neg_i64",
+            "i64",
+            "x * -5i64",
+            "x * -5i64",
+            "x * -6i64",
+        ),
         ("div_pos_i64", "i64", "x / 3i64", "x / 3i64", "x / 4i64"),
         ("div_neg_i64", "i64", "x / -3i64", "x / -3i64", "x / -4i64"),
         ("rem_pos_i64", "i64", "x % 5i64", "x % 5i64", "x % 4i64"),
@@ -1092,7 +1103,10 @@ fn qf_lia_z3_and_qf_bv_bitwuzla_differential_arithmetic_soundness() {
         let run = |src: &str| {
             let unit = parse_unit(src).unwrap_or_else(|e| panic!("{label} parse: {e}"));
             let prog = check_program(vec![unit]).unwrap_or_else(|e| panic!("{label} check: {e}"));
-            (verify_program_smt(&prog, &z3), verify_program_smt(&prog, &bv))
+            (
+                verify_program_smt(&prog, &z3),
+                verify_program_smt(&prog, &bv),
+            )
         };
         let (zv, bvv) = run(&valid);
         assert!(zv.is_ok(), "{label} valid Z3 QF_LIA failed: {zv:?}");
@@ -1100,8 +1114,14 @@ fn qf_lia_z3_and_qf_bv_bitwuzla_differential_arithmetic_soundness() {
         let (zb, bvb) = run(&bad);
         let ze = zb.expect_err(&format!("{label} buggy must fail Z3 QF_LIA"));
         let be = bvb.expect_err(&format!("{label} buggy must fail Bitwuzla QF_BV"));
-        assert!(ze.contains("COUNTEREXAMPLE:") && ze.contains("QF_LIA"), "{label} z3: {ze}");
-        assert!(be.contains("COUNTEREXAMPLE:") && be.contains("QF_BV"), "{label} bv: {be}");
+        assert!(
+            ze.contains("COUNTEREXAMPLE:") && ze.contains("QF_LIA"),
+            "{label} z3: {ze}"
+        );
+        assert!(
+            be.contains("COUNTEREXAMPLE:") && be.contains("QF_BV"),
+            "{label} bv: {be}"
+        );
     }
 }
 
@@ -1185,12 +1205,20 @@ op mul(a: i64, b: i64) -> i64
         .output()
         .unwrap();
     let elapsed = t0.elapsed();
-    assert!(elapsed < Duration::from_secs(3), "only-op Nia race took {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "only-op Nia race took {elapsed:?}"
+    );
     assert!(out.status.success(), "only-op race failed: {out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"only_op\":\"nlop.mul\"") || stdout.contains("\"ok\":true"), "{stdout}");
     assert!(
-        fs::read_to_string(&bv_stdin).unwrap().contains("(set-logic QF_BV)"),
+        stdout.contains("\"only_op\":\"nlop.mul\"") || stdout.contains("\"ok\":true"),
+        "{stdout}"
+    );
+    assert!(
+        fs::read_to_string(&bv_stdin)
+            .unwrap()
+            .contains("(set-logic QF_BV)"),
         "Bitwuzla race leg must encode QF_BV"
     );
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1199,5 +1227,8 @@ op mul(a: i64, b: i64) -> i64
     while pid_alive(pid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!pid_alive(pid), "slow z3 process {pid} survived cancellation");
+    assert!(
+        !pid_alive(pid),
+        "slow z3 process {pid} survived cancellation"
+    );
 }

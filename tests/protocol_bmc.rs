@@ -556,7 +556,10 @@ fn assert_pid_terminated(pid_file: &Path, label: &str) {
     while pid_alive(pid) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(!pid_alive(pid), "{label}: loser process {pid} survived cancellation");
+    assert!(
+        !pid_alive(pid),
+        "{label}: loser process {pid} survived cancellation"
+    );
 }
 
 #[test]
@@ -589,10 +592,18 @@ protocol DelayedArm {{
         )
     };
     let r1 = verify_program_smt(&check_proto_src(&delayed_arm(1)), &solver).unwrap();
-    assert_eq!(r1.inductive_protocols, 0, "delayed-arm fails 1-step induction");
+    assert_eq!(
+        r1.inductive_protocols, 0,
+        "delayed-arm fails 1-step induction"
+    );
     let rec_arm = build_and_verify_proto("kind_delayed_arm", &delayed_arm(4));
     assert!(rec_arm.inductive, "delayed-arm must upgrade at k=2");
-    assert!(rec_arm.invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+    assert!(
+        rec_arm
+            .invariants
+            .iter()
+            .all(|i| i.bmc == "unsat" && i.inductive == "unsat")
+    );
 
     let gc_fence = |bound: u32| {
         format!(
@@ -636,10 +647,18 @@ protocol GcFence {{
         )
     };
     let g1 = verify_program_smt(&check_proto_src(&gc_fence(1)), &solver).unwrap();
-    assert_eq!(g1.inductive_protocols, 0, "2-round GC fence fails 1-step induction");
+    assert_eq!(
+        g1.inductive_protocols, 0,
+        "2-round GC fence fails 1-step induction"
+    );
     let rec_gc = build_and_verify_proto("kind_gc_fence", &gc_fence(4));
     assert!(rec_gc.inductive, "2-round GC fence must upgrade at k=2");
-    assert!(rec_gc.invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+    assert!(
+        rec_gc
+            .invariants
+            .iter()
+            .all(|i| i.bmc == "unsat" && i.inductive == "unsat")
+    );
 }
 
 #[test]
@@ -687,7 +706,10 @@ protocol Pipe3 {{
         )
     };
     let r2 = verify_program_smt(&check_proto_src(&pipe(2)), &solver).unwrap();
-    assert_eq!(r2.inductive_protocols, 0, "3-stage pipeline must fail k=1 and k=2");
+    assert_eq!(
+        r2.inductive_protocols, 0,
+        "3-stage pipeline must fail k=1 and k=2"
+    );
     let rec = build_and_verify_proto("kind_pipe3", &pipe(4));
     assert!(rec.inductive, "3-stage pipeline must upgrade at k=3");
     assert_eq!(rec.invariants[0].inductive, "unsat");
@@ -727,7 +749,10 @@ protocol Unsafe3 {{
         )
     };
     let r2 = verify_program_smt(&check_proto_src(&src(2)), &solver).unwrap();
-    assert_eq!(r2.inductive_protocols, 0, "bound=2 must never prove step-3 violation");
+    assert_eq!(
+        r2.inductive_protocols, 0,
+        "bound=2 must never prove step-3 violation"
+    );
     assert_eq!(r2.protocols[0].invariants[0].inductive, "sat");
 
     let err = verify_program_smt(&check_proto_src(&src(3)), &solver)
@@ -792,7 +817,10 @@ protocol UnknownK {
         .args(["build", "proto.ca", "--out", ".", "--json"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "k=2 unknown must not fail valid BMC: {out:?}");
+    assert!(
+        out.status.success(),
+        "k=2 unknown must not fail valid BMC: {out:?}"
+    );
     let proof = fs::read_to_string(dir.join("cairn.proof.json")).unwrap();
     let chain = parse_proof(&proof).unwrap();
     let [rec] = &chain.protocols[..] else {
@@ -801,8 +829,14 @@ protocol UnknownK {
     assert!(!rec.inductive);
     assert_eq!(rec.invariants[0].inductive, "sat");
     let calls = fs::read_to_string(&log).unwrap();
-    assert!(calls.contains("k2") && calls.contains("split"), "calls: {calls}");
-    assert!(!calls.contains("k3"), "must stop escalating after unknown: {calls}");
+    assert!(
+        calls.contains("k2") && calls.contains("split"),
+        "calls: {calls}"
+    );
+    assert!(
+        !calls.contains("k3"),
+        "must stop escalating after unknown: {calls}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -843,10 +877,17 @@ protocol NonlinearVault {
         .expect("nonlinear QF_NIA protocol must verify");
     assert_eq!(report.proved_protocols, 1);
     assert_eq!(report.inductive_protocols, 1);
-    assert!(matches!(report.protocols[0].logic.as_str(), "QF_NIA" | "QF_BV"));
+    assert!(matches!(
+        report.protocols[0].logic.as_str(),
+        "QF_NIA" | "QF_BV"
+    ));
     let rec = build_and_verify_proto("nonlinear_vault", src);
     assert!(rec.inductive);
-    assert!(rec.invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+    assert!(
+        rec.invariants
+            .iter()
+            .all(|i| i.bmc == "unsat" && i.inductive == "unsat")
+    );
 }
 
 #[cfg(unix)]
@@ -946,13 +987,24 @@ protocol NlRace {
         &fast_ok_script("fast-bv", Some(&bv_stdin), Some(&z3_pid)),
         false,
     );
-    assert!(t0.elapsed() < std::time::Duration::from_secs(3), "bv race took {:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(3),
+        "bv race took {:?}",
+        t0.elapsed()
+    );
     assert!(out1.status.success(), "bv win failed: {out1:?}");
     let rec1 = &parse_proof(&fs::read_to_string(dir1.join("cairn.proof.json")).unwrap())
         .unwrap()
         .protocols[0];
-    assert_eq!((rec1.solver.as_str(), rec1.logic.as_str(), rec1.inductive), ("bitwuzla", "QF_BV", true));
-    assert!(fs::read_to_string(&bv_stdin).unwrap().contains("(set-logic QF_BV)"));
+    assert_eq!(
+        (rec1.solver.as_str(), rec1.logic.as_str(), rec1.inductive),
+        ("bitwuzla", "QF_BV", true)
+    );
+    assert!(
+        fs::read_to_string(&bv_stdin)
+            .unwrap()
+            .contains("(set-logic QF_BV)")
+    );
     assert_pid_terminated(&z3_pid, "slow z3");
     let _ = fs::remove_dir_all(&dir1);
     let _ = fs::remove_dir_all(&tmp1);
@@ -967,12 +1019,19 @@ protocol NlRace {
         &slow_script("slow-bv", &bv_pid),
         false,
     );
-    assert!(t1.elapsed() < std::time::Duration::from_secs(3), "z3 race took {:?}", t1.elapsed());
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(3),
+        "z3 race took {:?}",
+        t1.elapsed()
+    );
     assert!(out2.status.success(), "z3 win failed: {out2:?}");
     let rec2 = &parse_proof(&fs::read_to_string(dir2.join("cairn.proof.json")).unwrap())
         .unwrap()
         .protocols[0];
-    assert_eq!((rec2.solver.as_str(), rec2.logic.as_str(), rec2.inductive), ("z3", "QF_NIA", true));
+    assert_eq!(
+        (rec2.solver.as_str(), rec2.logic.as_str(), rec2.inductive),
+        ("z3", "QF_NIA", true)
+    );
     assert_pid_terminated(&bv_pid, "slow bitwuzla");
     let _ = fs::remove_dir_all(&dir2);
     let _ = fs::remove_dir_all(&tmp2);
@@ -989,15 +1048,31 @@ protocol NlRace {
         z3_pid3.display()
     );
     let t2 = std::time::Instant::now();
-    let (out3, dir3) = run_case("race_bv_fatal", &slow_script("slow-z3", &z3_pid3), &bv_sat, false);
-    assert!(t2.elapsed() < std::time::Duration::from_secs(3), "fatal race took {:?}", t2.elapsed());
-    assert_eq!(out3.status.code(), Some(4), "fatal counterexample must exit 4: {out3:?}");
+    let (out3, dir3) = run_case(
+        "race_bv_fatal",
+        &slow_script("slow-z3", &z3_pid3),
+        &bv_sat,
+        false,
+    );
+    assert!(
+        t2.elapsed() < std::time::Duration::from_secs(3),
+        "fatal race took {:?}",
+        t2.elapsed()
+    );
+    assert_eq!(
+        out3.status.code(),
+        Some(4),
+        "fatal counterexample must exit 4: {out3:?}"
+    );
     let out3_msg = format!(
         "{}{}",
         String::from_utf8_lossy(&out3.stdout),
         String::from_utf8_lossy(&out3.stderr)
     );
-    assert!(out3_msg.contains("PROTOCOL COUNTEREXAMPLE:"), "got: {out3_msg}");
+    assert!(
+        out3_msg.contains("PROTOCOL COUNTEREXAMPLE:"),
+        "got: {out3_msg}"
+    );
     assert_pid_terminated(&z3_pid3, "slow z3 fatal");
     let _ = fs::remove_dir_all(&dir3);
     let _ = fs::remove_dir_all(&tmp3);
@@ -1018,8 +1093,14 @@ protocol NlRace {
         bv_marker.display()
     );
     let (out4, dir4) = run_case("race_pinned", z3_unknown, &bv_mark, true);
-    assert!(!out4.status.success(), "pinned unknown z3 must fail: {out4:?}");
-    assert!(!bv_marker.exists(), "CAIRN_SMT_BIN must disable Bitwuzla racing");
+    assert!(
+        !out4.status.success(),
+        "pinned unknown z3 must fail: {out4:?}"
+    );
+    assert!(
+        !bv_marker.exists(),
+        "CAIRN_SMT_BIN must disable Bitwuzla racing"
+    );
     let _ = fs::remove_dir_all(&dir4);
     let _ = fs::remove_dir_all(&tmp4);
 }
@@ -1125,7 +1206,10 @@ protocol {name} {{
     assert_eq!(r4.inductive_protocols, 0, "5-stage pipeline must fail k<=4");
     assert_eq!(r4.protocols[0].invariants[0].inductive, "sat");
     let r5 = verify_program_smt(&check_proto_src(&pipe(5, "Pipe5B5")), &solver).unwrap();
-    assert_eq!(r5.inductive_protocols, 1, "5-stage pipeline must close at k=5");
+    assert_eq!(
+        r5.inductive_protocols, 1,
+        "5-stage pipeline must close at k=5"
+    );
     assert_eq!(r5.protocols[0].invariants[0].inductive, "unsat");
     let rec = build_and_verify_proto("kind_pipe5", &pipe(6, "Pipe5B6"));
     assert!(rec.inductive, "bound=6 must retain k=5 induction");
@@ -1162,11 +1246,22 @@ protocol {name} {{
     };
     // no_flag is 1-step inductive assuming no_error; no_error needs k >= 2.
     let r1 = verify_program_smt(&check_proto_src(&src(1, "KindMix1")), &solver).unwrap();
-    assert_eq!(r1.inductive_protocols, 0, "bound=1 cannot run k>=2 induction");
+    assert_eq!(
+        r1.inductive_protocols, 0,
+        "bound=1 cannot run k>=2 induction"
+    );
     let r3 = verify_program_smt(&check_proto_src(&src(3, "KindMix3")), &solver).unwrap();
-    assert_eq!(r3.inductive_protocols, 1, "all-unsat invariants must promote inductive=true");
+    assert_eq!(
+        r3.inductive_protocols, 1,
+        "all-unsat invariants must promote inductive=true"
+    );
     assert!(r3.protocols[0].inductive);
-    assert!(r3.protocols[0].invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+    assert!(
+        r3.protocols[0]
+            .invariants
+            .iter()
+            .all(|i| i.bmc == "unsat" && i.inductive == "unsat")
+    );
     let rec = build_and_verify_proto("kind2_mix", &src(3, "KindMixBuild"));
     assert!(rec.inductive);
     assert!(rec.invariants.iter().all(|i| i.inductive == "unsat"));
@@ -1209,7 +1304,10 @@ protocol Unsafe6 {{
         )
     };
     let r5 = verify_program_smt(&check_proto_src(&src(5)), &solver).unwrap();
-    assert_eq!(r5.inductive_protocols, 0, "bound=5 must never prove step-6 violation");
+    assert_eq!(
+        r5.inductive_protocols, 0,
+        "bound=5 must never prove step-6 violation"
+    );
     assert_eq!(r5.protocols[0].invariants[0].inductive, "sat");
     let err = verify_program_smt(&check_proto_src(&src(6)), &solver)
         .expect_err("bound=6 must catch reachable step-6 violation");

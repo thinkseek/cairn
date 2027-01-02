@@ -817,7 +817,12 @@ impl<'s, 'p> Interp<'s, 'p> {
                         _ => return Err(format!("cairn builtin `{callee}` expects i64 arguments")),
                     };
                     self.steps = self.steps.saturating_add(4);
-                    return Ok(Value::I64(mul_div_i64(a, b, c, callee == "i64_mul_div_ceil")));
+                    return Ok(Value::I64(mul_div_i64(
+                        a,
+                        b,
+                        c,
+                        callee == "i64_mul_div_ceil",
+                    )));
                 }
                 let q = self
                     .sem

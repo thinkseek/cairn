@@ -41,13 +41,7 @@ fn go_bin_prec(op: BinOp) -> Option<u8> {
 
 /// Mirrors `go/printer`'s `walkBinary` over the binary tree that the emitter
 /// will print: parenthesized children (lower precedence) are excluded.
-fn go_walk_binary(
-    expr: &Expr,
-    prec: u8,
-    has4: &mut bool,
-    has5: &mut bool,
-    max_problem: &mut u8,
-) {
+fn go_walk_binary(expr: &Expr, prec: u8, has4: &mut bool, has5: &mut bool, max_problem: &mut u8) {
     if prec == 4 {
         *has4 = true;
     } else if prec == 5 {

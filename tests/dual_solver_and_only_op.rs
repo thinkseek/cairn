@@ -18,10 +18,8 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cairn_dual_{label}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("cairn_dual_{label}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -195,8 +193,14 @@ fn only_op_verifies_single_op_ignores_unrelated_buggy_ops_and_fails_closed() {
     let smt_dir = TempDir::new("onlyop_smt");
     let eval_dir = TempDir::new("onlyop_eval");
     let envs: [(&str, String); 2] = [
-        ("CAIRN_SMT_CACHE_DIR", smt_dir.path().to_string_lossy().into_owned()),
-        ("CAIRN_EVAL_CACHE_DIR", eval_dir.path().to_string_lossy().into_owned()),
+        (
+            "CAIRN_SMT_CACHE_DIR",
+            smt_dir.path().to_string_lossy().into_owned(),
+        ),
+        (
+            "CAIRN_EVAL_CACHE_DIR",
+            eval_dir.path().to_string_lossy().into_owned(),
+        ),
     ];
     let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let out_dir = root.path().join("never-created");
@@ -248,7 +252,12 @@ fn only_op_verifies_single_op_ignores_unrelated_buggy_ops_and_fails_closed() {
         &["verify", "ops.ca", "--only-op", "bad", "--json"],
         &env_refs,
     );
-    assert_eq!(bad.status.code(), Some(4), "buggy op output: {}", combined(&bad));
+    assert_eq!(
+        bad.status.code(),
+        Some(4),
+        "buggy op output: {}",
+        combined(&bad)
+    );
     assert!(
         combined(&bad).contains("COUNTEREXAMPLE:"),
         "expected COUNTEREXAMPLE in: {}",
@@ -300,7 +309,10 @@ fn only_op_verifies_single_op_ignores_unrelated_buggy_ops_and_fails_closed() {
     );
     assert_eq!(locked.status.code(), Some(2));
     assert!(combined(&locked).contains("--only-op"));
-    assert!(!lock.exists(), "--only-op --lock must fail before touching lock");
+    assert!(
+        !lock.exists(),
+        "--only-op --lock must fail before touching lock"
+    );
 }
 
 fn fast_build(
@@ -343,7 +355,14 @@ fn eval_cache_is_parallel_content_addressed_and_invalidates_only_edited_op() {
     let out_disabled = TempDir::new("evalcache_out_disabled");
     let disabled_eval = TempDir::new("evalcache_disabled_eval");
 
-    let cold = fast_build(root.path(), "prog.ca", out1.path(), eval_dir.path(), smt_dir.path(), &[]);
+    let cold = fast_build(
+        root.path(),
+        "prog.ca",
+        out1.path(),
+        eval_dir.path(),
+        smt_dir.path(),
+        &[],
+    );
     assert_ok(&cold, "cold fast build");
     let cold_cases = json_of(&cold)
         .get("verified_cases")
@@ -360,7 +379,10 @@ fn eval_cache_is_parallel_content_addressed_and_invalidates_only_edited_op() {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .expect("cached case count");
     }
-    assert_eq!(cached_sum, cold_cases, "per-op cached counts must sum exactly");
+    assert_eq!(
+        cached_sum, cold_cases,
+        "per-op cached counts must sum exactly"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -368,13 +390,24 @@ fn eval_cache_is_parallel_content_addressed_and_invalidates_only_edited_op() {
         assert_eq!(mode, 0o700, "eval cache dir must be 0700, got {mode:o}");
     }
 
-    let warm = fast_build(root.path(), "prog.ca", out2.path(), eval_dir.path(), smt_dir.path(), &[]);
+    let warm = fast_build(
+        root.path(),
+        "prog.ca",
+        out2.path(),
+        eval_dir.path(),
+        smt_dir.path(),
+        &[],
+    );
     assert_ok(&warm, "warm fast build");
     assert_eq!(
         json_of(&warm).get("verified_cases").and_then(Json::as_u64),
         Some(cold_cases)
     );
-    assert_eq!(cache_files(eval_dir.path()).len(), 2, "warm hit adds no entry");
+    assert_eq!(
+        cache_files(eval_dir.path()).len(),
+        2,
+        "warm hit adds no entry"
+    );
     assert_eq!(
         fs::read(out1.path().join("cairn.proof.json")).unwrap(),
         fs::read(out2.path().join("cairn.proof.json")).unwrap()
@@ -408,10 +441,19 @@ fn eval_cache_is_parallel_content_addressed_and_invalidates_only_edited_op() {
         .replace("return a - b;", "return a - b + 0;");
     assert_ne!(edited_src, CACHE_CA);
     fs::write(root.path().join("prog2.ca"), &edited_src).expect("write edited");
-    let edited = fast_build(root.path(), "prog2.ca", out3.path(), eval_dir.path(), smt_dir.path(), &[]);
+    let edited = fast_build(
+        root.path(),
+        "prog2.ca",
+        out3.path(),
+        eval_dir.path(),
+        smt_dir.path(),
+        &[],
+    );
     assert_ok(&edited, "edited op build");
     assert_eq!(
-        json_of(&edited).get("verified_cases").and_then(Json::as_u64),
+        json_of(&edited)
+            .get("verified_cases")
+            .and_then(Json::as_u64),
         Some(cold_cases)
     );
     assert_eq!(
@@ -530,12 +572,7 @@ fn path_with_bin(bin: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn run_route(
-    root: &Path,
-    bin: &Path,
-    cache: &Path,
-    extra: &[(&str, &str)],
-) -> Output {
+fn run_route(root: &Path, bin: &Path, cache: &Path, extra: &[(&str, &str)]) -> Output {
     let path = path_with_bin(bin);
     let mut envs: Vec<(&str, &str)> = vec![
         ("PATH", path.as_str()),
@@ -558,15 +595,16 @@ fn dual_solver_routes_qf_bv_fallback_and_respects_overrides() {
     let mock_str = mock.to_str().unwrap();
 
     // QF_LIA primary fake z3 returns unknown -> fallback QF_BV routes to mock bitwuzla.
-    let ok = run_route(
-        root.path(),
-        &bin,
-        &cache,
-        &[("CAIRN_BV_SMT_BIN", mock_str)],
-    );
+    let ok = run_route(root.path(), &bin, &cache, &[("CAIRN_BV_SMT_BIN", mock_str)]);
     assert_ok(&ok, "dual-solver fallback");
-    assert_eq!(json_of(&ok).get("only_op").and_then(Json::as_str), Some("bvroute.keep"));
-    assert!(log.is_file(), "mock bitwuzla must be invoked for QF_BV fallback");
+    assert_eq!(
+        json_of(&ok).get("only_op").and_then(Json::as_str),
+        Some("bvroute.keep")
+    );
+    assert!(
+        log.is_file(),
+        "mock bitwuzla must be invoked for QF_BV fallback"
+    );
     let stdin_text = fs::read_to_string(&stdin_log).expect("read bitwuzla stdin");
     assert!(
         stdin_text.contains("(set-logic QF_BV)"),
@@ -579,9 +617,17 @@ fn dual_solver_routes_qf_bv_fallback_and_respects_overrides() {
         root.path(),
         &bin,
         &cache,
-        &[("CAIRN_BV_SMT_BIN", mock_str), ("CAIRN_DISABLE_BITWUZLA", "1")],
+        &[
+            ("CAIRN_BV_SMT_BIN", mock_str),
+            ("CAIRN_DISABLE_BITWUZLA", "1"),
+        ],
     );
-    assert_eq!(disabled.status.code(), Some(4), "disabled output: {}", combined(&disabled));
+    assert_eq!(
+        disabled.status.code(),
+        Some(4),
+        "disabled output: {}",
+        combined(&disabled)
+    );
     assert!(!log.exists(), "disabled bitwuzla must not be invoked");
 
     // Explicit CAIRN_SMT_BIN keeps single-solver behavior (no bitwuzla routing).
@@ -596,8 +642,16 @@ fn dual_solver_routes_qf_bv_fallback_and_respects_overrides() {
             ("CAIRN_SMT_BIN", z3_bin.to_str().unwrap()),
         ],
     );
-    assert_eq!(pinned.status.code(), Some(4), "pinned output: {}", combined(&pinned));
-    assert!(!log.exists(), "explicit CAIRN_SMT_BIN must disable bitwuzla routing");
+    assert_eq!(
+        pinned.status.code(),
+        Some(4),
+        "pinned output: {}",
+        combined(&pinned)
+    );
+    assert!(
+        !log.exists(),
+        "explicit CAIRN_SMT_BIN must disable bitwuzla routing"
+    );
 
     // If a real bitwuzla is installed, auto-discovery proves the same fallback.
     let real_available = Command::new("bitwuzla")

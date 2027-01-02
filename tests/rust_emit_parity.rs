@@ -1259,7 +1259,10 @@ op needless_bool_nested(a: bool, b: bool) -> bool
         None,
         None,
     );
-    assert_ok(&out, "build clippy_clean --emit-rust --fast --verify-emitted");
+    assert_ok(
+        &out,
+        "build clippy_clean --emit-rust --fast --verify-emitted",
+    );
     let rust_path = tmp.path().join("out/cairn_verified.rs");
     let emitted = fs::read_to_string(&rust_path).unwrap();
     assert!(
@@ -1280,7 +1283,10 @@ op needless_bool_nested(a: bool, b: bool) -> bool
     );
     compile_rust_both_editions(&rust_path, tmp.path());
 
-    assert!(emitted.contains("clippy_clean_make_verdict: cairn_l_clippy_clean_make_verdict"), "{emitted}");
+    assert!(
+        emitted.contains("clippy_clean_make_verdict: cairn_l_clippy_clean_make_verdict"),
+        "{emitted}"
+    );
     assert!(emitted.contains("return a || b;"), "{emitted}");
     assert!(emitted.contains("!(a && b)"), "{emitted}");
     match Command::new("clippy-driver")
@@ -1296,12 +1302,7 @@ op needless_bool_nested(a: bool, b: bool) -> bool
     }
 
     // Verify self-bootstrap rust_sha256 remains byte-for-byte identical.
-    let self_ver = run_cairnc(
-        &repo_root(),
-        &["self-verify", "--json"],
-        None,
-        None,
-    );
+    let self_ver = run_cairnc(&repo_root(), &["self-verify", "--json"], None, None);
     assert_ok(&self_ver, "self-verify zero drift");
     let self_stdout = String::from_utf8_lossy(&self_ver.stdout);
     assert!(
@@ -1309,7 +1310,6 @@ op needless_bool_nested(a: bool, b: bool) -> bool
         "self-bootstrap rust_sha256 drifted: {self_stdout}"
     );
 }
-
 
 #[test]
 fn rust_emit_clippy_clean_fold_edges_and_comparison_negation() {

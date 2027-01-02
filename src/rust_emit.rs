@@ -1471,14 +1471,7 @@ impl<'a> RustFnGen<'a> {
                     } else {
                         let _ = writeln!(out, "{pad}}} else if {c} {{");
                     }
-                    self.emit_init_branch(
-                        out,
-                        cur_then,
-                        cur_then_live,
-                        target,
-                        locals,
-                        indent + 1,
-                    );
+                    self.emit_init_branch(out, cur_then, cur_then_live, target, locals, indent + 1);
                     if let Some((
                         Stmt::If {
                             cond: nc,
@@ -1501,14 +1494,7 @@ impl<'a> RustFnGen<'a> {
                         continue;
                     }
                     let _ = writeln!(out, "{pad}}} else {{");
-                    self.emit_init_branch(
-                        out,
-                        cur_else,
-                        cur_else_live,
-                        target,
-                        locals,
-                        indent + 1,
-                    );
+                    self.emit_init_branch(out, cur_else, cur_else_live, target, locals, indent + 1);
                     let _ = write!(out, "{pad}}}");
                     break;
                 }
@@ -1550,7 +1536,14 @@ impl<'a> RustFnGen<'a> {
     ) {
         let mut branch_locals = locals.clone();
         if block_live.always_returns {
-            self.emit_stmt_slice(out, body, &block_live.stmts, &mut branch_locals, indent, false);
+            self.emit_stmt_slice(
+                out,
+                body,
+                &block_live.stmts,
+                &mut branch_locals,
+                indent,
+                false,
+            );
             return;
         }
         let eff_len = effective_branch_len(body, block_live);
@@ -1708,7 +1701,11 @@ impl<'a> RustFnGen<'a> {
                                         ..
                                     },
                                 ],
-                                [StmtLiveness::If { then_block: itl, .. }],
+                                [
+                                    StmtLiveness::If {
+                                        then_block: itl, ..
+                                    },
+                                ],
                             ) = (cur_then.as_slice(), cur_then_live.stmts.as_slice())
                                 && ie.is_empty()
                             {
@@ -1720,12 +1717,25 @@ impl<'a> RustFnGen<'a> {
                             break;
                         }
                         if first
-                            && let [Stmt::Return { expr: Expr::Bool(b1), .. }] = cur_then.as_slice()
+                            && let [
+                                Stmt::Return {
+                                    expr: Expr::Bool(b1),
+                                    ..
+                                },
+                            ] = cur_then.as_slice()
                         {
                             let else_bool = match cur_else.as_slice() {
-                                [Stmt::Return { expr: Expr::Bool(b2), .. }] => Some(*b2),
+                                [
+                                    Stmt::Return {
+                                        expr: Expr::Bool(b2),
+                                        ..
+                                    },
+                                ] => Some(*b2),
                                 [] => match stmts.get(stmt_idx + 1) {
-                                    Some(Stmt::Return { expr: Expr::Bool(b2), .. }) => Some(*b2),
+                                    Some(Stmt::Return {
+                                        expr: Expr::Bool(b2),
+                                        ..
+                                    }) => Some(*b2),
                                     _ => None,
                                 },
                                 _ => None,

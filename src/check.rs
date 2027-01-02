@@ -1201,7 +1201,10 @@ impl ConstVal {
             },
             Self::Struct { name, fields, .. } => Expr::StructLit {
                 name: name.clone(),
-                fields: fields.iter().map(|(k, v)| (k.clone(), v.to_lit())).collect(),
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_lit()))
+                    .collect(),
                 spread: None,
             },
         }
@@ -1220,10 +1223,18 @@ fn dotted_parts(mut cur: &Expr) -> Option<Vec<&str>> {
     Some(parts)
 }
 
-fn is_enum_prefix(prog: &ResolvedProgram, unit: &Unit, parts: &[&str], has: &dyn Fn(&str, &str) -> bool) -> bool {
+fn is_enum_prefix(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    parts: &[&str],
+    has: &dyn Fn(&str, &str) -> bool,
+) -> bool {
     parts.len() == 2
         && !has(&unit.name, parts[0])
-        && matches!(prog.resolve_type(unit, &TypeRef::Named(parts[0].into())), Ok(ResolvedType::Enum { .. }))
+        && matches!(
+            prog.resolve_type(unit, &TypeRef::Named(parts[0].into())),
+            Ok(ResolvedType::Enum { .. })
+        )
 }
 
 fn resolve_const(
@@ -1251,16 +1262,34 @@ fn resolve_const(
     if has(un, name) {
         return Ok(Some((un.into(), name.into())));
     }
-    if prog.enums.iter().any(|((u, _), vs)| u == un && vs.iter().any(|v| v == name)) {
+    if prog
+        .enums
+        .iter()
+        .any(|((u, _), vs)| u == un && vs.iter().any(|v| v == name))
+    {
         return Ok(None);
     }
-    let deps: BTreeSet<&str> = unit.uses.iter().map(String::as_str).filter(|d| *d != un && has(d, name)).collect();
+    let deps: BTreeSet<&str> = unit
+        .uses
+        .iter()
+        .map(String::as_str)
+        .filter(|d| *d != un && has(d, name))
+        .collect();
     if deps.len() > 1 {
-        return Err(format!("{ln}:{col}: ambiguous const `{name}` in `{un}` ({})", deps.into_iter().collect::<Vec<_>>().join(", ")));
+        return Err(format!(
+            "{ln}:{col}: ambiguous const `{name}` in `{un}` ({})",
+            deps.into_iter().collect::<Vec<_>>().join(", ")
+        ));
     }
-    let Some(&dep) = deps.first() else { return Ok(None) };
-    if prog.resolve_variant_resolved(unit, name).is_some() || !prog.ambiguous_variant_enums(unit, name).is_empty() {
-        return Err(format!("{ln}:{col}: ambiguous `{name}` in `{un}`: `{dep}.{name}` vs variant"));
+    let Some(&dep) = deps.first() else {
+        return Ok(None);
+    };
+    if prog.resolve_variant_resolved(unit, name).is_some()
+        || !prog.ambiguous_variant_enums(unit, name).is_empty()
+    {
+        return Err(format!(
+            "{ln}:{col}: ambiguous `{name}` in `{un}`: `{dep}.{name}` vs variant"
+        ));
     }
     Ok(Some((dep.into(), name.into())))
 }
@@ -1276,13 +1305,24 @@ fn lookup_const_path<'c>(
     if let Some(k) = resolve_const(prog, unit, parts, &has, sp)? {
         return Ok(Some(&consts[&k]));
     }
-    if parts.len() >= 2 && !is_enum_prefix(prog, unit, parts, &has)
+    if parts.len() >= 2
+        && !is_enum_prefix(prog, unit, parts, &has)
         && let Some(k) = resolve_const(prog, unit, &parts[..parts.len() - 1], &has, sp)?
     {
         let field = parts[parts.len() - 1];
         return match &consts[&k] {
-            ConstVal::Struct { name, fields, .. } => fields.get(field).map(Some).ok_or_else(|| format!("{}:{}: unknown field `{field}` on struct `{name}`", sp.line, sp.col)),
-            other => Err(format!("{}:{}: field projection `.{field}` requires a struct, got `{}`", sp.line, sp.col, diag_type(&other.ty()))),
+            ConstVal::Struct { name, fields, .. } => fields.get(field).map(Some).ok_or_else(|| {
+                format!(
+                    "{}:{}: unknown field `{field}` on struct `{name}`",
+                    sp.line, sp.col
+                )
+            }),
+            other => Err(format!(
+                "{}:{}: field projection `.{field}` requires a struct, got `{}`",
+                sp.line,
+                sp.col,
+                diag_type(&other.ty())
+            )),
         };
     }
     Ok(None)
@@ -1296,17 +1336,36 @@ fn resolve_bound_const(
     sp: Span,
     is_proto: bool,
 ) -> Result<u32, String> {
-    let (kind, min, max) = if is_proto { ("protocol", 1, 32) } else { ("repeat", 0, i64::from(u32::MAX)) };
+    let (kind, min, max) = if is_proto {
+        ("protocol", 1, 32)
+    } else {
+        ("repeat", 0, i64::from(u32::MAX))
+    };
     let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
     let path = parts.join(".");
-    let cv = lookup_const_path(prog, unit, consts, &refs, sp)?.ok_or_else(|| format!("{}:{}: unknown const `{path}` in `{}`", sp.line, sp.col, unit.name))?;
+    let cv = lookup_const_path(prog, unit, consts, &refs, sp)?.ok_or_else(|| {
+        format!(
+            "{}:{}: unknown const `{path}` in `{}`",
+            sp.line, sp.col, unit.name
+        )
+    })?;
     let val = match cv {
         ConstVal::I32(n) => i64::from(*n),
         ConstVal::I64(n) => *n,
-        other => return Err(format!("{}:{}: {kind} bound const `{path}` must have integer type (`i32` or `i64`), got `{}`", sp.line, sp.col, diag_type(&other.ty()))),
+        other => {
+            return Err(format!(
+                "{}:{}: {kind} bound const `{path}` must have integer type (`i32` or `i64`), got `{}`",
+                sp.line,
+                sp.col,
+                diag_type(&other.ty())
+            ));
+        }
     };
     if !(min..=max).contains(&val) {
-        return Err(format!("{}:{}: {kind} bound const `{path}` must be in {min}..={max}, got {val}", sp.line, sp.col));
+        return Err(format!(
+            "{}:{}: {kind} bound const `{path}` must be in {min}..={max}, got {val}",
+            sp.line, sp.col
+        ));
     }
     Ok(val as u32)
 }
@@ -1342,11 +1401,26 @@ struct ConstEval<'a> {
     stack: Vec<(String, String)>,
 }
 
-fn check_const_spread(prog: &ResolvedProgram, unit: &Unit, name: &str, cv: &ConstVal, path: &str, sp: Span) -> Result<BTreeMap<String, ConstVal>, String> {
-    let want = prog.resolve_type(unit, &TypeRef::Named(name.into())).map_err(|e| format!("{}:{}: {}", sp.line, sp.col, e.message()))?;
+fn check_const_spread(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    name: &str,
+    cv: &ConstVal,
+    path: &str,
+    sp: Span,
+) -> Result<BTreeMap<String, ConstVal>, String> {
+    let want = prog
+        .resolve_type(unit, &TypeRef::Named(name.into()))
+        .map_err(|e| format!("{}:{}: {}", sp.line, sp.col, e.message()))?;
     match cv {
         ConstVal::Struct { fields, .. } if cv.ty() == want => Ok(fields.clone()),
-        _ => Err(format!("{}:{}: struct update `..{path}` in `{name}` expected `{}`, got `{}`", sp.line, sp.col, diag_type(&want), diag_type(&cv.ty()))),
+        _ => Err(format!(
+            "{}:{}: struct update `..{path}` in `{name}` expected `{}`, got `{}`",
+            sp.line,
+            sp.col,
+            diag_type(&want),
+            diag_type(&cv.ty())
+        )),
     }
 }
 
@@ -1363,7 +1437,9 @@ impl<'a> ConstEval<'a> {
                     .iter()
                     .any(|((eu, _), vs)| eu == un && vs.iter().any(|v| v == cn))
                 {
-                    return Err(format!("{ln}:{col}: const `{cn}` collides with enum variant"));
+                    return Err(format!(
+                        "{ln}:{col}: const `{cn}` collides with enum variant"
+                    ));
                 }
                 validate_type_ref(prog, u, &cd.ty, cd.span)?;
                 if decls.insert((un.clone(), cn.clone()), cd).is_some() {
@@ -1429,7 +1505,13 @@ impl<'a> ConstEval<'a> {
         Ok(val)
     }
 
-    fn eval_builtin(&mut self, u: &'a Unit, cd: &ConstDecl, callee: &str, args: &[Expr]) -> Result<Option<ConstVal>, String> {
+    fn eval_builtin(
+        &mut self,
+        u: &'a Unit,
+        cd: &ConstDecl,
+        callee: &str,
+        args: &[Expr],
+    ) -> Result<Option<ConstVal>, String> {
         let spec = desugared_body_builtin(callee)
             .or_else(|| unsigned_cmp_builtin(callee).map(|(_, t)| (2, t)))
             .or_else(|| match callee {
@@ -1438,16 +1520,25 @@ impl<'a> ConstEval<'a> {
                 _ if is_i64_mul_div_builtin(callee) => Some((3, ResolvedType::I64)),
                 _ => None,
             });
-        let Some((arity, arg_ty)) = spec else { return Ok(None) };
+        let Some((arity, arg_ty)) = spec else {
+            return Ok(None);
+        };
         let err = |m: String| format!("{}:{}: {m}", cd.span.line, cd.span.col);
         if args.len() != arity {
-            return Err(err(format!("call to `{callee}` expected {arity} args, got {}", args.len())));
+            return Err(err(format!(
+                "call to `{callee}` expected {arity} args, got {}",
+                args.len()
+            )));
         }
         let mut args_v = Vec::with_capacity(arity);
         for (i, arg) in args.iter().enumerate() {
             let v = self.eval_expr(u, cd, arg)?;
             if v.ty() != arg_ty {
-                return Err(err(format!("arg {i} of `{callee}` expected `{}`, got `{}`", diag_type(&arg_ty), diag_type(&v.ty()))));
+                return Err(err(format!(
+                    "arg {i} of `{callee}` expected `{}`, got `{}`",
+                    diag_type(&arg_ty),
+                    diag_type(&v.ty())
+                )));
             }
             args_v.push(match v {
                 ConstVal::I32(n) => (i64::from(n), u64::from(n as u32)),
@@ -1458,71 +1549,145 @@ impl<'a> ConstEval<'a> {
         if let Some((op, _)) = unsigned_cmp_builtin(callee) {
             let (a, b) = (args_v[0].1, args_v[1].1);
             return Ok(Some(ConstVal::Bool(match op {
-                BinOp::Lt => a < b, BinOp::Le => a <= b, BinOp::Gt => a > b, _ => a >= b,
+                BinOp::Lt => a < b,
+                BinOp::Le => a <= b,
+                BinOp::Gt => a > b,
+                _ => a >= b,
             })));
         }
         let is_i64 = arg_ty == ResolvedType::I64;
-        let (min_v, max_v) = if is_i64 { (i64::MIN, i64::MAX) } else { (i64::from(i32::MIN), i64::from(i32::MAX)) };
-        let wrap = |v: i64| if is_i64 { ConstVal::I64(v) } else { ConstVal::I32(v as i32) };
+        let (min_v, max_v) = if is_i64 {
+            (i64::MIN, i64::MAX)
+        } else {
+            (i64::from(i32::MIN), i64::from(i32::MAX))
+        };
+        let wrap = |v: i64| {
+            if is_i64 {
+                ConstVal::I64(v)
+            } else {
+                ConstVal::I32(v as i32)
+            }
+        };
         let sat = |v: i128| wrap(v.clamp(i128::from(min_v), i128::from(max_v)) as i64);
         let a = args_v[0].0;
         let b = args_v.get(1).map_or(0, |p| p.0);
         let c = args_v.get(2).map_or(0, |p| p.0);
-        Ok(Some(match callee.strip_prefix(if is_i64 { "i64_" } else { "i32_" }).unwrap() {
-            "abs_sat" => sat(i128::from(a).abs()),
-            "neg_sat" => sat(-i128::from(a)),
-            "min" => wrap(a.min(b)),
-            "max" => wrap(a.max(b)),
-            "add_sat" => sat(i128::from(a) + i128::from(b)),
-            "sub_sat" => sat(i128::from(a) - i128::from(b)),
-            "uadd_sat" => ConstVal::I64(args_v[0].1.saturating_add(args_v[1].1) as i64),
-            "usub_sat" => ConstVal::I64(args_v[0].1.saturating_sub(args_v[1].1) as i64),
-            "clamp" => wrap(if a < b { b } else if a > c { c } else { a }),
-            _ => ConstVal::I64(crate::proof_semantics::mul_div_i64(a, b, c, callee == "i64_mul_div_ceil")),
-        }))
+        Ok(Some(
+            match callee
+                .strip_prefix(if is_i64 { "i64_" } else { "i32_" })
+                .unwrap()
+            {
+                "abs_sat" => sat(i128::from(a).abs()),
+                "neg_sat" => sat(-i128::from(a)),
+                "min" => wrap(a.min(b)),
+                "max" => wrap(a.max(b)),
+                "add_sat" => sat(i128::from(a) + i128::from(b)),
+                "sub_sat" => sat(i128::from(a) - i128::from(b)),
+                "uadd_sat" => ConstVal::I64(args_v[0].1.saturating_add(args_v[1].1) as i64),
+                "usub_sat" => ConstVal::I64(args_v[0].1.saturating_sub(args_v[1].1) as i64),
+                "clamp" => wrap(if a < b {
+                    b
+                } else if a > c {
+                    c
+                } else {
+                    a
+                }),
+                _ => ConstVal::I64(crate::proof_semantics::mul_div_i64(
+                    a,
+                    b,
+                    c,
+                    callee == "i64_mul_div_ceil",
+                )),
+            },
+        ))
     }
 
-    fn eval_match(&mut self, u: &'a Unit, cd: &ConstDecl, args: &[Expr]) -> Result<ConstVal, String> {
+    fn eval_match(
+        &mut self,
+        u: &'a Unit,
+        cd: &ConstDecl,
+        args: &[Expr],
+    ) -> Result<ConstVal, String> {
         let (sp, cn) = (cd.span, cd.name.as_str());
         let err = |m: String| format!("{}:{}: {m}", sp.line, sp.col);
         let Some((scrutinee, arm_exprs)) = args.split_first() else {
-            return Err(err(format!("non-constant expression: non-const `match` in `{cn}`")));
+            return Err(err(format!(
+                "non-constant expression: non-const `match` in `{cn}`"
+            )));
         };
         let ConstVal::Enum(eu, en, scr_var) = self.eval_expr(u, cd, scrutinee)? else {
-            return Err(err(format!("`match` scrutinee in `{cn}` must be a closed enum")));
+            return Err(err(format!(
+                "`match` scrutinee in `{cn}` must be a closed enum"
+            )));
         };
         if arm_exprs.is_empty() {
-            return Err(err(format!("`match` on `{eu}.{en}` must have at least one arm")));
+            return Err(err(format!(
+                "`match` on `{eu}.{en}` must have at least one arm"
+            )));
         }
         let variants = self.prog.enums[&(eu.clone(), en.clone())].clone();
-        let scr_idx = variants.iter().position(|v| v == &scr_var).ok_or_else(|| err(format!("unknown variant `{scr_var}` on enum `{eu}.{en}`")))?;
-        let (mut covered, mut has_wild, mut arm_ty, mut chosen) = (BTreeSet::new(), false, None, None);
+        let scr_idx = variants
+            .iter()
+            .position(|v| v == &scr_var)
+            .ok_or_else(|| err(format!("unknown variant `{scr_var}` on enum `{eu}.{en}`")))?;
+        let (mut covered, mut has_wild, mut arm_ty, mut chosen) =
+            (BTreeSet::new(), false, None, None);
         for arm_expr in arm_exprs {
             if has_wild {
                 return Err(err("unreachable match arm after wildcard `_`".into()));
             }
-            let (pat_exprs, value_expr) = unpack_arm_expr(arm_expr).ok_or_else(|| err("malformed match arm".into()))?;
+            let (pat_exprs, value_expr) =
+                unpack_arm_expr(arm_expr).ok_or_else(|| err("malformed match arm".into()))?;
             let pats = match_pats_from_exprs(pat_exprs, sp)?;
             let mut matched = false;
             for pat in &pats {
                 match self.prog.resolve_match_pattern(u, &eu, &en, pat)? {
-                    None if pats.len() > 1 => return Err(err("wildcard `_` cannot be combined with other patterns".into())),
-                    None if covered.len() == variants.len() => return Err(err(format!("unreachable wildcard `_` in match on `{eu}.{en}` (all variants already covered)"))),
-                    None => { has_wild = true; matched = true; }
-                    Some((idx, vname)) if !covered.insert(idx) => return Err(err(format!("duplicate match pattern `{en}.{vname}`"))),
+                    None if pats.len() > 1 => {
+                        return Err(err(
+                            "wildcard `_` cannot be combined with other patterns".into()
+                        ));
+                    }
+                    None if covered.len() == variants.len() => {
+                        return Err(err(format!(
+                            "unreachable wildcard `_` in match on `{eu}.{en}` (all variants already covered)"
+                        )));
+                    }
+                    None => {
+                        has_wild = true;
+                        matched = true;
+                    }
+                    Some((idx, vname)) if !covered.insert(idx) => {
+                        return Err(err(format!("duplicate match pattern `{en}.{vname}`")));
+                    }
                     Some((idx, _)) => matched |= idx == scr_idx,
                 }
             }
             let val = self.eval_expr(u, cd, value_expr)?;
-            if let Some(prev) = &arm_ty && prev != &val.ty() {
-                return Err(err(format!("`match` arms in `{cn}` have mismatched types: `{}` vs `{}`", diag_type(prev), diag_type(&val.ty()))));
+            if let Some(prev) = &arm_ty
+                && prev != &val.ty()
+            {
+                return Err(err(format!(
+                    "`match` arms in `{cn}` have mismatched types: `{}` vs `{}`",
+                    diag_type(prev),
+                    diag_type(&val.ty())
+                )));
             }
             arm_ty = Some(val.ty());
-            if matched && chosen.is_none() { chosen = Some(val); }
+            if matched && chosen.is_none() {
+                chosen = Some(val);
+            }
         }
         if !has_wild && covered.len() < variants.len() {
-            let missing: Vec<_> = variants.iter().enumerate().filter(|(i, _)| !covered.contains(i)).map(|(_, v)| format!("{en}.{v}")).collect();
-            return Err(err(format!("non-exhaustive match on `{eu}.{en}`: missing variants {}", missing.join(", "))));
+            let missing: Vec<_> = variants
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !covered.contains(i))
+                .map(|(_, v)| format!("{en}.{v}"))
+                .collect();
+            return Err(err(format!(
+                "non-exhaustive match on `{eu}.{en}`: missing variants {}",
+                missing.join(", ")
+            )));
         }
         chosen.ok_or_else(|| err(format!("no match arm matched `{en}.{scr_var}`")))
     }
@@ -1540,7 +1705,10 @@ impl<'a> ConstEval<'a> {
             Ok(ResolvedType::Struct { unit, name }) => (unit, name),
             Err(e @ TypeResolveError::Ambiguous { .. }) => return Err(err(e.message())),
             Ok(_) | Err(TypeResolveError::Unknown { .. }) => {
-                return Err(err(format!("unknown struct type `{name}` in unit `{}`", u.name)));
+                return Err(err(format!(
+                    "unknown struct type `{name}` in unit `{}`",
+                    u.name
+                )));
             }
         };
         let decls = self.prog.structs[&(su.clone(), sn.clone())].clone();
@@ -1548,18 +1716,45 @@ impl<'a> ConstEval<'a> {
         let mut map = if let Some(b) = spread {
             let bv = self.eval_expr(u, cd, b)?;
             check_const_spread(self.prog, u, name, &bv, "base", cd.span)?
-        } else { BTreeMap::new() };
+        } else {
+            BTreeMap::new()
+        };
         let mut provided = BTreeSet::new();
         for (fname, fexpr) in fields {
-            if !provided.insert(fname.as_str()) { return Err(err(format!("duplicate field `{fname}` in struct literal `{name}`"))); }
-            let decl = decls.iter().find(|f| &f.name == fname).ok_or_else(|| err(format!("unknown field `{fname}` in struct `{name}`")))?;
-            let want = self.prog.resolve_type(owner, &decl.ty).map_err(|e| err(e.message()))?;
+            if !provided.insert(fname.as_str()) {
+                return Err(err(format!(
+                    "duplicate field `{fname}` in struct literal `{name}`"
+                )));
+            }
+            let decl = decls
+                .iter()
+                .find(|f| &f.name == fname)
+                .ok_or_else(|| err(format!("unknown field `{fname}` in struct `{name}`")))?;
+            let want = self
+                .prog
+                .resolve_type(owner, &decl.ty)
+                .map_err(|e| err(e.message()))?;
             let val = self.eval_expr(u, cd, fexpr)?;
-            if val.ty() != want { return Err(err(format!("struct literal `{name}` field `{fname}` expected `{}`, got `{}`", diag_type(&want), diag_type(&val.ty())))); }
+            if val.ty() != want {
+                return Err(err(format!(
+                    "struct literal `{name}` field `{fname}` expected `{}`, got `{}`",
+                    diag_type(&want),
+                    diag_type(&val.ty())
+                )));
+            }
             map.insert(fname.clone(), val);
         }
-        if let Some(d) = decls.iter().find(|d| !map.contains_key(&d.name)) { return Err(err(format!("struct literal `{name}` is missing field `{}`", d.name))); }
-        Ok(ConstVal::Struct { unit: su, name: sn, fields: map })
+        if let Some(d) = decls.iter().find(|d| !map.contains_key(&d.name)) {
+            return Err(err(format!(
+                "struct literal `{name}` is missing field `{}`",
+                d.name
+            )));
+        }
+        Ok(ConstVal::Struct {
+            unit: su,
+            name: sn,
+            fields: map,
+        })
     }
 
     fn eval_expr(&mut self, u: &'a Unit, cd: &ConstDecl, expr: &Expr) -> Result<ConstVal, String> {
@@ -1604,7 +1799,11 @@ impl<'a> ConstEval<'a> {
                     (BinOp::Eq, a, b) => Some(ConstVal::Bool(a == b)),
                     (BinOp::Ne, a, b) => Some(ConstVal::Bool(a != b)),
                     (BinOp::And | BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => {
-                        Some(ConstVal::Bool(if *op == BinOp::And { a && b } else { a || b }))
+                        Some(ConstVal::Bool(if *op == BinOp::And {
+                            a && b
+                        } else {
+                            a || b
+                        }))
                     }
                     (op, ConstVal::I32(a), ConstVal::I32(b)) => {
                         arith(*op, i64::from(a), i64::from(b), |v| ConstVal::I32(v as i32))
@@ -1620,23 +1819,41 @@ impl<'a> ConstEval<'a> {
                     if let Some((cu, k)) = resolve_const(self.prog, u, &parts, &has, sp)? {
                         return self.eval_decl(&cu, &k);
                     }
-                    if let Some((ResolvedType::Enum { unit: eu, name: en }, _)) = self.prog.resolve_variant_resolved(u, &path) {
+                    if let Some((ResolvedType::Enum { unit: eu, name: en }, _)) =
+                        self.prog.resolve_variant_resolved(u, &path)
+                    {
                         return Ok(ConstVal::Enum(eu, en, parts[parts.len() - 1].into()));
                     }
-                    if parts.len() == 1 && !self.prog.ambiguous_variant_enums(u, parts[0]).is_empty() {
+                    if parts.len() == 1
+                        && !self.prog.ambiguous_variant_enums(u, parts[0]).is_empty()
+                    {
                         return Err(err(format!("ambiguous variant `{path}`")));
                     }
                     if parts.len() == 2 && is_enum_prefix(self.prog, u, &parts, &has) {
-                        return Err(err(format!("unknown variant `{}` on enum `{}`", parts[1], parts[0])));
+                        return Err(err(format!(
+                            "unknown variant `{}` on enum `{}`",
+                            parts[1], parts[0]
+                        )));
                     }
                     if parts.len() == 1 {
                         return Err(err(format!("unknown or non-const `{path}` in `{cn}`")));
                     }
                 }
-                let Expr::Field { base, field } = expr else { unreachable!() };
+                let Expr::Field { base, field } = expr else {
+                    unreachable!()
+                };
                 match self.eval_expr(u, cd, base)? {
-                    ConstVal::Struct { name, fields, .. } => fields.get(field).cloned().ok_or_else(|| err(format!("unknown field `{field}` on struct `{name}` in `{cn}`"))),
-                    other => Err(err(format!("field projection `.{field}` requires a struct, got `{}` in `{cn}`", diag_type(&other.ty())))),
+                    ConstVal::Struct { name, fields, .. } => {
+                        fields.get(field).cloned().ok_or_else(|| {
+                            err(format!(
+                                "unknown field `{field}` on struct `{name}` in `{cn}`"
+                            ))
+                        })
+                    }
+                    other => Err(err(format!(
+                        "field projection `.{field}` requires a struct, got `{}` in `{cn}`",
+                        diag_type(&other.ty())
+                    ))),
                 }
             }
             Expr::StructLit {
@@ -1648,7 +1865,10 @@ impl<'a> ConstEval<'a> {
                 let ConstVal::Bool(c) = self.eval_expr(u, cd, &args[0])? else {
                     return Err(err(format!("`if` condition in `{cn}` must be `Bool`")));
                 };
-                let (tv, ev) = (self.eval_expr(u, cd, &args[1])?, self.eval_expr(u, cd, &args[2])?);
+                let (tv, ev) = (
+                    self.eval_expr(u, cd, &args[1])?,
+                    self.eval_expr(u, cd, &args[2])?,
+                );
                 if tv.ty() != ev.ty() {
                     return Err(err(format!(
                         "`if` branches in `{cn}` have mismatched types: `{}` vs `{}`",
@@ -1672,7 +1892,9 @@ impl<'a> ConstEval<'a> {
                     "__cairn_match" | "__cairn_arm" => "`match`",
                     c => c,
                 };
-                Err(err(format!("non-constant expression: non-const {shown} in `{cn}`")))
+                Err(err(format!(
+                    "non-constant expression: non-const {shown} in `{cn}`"
+                )))
             }
         }
     }
@@ -1709,7 +1931,9 @@ impl<'a> ConstSubst<'a> {
                 {
                     return Ok(Expr::Ident(v.clone()));
                 }
-                Err(format!("{ln}:{col}: enum const `{name}` shadowed by `{en}`"))
+                Err(format!(
+                    "{ln}:{col}: enum const `{name}` shadowed by `{en}`"
+                ))
             }
             ConstVal::Struct {
                 unit: su,
@@ -1858,8 +2082,9 @@ impl<'a> ConstSubst<'a> {
                     span,
                 } => {
                     self.expr(sh, scrutinee, *span)?;
-                    arms.iter_mut()
-                        .try_for_each(|a| self.stmts(&mut sh.clone(), &mut a.body, pending_repeats))?;
+                    arms.iter_mut().try_for_each(|a| {
+                        self.stmts(&mut sh.clone(), &mut a.body, pending_repeats)
+                    })?;
                 }
             }
         }
@@ -1936,7 +2161,8 @@ fn eval_types(
     units: Vec<Unit>,
     filter: Option<&[Unit]>,
 ) -> Result<(ResolvedProgram, ConstMap), String> {
-    let (mut enums, mut structs, mut op_index) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut enums, mut structs, mut op_index) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for u in &units {
         for t in &u.types {
             let k = (u.name.clone(), t.name.clone());
@@ -1966,9 +2192,11 @@ fn apply_contract_consts(
     impl_units: &mut [Unit],
     contract_units: &[Unit],
 ) -> Result<Option<(ResolvedProgram, ResolvedProgram, ConstMap)>, String> {
-    if impl_units.iter().chain(contract_units).all(|u| {
-        u.consts.is_empty() && u.protocols.iter().all(|p| p.bound_const.is_none())
-    }) {
+    if impl_units
+        .iter()
+        .chain(contract_units)
+        .all(|u| u.consts.is_empty() && u.protocols.iter().all(|p| p.bound_const.is_none()))
+    {
         return Ok(None);
     }
     let mut c_view = impl_units.to_vec();
@@ -2014,7 +2242,10 @@ fn apply_contract_consts(
 /// or omitted implementation cannot bypass the contract.
 pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
-    if contract_units.iter().any(|cu| !seen.insert(cu.name.as_str())) {
+    if contract_units
+        .iter()
+        .any(|cu| !seen.insert(cu.name.as_str()))
+    {
         return contract_units
             .iter()
             .try_for_each(|cu| apply_contracts(impl_units, std::slice::from_ref(cu)));
@@ -2023,7 +2254,12 @@ pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Resu
         let iu = impl_units
             .iter()
             .find(|u| u.name == cu.name)
-            .ok_or_else(|| format!("CONTRACT MISMATCH: missing unit `{}` required by contract", cu.name))?;
+            .ok_or_else(|| {
+                format!(
+                    "CONTRACT MISMATCH: missing unit `{}` required by contract",
+                    cu.name
+                )
+            })?;
         for ct in &cu.types {
             let it = iu.types.iter().find(|t| t.name == ct.name).ok_or_else(|| {
                 format!(
@@ -2042,7 +2278,10 @@ pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Resu
     let ctx = apply_contract_consts(impl_units, contract_units)?;
     let inv_sh = BTreeSet::from(["state".to_string()]);
     for cu in contract_units {
-        let iu = impl_units.iter_mut().find(|u| u.name == cu.name).expect("unit");
+        let iu = impl_units
+            .iter_mut()
+            .find(|u| u.name == cu.name)
+            .expect("unit");
         let sub = ctx
             .as_ref()
             .and_then(|(_, p, c)| p.find_unit(&cu.name).map(|u| ConstSubst(p, u, c)));
@@ -2057,12 +2296,16 @@ pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Resu
             }
         };
         for cop in &cu.ops {
-            let iop = iu.ops.iter_mut().find(|o| o.name == cop.name).ok_or_else(|| {
-                format!(
-                    "CONTRACT MISMATCH: missing op `{}.{}` required by contract",
-                    cu.name, cop.name
-                )
-            })?;
+            let iop = iu
+                .ops
+                .iter_mut()
+                .find(|o| o.name == cop.name)
+                .ok_or_else(|| {
+                    format!(
+                        "CONTRACT MISMATCH: missing op `{}.{}` required by contract",
+                        cu.name, cop.name
+                    )
+                })?;
             if iop.is_contract_stub {
                 return Err(format!(
                     "CONTRACT MISMATCH: op `{}.{}` has no implementation body",
@@ -2129,7 +2372,14 @@ pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Resu
         }
         for cp in &cu.protocols {
             let cp_bound = match (&ctx, &cp.bound_const) {
-                (Some((c_prog, i_prog, i_vals)), Some((parts, sp))) => resolve_bound_const(i_prog, c_prog.find_unit(&cu.name).unwrap_or(cu), i_vals, parts, *sp, true)?,
+                (Some((c_prog, i_prog, i_vals)), Some((parts, sp))) => resolve_bound_const(
+                    i_prog,
+                    c_prog.find_unit(&cu.name).unwrap_or(cu),
+                    i_vals,
+                    parts,
+                    *sp,
+                    true,
+                )?,
                 _ => cp.bound,
             };
             if let Some(ip) = iu.protocols.iter_mut().find(|p| p.name == cp.name) {
@@ -2142,8 +2392,17 @@ pub fn apply_contracts(impl_units: &mut [Unit], contract_units: &[Unit]) -> Resu
                         cu.name, cp.name
                     ));
                 }
-                if let (Some((_, i_prog, i_vals)), Some((parts, sp))) = (&ctx, ip.bound_const.take()) {
-                    ip.bound = resolve_bound_const(i_prog, i_prog.find_unit(&cu.name).unwrap(), i_vals, &parts, sp, true)?;
+                if let (Some((_, i_prog, i_vals)), Some((parts, sp))) =
+                    (&ctx, ip.bound_const.take())
+                {
+                    ip.bound = resolve_bound_const(
+                        i_prog,
+                        i_prog.find_unit(&cu.name).unwrap(),
+                        i_vals,
+                        &parts,
+                        sp,
+                        true,
+                    )?;
                 }
                 if ip.bound < cp_bound {
                     return Err(format!(
@@ -3336,12 +3595,7 @@ impl<'a> IfDesugarer<'a> {
                 vec![assign(&result, sum.clone())],
                 span,
             );
-            let nonneg_or_mixed = s_if(
-                both_nonneg,
-                vec![assign(&result, sum)],
-                vec![mixed],
-                span,
-            );
+            let nonneg_or_mixed = s_if(both_nonneg, vec![assign(&result, sum)], vec![mixed], span);
             s_if(
                 both_neg,
                 vec![assign(&result, u64_max)],
@@ -3350,12 +3604,8 @@ impl<'a> IfDesugarer<'a> {
             )
         } else if callee == "i64_usub_sat" {
             let (a, b) = (ident(&temps[0]), ident(&temps[1]));
-            let cond_lt = build_unsigned_cmp_expr(
-                BinOp::Lt,
-                &ResolvedType::I64,
-                a.clone(),
-                b.clone(),
-            );
+            let cond_lt =
+                build_unsigned_cmp_expr(BinOp::Lt, &ResolvedType::I64, a.clone(), b.clone());
             s_if(
                 cond_lt,
                 vec![assign(&result, kconst(0))],
@@ -5293,8 +5543,7 @@ pub(crate) fn resolve_nonscalar_expr_type<'a>(
         Expr::Ident(name) => lookup(name).cloned(),
         Expr::StructLit { name, .. } => prog.resolve_type(unit, &TypeRef::Named(name.clone())).ok(),
         Expr::Call { callee, .. } => {
-            if prog.resolve_callee(unit, callee).is_none()
-                && unsigned_cmp_builtin(callee).is_some()
+            if prog.resolve_callee(unit, callee).is_none() && unsigned_cmp_builtin(callee).is_some()
             {
                 return Some(ResolvedType::Bool);
             }

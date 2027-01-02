@@ -1238,11 +1238,8 @@ op div32(x: i32) -> i32
         1_000_000_000i64,
         -1_000_000_000i64,
     ] {
-        let mutated = anchor_py.replacen(
-            "return x\n",
-            &format!("return 0 if x == {val} else x\n"),
-            1,
-        );
+        let mutated =
+            anchor_py.replacen("return x\n", &format!("return 0 if x == {val} else x\n"), 1);
         assert_ne!(mutated, anchor_py);
         let err = cairn::diff_oracle::verify_emitted_parity_inproc(
             &anchor_prog,
@@ -1372,7 +1369,12 @@ op spacing_cases(a: i64, b: i64, c: i64, d: i32, e: i32) -> Pair
         .spawn()
     {
         use std::io::Write;
-        child.stdin.take().unwrap().write_all(go_src.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(go_src.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "gofmt failed: {:?}", out);
         assert!(out.stderr.is_empty(), "gofmt wrote diagnostics: {:?}", out);

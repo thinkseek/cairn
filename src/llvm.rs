@@ -679,11 +679,7 @@ pub fn emit_llvm_ir(prog: &ResolvedProgram, mode: EmitMode) -> String {
         } else {
             ""
         };
-        let post = if ceil {
-            "  %q = sub i128 0, %fl\n"
-        } else {
-            ""
-        };
+        let post = if ceil { "  %q = sub i128 0, %fl\n" } else { "" };
         let _ = write!(
             out,
             "\ndefine internal i64 @{sym}(i64 %a, i64 %b, i64 %c) {{\n\

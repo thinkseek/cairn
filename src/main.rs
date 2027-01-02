@@ -2,6 +2,7 @@
 //!   cairnc lint <file.ca...> [--manifest <cairn.manifest.json>] [--json]
 //!   cairnc check <file.ca...> [--json]
 //!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]
+//!   cairnc build --manifest <cairn.manifest.json> [--entry <name>...] [--fast] [--verify-emitted] [--json]
 //!   cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
 //!   cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]
 //!   cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]
@@ -12,8 +13,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::ast::{BinOp, Expr, OpBody, OpDecl, Stmt, TypeRef, Unit};
 use cairn::check::{
@@ -24,8 +27,9 @@ use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
 use cairn::parser::parse_contract_unit;
 use cairn::proof::{
-    ManifestVerifyReport, PROOF_SCHEMA, ProofStatus, ProofSummary, TargetArtifactOverrides,
-    parse_proof, protocols_json, read_manifest, resolve_manifest_entry_sources,
+    ManifestBuildReport, ManifestEntry, ManifestEntryResult, ManifestVerifyReport, PROOF_SCHEMA,
+    ProofStatus, ProofSummary, TargetArtifactOverrides, parse_proof, protocols_json, read_manifest,
+    resolve_manifest_entry_go_package, resolve_manifest_entry_sources,
     summarize_proof_with_options, verify_manifest, verify_proof_with_options,
     verify_self_bootstrap,
 };
@@ -141,6 +145,8 @@ pub enum Command {
         require_total_rules: bool,
         require_strong_contracts: bool,
         json: bool,
+        manifest: Option<PathBuf>,
+        manifest_entries: Vec<String>,
     },
     Verify {
         files: Vec<PathBuf>,
@@ -201,10 +207,10 @@ impl Command {
             Self::Build { .. } => "build",
             Self::Verify { .. } => "verify",
             Self::ProofDiff { .. } => "proof diff",
-            Self::ProofVerify { .. }
-            | Self::ProofManifest { summary: false, .. } => "proof verify",
-            Self::ProofSummary { .. }
-            | Self::ProofManifest { summary: true, .. } => "proof summary",
+            Self::ProofVerify { .. } | Self::ProofManifest { summary: false, .. } => "proof verify",
+            Self::ProofSummary { .. } | Self::ProofManifest { summary: true, .. } => {
+                "proof summary"
+            }
             Self::SelfVerify { .. } => "self-verify",
             Self::Help { .. } => "help",
         }
@@ -423,6 +429,7 @@ enum ExecOutcome {
         report: ManifestVerifyReport,
         summary: bool,
     },
+    ManifestBuild(ManifestBuildReport, ExitStatus),
 }
 
 fn format_manifest_report_human(report: &ManifestVerifyReport, summary: bool) -> String {
@@ -580,6 +587,16 @@ fn main() -> ExitCode {
                         ExitStatus::Drift.to_exit_code()
                     }
                 }
+                Ok(ExecOutcome::ManifestBuild(report, status)) => {
+                    if json {
+                        println!("{}", report.to_json());
+                    } else if report.ok {
+                        println!("{}", format_manifest_build_human(&report));
+                    } else {
+                        eprintln!("{}", format_manifest_build_human(&report));
+                    }
+                    status.to_exit_code()
+                }
                 Err(err) => {
                     emit_error(name, &err, json);
                     err.exit_status().to_exit_code()
@@ -619,6 +636,7 @@ fn is_value_flag(arg: &str) -> bool {
             | "--header"
             | "--release-ll"
             | "--manifest"
+            | "--entry"
     )
 }
 
@@ -748,6 +766,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
     let mut check_contract_strength = false;
     let mut require_strong_contracts = false;
     let mut only_op = None;
+    let mut manifest_entries: Vec<String> = Vec::new();
     let build_flags = matches!(cmd, "build" | "verify");
     let mut i = 0;
     while i < args.len() {
@@ -773,7 +792,7 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         } else if let Some(v) = take_or_eq(args, &mut i, "--contract", "a contract file path")? {
             validate_safe_path(&v, "--contract").map_err(CliError::usage)?;
             contracts.push(v);
-        } else if cmd == "lint"
+        } else if matches!(cmd, "lint" | "build")
             && let Some(v) = take_or_eq(args, &mut i, "--manifest", "a manifest file path")?
         {
             if manifest.is_some() {
@@ -781,6 +800,14 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             }
             validate_safe_path(&v, "--manifest").map_err(CliError::usage)?;
             manifest = Some(v);
+        } else if cmd == "build"
+            && let Some(v) = take_or_eq(args, &mut i, "--entry", "a manifest entry name")?
+        {
+            let name = v.to_string_lossy().into_owned();
+            if manifest_entries.contains(&name) {
+                return Err(CliError::usage(format!("duplicate --entry `{name}`")));
+            }
+            manifest_entries.push(name);
         } else if build_flags && arg == "--allow-extern-stubs" {
             extern_policy = ExternPolicy::AllowStubs;
         } else if cmd == "verify"
@@ -832,6 +859,26 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
         }
         i += 1;
     }
+    let t = &emit_targets;
+    if manifest.is_some()
+        && cmd == "build"
+        && (!files.is_empty()
+            || !contracts.is_empty()
+            || out_dir.is_some()
+            || lock_path.is_some()
+            || !extern_inputs.is_empty()
+            || t.rust
+            || t.go
+            || t.ts
+            || t.py)
+    {
+        return Err(CliError::usage(
+            "--manifest cannot be combined with positional `.ca` files, --out, --lock, --contract, --extern, --emit-*, or --go-package (targets come from the manifest)",
+        ));
+    }
+    if !manifest_entries.is_empty() && manifest.is_none() {
+        return Err(CliError::usage("--entry requires --manifest"));
+    }
     if manifest.is_some() && (!files.is_empty() || !contracts.is_empty()) {
         return Err(CliError::usage(
             "--manifest cannot be combined with positional `.ca` files or --contract flags",
@@ -878,6 +925,8 @@ fn parse_unit_command(cmd: &str, args: &[String], mut json: bool) -> Result<Comm
             require_total_rules: check_total_rules,
             require_strong_contracts,
             json,
+            manifest,
+            manifest_entries,
         },
         _ => Command::Verify {
             files,
@@ -1341,8 +1390,13 @@ fn lint_manifest(
                 scope.spawn(move || {
                     let res = (|| -> Result<Vec<LintWarning>, String> {
                         let (sources, contracts) = resolve_manifest_entry_sources(entry)?;
-                        lint(&sources, check_total_rules, check_contract_strength, &contracts)
-                            .map_err(|e| e.message)
+                        lint(
+                            &sources,
+                            check_total_rules,
+                            check_contract_strength,
+                            &contracts,
+                        )
+                        .map_err(|e| e.message)
                     })();
                     (entry.name.clone(), res)
                 })
@@ -1733,6 +1787,284 @@ fn format_verified_line(subcmd: &str, report: &BuildReport, lock: Option<&Path>)
     }
 }
 
+fn format_manifest_build_human(report: &ManifestBuildReport) -> String {
+    let status = if report.ok {
+        "BUILT"
+    } else {
+        "FAILED (no files written)"
+    };
+    let mut out = format!(
+        "cairnc build: {status} (schema={}, built={}/{}, failed={}, cases={}{})",
+        report.schema,
+        report.built,
+        report.total,
+        report.failed,
+        report.verified_cases,
+        if report.protocols_total > 0 {
+            format!(
+                ", protocols={} (inductive={}/{})",
+                report.protocols_total, report.protocols_inductive, report.protocols_total
+            )
+        } else {
+            String::new()
+        }
+    );
+    for r in &report.results {
+        let mark = if r.ok { "OK" } else { "FAIL" };
+        out.push_str(&format!(
+            "\n  [{mark}] {} ({}): {}",
+            r.name, r.status, r.message
+        ));
+    }
+    out
+}
+
+struct ManifestBuildFlags {
+    extern_policy: ExternPolicy,
+    verify_emitted: bool,
+    fast: bool,
+    require_total_rules: bool,
+    require_strong_contracts: bool,
+}
+
+/// Per-entry scratch output directory, removed on drop (success or failure).
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn manifest_rel_path(entry: &ManifestEntry, path: &Path) -> String {
+    let rel = path.strip_prefix(&entry.source_root).unwrap_or(path);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn build_manifest_entry(
+    entry: &ManifestEntry,
+    flags: &ManifestBuildFlags,
+) -> Result<(BuildReport, ScratchDir), CliError> {
+    let input = |e| CliError::new(CliErrorKind::Input, e);
+    let (files, contracts) = resolve_manifest_entry_sources(entry).map_err(input)?;
+    let go_package = resolve_manifest_entry_go_package(entry).map_err(input)?;
+    let (units, mut source_digests, mut contract_digests) =
+        load_units_with_contracts(&files, &contracts)?;
+    // Bind proof `sources`/`contracts` relative to `source_root` (what
+    // `proof verify --manifest` resolves), not bare basenames.
+    for (digest, file) in source_digests.iter_mut().zip(&files) {
+        digest.0 = manifest_rel_path(entry, file);
+    }
+    for digest in &mut contract_digests {
+        if let Some(p) = contracts.iter().find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy() == digest.0)
+        }) {
+            digest.0 = manifest_rel_path(entry, p);
+        }
+    }
+    let prog = check_program(units).map_err(|e| CliError::new(CliErrorKind::Check, e))?;
+    if flags.require_total_rules {
+        require_contract_check(&prog, None, false)?;
+    }
+    if flags.require_strong_contracts {
+        require_contract_check(&prog, None, true)?;
+    }
+    let t = &entry.targets;
+    let emit_targets = EmitTargets {
+        rust: t.rust.is_some(),
+        go: t.go.is_some(),
+        go_package,
+        ts: t.ts.is_some(),
+        py: t.py.is_some(),
+        verify_emitted: flags.verify_emitted,
+    };
+    let policy = if entry.require_real_externs {
+        ExternPolicy::RequireReal
+    } else {
+        flags.extern_policy
+    };
+    let parent = entry
+        .proof
+        .parent()
+        .filter(|p| p.is_dir())
+        .map_or_else(env::temp_dir, Path::to_path_buf);
+    let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = parent.join(format!(".cairn-build-{}-{seq}", std::process::id()));
+    fs::create_dir(&dir).map_err(|e| input(format!("create scratch `{}`: {e}", dir.display())))?;
+    let scratch = ScratchDir(dir);
+    let opts = BuildOptions {
+        out_dir: scratch.0.clone(),
+        extern_inputs: Vec::new(),
+        source_digests,
+    };
+    let build = if flags.fast {
+        verify_and_build_fast_with_targets_contracts
+    } else {
+        verify_and_build_with_targets_contracts
+    };
+    let report = build(&prog, &opts, policy, &emit_targets, &contract_digests)
+        .map_err(|e| CliError::new(CliErrorKind::Verify, e))?;
+    Ok((report, scratch))
+}
+
+/// Stage every `(destination, scratch source)` as a sibling temp file, then
+/// rename into place; nothing is written unless every destination is safe.
+fn commit_manifest_artifacts(plan: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for (dest, _) in plan {
+        if !seen.insert(dest) {
+            return Err(format!(
+                "manifest maps multiple artifacts to `{}`",
+                dest.display()
+            ));
+        }
+        match fs::symlink_metadata(dest) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                return Err(format!(
+                    "refusing to overwrite symlink or non-regular file `{}`",
+                    dest.display()
+                ));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("inspect `{}`: {e}", dest.display()));
+            }
+            _ => {}
+        }
+    }
+    let mut staged = Vec::with_capacity(plan.len());
+    let mut stage = || -> Result<(), String> {
+        for (dest, src) in plan {
+            let bytes = fs::read(src).map_err(|e| format!("read `{}`: {e}", src.display()))?;
+            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create `{}`: {e}", parent.display()))?;
+            }
+            let name = dest.file_name().unwrap_or_default().to_string_lossy();
+            let tmp = dest.with_file_name(format!(".{name}.cairn-tmp-{}", std::process::id()));
+            let _ = fs::remove_file(&tmp);
+            staged.push(tmp.clone());
+            use std::io::Write as _;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(&bytes))
+                .map_err(|e| format!("stage `{}`: {e}", tmp.display()))?;
+        }
+        Ok(())
+    };
+    if let Err(e) = stage() {
+        for tmp in &staged {
+            let _ = fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
+    for ((dest, _), tmp) in plan.iter().zip(&staged) {
+        fs::rename(tmp, dest).map_err(|e| format!("commit `{}`: {e}", dest.display()))?;
+    }
+    Ok(())
+}
+
+fn build_manifest(
+    manifest_path: &Path,
+    selected: &[String],
+    flags: &ManifestBuildFlags,
+) -> Result<ExecOutcome, CliError> {
+    let manifest =
+        read_manifest(manifest_path).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+    if let Some(name) = selected
+        .iter()
+        .find(|n| !manifest.entries.iter().any(|e| &e.name == *n))
+    {
+        return Err(CliError::usage(format!(
+            "unknown manifest entry `{name}` (--entry)"
+        )));
+    }
+    let entries: Vec<&ManifestEntry> = manifest
+        .entries
+        .iter()
+        .filter(|e| selected.is_empty() || selected.contains(&e.name))
+        .collect();
+    if flags.extern_policy == ExternPolicy::AllowStubs
+        && let Some(e) = entries.iter().find(|e| e.require_real_externs)
+    {
+        return Err(CliError::usage(format!(
+            "--allow-extern-stubs conflicts with manifest entry `{}` (require_real_externs)",
+            e.name
+        )));
+    }
+    let results: Vec<Result<(BuildReport, ScratchDir), CliError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = entries
+            .iter()
+            .map(|entry| s.spawn(move || build_manifest_entry(entry, flags)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("manifest build worker panicked"))
+            .collect()
+    });
+    let mut exit = None;
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut plan = Vec::new();
+    for (entry, res) in entries.iter().zip(&results) {
+        let row = match res {
+            Ok((report, scratch)) => {
+                let t = &entry.targets;
+                for (dest, file) in [
+                    (&t.rust, "cairn_verified.rs"),
+                    (&t.go, "cairn_verified.go"),
+                    (&t.ts, "cairn_verified.ts"),
+                    (&t.py, "cairn_verified.py"),
+                    (&t.header, "cairn.h"),
+                    (&t.release_ll, "release.ll"),
+                    (&Some(entry.proof.clone()), "cairn.proof.json"),
+                ] {
+                    if let Some(dest) = dest {
+                        plan.push((dest.clone(), scratch.0.join(file)));
+                    }
+                }
+                ManifestEntryResult {
+                    name: entry.name.clone(),
+                    ok: true,
+                    status: "built".to_owned(),
+                    verified_cases: Some(report.verified_cases),
+                    ir_sha256: Some(report.ir_sha256.clone()),
+                    protocols_total: report.protocols.len(),
+                    protocols_inductive: report.protocols.iter().filter(|p| p.inductive).count(),
+                    message: format!("built ({} cases)", report.verified_cases),
+                }
+            }
+            Err(err) => {
+                exit.get_or_insert(err.exit_status());
+                ManifestEntryResult {
+                    name: entry.name.clone(),
+                    ok: false,
+                    status: err.kind.as_str().to_owned(),
+                    verified_cases: None,
+                    ir_sha256: None,
+                    protocols_total: 0,
+                    protocols_inductive: 0,
+                    message: err.message.clone(),
+                }
+            }
+        };
+        rows.push(row);
+    }
+    if exit.is_none() {
+        commit_manifest_artifacts(&plan).map_err(|e| CliError::new(CliErrorKind::Input, e))?;
+    }
+    Ok(ExecOutcome::ManifestBuild(
+        ManifestBuildReport::from_results(rows),
+        exit.unwrap_or(ExitStatus::Ok),
+    ))
+}
+
 fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
     match cmd {
         Command::Help { .. } => Ok(ExecOutcome::Standard(CliOutcome::ok(
@@ -1788,7 +2120,19 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             require_total_rules,
             require_strong_contracts,
             json,
+            manifest,
+            manifest_entries,
         } => {
+            if let Some(manifest_path) = manifest {
+                let flags = ManifestBuildFlags {
+                    extern_policy,
+                    verify_emitted: emit_targets.verify_emitted,
+                    fast,
+                    require_total_rules,
+                    require_strong_contracts,
+                };
+                return build_manifest(&manifest_path, &manifest_entries, &flags);
+            }
             if fast && lock_path.is_some() {
                 return Err(CliError::new(
                     CliErrorKind::Usage,
@@ -2158,7 +2502,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint [<file.ca...> | --contract <file.ca>] [--contract <file.ca>] [--manifest <cairn.manifest.json>] [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h | --version | -V".to_string()
+    "usage:\n  cairnc lint [<file.ca...> | --contract <file.ca>] [--contract <file.ca>] [--manifest <cairn.manifest.json>] [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc build --manifest <cairn.manifest.json> [--entry <name>...] [--fast|--no-native-lib] [--verify-emitted] [--allow-extern-stubs] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h | --version | -V".to_string()
 }
 
 #[cfg(test)]
@@ -2264,6 +2608,8 @@ mod tests {
                 require_total_rules: false,
                 require_strong_contracts: false,
                 json: true,
+                manifest: None,
+                manifest_entries: vec![],
             }
         );
         assert_eq!(
@@ -2293,8 +2639,35 @@ mod tests {
                 require_total_rules: false,
                 require_strong_contracts: false,
                 json: false,
+                manifest: None,
+                manifest_entries: vec![],
             }
         );
+        let cmd = parse_args(&args(&[
+            "build",
+            "--manifest",
+            "m.json",
+            "--entry",
+            "a",
+            "--entry=b",
+            "--fast",
+            "--verify-emitted",
+        ]))
+        .unwrap();
+        let Command::Build {
+            manifest,
+            manifest_entries,
+            fast,
+            emit_targets,
+            ..
+        } = cmd
+        else {
+            panic!("expected build");
+        };
+        assert_eq!(manifest, Some(PathBuf::from("m.json")));
+        assert_eq!(manifest_entries, vec!["a".to_owned(), "b".to_owned()]);
+        assert!(fast && emit_targets.verify_emitted && !emit_targets.rust);
+        assert!(usage().contains("build --manifest"));
         assert!(usage().contains("--emit-rust"));
         assert!(usage().contains("--emit-go"));
         assert!(usage().contains("--emit-ts"));
@@ -2569,7 +2942,23 @@ mod tests {
 
     #[test]
     fn parse_args_rejects_usage_errors() {
-        let cases: [&[&str]; 41] = [
+        let cases: [&[&str]; 49] = [
+            &["build", "--manifest", "m.json", "a.ca"],
+            &["build", "--manifest", "m.json", "--out", "o"],
+            &["build", "--manifest", "m.json", "--lock", "l.json"],
+            &["build", "--manifest", "m.json", "--contract", "c.ca"],
+            &["build", "--manifest", "m.json", "--emit-rust"],
+            &["build", "--manifest", "m.json", "--go-package", "pkg"],
+            &["build", "a.ca", "--entry", "x"],
+            &[
+                "build",
+                "--manifest",
+                "m.json",
+                "--entry",
+                "x",
+                "--entry",
+                "x",
+            ],
             &[],
             &["--json"],
             &["bogus"],
@@ -2606,8 +2995,12 @@ mod tests {
             &["proof", "diff", "@bad.json", "b.json"],
             &["proof", "verify", "p.json"],
             &["proof", "verify", "p.json", "extra.json", "--out", "out"],
-            &["proof", "verify", "p.json", "--out", "out", "--rust", "a.rs"],
-            &["proof", "verify", "p.json", "--rust", "a.rs", "--rust", "b.rs"],
+            &[
+                "proof", "verify", "p.json", "--out", "out", "--rust", "a.rs",
+            ],
+            &[
+                "proof", "verify", "p.json", "--rust", "a.rs", "--rust", "b.rs",
+            ],
             &["proof", "verify", "p.json", "--go", "a.go", "--go=b.go"],
             &["proof", "verify", "p.json", "--rust"],
             &["proof", "verify", "p.json", "--rust", "-bad.rs"],

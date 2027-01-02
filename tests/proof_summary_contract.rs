@@ -1237,8 +1237,16 @@ fn proof_summary_manifest_contract_and_mutually_exclusive_flags() {
         None,
     );
     assert_eq!(b.status.code(), Some(0), "stderr={}", stderr_str(&b));
-    fs::copy(out_tmp.join("cairn.proof.json"), spec_dir.join("ok.proof.json")).unwrap();
-    fs::copy(out_tmp.join("cairn_verified.rs"), root.join("ok_verified.rs")).unwrap();
+    fs::copy(
+        out_tmp.join("cairn.proof.json"),
+        spec_dir.join("ok.proof.json"),
+    )
+    .unwrap();
+    fs::copy(
+        out_tmp.join("cairn_verified.rs"),
+        root.join("ok_verified.rs"),
+    )
+    .unwrap();
     fs::remove_dir_all(&out_tmp).unwrap();
 
     fs::write(
@@ -1249,13 +1257,27 @@ fn proof_summary_manifest_contract_and_mutually_exclusive_flags() {
 
     let sum_json = run_cairnc(
         root,
-        &["proof", "summary", "--manifest", "cairn.manifest.json", "--json"],
+        &[
+            "proof",
+            "summary",
+            "--manifest",
+            "cairn.manifest.json",
+            "--json",
+        ],
         None,
         None,
     );
-    assert_eq!(sum_json.status.code(), Some(0), "stderr={}", stderr_str(&sum_json));
+    assert_eq!(
+        sum_json.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr_str(&sum_json)
+    );
     let j = parse_json(stdout_str(&sum_json).trim()).unwrap();
-    assert_eq!(j.get("schema").and_then(Json::as_str), Some("cairn.manifest.v1"));
+    assert_eq!(
+        j.get("schema").and_then(Json::as_str),
+        Some("cairn.manifest.v1")
+    );
     assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
     assert_eq!(j.get("total").and_then(Json::as_u64), Some(1));
     assert_eq!(j.get("verified").and_then(Json::as_u64), Some(1));
@@ -1269,16 +1291,44 @@ fn proof_summary_manifest_contract_and_mutually_exclusive_flags() {
     );
     assert_eq!(sum_human.status.code(), Some(0));
     let h = stdout_str(&sum_human);
-    assert!(h.contains("cairnc proof summary: VALID") && h.contains("[OK] ok"), "{h}");
+    assert!(
+        h.contains("cairnc proof summary: VALID") && h.contains("[OK] ok"),
+        "{h}"
+    );
 
     // Mutually exclusive flag combinations must fail with exit 2.
     for bad_args in [
-        &["proof", "summary", "--manifest", "cairn.manifest.json", "--out", "out"][..],
-        &["proof", "verify", "--manifest", "cairn.manifest.json", "--rust", "ok_verified.rs"][..],
-        &["proof", "verify", "spec/ok.proof.json", "--manifest", "cairn.manifest.json"][..],
+        &[
+            "proof",
+            "summary",
+            "--manifest",
+            "cairn.manifest.json",
+            "--out",
+            "out",
+        ][..],
+        &[
+            "proof",
+            "verify",
+            "--manifest",
+            "cairn.manifest.json",
+            "--rust",
+            "ok_verified.rs",
+        ][..],
+        &[
+            "proof",
+            "verify",
+            "spec/ok.proof.json",
+            "--manifest",
+            "cairn.manifest.json",
+        ][..],
     ] {
         let res = run_cairnc(root, bad_args, None, None);
-        assert_eq!(res.status.code(), Some(2), "args={bad_args:?} stderr={}", stderr_str(&res));
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "args={bad_args:?} stderr={}",
+            stderr_str(&res)
+        );
     }
 }
 
@@ -1317,7 +1367,15 @@ protocol SumProto {
     .unwrap();
     let build = run_cairnc(
         &spec,
-        &["build", "proto.ca", "--out", "out", "--emit-rust", "--fast", "--json"],
+        &[
+            "build",
+            "proto.ca",
+            "--out",
+            "out",
+            "--emit-rust",
+            "--fast",
+            "--json",
+        ],
         None,
         None,
     );
@@ -1340,25 +1398,48 @@ protocol SumProto {
     .unwrap();
     let json_out = run_cairnc(
         root,
-        &["proof", "summary", "--manifest", "cairn.manifest.json", "--json"],
+        &[
+            "proof",
+            "summary",
+            "--manifest",
+            "cairn.manifest.json",
+            "--json",
+        ],
         None,
         None,
     );
     assert_eq!(json_out.status.code(), Some(0), "{}", stdout_str(&json_out));
     let rep = parse_json(stdout_str(&json_out).trim()).unwrap();
     assert_eq!(rep.get("protocols_total").and_then(Json::as_u64), Some(1));
-    assert_eq!(rep.get("protocols_inductive").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        rep.get("protocols_inductive").and_then(Json::as_u64),
+        Some(1)
+    );
     let rows = rep.get("results").and_then(Json::as_array).unwrap();
-    assert_eq!(rows[0].get("name").and_then(Json::as_str), Some("proto_entry"));
-    assert_eq!(rows[0].get("protocols_total").and_then(Json::as_u64), Some(1));
-    assert_eq!(rows[0].get("protocols_inductive").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        rows[0].get("name").and_then(Json::as_str),
+        Some("proto_entry")
+    );
+    assert_eq!(
+        rows[0].get("protocols_total").and_then(Json::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        rows[0].get("protocols_inductive").and_then(Json::as_u64),
+        Some(1)
+    );
     let human_out = run_cairnc(
         root,
         &["proof", "summary", "--manifest", "cairn.manifest.json"],
         None,
         None,
     );
-    assert_eq!(human_out.status.code(), Some(0), "{}", stderr_str(&human_out));
+    assert_eq!(
+        human_out.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&human_out)
+    );
     let human = stdout_str(&human_out);
     assert!(
         human.contains("protocols=1 (inductive=1/1)") && human.contains("proto_entry"),

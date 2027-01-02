@@ -791,9 +791,7 @@ fn find_real_tool(name: &str, extras: &[&str]) -> PathBuf {
     find_tool_opt(name, extras).unwrap_or_else(|| panic!("required tool `{name}` not found"))
 }
 
-fn all_emitted_sources(
-    prog: &cairn::check::ResolvedProgram,
-) -> (String, String, String, String) {
+fn all_emitted_sources(prog: &cairn::check::ResolvedProgram) -> (String, String, String, String) {
     (
         cairn::rust_emit::emit_rust_module(prog).expect("emit rust"),
         cairn::go_emit::emit_go_module(prog, "fastpkg").expect("emit go"),
@@ -1003,7 +1001,12 @@ fn fast_verify_emitted_succeeds_without_c_compilers() {
                 ),
                 (
                     "go_ts_py",
-                    vec!["--emit-go", "--go-package=fastpkg", "--emit-ts", "--emit-py"],
+                    vec![
+                        "--emit-go",
+                        "--go-package=fastpkg",
+                        "--emit-ts",
+                        "--emit-py",
+                    ],
                     vec![
                         "cairn_verified.go",
                         "cairn_verified.ts",
@@ -1075,7 +1078,10 @@ fn fast_verify_emitted_succeeds_without_c_compilers() {
                 &[("CAIRN_SMT_CACHE", "0")],
             );
             assert_ok(&out_all, "zero-cc-compile --fast --emit-all");
-            assert!(!all_sentinel.exists(), "C/LLVM compiler or archiver invoked");
+            assert!(
+                !all_sentinel.exists(),
+                "C/LLVM compiler or archiver invoked"
+            );
             assert!(!all_out.path().join("libcairn.a").exists());
             for f in [
                 "cairn_verified.rs",
@@ -1099,9 +1105,7 @@ fn fast_verify_emitted_succeeds_without_c_compilers() {
         )
         .expect("direct verify_emitted_parity_inproc must pass")
     };
-    assert!(
-        report.checked_rust && report.checked_go && report.checked_ts && report.checked_py
-    );
+    assert!(report.checked_rust && report.checked_go && report.checked_ts && report.checked_py);
     assert!(report.ops_checked >= 2);
     assert!(report.vectors_per_backend > 0);
     assert!(!lib_out.path().join("libcairn.a").exists());

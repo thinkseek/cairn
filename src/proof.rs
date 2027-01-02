@@ -21,9 +21,9 @@ use crate::verified_kernel::{
     CairnKernelPolicyMode, CairnKernelProofStatus, cairn_kernel_check_extern_policy,
     cairn_kernel_decide_proof_verdict, embedded_kernel_sha256, verify_kernel_invariants,
 };
-use crate::verify::{Domain, ExternPolicy, op_param_domains};
 #[cfg(unix)]
 use crate::verify::nofollow_nonblock_flags;
+use crate::verify::{Domain, ExternPolicy, op_param_domains};
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
 pub const PROOF_SUMMARY_SCHEMA: &str = "cairn.proof-summary.v1";
@@ -351,11 +351,7 @@ fn parse_contracts(root: &Json) -> Result<Vec<(String, String)>, String> {
         }
         let path = req_str(item, "path", &format!("contracts entry #{idx} `path`"))?;
         validate_source_path(&path, idx)?;
-        let sha = req_digest(
-            item,
-            "sha256",
-            &format!("contracts entry #{idx} `sha256`"),
-        )?;
+        let sha = req_digest(item, "sha256", &format!("contracts entry #{idx} `sha256`"))?;
         if let Some((prev_path, _)) = entries.last()
             && prev_path.as_str() >= path.as_str()
         {
@@ -1072,9 +1068,7 @@ fn read_verified_contracts(
             return Ok(Err(status));
         }
         let text = std::str::from_utf8(&bytes).map_err(|e| format!("{path}: {e}"))?;
-        units.push(
-            crate::parser::parse_contract_unit(text).map_err(|e| format!("{path}: {e}"))?,
-        );
+        units.push(crate::parser::parse_contract_unit(text).map_err(|e| format!("{path}: {e}"))?);
     }
     Ok(Ok(units))
 }
@@ -1788,8 +1782,12 @@ fn verify_chain(
     }
     let expected_header_disk = chain.header_sha256.as_deref().unwrap_or(&regen_header_sha);
     if let Some(path) = scope.artifact_path("cairn.h", |t| &t.header)
-        && let Some(missing) =
-            record_file_digest(&path, ProofField::Header, expected_header_disk, &mut header_mismatch)?
+        && let Some(missing) = record_file_digest(
+            &path,
+            ProofField::Header,
+            expected_header_disk,
+            &mut header_mismatch,
+        )?
     {
         return Ok(missing);
     }
@@ -2684,6 +2682,11 @@ pub struct ManifestEntry {
     pub proof_sha256: Option<String>,
     pub require_real_externs: bool,
     pub strict_targets: bool,
+    /// Declared `.ca` sources (resolved under `source_root`); empty = read from `proof`.
+    pub sources: Vec<PathBuf>,
+    /// Declared contract files (resolved under `source_root`); only valid with `sources`.
+    pub contracts: Vec<PathBuf>,
+    pub go_package: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2716,45 +2719,117 @@ pub struct ManifestVerifyReport {
     pub results: Vec<ManifestEntryResult>,
 }
 
+/// Result of `cairnc build --manifest` (rows reuse the manifest row shape).
+pub type ManifestBuildEntryResult = ManifestEntryResult;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestBuildReport {
+    pub schema: &'static str,
+    pub ok: bool,
+    pub total: usize,
+    pub built: usize,
+    pub failed: usize,
+    pub verified_cases: u64,
+    pub protocols_total: usize,
+    pub protocols_inductive: usize,
+    pub results: Vec<ManifestBuildEntryResult>,
+}
+
 fn jnum(n: u64) -> Json {
     Json::Number(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
+/// `(ok_rows, verified_cases of ok rows, protocols_total, protocols_inductive)`.
+fn manifest_totals(results: &[ManifestEntryResult]) -> (usize, u64, usize, usize) {
+    let ok = results.iter().filter(|r| r.ok);
+    (
+        ok.clone().count(),
+        ok.filter_map(|r| r.verified_cases)
+            .fold(0u64, u64::saturating_add),
+        results.iter().map(|r| r.protocols_total).sum(),
+        results.iter().map(|r| r.protocols_inductive).sum(),
+    )
+}
+
+impl ManifestBuildReport {
+    pub fn from_results(results: Vec<ManifestBuildEntryResult>) -> Self {
+        let (built, verified_cases, protocols_total, protocols_inductive) =
+            manifest_totals(&results);
+        Self {
+            schema: PROOF_MANIFEST_SCHEMA,
+            ok: built == results.len(),
+            total: results.len(),
+            built,
+            failed: results.len() - built,
+            verified_cases,
+            protocols_total,
+            protocols_inductive,
+            results,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        manifest_report_json(
+            vec![
+                ("schema", Json::String(self.schema.to_owned())),
+                ("ok", Json::Bool(self.ok)),
+                ("total", jnum(self.total as u64)),
+                ("built", jnum(self.built as u64)),
+                ("failed", jnum(self.failed as u64)),
+                ("verified_cases", jnum(self.verified_cases)),
+                ("protocols_total", jnum(self.protocols_total as u64)),
+                ("protocols_inductive", jnum(self.protocols_inductive as u64)),
+            ],
+            &self.results,
+        )
+    }
+}
+
+fn manifest_report_json(head: Vec<(&str, Json)>, results: &[ManifestEntryResult]) -> String {
+    let rows = results
+        .iter()
+        .map(|r| {
+            let mut fields = vec![
+                ("name".to_owned(), Json::String(r.name.clone())),
+                ("ok".to_owned(), Json::Bool(r.ok)),
+                ("status".to_owned(), Json::String(r.status.clone())),
+            ];
+            if let Some(cases) = r.verified_cases {
+                fields.push(("verified_cases".to_owned(), jnum(cases)));
+            }
+            if let Some(ir) = &r.ir_sha256 {
+                fields.push(("ir_sha256".to_owned(), Json::String(ir.clone())));
+            }
+            fields.push(("protocols_total".to_owned(), jnum(r.protocols_total as u64)));
+            fields.push((
+                "protocols_inductive".to_owned(),
+                jnum(r.protocols_inductive as u64),
+            ));
+            fields.push(("message".to_owned(), Json::String(r.message.clone())));
+            Json::Object(fields)
+        })
+        .collect();
+    let mut fields: Vec<(String, Json)> =
+        head.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    fields.push(("results".to_owned(), Json::Array(rows)));
+    Json::Object(fields).to_json()
+}
+
 impl ManifestVerifyReport {
     pub fn to_json(&self) -> String {
-        let rows = self
-            .results
-            .iter()
-            .map(|r| {
-                let mut fields = vec![
-                    ("name".to_owned(), Json::String(r.name.clone())),
-                    ("ok".to_owned(), Json::Bool(r.ok)),
-                    ("status".to_owned(), Json::String(r.status.clone())),
-                ];
-                if let Some(cases) = r.verified_cases {
-                    fields.push(("verified_cases".to_owned(), jnum(cases)));
-                }
-                if let Some(ir) = &r.ir_sha256 {
-                    fields.push(("ir_sha256".to_owned(), Json::String(ir.clone())));
-                }
-                fields.push(("protocols_total".to_owned(), jnum(r.protocols_total as u64)));
-                fields.push(("protocols_inductive".to_owned(), jnum(r.protocols_inductive as u64)));
-                fields.push(("message".to_owned(), Json::String(r.message.clone())));
-                Json::Object(fields)
-            })
-            .collect();
-        Json::Object(vec![
-            ("schema".to_owned(), Json::String(self.schema.to_owned())),
-            ("ok".to_owned(), Json::Bool(self.ok)),
-            ("total".to_owned(), jnum(self.total as u64)),
-            ("verified".to_owned(), jnum(self.verified as u64)),
-            ("failed".to_owned(), jnum(self.failed as u64)),
-            ("verified_cases".to_owned(), jnum(self.verified_cases)),
-            ("protocols_total".to_owned(), jnum(self.protocols_total as u64)),
-            ("protocols_inductive".to_owned(), jnum(self.protocols_inductive as u64)),
-            ("results".to_owned(), Json::Array(rows)),
-        ])
-        .to_json()
+        manifest_report_json(
+            vec![
+                ("schema", Json::String(self.schema.to_owned())),
+                ("ok", Json::Bool(self.ok)),
+                ("total", jnum(self.total as u64)),
+                ("verified", jnum(self.verified as u64)),
+                ("failed", jnum(self.failed as u64)),
+                ("verified_cases", jnum(self.verified_cases)),
+                ("protocols_total", jnum(self.protocols_total as u64)),
+                ("protocols_inductive", jnum(self.protocols_inductive as u64)),
+            ],
+            &self.results,
+        )
     }
 }
 
@@ -2774,7 +2849,9 @@ fn resolve_manifest_path(
             Component::Normal(seg) => normalized.push(seg),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("unsafe manifest {ctx} path `{raw}`: escapes manifest dir"));
+                return Err(format!(
+                    "unsafe manifest {ctx} path `{raw}`: escapes manifest dir"
+                ));
             }
         }
     }
@@ -2841,6 +2918,9 @@ const MANIFEST_ENTRY_KEYS: &[&str] = &[
     "proof_sha256",
     "require_real_externs",
     "strict_targets",
+    "sources",
+    "contracts",
+    "go_package",
 ];
 
 pub fn parse_manifest(text: &str, manifest_path: &Path) -> Result<ProofManifest, String> {
@@ -2899,7 +2979,9 @@ pub fn parse_manifest(text: &str, manifest_path: &Path) -> Result<ProofManifest,
             release_ll: resolve_opt("release_ll")?,
         };
         if targets.is_empty() {
-            return Err(format!("manifest entry `{name}` needs at least one target artifact"));
+            return Err(format!(
+                "manifest entry `{name}` needs at least one target artifact"
+            ));
         }
         let proof_sha256 = manifest_opt_str(item, "proof_sha256", &name)?
             .map(|pin| {
@@ -2909,9 +2991,41 @@ pub fn parse_manifest(text: &str, manifest_path: &Path) -> Result<ProofManifest,
                 Ok(pin.to_ascii_lowercase())
             })
             .transpose()?;
+        let path_list = |key: &str| -> Result<Vec<PathBuf>, String> {
+            let bad = || format!("manifest `{name}` `{key}` must be a non-empty array of paths");
+            let items = match item.get(key) {
+                None => return Ok(Vec::new()),
+                Some(Json::Array(items)) if !items.is_empty() => items,
+                Some(_) => return Err(bad()),
+            };
+            let canon_root = fs::canonicalize(&source_root).map_err(|e| {
+                format!("manifest `{name}` resolve source_root `{sr}` for `{key}`: {e}")
+            })?;
+            let ctx = format!("`{name}` {key}");
+            items
+                .iter()
+                .map(|v| match v {
+                    Json::String(raw) => {
+                        resolve_manifest_path(&source_root, &canon_root, raw, &ctx, false)
+                    }
+                    _ => Err(bad()),
+                })
+                .collect()
+        };
+        let (sources, contracts) = (path_list("sources")?, path_list("contracts")?);
+        if sources.is_empty() && !contracts.is_empty() {
+            return Err(format!("manifest `{name}` `contracts` requires `sources`"));
+        }
+        let go_package = manifest_opt_str(item, "go_package", &name)?
+            .map(|pkg| validate_go_package_name(&pkg).map(|()| pkg))
+            .transpose()
+            .map_err(|e| format!("manifest `{name}` `go_package`: {e}"))?;
         entries.push(ManifestEntry {
             require_real_externs: manifest_opt_bool(item, "require_real_externs", &name)?,
             strict_targets: manifest_opt_bool(item, "strict_targets", &name)?,
+            sources,
+            contracts,
+            go_package,
             name,
             proof,
             source_root,
@@ -2927,14 +3041,41 @@ pub fn read_manifest(manifest_path: &Path) -> Result<ProofManifest, String> {
         Ok(b) => b,
         Err(status) => return Err(format_proof_status_error(status, "manifest")),
     };
-    let text = String::from_utf8(bytes)
-        .map_err(|e| format!("manifest `{}` is not valid UTF-8: {e}", manifest_path.display()))?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        format!(
+            "manifest `{}` is not valid UTF-8: {e}",
+            manifest_path.display()
+        )
+    })?;
     parse_manifest(&text, manifest_path)
+}
+
+/// Go package for a manifest entry: explicit `go_package`, else the one sealed
+/// in an existing `entry.proof` (`None` when neither is present).
+pub fn resolve_manifest_entry_go_package(entry: &ManifestEntry) -> Result<Option<String>, String> {
+    if entry.go_package.is_some() {
+        return Ok(entry.go_package.clone());
+    }
+    let Ok(bytes) = read_regular_bytes(&entry.proof, MAX_PROOF_INPUT_BYTES)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|e| {
+        format!(
+            "manifest entry `{}` proof is not valid UTF-8: {e}",
+            entry.name
+        )
+    })?;
+    let chain = parse_proof(&text)
+        .map_err(|reason| format!("manifest entry `{}` proof malformed: {reason}", entry.name))?;
+    Ok(chain.go_package)
 }
 
 pub fn resolve_manifest_entry_sources(
     entry: &ManifestEntry,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    if !entry.sources.is_empty() {
+        return resolve_entry_files(entry, entry.sources.clone(), entry.contracts.clone());
+    }
     let bytes = match read_regular_bytes(&entry.proof, MAX_PROOF_INPUT_BYTES)? {
         Ok(b) => b,
         Err(status) => return Err(format_proof_status_error(status, "proof")),
@@ -2948,10 +3089,29 @@ pub fn resolve_manifest_entry_sources(
             ));
         }
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|e| format!("manifest entry `{}` proof is not valid UTF-8: {e}", entry.name))?;
+    let text = String::from_utf8(bytes).map_err(|e| {
+        format!(
+            "manifest entry `{}` proof is not valid UTF-8: {e}",
+            entry.name
+        )
+    })?;
     let chain = parse_proof(&text)
         .map_err(|reason| format!("manifest entry `{}` proof malformed: {reason}", entry.name))?;
+    let join = |items: &[(String, String)]| -> Vec<PathBuf> {
+        items
+            .iter()
+            .map(|(rel, _)| entry.source_root.join(rel))
+            .collect()
+    };
+    resolve_entry_files(entry, join(&chain.sources), join(&chain.contracts))
+}
+
+/// Fail closed on symlinked, non-regular, or `source_root`-escaping inputs.
+fn resolve_entry_files(
+    entry: &ManifestEntry,
+    sources: Vec<PathBuf>,
+    contracts: Vec<PathBuf>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let root = fs::canonicalize(&entry.source_root).map_err(|e| {
         format!(
             "manifest entry `{}` resolve source_root `{}`: {e}",
@@ -2959,11 +3119,13 @@ pub fn resolve_manifest_entry_sources(
             entry.source_root.display()
         )
     })?;
-    let resolve = |items: &[(String, String)], kind: &str| -> Result<Vec<PathBuf>, String> {
-        let mut out = Vec::with_capacity(items.len());
-        for (rel, _) in items {
-            let full = entry.source_root.join(rel);
-            let meta = fs::symlink_metadata(&full)
+    let resolve = |items: Vec<PathBuf>, kind: &str| -> Result<Vec<PathBuf>, String> {
+        for full in &items {
+            let rel = full
+                .strip_prefix(&entry.source_root)
+                .unwrap_or(full)
+                .display();
+            let meta = fs::symlink_metadata(full)
                 .map_err(|e| format!("manifest entry `{}` {kind} `{rel}`: {e}", entry.name))?;
             if meta.file_type().is_symlink() {
                 return Err(format!(
@@ -2977,8 +3139,12 @@ pub fn resolve_manifest_entry_sources(
                     entry.name
                 ));
             }
-            let canon = fs::canonicalize(&full)
-                .map_err(|e| format!("manifest entry `{}` resolve {kind} `{rel}`: {e}", entry.name))?;
+            let canon = fs::canonicalize(full).map_err(|e| {
+                format!(
+                    "manifest entry `{}` resolve {kind} `{rel}`: {e}",
+                    entry.name
+                )
+            })?;
             if !canon.starts_with(&root) {
                 return Err(format!(
                     "manifest entry `{}` {kind} `{rel}` escapes source_root `{}`",
@@ -2986,13 +3152,10 @@ pub fn resolve_manifest_entry_sources(
                     entry.source_root.display()
                 ));
             }
-            out.push(full);
         }
-        Ok(out)
+        Ok(items)
     };
-    let sources = resolve(&chain.sources, "source")?;
-    let contracts = resolve(&chain.contracts, "contract")?;
-    Ok((sources, contracts))
+    Ok((resolve(sources, "source")?, resolve(contracts, "contract")?))
 }
 
 fn manifest_entry_result(
@@ -3008,7 +3171,13 @@ fn manifest_entry_result(
         })
     };
     match res {
-        Ok((ProofStatus::Valid { verified_cases, canonical_ir_sha256 }, chain)) => {
+        Ok((
+            ProofStatus::Valid {
+                verified_cases,
+                canonical_ir_sha256,
+            },
+            chain,
+        )) => {
             let (protocols_total, protocols_inductive) = counts(chain.as_ref());
             ManifestEntryResult {
                 name,
@@ -3090,14 +3259,8 @@ pub fn verify_manifest(
     });
     results.sort_by(|a, b| a.name.cmp(&b.name));
     let total = results.len();
-    let verified = results.iter().filter(|r| r.ok).count();
-    let verified_cases = results
-        .iter()
-        .filter(|r| r.ok)
-        .filter_map(|r| r.verified_cases)
-        .fold(0u64, u64::saturating_add);
-    let protocols_total = results.iter().map(|r| r.protocols_total).sum();
-    let protocols_inductive = results.iter().map(|r| r.protocols_inductive).sum();
+    let (verified, verified_cases, protocols_total, protocols_inductive) =
+        manifest_totals(&results);
     Ok(ManifestVerifyReport {
         schema: PROOF_MANIFEST_SCHEMA,
         ok: verified == total,

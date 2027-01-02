@@ -11,14 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::ast::{OpBody, OpDecl, TraceClause, TypeRef, Unit, type_ref_name};
 use crate::check::{ResolvedProgram, ResolvedType};
-use crate::ir::{
-    IrExpr, IrOp, IrOpKind, IrStmt, IrTrace, IrTypeRef, IrUnit, canonicalize_program,
-};
+use crate::ir::{IrExpr, IrOp, IrOpKind, IrStmt, IrTrace, IrTypeRef, IrUnit, canonicalize_program};
 use crate::proof_semantics::{Fuel, Interp, SEMANTIC_FUEL_OVERALL, Semantics, Value};
 use crate::sha256::sha256_hex;
 use crate::verify::{Domain, ParamDomain, domain_cardinality, op_param_domains};
@@ -270,12 +268,7 @@ fn find_ir_op<'a>(ir_units: &'a [IrUnit], uname: &str, oname: &str) -> Option<&'
         .find(|o| o.name == oname)
 }
 
-fn op_closure_key(
-    prog: &ResolvedProgram,
-    ir_units: &[IrUnit],
-    unit: &Unit,
-    op: &OpDecl,
-) -> String {
+fn op_closure_key(prog: &ResolvedProgram, ir_units: &[IrUnit], unit: &Unit, op: &OpDecl) -> String {
     let mut seen_ops = BTreeSet::new();
     let mut stack = vec![(unit, op)];
     while let Some((u, o)) = stack.pop() {
@@ -348,8 +341,10 @@ fn op_closure_key(
             }
             ResolvedType::Struct { .. } => {
                 if let Some(fs) = prog.structs.get(&(owner.clone(), name.clone())) {
-                    let desc: Vec<(&str, String)> =
-                        fs.iter().map(|f| (f.name.as_str(), type_ref_name(&f.ty))).collect();
+                    let desc: Vec<(&str, String)> = fs
+                        .iter()
+                        .map(|f| (f.name.as_str(), type_ref_name(&f.ty)))
+                        .collect();
                     let _ = writeln!(closure, "struct {owner}.{name} {desc:?}");
                     for f in fs {
                         if let TypeRef::Named(n) = &f.ty {
@@ -368,12 +363,9 @@ fn op_closure_key(
 
 fn eval_cache_dir() -> Option<PathBuf> {
     let disabled = |k: &str| {
-        std::env::var(k).ok().is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no"
-            )
-        })
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
     };
     if disabled("CAIRN_EVAL_CACHE") || disabled("CAIRN_SMT_CACHE") {
         return None;
@@ -531,16 +523,18 @@ fn eval_works(prog: &ResolvedProgram, work: &[OpWork<'_>]) -> Vec<Result<u64, St
         Mutex::new(Vec::with_capacity(work.len()));
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= work.len() {
-                    return;
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= work.len() {
+                        return;
+                    }
+                    let res = eval_op_work(prog, &work[idx]);
+                    completed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push((idx, res));
                 }
-                let res = eval_op_work(prog, &work[idx]);
-                completed
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push((idx, res));
             });
         }
     });
@@ -574,11 +568,7 @@ pub fn verify_program_inproc(prog: &ResolvedProgram) -> Result<u64, String> {
 }
 
 /// Evaluate one pure native op in `prog` (used by `cairnc verify --only-op`).
-pub fn verify_op_inproc(
-    prog: &ResolvedProgram,
-    unit: &Unit,
-    op: &OpDecl,
-) -> Result<u64, String> {
+pub fn verify_op_inproc(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> Result<u64, String> {
     let ir_units = canonicalize_program(prog);
     let work = make_work(prog, &ir_units, unit, op)?;
     run_work(prog, std::slice::from_ref(&work))

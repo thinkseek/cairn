@@ -831,12 +831,7 @@ impl Parser {
                 u32::MAX
             )),
             TokenKind::Ident(s) if s != "true" && s != "false" => {
-                if !s.contains('.')
-                    && self
-                        .local_scopes
-                        .iter()
-                        .any(|f| f.iter().any(|v| v == &s))
-                {
+                if !s.contains('.') && self.local_scopes.iter().any(|f| f.iter().any(|v| v == &s)) {
                     return Err(format!(
                         "{}:{}: non-constant repeat bound `{s}` refers to a local or parameter (expected `u32` literal or module `const`)",
                         tok.span.line, tok.span.col

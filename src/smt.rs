@@ -120,8 +120,10 @@ pub fn find_bv_solver(primary: &SmtSolver) -> Option<SmtSolver> {
     }
     let mut candidates = vec![PathBuf::from("bitwuzla")];
     if let Ok(home) = std::env::var("HOME")
-        && let Some(local) =
-            find_in_dir(&PathBuf::from(home).join(".local/bin"), Path::new("bitwuzla"))
+        && let Some(local) = find_in_dir(
+            &PathBuf::from(home).join(".local/bin"),
+            Path::new("bitwuzla"),
+        )
     {
         return Some(SmtSolver {
             name: "bitwuzla",
@@ -447,16 +449,27 @@ fn solver_version(solver: &SmtSolver) -> String {
     );
     let dir = smt_cache_dir().map(|d| d.parent().unwrap_or(&d).join("solver-meta-v1"));
     let file = dir.as_ref().map(|d| {
-        d.join(format!("{}.txt", sha256_hex(format!("{}\0{stamp}", path.display()).as_bytes())))
+        d.join(format!(
+            "{}.txt",
+            sha256_hex(format!("{}\0{stamp}", path.display()).as_bytes())
+        ))
     });
-    if let Some(f) = &file && let Ok(text) = std::fs::read_to_string(f) {
+    if let Some(f) = &file
+        && let Ok(text) = std::fs::read_to_string(f)
+    {
         return text;
     }
-    let version = Command::new(path).arg("--version").stdin(Stdio::null()).output().ok()
+    let version = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    if let (Some(d), Some(f)) = (&dir, &file) && ensure_cache_dir(d).is_ok() {
+    if let (Some(d), Some(f)) = (&dir, &file)
+        && ensure_cache_dir(d).is_ok()
+    {
         let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = d.join(format!(".tmp-{}-{seq}", std::process::id()));
         if std::fs::write(&tmp, &version).is_err() || std::fs::rename(&tmp, f).is_err() {
@@ -647,8 +660,7 @@ fn run_smt_shard(
         let encoded = match &jobs[ji] {
             JobKind::Error(msg) => Err(msg.clone()),
             JobKind::Op { unit, op, logic } => {
-                encode_op_smt(prog, unit, op, *logic, true, solver.name == "z3")
-                    .map(JobPlan::Op)
+                encode_op_smt(prog, unit, op, *logic, true, solver.name == "z3").map(JobPlan::Op)
             }
             JobKind::Proto { unit, proto, logic } => {
                 encode_proto_smt(prog, unit, proto, *logic).map(JobPlan::Proto)
@@ -821,14 +833,25 @@ fn run_smt_fallback(
             match verify_op_smt_exact(prog, unit, op, solver, SmtLogic::Nia, None) {
                 Ok(()) => Ok(None),
                 Err(e) if is_fatal_op_err(&e) => Err(e),
-                Err(_) => verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None),
+                Err(_) => {
+                    verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None)
+                }
             }
         }
-        (2, JobKind::Op { unit, op, logic: SmtLogic::Nia }) if bv.is_some() => {
-            race_op_nia_bv(prog, unit, op, solver, bv_solver).map(|()| None)
+        (
+            2,
+            JobKind::Op {
+                unit,
+                op,
+                logic: SmtLogic::Nia,
+            },
+        ) if bv.is_some() => race_op_nia_bv(prog, unit, op, solver, bv_solver).map(|()| None),
+        (2, JobKind::Op { unit, op, .. }) => {
+            verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None)
         }
-        (2, JobKind::Op { unit, op, .. }) => verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None),
-        (3, JobKind::Proto { unit, proto, .. }) => verify_protocol_smt_with_logic(prog, unit, proto, bv_solver, SmtLogic::Bv).map(Some),
+        (3, JobKind::Proto { unit, proto, .. }) => {
+            verify_protocol_smt_with_logic(prog, unit, proto, bv_solver, SmtLogic::Bv).map(Some)
+        }
         _ => Err("SMT fallback job mismatch".to_string()),
     }
 }
@@ -938,8 +961,9 @@ fn run_smt_jobs(
                     op,
                     logic: SmtLogic::Nia,
                 } => {
-                    let use_probe = encode_op_smt(prog, unit, op, SmtLogic::Nia, true, solver.name == "z3")
-                        .is_ok_and(|plan| plan.script.use_probe);
+                    let use_probe =
+                        encode_op_smt(prog, unit, op, SmtLogic::Nia, true, solver.name == "z3")
+                            .is_ok_and(|plan| plan.script.use_probe);
                     if !use_probe {
                         op_races.push(ji);
                         continue;
@@ -987,7 +1011,10 @@ fn run_smt_jobs(
         for &ji in &op_races {
             if let (JobKind::Op { unit, op, .. }, Some(bv)) = (&jobs[ji], bv_ref) {
                 op_race_handles.push(scope.spawn(move || {
-                    (ji, race_op_nia_bv(prog, unit, op, solver, bv).map(|()| None))
+                    (
+                        ji,
+                        race_op_nia_bv(prog, unit, op, solver, bv).map(|()| None),
+                    )
                 }));
             }
         }
@@ -1046,9 +1073,9 @@ fn run_smt_jobs(
             let mut handles = Vec::new();
             for &(ji, m) in &fbs {
                 let job = &jobs[ji];
-                handles.push(scope.spawn(move || {
-                    (ji, run_smt_fallback(prog, solver, bv_ref, job, m))
-                }));
+                handles.push(
+                    scope.spawn(move || (ji, run_smt_fallback(prog, solver, bv_ref, job, m))),
+                );
             }
             handles
                 .into_iter()
@@ -1064,7 +1091,10 @@ fn run_smt_jobs(
                 Err(e)
                     if is_fatal_op_err(&e)
                         || is_fatal_proto_err(&e)
-                        || orig.as_ref().err().is_some_and(|m| m.contains(RAW_FALLBACK_MARKER)) =>
+                        || orig
+                            .as_ref()
+                            .err()
+                            .is_some_and(|m| m.contains(RAW_FALLBACK_MARKER)) =>
                 {
                     Err(e)
                 }
@@ -1168,7 +1198,12 @@ fn expr_references_ident(expr: &Expr, ident: &str) -> bool {
             expr_references_ident(lhs, ident) || expr_references_ident(rhs, ident)
         }
         Expr::Call { args, .. } => args.iter().any(|a| expr_references_ident(a, ident)),
-        Expr::StructLit { fields, spread, .. } => fields.iter().any(|(_, e)| expr_references_ident(e, ident)) || spread.as_deref().is_some_and(|b| expr_references_ident(b, ident)),
+        Expr::StructLit { fields, spread, .. } => {
+            fields.iter().any(|(_, e)| expr_references_ident(e, ident))
+                || spread
+                    .as_deref()
+                    .is_some_and(|b| expr_references_ident(b, ident))
+        }
         _ => false,
     }
 }
@@ -1181,11 +1216,7 @@ fn smt_muldiv_bv_expr(is_ceil: bool, a: &str, b: &str, c: &str) -> String {
     let one = "#x00000000000000000000000000000001";
     let max = "#x00000000000000007fffffffffffffff";
     let min = "#xffffffffffffffff8000000000000000";
-    let qn = if is_ceil {
-        "(bvneg n)"
-    } else {
-        "n"
-    };
+    let qn = if is_ceil { "(bvneg n)" } else { "n" };
     let res = if is_ceil { "(bvneg fl)" } else { "fl" };
     format!(
         "(ite (= {c} #x0000000000000000) #x0000000000000000 \
@@ -1211,7 +1242,9 @@ fn seed_iv(map: &mut BTreeMap<String, (i128, i128)>, key: &str, val: &SmtVal) {
             let norm = s.trim().replace("(- ", "-").replace(')', "");
             map.insert(key.to_string(), norm.parse::<i128>().map_or(r, |v| (v, v)));
         }
-        SmtVal::Struct { fields, .. } => fields.iter().for_each(|(k, v)| seed_iv(map, &format!("{key}.{k}"), v)),
+        SmtVal::Struct { fields, .. } => fields
+            .iter()
+            .for_each(|(k, v)| seed_iv(map, &format!("{key}.{k}"), v)),
         _ => {}
     }
 }
@@ -1925,7 +1958,9 @@ impl<'a> SmtBuilder<'a> {
         match expr {
             Expr::Int64(_) => true,
             Expr::Ident(n) => matches!(env.get(n), Some(SmtVal::I64(_))),
-            Expr::Field { base, field } => matches!(base.as_ref(), Expr::Ident(n) if matches!(env.get(n), Some(SmtVal::Struct { fields, .. }) if matches!(fields.get(field), Some(SmtVal::I64(_))))),
+            Expr::Field { base, field } => {
+                matches!(base.as_ref(), Expr::Ident(n) if matches!(env.get(n), Some(SmtVal::Struct { fields, .. }) if matches!(fields.get(field), Some(SmtVal::I64(_)))))
+            }
             Expr::Unary { expr, .. } => self.expr_i64(unit, env, expr),
             Expr::Cast { target, .. } => matches!(target, CastTarget::I64),
             Expr::Binary { lhs, .. } => self.expr_i64(unit, env, lhs),
@@ -1955,7 +1990,10 @@ impl<'a> SmtBuilder<'a> {
             Expr::Int64(v) => Some((*v as i128, *v as i128)),
             Expr::Ident(n) => ivs.get(n).copied(),
             Expr::Field { .. } => ivs.get(&iv_key(expr)?).copied(),
-            Expr::Unary { op: UnOp::Neg, expr } => {
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => {
                 let (lo, hi) = self.iv_of_with(unit, env, ivs, expr)?;
                 Some(self.finish_iv(hi.checked_neg()?, lo.checked_neg()?, range(expr)))
             }
@@ -1965,7 +2003,10 @@ impl<'a> SmtBuilder<'a> {
                 Some(self.finish_iv(lo, hi, r))
             }
             Expr::Binary { op, lhs, rhs }
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) =>
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                ) =>
             {
                 let r = range(lhs);
                 let (lo_l, hi_l) = self.iv_of_with(unit, env, ivs, lhs)?;
@@ -2051,7 +2092,10 @@ impl<'a> SmtBuilder<'a> {
         truth: bool,
     ) {
         match expr {
-            Expr::Unary { op: UnOp::Not, expr } => self.refine_into(unit, env, ivs, expr, !truth),
+            Expr::Unary {
+                op: UnOp::Not,
+                expr,
+            } => self.refine_into(unit, env, ivs, expr, !truth),
             Expr::Binary { op, lhs, rhs }
                 if matches!((op, truth), (BinOp::And, true) | (BinOp::Or, false)) =>
             {
@@ -2087,7 +2131,8 @@ impl<'a> SmtBuilder<'a> {
     ) {
         let new_iv = self.iv_of_with(unit, env, &self.intervals, expr);
         let prefix = format!("{base}.");
-        self.intervals.retain(|k, _| k != base && !k.starts_with(&prefix));
+        self.intervals
+            .retain(|k, _| k != base && !k.starts_with(&prefix));
         seed_iv(&mut self.intervals, base, val);
         if let Some(iv) = new_iv {
             self.intervals.insert(base.to_string(), iv);
@@ -2107,18 +2152,32 @@ impl<'a> SmtBuilder<'a> {
                     return v.clone();
                 }
                 if let Some((rty, disc)) = self.prog.resolve_variant_resolved(unit, name) {
-                    let ResolvedType::Enum { unit: owner, name: tname } = rty else {
+                    let ResolvedType::Enum {
+                        unit: owner,
+                        name: tname,
+                    } = rty
+                    else {
                         panic!("variant `{name}` is not an enum in SMT encoder");
                     };
-                    return SmtVal::Enum { unit: owner, name: tname, sym: self.i32_const(disc) };
+                    return SmtVal::Enum {
+                        unit: owner,
+                        name: tname,
+                        sym: self.i32_const(disc),
+                    };
                 }
                 panic!("unresolved ident `{name}` in SMT encoder")
             }
-            Expr::Unary { op: UnOp::Not, expr } => {
+            Expr::Unary {
+                op: UnOp::Not,
+                expr,
+            } => {
                 let v = self.eval_expr(unit, env, expr);
                 SmtVal::Bool(self.def_bool(&format!("(not {})", v.as_scalar())))
             }
-            Expr::Unary { op: UnOp::Neg, expr } => {
+            Expr::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => {
                 let v = self.eval_expr(unit, env, expr);
                 let is_i64 = matches!(v, SmtVal::I64(_));
                 let s = v.as_scalar().to_string();
@@ -2137,7 +2196,11 @@ impl<'a> SmtBuilder<'a> {
                 };
                 let r = self.def_num(is_i64, &bound);
                 if self.raw_body && !proven {
-                    let min_s = if is_i64 { "(- 9223372036854775808)" } else { "(- 2147483648)" };
+                    let min_s = if is_i64 {
+                        "(- 9223372036854775808)"
+                    } else {
+                        "(- 2147483648)"
+                    };
                     self.push_ob(&self.exec_path.clone(), &format!("(not (= {s} {min_s}))"));
                 }
                 r
@@ -2199,7 +2262,8 @@ impl<'a> SmtBuilder<'a> {
                         (false, "false", r) => r.to_string(),
                         (false, _, "false") => l,
                         (false, _, "true") => "true".to_string(),
-                        _ => self.def_bool(&format!("({} {l} {r})", if is_and { "and" } else { "or" })),
+                        _ => self
+                            .def_bool(&format!("({} {l} {r})", if is_and { "and" } else { "or" })),
                     };
                     return SmtVal::Bool(res);
                 }
@@ -2231,17 +2295,25 @@ impl<'a> SmtBuilder<'a> {
                         }
                         BinOp::Div => {
                             let e = if is_i64 {
-                                format!("(ite (= {rs} #x0000000000000000) #x0000000000000000 (ite (and (= {ls} #x8000000000000000) (= {rs} #xffffffffffffffff)) #x8000000000000000 (bvsdiv {ls} {rs})))")
+                                format!(
+                                    "(ite (= {rs} #x0000000000000000) #x0000000000000000 (ite (and (= {ls} #x8000000000000000) (= {rs} #xffffffffffffffff)) #x8000000000000000 (bvsdiv {ls} {rs})))"
+                                )
                             } else {
-                                format!("(ite (= {rs} #x00000000) #x00000000 (ite (and (= {ls} #x80000000) (= {rs} #xffffffff)) #x80000000 (bvsdiv {ls} {rs})))")
+                                format!(
+                                    "(ite (= {rs} #x00000000) #x00000000 (ite (and (= {ls} #x80000000) (= {rs} #xffffffff)) #x80000000 (bvsdiv {ls} {rs})))"
+                                )
                             };
                             self.def_num(is_i64, &e)
                         }
                         BinOp::Rem => {
                             let e = if is_i64 {
-                                format!("(ite (or (= {rs} #x0000000000000000) (and (= {ls} #x8000000000000000) (= {rs} #xffffffffffffffff))) #x0000000000000000 (bvsrem {ls} {rs}))")
+                                format!(
+                                    "(ite (or (= {rs} #x0000000000000000) (and (= {ls} #x8000000000000000) (= {rs} #xffffffffffffffff))) #x0000000000000000 (bvsrem {ls} {rs}))"
+                                )
                             } else {
-                                format!("(ite (or (= {rs} #x00000000) (and (= {ls} #x80000000) (= {rs} #xffffffff))) #x00000000 (bvsrem {ls} {rs}))")
+                                format!(
+                                    "(ite (or (= {rs} #x00000000) (and (= {ls} #x80000000) (= {rs} #xffffffff))) #x00000000 (bvsrem {ls} {rs}))"
+                                )
                             };
                             self.def_num(is_i64, &e)
                         }
@@ -2251,7 +2323,10 @@ impl<'a> SmtBuilder<'a> {
                 }
                 let range = if is_i64 { I64_RANGE } else { I32_RANGE };
                 let bits = if is_i64 { 64 } else { 32 };
-                let (liv, riv) = (self.iv_of_with(unit, env, &self.intervals, lhs), self.iv_of_with(unit, env, &self.intervals, rhs));
+                let (liv, riv) = (
+                    self.iv_of_with(unit, env, &self.intervals, lhs),
+                    self.iv_of_with(unit, env, &self.intervals, rhs),
+                );
                 match op {
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         let cmp = match op {
@@ -2263,7 +2338,11 @@ impl<'a> SmtBuilder<'a> {
                         SmtVal::Bool(self.def_bool(&format!("({cmp} {l} {r})")))
                     }
                     BinOp::Add | BinOp::Sub => {
-                        let sym = if matches!(op, BinOp::Add) { "add" } else { "sub" };
+                        let sym = if matches!(op, BinOp::Add) {
+                            "add"
+                        } else {
+                            "sub"
+                        };
                         let iv = match (liv, riv) {
                             (Some((a, b)), Some((c, d))) if matches!(op, BinOp::Add) => {
                                 (a.checked_add(c), b.checked_add(d))
@@ -2281,7 +2360,10 @@ impl<'a> SmtBuilder<'a> {
                         let r = self.def_num(is_i64, &e);
                         if self.raw_body && !proven {
                             let b = if is_i64 { "64" } else { "32" };
-                            self.push_ob(&self.exec_path.clone(), &format!("(_in{b} {})", r.as_scalar()));
+                            self.push_ob(
+                                &self.exec_path.clone(),
+                                &format!("(_in{b} {})", r.as_scalar()),
+                            );
                         }
                         r
                     }
@@ -2317,7 +2399,9 @@ impl<'a> SmtBuilder<'a> {
                             if proven {
                                 prod
                             } else if is_i64 {
-                                format!("(- (mod (+ {prod} 9223372036854775808) 18446744073709551616) 9223372036854775808)")
+                                format!(
+                                    "(- (mod (+ {prod} 9223372036854775808) 18446744073709551616) 9223372036854775808)"
+                                )
                             } else {
                                 format!("(- (mod (+ {prod} 2147483648) 4294967296) 2147483648)")
                             }
@@ -2329,7 +2413,10 @@ impl<'a> SmtBuilder<'a> {
                         let r = self.def_num(is_i64, &e);
                         if self.raw_body && !proven {
                             let b = if is_i64 { "64" } else { "32" };
-                            self.push_ob(&self.exec_path.clone(), &format!("(_in{b} {})", r.as_scalar()));
+                            self.push_ob(
+                                &self.exec_path.clone(),
+                                &format!("(_in{b} {})", r.as_scalar()),
+                            );
                         }
                         r
                     }
@@ -2358,9 +2445,13 @@ impl<'a> SmtBuilder<'a> {
                             format!("(ite (>= {l} 0) ({f} {l} {r}) (- ({f} (- {l}) {r})))")
                         } else if neg_r && (self.raw_body || !is_div || safe_neg) {
                             if is_div {
-                                format!("(ite (>= {l} 0) (- (div {l} (- {r}))) (div (- {l}) (- {r})))")
+                                format!(
+                                    "(ite (>= {l} 0) (- (div {l} (- {r}))) (div (- {l}) (- {r})))"
+                                )
                             } else {
-                                format!("(ite (>= {l} 0) (mod {l} (- {r})) (- (mod (- {l}) (- {r}))))")
+                                format!(
+                                    "(ite (>= {l} 0) (mod {l} (- {r})) (- (mod (- {l}) (- {r}))))"
+                                )
                             }
                         } else if self.raw_body {
                             let f = if is_div { "sdiv" } else { "srem" };
@@ -2380,7 +2471,9 @@ impl<'a> SmtBuilder<'a> {
                                     format!("(ite (>= {l} 0) (div {l} {c}) (- (div (- {l}) {c})))")
                                 } else {
                                     let ac = -(c as i128);
-                                    format!("(ite (>= {l} 0) (- (div {l} {ac})) (div (- {l}) {ac}))")
+                                    format!(
+                                        "(ite (>= {l} 0) (- (div {l} {ac})) (div (- {l}) {ac}))"
+                                    )
                                 }
                             } else if c == 0 || c == -1 {
                                 "0".to_string()
@@ -2395,7 +2488,11 @@ impl<'a> SmtBuilder<'a> {
                         let res = self.def_num(is_i64, &e);
                         let safe_div = pos || pos_r || neg_r && (!is_div || safe_neg);
                         if self.raw_body && !safe_div {
-                            let min_s = if is_i64 { "(- 9223372036854775808)" } else { "(- 2147483648)" };
+                            let min_s = if is_i64 {
+                                "(- 9223372036854775808)"
+                            } else {
+                                "(- 2147483648)"
+                            };
                             self.push_ob(&self.exec_path.clone(), &format!("(and (not (= {r} 0)) (not (and (= {l} {min_s}) (= {r} (- 1)))))"));
                         }
                         res
@@ -2414,7 +2511,11 @@ impl<'a> SmtBuilder<'a> {
                 for (fname, fexpr) in fields {
                     fmap.insert(fname.clone(), self.eval_expr(unit, env, fexpr));
                 }
-                SmtVal::Struct { unit: owner, name: name.clone(), fields: fmap }
+                SmtVal::Struct {
+                    unit: owner,
+                    name: name.clone(),
+                    fields: fmap,
+                }
             }
             Expr::Field { base, field } => {
                 if let Expr::Ident(tname) = base.as_ref()
@@ -2423,10 +2524,18 @@ impl<'a> SmtBuilder<'a> {
                         .prog
                         .resolve_variant_resolved(unit, &format!("{tname}.{field}"))
                 {
-                    let ResolvedType::Enum { unit: owner, name: resolved_t } = rty else {
+                    let ResolvedType::Enum {
+                        unit: owner,
+                        name: resolved_t,
+                    } = rty
+                    else {
                         panic!("variant `{tname}.{field}` is not an enum in SMT encoder");
                     };
-                    return SmtVal::Enum { unit: owner, name: resolved_t, sym: self.i32_const(disc) };
+                    return SmtVal::Enum {
+                        unit: owner,
+                        name: resolved_t,
+                        sym: self.i32_const(disc),
+                    };
                 }
                 let bv = self.eval_expr(unit, env, base);
                 match bv {
@@ -2495,7 +2604,12 @@ impl<'a> SmtBuilder<'a> {
         );
         self.collect_branches = false;
         let result = self.eval_call_inner(unit, env, callee, args);
-        (self.collect_branches, self.path_cond, self.path_param_ok, self.ret_param_ok) = saved;
+        (
+            self.collect_branches,
+            self.path_cond,
+            self.path_param_ok,
+            self.ret_param_ok,
+        ) = saved;
         result
     }
 
@@ -2505,7 +2619,16 @@ impl<'a> SmtBuilder<'a> {
         self.next_id += 1;
         let sym = format!("$stub${id}");
         let mut w = SmtWriter::new(&mut self.decls, &mut self.caps);
-        let res = declare_param(self.prog, unit, &op.name, &[sym], &ret_ty, self.logic, &mut w, None);
+        let res = declare_param(
+            self.prog,
+            unit,
+            &op.name,
+            &[sym],
+            &ret_ty,
+            self.logic,
+            &mut w,
+            None,
+        );
         let v = match res {
             Ok(v) => v,
             Err(e) => {
@@ -2517,7 +2640,10 @@ impl<'a> SmtBuilder<'a> {
         renv.insert("out".to_string(), v.clone());
         for r in &op.rules {
             let w = self.eval_expr(unit, &renv, &r.when).as_scalar().to_string();
-            let a = self.eval_expr(unit, &renv, &r.assert).as_scalar().to_string();
+            let a = self
+                .eval_expr(unit, &renv, &r.assert)
+                .as_scalar()
+                .to_string();
             self.append_decl(&format!("(assert (=> {w} {a}))\n"));
         }
         v
@@ -2532,7 +2658,10 @@ impl<'a> SmtBuilder<'a> {
     ) -> SmtVal {
         let (mut cur_unit, mut cur_op) = call_target(self.prog, unit, callee);
         if self.error.is_some() {
-            let ret_ty = self.prog.resolve_type(cur_unit, &cur_op.ret).expect("ret ty");
+            let ret_ty = self
+                .prog
+                .resolve_type(cur_unit, &cur_op.ret)
+                .expect("ret ty");
             return self.default_val(&ret_ty);
         }
         let mut call_env = BTreeMap::new();
@@ -2543,7 +2672,10 @@ impl<'a> SmtBuilder<'a> {
         let mut hit = false;
         let (v, obs) = loop {
             if self.error.is_some() {
-                let ret_ty = self.prog.resolve_type(cur_unit, &cur_op.ret).expect("ret ty");
+                let ret_ty = self
+                    .prog
+                    .resolve_type(cur_unit, &cur_op.ret)
+                    .expect("ret ty");
                 break (self.default_val(&ret_ty), Vec::new());
             }
             let mut arg_sig = String::new();
@@ -2552,7 +2684,11 @@ impl<'a> SmtBuilder<'a> {
                     let _ = write!(arg_sig, "{};", smt_val_key(v));
                 }
             }
-            let key = (self.raw_body, format!("{}.{}", cur_unit.name, cur_op.name), arg_sig);
+            let key = (
+                self.raw_body,
+                format!("{}.{}", cur_unit.name, cur_op.name),
+                arg_sig,
+            );
             if let Some((cached, obs)) = self.call_cache.get(&key).cloned() {
                 hit = true;
                 break (cached, obs);
@@ -2568,7 +2704,10 @@ impl<'a> SmtBuilder<'a> {
                 },
                 _ => None,
             };
-            if let Some(Expr::Call { callee: next_callee, args: next_args }) = tail
+            if let Some(Expr::Call {
+                callee: next_callee,
+                args: next_args,
+            }) = tail
                 && self.prog.resolve_callee(cur_unit, next_callee).is_some()
             {
                 let (next_unit, next_op) = call_target(self.prog, cur_unit, next_callee);
@@ -2622,11 +2761,22 @@ impl<'a> SmtBuilder<'a> {
         let OpBody::Native(stmts) = &op.body else {
             panic!("non-native op in SMT encoder");
         };
-        let mut scope: BTreeMap<String, String> = op.params.iter().map(|p| (p.name.clone(), p.name.clone())).collect();
+        let mut scope: BTreeMap<String, String> = op
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.name.clone()))
+            .collect();
         let mut next_let = 0usize;
         let renamed = smt_rename_stmts(stmts, &mut scope, &mut next_let);
         let mut assigned = BTreeSet::new();
-        self.exec_stmts(unit, &renamed, &mut env, &mut returned, &mut ret_val, &mut assigned);
+        self.exec_stmts(
+            unit,
+            &renamed,
+            &mut env,
+            &mut returned,
+            &mut ret_val,
+            &mut assigned,
+        );
         let local_obs = std::mem::take(&mut self.nowrap_obligs);
         self.nowrap_obligs = saved_ob;
         self.intervals = saved_iv;
@@ -2699,7 +2849,14 @@ impl<'a> SmtBuilder<'a> {
                     for _ in 0..*count {
                         let mut loop_env = env.clone();
                         let mut iter_assigned = BTreeSet::new();
-                        self.exec_stmts(unit, body, &mut loop_env, returned, ret_val, &mut iter_assigned);
+                        self.exec_stmts(
+                            unit,
+                            body,
+                            &mut loop_env,
+                            returned,
+                            ret_val,
+                            &mut iter_assigned,
+                        );
                         for k in &outer_keys {
                             if iter_assigned.contains(k)
                                 && let Some(v) = loop_env.get(k)
@@ -2721,7 +2878,12 @@ impl<'a> SmtBuilder<'a> {
                     self.ret_param_ok = matches!(returned.as_str(), "true" | "false");
                     assigned.extend(loop_assigned);
                 }
-                Stmt::If { cond, then_body, else_body, span } => {
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    span,
+                } => {
                     let c = self.eval_expr(unit, env, cond).as_scalar().to_string();
                     let outer_record = self.record_branches;
                     let c_branch = if self.raw_body
@@ -2746,15 +2908,24 @@ impl<'a> SmtBuilder<'a> {
                     let mut then_path = outer_path.clone();
                     let mut else_path = outer_path.clone();
                     if self.collect_branches && outer_record && reachable_ok {
-                        let reachable = self.branch_cond(&outer_path, &self.branch_returned.clone(), true);
+                        let reachable =
+                            self.branch_cond(&outer_path, &self.branch_returned.clone(), true);
                         if !then_body.is_empty() {
                             let q = self.branch_cond(&reachable, &c_branch, false);
-                            self.branch_checks.push(BranchCheck { line: span.line, kind: "then", sym: q.clone() });
+                            self.branch_checks.push(BranchCheck {
+                                line: span.line,
+                                kind: "then",
+                                sym: q.clone(),
+                            });
                             then_path = q;
                         }
                         if !else_body.is_empty() {
                             let q = self.branch_cond(&reachable, &c_branch, true);
-                            self.branch_checks.push(BranchCheck { line: span.line, kind: "else", sym: q.clone() });
+                            self.branch_checks.push(BranchCheck {
+                                line: span.line,
+                                kind: "else",
+                                sym: q.clone(),
+                            });
                             else_path = q;
                         }
                     }
@@ -2772,7 +2943,14 @@ impl<'a> SmtBuilder<'a> {
                     self.intervals = t_iv0;
                     self.branch_returned = outer_br.clone();
                     self.exec_path = self.branch_cond(&active, &c, false);
-                    self.exec_stmts(unit, then_body, &mut t_env, &mut t_ret, &mut t_val, &mut t_assigned);
+                    self.exec_stmts(
+                        unit,
+                        then_body,
+                        &mut t_env,
+                        &mut t_ret,
+                        &mut t_val,
+                        &mut t_assigned,
+                    );
                     let t_ret_param = self.ret_param_ok;
                     let t_iv = self.intervals.clone();
                     let t_br = self.branch_returned.clone();
@@ -2788,7 +2966,14 @@ impl<'a> SmtBuilder<'a> {
                     self.intervals = e_iv0;
                     self.branch_returned = outer_br;
                     self.exec_path = self.branch_cond(&active, &c, true);
-                    self.exec_stmts(unit, else_body, &mut e_env, &mut e_ret, &mut e_val, &mut e_assigned);
+                    self.exec_stmts(
+                        unit,
+                        else_body,
+                        &mut e_env,
+                        &mut e_ret,
+                        &mut e_val,
+                        &mut e_assigned,
+                    );
                     let e_ret_param = self.ret_param_ok;
                     let e_iv = self.intervals.clone();
                     let e_br = self.branch_returned.clone();
@@ -2836,10 +3021,16 @@ impl<'a> SmtBuilder<'a> {
                     }
                     self.ret_param_ok = ret_constant || (cond_param && t_ret_param && e_ret_param);
                 }
-                Stmt::Match { scrutinee, arms, .. } => {
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
                     let sv = self.eval_expr(unit, env, scrutinee);
                     let (enum_unit, enum_name, scrut_sym) = match sv {
-                        SmtVal::Enum { unit: eu, name: en, sym } => (eu, en, sym),
+                        SmtVal::Enum {
+                            unit: eu,
+                            name: en,
+                            sym,
+                        } => (eu, en, sym),
                         _ => panic!("checked match scrutinee is enum in SMT encoder"),
                     };
                     let outer_keys: Vec<String> = env.keys().cloned().collect();
@@ -2850,14 +3041,26 @@ impl<'a> SmtBuilder<'a> {
                     let mut arm_results = Vec::with_capacity(arms.len());
                     let mut prior_conds: Vec<String> = Vec::new();
                     for arm in arms {
-                        let cond = if arm.patterns.iter().any(|p| matches!(p, MatchPat::Wildcard { .. })) {
+                        let cond = if arm
+                            .patterns
+                            .iter()
+                            .any(|p| matches!(p, MatchPat::Wildcard { .. }))
+                        {
                             None
                         } else {
-                            let mut eqs: Vec<String> = arm.patterns.iter().filter_map(|pat| {
-                                let (disc, _) = self.prog.resolve_match_pattern(unit, &enum_unit, &enum_name, pat).ok().flatten()?;
-                                let d = self.i32_const(disc as i32);
-                                Some(self.def_bool(&format!("(= {scrut_sym} {d})")))
-                            }).collect();
+                            let mut eqs: Vec<String> = arm
+                                .patterns
+                                .iter()
+                                .filter_map(|pat| {
+                                    let (disc, _) = self
+                                        .prog
+                                        .resolve_match_pattern(unit, &enum_unit, &enum_name, pat)
+                                        .ok()
+                                        .flatten()?;
+                                    let d = self.i32_const(disc as i32);
+                                    Some(self.def_bool(&format!("(= {scrut_sym} {d})")))
+                                })
+                                .collect();
                             Some(if eqs.is_empty() {
                                 "false".to_string()
                             } else if eqs.len() == 1 {
@@ -2890,10 +3093,28 @@ impl<'a> SmtBuilder<'a> {
                         let mut a_ret = returned.clone();
                         let mut a_val = ret_val.clone();
                         let mut a_assigned = BTreeSet::new();
-                        self.exec_stmts(unit, &arm.body, &mut a_env, &mut a_ret, &mut a_val, &mut a_assigned);
-                        arm_results.push((cond, a_env, a_ret, a_val, a_assigned, self.intervals.clone()));
+                        self.exec_stmts(
+                            unit,
+                            &arm.body,
+                            &mut a_env,
+                            &mut a_ret,
+                            &mut a_val,
+                            &mut a_assigned,
+                        );
+                        arm_results.push((
+                            cond,
+                            a_env,
+                            a_ret,
+                            a_val,
+                            a_assigned,
+                            self.intervals.clone(),
+                        ));
                     }
-                    let non_ret: Vec<&BTreeMap<String, (i128, i128)>> = arm_results.iter().filter(|a| a.2 != "true").map(|a| &a.5).collect();
+                    let non_ret: Vec<&BTreeMap<String, (i128, i128)>> = arm_results
+                        .iter()
+                        .filter(|a| a.2 != "true")
+                        .map(|a| &a.5)
+                        .collect();
                     let mut merged_iv = outer_iv.clone();
                     if let Some((first, rest)) = non_ret.split_first() {
                         for k in outer_iv.keys() {
@@ -2911,7 +3132,9 @@ impl<'a> SmtBuilder<'a> {
                     self.intervals = merged_iv;
                     let (_, mut acc_env, mut acc_ret, mut acc_val, mut acc_assigned, _) =
                         arm_results.pop().expect("match has at least one arm");
-                    for (cond_opt, a_env, a_ret, a_val, a_assigned, _) in arm_results.into_iter().rev() {
+                    for (cond_opt, a_env, a_ret, a_val, a_assigned, _) in
+                        arm_results.into_iter().rev()
+                    {
                         let c = cond_opt.expect("non-final match arm has condition");
                         for k in &outer_keys {
                             if a_assigned.contains(k) || acc_assigned.contains(k) {
@@ -3193,13 +3416,7 @@ fn smt_statuses(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn push_query(
-    out: &mut String,
-    solver: &SmtSolver,
-    timeout_ms: u64,
-    q: &str,
-    bv_tactic: bool,
-) {
+fn push_query(out: &mut String, solver: &SmtSolver, timeout_ms: u64, q: &str, bv_tactic: bool) {
     out.push_str("(push 1)\n");
     if !q.is_empty() {
         out.push_str(q);
@@ -3208,7 +3425,10 @@ fn push_query(
     if solver.name == "z3" {
         let _ = writeln!(out, "(set-option :timeout {timeout_ms})");
     }
-    let checks = ["(check-sat)\n", "(check-sat-using (then simplify solve-eqs smt))\n"];
+    let checks = [
+        "(check-sat)\n",
+        "(check-sat-using (then simplify solve-eqs smt))\n",
+    ];
     out.push_str(checks[(solver.name == "z3" && bv_tactic) as usize]);
     out.push_str("(pop 1)\n");
 }
@@ -3231,7 +3451,11 @@ fn build_plan_script(
             out.push_str(&script.decls);
             first = false;
         }
-        let q_timeout = if script.use_probe { probe_timeout_ms(timeout_ms, solver) } else { timeout_ms };
+        let q_timeout = if script.use_probe {
+            probe_timeout_ms(timeout_ms, solver)
+        } else {
+            timeout_ms
+        };
         if reset && script.top_level && !script.use_probe && !script.bv_tactic {
             for group in &script.groups {
                 for q in group {
@@ -3281,7 +3505,13 @@ fn encode_op_smt(
     record_branches: bool,
     raw_ok: bool,
 ) -> Result<OpSmtPlan, String> {
-    let raw = raw_ok && logic == SmtLogic::Nia && record_branches && op.rules.iter().all(|r| !expr_references_ident(&r.when, "out"));
+    let raw = raw_ok
+        && logic == SmtLogic::Nia
+        && record_branches
+        && op
+            .rules
+            .iter()
+            .all(|r| !expr_references_ident(&r.when, "out"));
     let mut header = smt_header_for_logic(logic);
     if raw {
         header = header.replacen(
@@ -3393,9 +3623,15 @@ fn encode_op_smt(
             let all_ob = conjoin_syms(&raw_obligs);
             nowrap = format!("(assert {when_sym})\n(assert (not {all_ob}))");
         }
-        let mut g = vec![sound, format!("(assert {when_sym})"), format!("(assert (and {fresh_when_sym} (not {fresh_assert_sym})))")];
+        let mut g = vec![
+            sound,
+            format!("(assert {when_sym})"),
+            format!("(assert (and {fresh_when_sym} (not {fresh_assert_sym})))"),
+        ];
         if raw {
-            if has_obs { g.push(nowrap); }
+            if has_obs {
+                g.push(nowrap);
+            }
             raw_has_obligs.push(has_obs);
         }
         groups.push(g);
@@ -3436,28 +3672,69 @@ fn finish_op_smt(
     plan: &OpSmtPlan,
     statuses: &[String],
 ) -> Result<(), String> {
-    let (lab, sn, un, on) = (logic.label(), &solver.name, unit.name.as_str(), op.name.as_str());
-    let counterexample = |idx: usize, line: usize, when_sym: &str, assert_sym: &str, timeout_ms: u64| {
-        let mut q = format!("{}{}\n(assert (and {when_sym} (not {assert_sym})))\n", plan.script.header, plan.script.decls);
+    let (lab, sn, un, on) = (
+        logic.label(),
+        &solver.name,
+        unit.name.as_str(),
+        op.name.as_str(),
+    );
+    let counterexample = |idx: usize,
+                          line: usize,
+                          when_sym: &str,
+                          assert_sym: &str,
+                          timeout_ms: u64| {
+        let mut q = format!(
+            "{}{}\n(assert (and {when_sym} (not {assert_sym})))\n",
+            plan.script.header, plan.script.decls
+        );
         emit_check_sat(&mut q, solver, timeout_ms);
-        let mut syms: Vec<String> = plan.param_leaves.iter().map(|(_, s, _)| s.clone()).collect();
+        let mut syms: Vec<String> = plan
+            .param_leaves
+            .iter()
+            .map(|(_, s, _)| s.clone())
+            .collect();
         syms.extend(plan.out_leaves.iter().map(|(_, s, _)| s.clone()));
-        if !syms.is_empty() { let _ = writeln!(q, "(get-value ({}))", syms.join(" ")); }
+        if !syms.is_empty() {
+            let _ = writeln!(q, "(get-value ({}))", syms.join(" "));
+        }
         let witness_out = run_smt_solver(solver, &q, timeout_ms).unwrap_or_default();
         let witness = format_witness(prog, &witness_out, &plan.param_leaves, &plan.out_leaves);
-        format!("VERIFICATION FAILED (no artifact or proof emitted):\n\nCOUNTEREXAMPLE: rule #{idx} violated (line {line}, SMT {lab} / {sn})\n  op: {un}.{on}\n  domain: smt_{} (full integer domain)\n{witness}", lab.to_ascii_lowercase())
+        format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\nCOUNTEREXAMPLE: rule #{idx} violated (line {line}, SMT {lab} / {sn})\n  op: {un}.{on}\n  domain: smt_{} (full integer domain)\n{witness}",
+            lab.to_ascii_lowercase()
+        )
     };
-    let vacuous = |idx: usize, line: usize| format!("VERIFICATION FAILED (no artifact or proof emitted):\n\nVACUOUS RULE: rule #{idx} precondition is unsatisfiable (line {line}, SMT {lab} / {sn})\n  op: {un}.{on}\n  reason: `when` predicate can never hold for any input, so this rule proved nothing");
-    let tautological = |idx: usize, line: usize| format!("VERIFICATION FAILED (no artifact or proof emitted):\n\nTAUTOLOGICAL RULE: rule #{idx} assertion is unconditionally true (line {line}, SMT {lab} / {sn})\n  op: {un}.{on}\n  reason: `assert` holds for all inputs independent of `out`, so this rule proved nothing\n  hint: the assertion must constrain the returned `out` (e.g. `out >= 0` or `out == f(x)`), not hold for arbitrary unconstrained `out`");
-    let dead_branch = |line: usize, kind: &str| format!("VERIFICATION FAILED (no artifact or proof emitted):\n\nDEAD BRANCH: unreachable `{kind}` branch of `if` at line {line} in op `{un}.{on}` is unsatisfiable (SMT {lab} / {sn})\n  reason: path condition (prior returns && branch guard) can never hold for any input");
-    let raw_inconcl = |timeout_ms: u64, reason: &str| format!("SMT solver `{sn}` ({lab}, timeout={timeout_ms}ms) {RAW_FALLBACK_MARKER}: raw-body probe inconclusive for `{un}.{on}` ({reason}); override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}");
+    let vacuous = |idx: usize, line: usize| {
+        format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\nVACUOUS RULE: rule #{idx} precondition is unsatisfiable (line {line}, SMT {lab} / {sn})\n  op: {un}.{on}\n  reason: `when` predicate can never hold for any input, so this rule proved nothing"
+        )
+    };
+    let tautological = |idx: usize, line: usize| {
+        format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\nTAUTOLOGICAL RULE: rule #{idx} assertion is unconditionally true (line {line}, SMT {lab} / {sn})\n  op: {un}.{on}\n  reason: `assert` holds for all inputs independent of `out`, so this rule proved nothing\n  hint: the assertion must constrain the returned `out` (e.g. `out >= 0` or `out == f(x)`), not hold for arbitrary unconstrained `out`"
+        )
+    };
+    let dead_branch = |line: usize, kind: &str| {
+        format!(
+            "VERIFICATION FAILED (no artifact or proof emitted):\n\nDEAD BRANCH: unreachable `{kind}` branch of `if` at line {line} in op `{un}.{on}` is unsatisfiable (SMT {lab} / {sn})\n  reason: path condition (prior returns && branch guard) can never hold for any input"
+        )
+    };
+    let raw_inconcl = |timeout_ms: u64, reason: &str| {
+        format!(
+            "SMT solver `{sn}` ({lab}, timeout={timeout_ms}ms) {RAW_FALLBACK_MARKER}: raw-body probe inconclusive for `{un}.{on}` ({reason}); override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}"
+        )
+    };
     let base_timeout = smt_timeout_ms();
     let timeout_ms = if plan.script.use_probe {
         probe_timeout_ms(base_timeout, solver)
     } else {
         base_timeout
     };
-    let timeout_err = |phase: &str, idx: usize, line: usize, other: &str| format!("SMT solver `{sn}` ({lab}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{un}.{on}` rule #{idx} {phase} check (line {line}); override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}");
+    let timeout_err = |phase: &str, idx: usize, line: usize, other: &str| {
+        format!(
+            "SMT solver `{sn}` ({lab}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{un}.{on}` rule #{idx} {phase} check (line {line}); override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}"
+        )
+    };
     let mut st_it = statuses.iter().map(String::as_str);
     let mut take = || st_it.next().unwrap_or("timeout");
     if !plan.raw_has_obligs.is_empty() {
@@ -3476,8 +3753,13 @@ fn finish_op_smt(
             if nowrap_ok && sound_st == "sat" {
                 return Err(counterexample(idx, *line, when_sym, assert_sym, timeout_ms));
             }
-            if inconcl.is_none() && (sound_st != "unsat" || !nowrap_ok || vac_st != "sat" || taut_st != "sat") {
-                inconcl = Some(format!("rule #{idx}: sound={sound_st}, vacuity={vac_st}, tautology={taut_st}, nowrap={}", nowrap_st.unwrap_or("skipped")));
+            if inconcl.is_none()
+                && (sound_st != "unsat" || !nowrap_ok || vac_st != "sat" || taut_st != "sat")
+            {
+                inconcl = Some(format!(
+                    "rule #{idx}: sound={sound_st}, vacuity={vac_st}, tautology={taut_st}, nowrap={}",
+                    nowrap_st.unwrap_or("skipped")
+                ));
             }
         }
         if let Some(reason) = inconcl {
@@ -3487,7 +3769,12 @@ fn finish_op_smt(
             match take() {
                 "sat" => {}
                 "unsat" => return Err(dead_branch(*line, kind)),
-                other => return Err(raw_inconcl(timeout_ms, &format!("branch check line {line} returned {other}"))),
+                other => {
+                    return Err(raw_inconcl(
+                        timeout_ms,
+                        &format!("branch check line {line} returned {other}"),
+                    ));
+                }
             }
         }
         return Ok(());
@@ -3513,7 +3800,11 @@ fn finish_op_smt(
         match take() {
             "sat" => {}
             "unsat" => return Err(dead_branch(*line, kind)),
-            other => return Err(format!("SMT solver `{sn}` ({lab}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{un}.{on}` dead-branch check (line {line}); override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}")),
+            other => {
+                return Err(format!(
+                    "SMT solver `{sn}` ({lab}, timeout={timeout_ms}ms) timed out or returned `{other}` for `{un}.{on}` dead-branch check (line {line}); override via CAIRN_SMT_TIMEOUT_MS{SMT_TIMEOUT_HINT}"
+                ));
+            }
         }
     }
     Ok(())
@@ -3739,10 +4030,12 @@ fn run_command_with_watchdog_cancel(
         })
     };
 
-    let Some(stdout) = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, &program, cancel)? else {
+    let Some(stdout) = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, &program, cancel)?
+    else {
         return timeout_output(&mut child);
     };
-    let Some(stderr) = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, &program, cancel)? else {
+    let Some(stderr) = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, &program, cancel)?
+    else {
         return timeout_output(&mut child);
     };
     // Keep the leader unreaped until stdin also reaches a terminal state so a
@@ -3811,8 +4104,7 @@ fn run_smt_solver_raw_cancel(
     timeout_ms: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
-    let (solver_budget_ms, watchdog) =
-        batch_timeout_budgets(script, timeout_ms, solver.name);
+    let (solver_budget_ms, watchdog) = batch_timeout_budgets(script, timeout_ms, solver.name);
     let out = run_command_with_watchdog_cancel(
         solver_command(solver, solver_budget_ms),
         Some(script.as_bytes()),
@@ -4796,7 +5088,12 @@ fn verify_protocol_smt_with_logic_cancel(
     Ok(rec)
 }
 
-fn op_body_is_lia(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl, memo: &mut BTreeMap<String, bool>) -> bool {
+fn op_body_is_lia(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    memo: &mut BTreeMap<String, bool>,
+) -> bool {
     let q = format!("{}.{}", unit.name, op.name);
     if let Some(&v) = memo.get(&q) {
         return v;
@@ -5108,9 +5405,12 @@ fn race_op_totality_nia_bv(
     z3: &SmtSolver,
     bv: &SmtSolver,
 ) -> Result<Option<String>, String> {
-    race_nia_bv(z3, bv, |_| false, |sol, log, cancel| {
-        run_op_totality_once_cancel(prog, unit, op, sol, log, Some(cancel))
-    })
+    race_nia_bv(
+        z3,
+        bv,
+        |_| false,
+        |sol, log, cancel| run_op_totality_once_cancel(prog, unit, op, sol, log, Some(cancel)),
+    )
 }
 
 /// Check whether all conditional `rule when` preconditions of `op` cover the
@@ -5247,7 +5547,10 @@ pub fn check_program_rule_totality(
                 let jobs = &jobs;
                 handles.push(scope.spawn(move || {
                     let job = &jobs[ji];
-                    vec![(ji, race_op_totality_nia_bv(prog, job.unit, job.op, solver, bv))]
+                    vec![(
+                        ji,
+                        race_op_totality_nia_bv(prog, job.unit, job.op, solver, bv),
+                    )]
                 }));
             }
         }
@@ -5291,10 +5594,11 @@ fn encode_contract_query(
     let mut b = SmtBuilder::new(prog, logic);
     let (out_a, out_b) = {
         let mut w = SmtWriter::new(&mut header, &mut b.caps);
-        let mut decl = |label: &str, sym: &str, ty: &ResolvedType, leaves: Option<&mut Vec<ParamLeaf>>| {
-            let s = [sym.to_string()];
-            declare_param(prog, unit, label, &s, ty, logic, &mut w, leaves)
-        };
+        let mut decl =
+            |label: &str, sym: &str, ty: &ResolvedType, leaves: Option<&mut Vec<ParamLeaf>>| {
+                let s = [sym.to_string()];
+                declare_param(prog, unit, label, &s, ty, logic, &mut w, leaves)
+            };
         for p in &op.params {
             let pty = prog.resolve_type(unit, &p.ty).expect("param ty");
             let v = decl(&p.name, &p.name, &pty, Some(&mut params))?;
@@ -5369,7 +5673,10 @@ fn contract_witness(
     let pw = format_witness(prog, stdout, params, &[]);
     let oa = format_witness(prog, stdout, &[], out_a);
     let ob = format_witness(prog, stdout, &[], out_b);
-    format!("differing outputs: {}\ninput witness:\n{pw}out_a:\n{oa}out_b:\n{ob}", diffs.join(", "))
+    format!(
+        "differing outputs: {}\ninput witness:\n{pw}out_a:\n{oa}out_b:\n{ob}",
+        diffs.join(", ")
+    )
 }
 
 fn run_contract_strength_once_cancel(
@@ -5427,9 +5734,14 @@ pub fn check_op_contract_strength(
     if logic == SmtLogic::Nia
         && let Some(bv) = find_bv_solver(solver)
     {
-        return race_nia_bv(solver, &bv, |_| false, |sol, log, cancel| {
-            run_contract_strength_once_cancel(prog, unit, op, sol, log, Some(cancel))
-        });
+        return race_nia_bv(
+            solver,
+            &bv,
+            |_| false,
+            |sol, log, cancel| {
+                run_contract_strength_once_cancel(prog, unit, op, sol, log, Some(cancel))
+            },
+        );
     }
     match run_contract_strength_once_cancel(prog, unit, op, solver, logic, None) {
         Err(e) if logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
@@ -5467,7 +5779,9 @@ pub fn check_program_contract_strength(
                 })
             })
             .collect();
-        hs.into_iter().map(|h| h.join().expect("contract worker panicked")).collect()
+        hs.into_iter()
+            .map(|h| h.join().expect("contract worker panicked"))
+            .collect()
     })?;
     Ok(results.into_iter().flatten().collect())
 }
@@ -5552,7 +5866,8 @@ mod watchdog_tests {
         assert_eq!(solver_ms, 15_000);
         assert_eq!(watchdog, Duration::from_millis(15_000 + WATCHDOG_GRACE_MS));
 
-        let (solver_ms, watchdog) = batch_timeout_budgets("(check-sat)\n(check-sat)", u64::MAX, "z3");
+        let (solver_ms, watchdog) =
+            batch_timeout_budgets("(check-sat)\n(check-sat)", u64::MAX, "z3");
         assert_eq!(solver_ms, MAX_SMT_WALL_TIMEOUT_MS);
         assert_eq!(
             watchdog,

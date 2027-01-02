@@ -441,13 +441,7 @@ fn race_setup(label: &str) -> (TempDir, PathBuf, PathBuf, PathBuf) {
 }
 
 #[cfg(unix)]
-fn run_race(
-    root: &Path,
-    bin: &Path,
-    mock: &Path,
-    cache: &Path,
-    extra: &[(&str, &str)],
-) -> Output {
+fn run_race(root: &Path, bin: &Path, mock: &Path, cache: &Path, extra: &[(&str, &str)]) -> Output {
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -616,7 +610,10 @@ fn body_free_totality_also_used_by_program_checker() {
     );
     let prog = parse_check(&src);
     let uncovered = cairn::smt::check_program_rule_totality(&prog, &solver).expect("totality");
-    assert!(uncovered.is_empty(), "expected total program, got {uncovered:?}");
+    assert!(
+        uncovered.is_empty(),
+        "expected total program, got {uncovered:?}"
+    );
     let partial = prog;
     let err = verify_program_smt(&partial, &solver);
     assert!(err.is_ok(), "sound op must still verify via SMT: {err:?}");
