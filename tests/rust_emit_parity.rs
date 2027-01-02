@@ -1172,6 +1172,24 @@ op make_shadowed(should_evict: bool, count: i32) -> Verdict
   return Verdict { should_evict: should_evict, count: x, r_code: count };
 }
 
+type Collision = { clippy_clean_make_verdict: i32 }
+
+op renamed_field(clippy_clean_make_verdict: i32) -> Collision
+  budget auto
+{
+  return Collision { clippy_clean_make_verdict: clippy_clean_make_verdict };
+}
+
+op early_bool(guard: bool, a: bool, b: bool) -> bool
+  budget auto
+{
+  if guard {
+    if a || b { return true; }
+    return false;
+  }
+  return b;
+}
+
 op nested_guard(a: bool, b: bool, c: bool, d: bool) -> i32
   budget auto
 {
@@ -1261,6 +1279,21 @@ op needless_bool_nested(a: bool, b: bool) -> bool
         "expected simplified needless_bool returns:\n{emitted}"
     );
     compile_rust_both_editions(&rust_path, tmp.path());
+
+    assert!(emitted.contains("clippy_clean_make_verdict: cairn_l_clippy_clean_make_verdict"), "{emitted}");
+    assert!(emitted.contains("return a || b;"), "{emitted}");
+    assert!(emitted.contains("!(a && b)"), "{emitted}");
+    match Command::new("clippy-driver")
+        .args(["--edition=2024", "--crate-type=lib", "--deny", "warnings"])
+        .arg(&rust_path)
+        .arg("--out-dir")
+        .arg(tmp.path())
+        .output()
+    {
+        Ok(out) => assert_ok(&out, "clippy-driver --deny warnings"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("failed to run clippy-driver: {e}"),
+    }
 
     // Verify self-bootstrap rust_sha256 remains byte-for-byte identical.
     let self_ver = run_cairnc(

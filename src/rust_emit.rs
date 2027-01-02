@@ -1249,7 +1249,6 @@ impl<'a> RustFnGen<'a> {
                     let mut cur_then_live = then_block;
                     let mut cur_else_live = else_block;
                     let mut first = true;
-                    let mut folded_return = false;
                     loop {
                         let mut conds = vec![cur_cond];
                         while cur_else.is_empty() {
@@ -1297,8 +1296,8 @@ impl<'a> RustFnGen<'a> {
                                 } else {
                                     let _ = writeln!(out, "{pad}return {val};");
                                 }
-                                folded_return = true;
-                                break;
+                                // Both paths return, including the consumed fallback.
+                                return;
                             }
                         }
                         let c = self.emit_and_conds(&conds, locals, true);
@@ -1356,7 +1355,7 @@ impl<'a> RustFnGen<'a> {
                         let _ = writeln!(out, "{pad}}}");
                         break;
                     }
-                    if folded_return || chain_returns {
+                    if chain_returns {
                         break;
                     }
                 }

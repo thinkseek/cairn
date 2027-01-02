@@ -1003,11 +1003,18 @@ impl GoFnGen<'_> {
                 };
                 let wrap = own < parent_prec;
                 let cc = !wrap && in_if_cond;
-                let child_tight = tight_ctx || own == PREC_CMP;
-                let lhs_s = self.emit_expr(lhs, locals, lp, cc, child_tight);
-                let rhs_s = self.emit_expr(rhs, locals, rp, cc, child_tight);
+                // gofmt increases depth for calls and higher-precedence operands.
+                // Same-precedence chains and parenthesized sums keep their spacing.
+                let compact = |e: &Expr| {
+                    tight_ctx
+                        || own == PREC_CMP
+                        || matches!(e, Expr::Call { .. } | Expr::Cast { .. })
+                        || (own == PREC_ADD && matches!(e, Expr::Binary { op: BinOp::Mul, .. }))
+                };
+                let lhs_s = self.emit_expr(lhs, locals, lp, cc, compact(lhs));
+                let rhs_s = self.emit_expr(rhs, locals, rp, cc, compact(rhs));
                 let tight = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                    && (tight_ctx || (!wrap && matches!(op, BinOp::Mul) && parent_prec > 0))
+                    && tight_ctx
                     && !(sym == "-" && rhs_s.starts_with('-'));
                 let s = if tight {
                     format!("{lhs_s}{sym}{rhs_s}")

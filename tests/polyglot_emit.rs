@@ -1313,10 +1313,13 @@ op spacing_cases(a: i64, b: i64, c: i64, d: i32, e: i32) -> Pair
   let grouped: i64 = helper2((a + b) * c, helper1(a - b));
   let unary_sub: i64 = helper2(a - -b, a + -b);
   let bool_arg: i64 = helper_bool(a == b && c < a, a + b);
+  let chain: i64 = a * b * c;
   let top_grouped: i64 = (a + b) * c;
+  let embedded: i64 = helper1(a + b) + chain;
   let single_call: i64 = helper1(a + b);
+  let negated: i64 = -helper1(a + b);
   if (a + b) * c == div64 {
-    return Pair { sum: nested + grouped + unary_sub + bool_arg + i64(rem32), prod: top_grouped + single_call };
+    return Pair { sum: nested + grouped + unary_sub + bool_arg + i64(rem32), prod: negated + embedded + top_grouped + single_call };
   }
   return Pair { sum: div64 + i64(rem32), prod: nested + grouped + unary_sub + bool_arg + top_grouped + single_call };
 }
@@ -1343,6 +1346,9 @@ op spacing_cases(a: i64, b: i64, c: i64, d: i32, e: i32) -> Pair
         go_src.contains("a == b && c < a"),
         "comparison/logical operators stay spaced:\n{go_src}"
     );
+    for fragment in ["(a+b, c*a)", "(a + b) * c", "a * b * c", "(a+b) + chain"] {
+        assert!(go_src.contains(fragment), "missing {fragment} in {go_src}");
+    }
     if let Ok(mut child) = Command::new("gofmt")
         .arg("-d")
         .stdin(std::process::Stdio::piped())

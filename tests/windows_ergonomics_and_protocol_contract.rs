@@ -1488,3 +1488,156 @@ op f(a: i64, b: i64) -> i64
         );
     }
 }
+
+
+#[test]
+fn unsigned_builtins_invariant_trace_rejections_and_shadowing_edges() {
+    // Uppercase 0X prefix and underscore separators in rules and invariants,
+    // plus i32 unsigned comparisons in rule `=>` and protocol `invariant`.
+    let ok_src = r#"unit pos_u v1
+type S = { n: i32, m: i64 }
+
+op init_s() -> S
+  budget auto
+{
+  return S { n: 0x7fff_ffff, m: 0XFFi64 };
+}
+
+op step_s(s: S) -> S
+  budget auto
+{
+  return s;
+}
+
+op body_cmp(a: i32, b: i32) -> bool
+  budget auto
+  rule when i32_ult(a, b) => out == false
+  rule when i32_ugt(a, b) => out == true
+  rule when i32_ule(a, b) && a != b => !out
+{
+  return i32_ugt(a, b);
+}
+
+protocol PosP {
+  state: S
+  init: init_s
+  bound: 2
+  step: step_s
+  invariant i32_bounds: i32_uge(state.n, 0x0) && i32_ule(state.n, 0x7fff_ffff)
+  invariant i64_hex: i64_uge(state.m, 0X0i64) && i64_ult(state.m, 0x1_0000i64)
+}
+"#;
+    let p = check_program(vec![parse_unit(ok_src).expect("parse ok")]).expect("check ok");
+    let solver = find_smt_solver().expect("z3 required");
+    verify_program_smt(&p, &solver).expect("SMT must pass");
+
+    // User-op shadowing of i64_ult and i64_usub_sat in rules and invariants.
+    let shadow_src = r#"unit sh2 v1
+type St = { v: i64 }
+op i64_ult(a: i64, b: i64) -> bool
+  budget auto
+{
+  return a == b;
+}
+op i64_usub_sat(a: i64, b: i64) -> i64
+  budget auto
+{
+  return a + b;
+}
+op caller(a: i64, b: i64) -> i64
+  budget auto
+  rule when true => out == a + b
+{
+  if i64_ult(a, b) {
+    return i64_usub_sat(a, b);
+  }
+  return i64_usub_sat(a, b);
+}
+op init_st() -> St budget auto { return St { v: 0x0i64 }; }
+op step_st(s: St) -> St budget auto { return St { v: i64_usub_sat(s.v, 0x1i64) }; }
+protocol ShP {
+  state: St
+  init: init_st
+  bound: 2
+  step: step_st
+  invariant nonneg: state.v >= 0x0i64
+}
+"#;
+    let sp = check_program(vec![parse_unit(shadow_src).expect("parse shadow")])
+        .expect("shadow i64_ult/i64_usub_sat must check");
+    verify_program_smt(&sp, &solver).expect("shadowed SMT must pass");
+
+    // Body-only builtins rejected in rule when/assert, trace when, and invariant.
+    let rule_pos_srcs = [
+        (
+            "rule assert",
+            "unit r1 v1\nop h(x: i64) -> i64 budget auto { return x; }\nop f(a: i64, b: i64) -> i64 budget auto rule when true => out == i64_uadd_sat(a, b) { return a; }\n".to_string(),
+        ),
+        (
+            "rule when",
+            "unit r2 v1\nop h(x: i64) -> i64 budget auto { return x; }\nop f(a: i64, b: i64) -> i64 budget auto rule when i64_usub_sat(a, b) == a => out == b { return a; }\n".to_string(),
+        ),
+        (
+            "trace when",
+            "unit r3 v1\nop helper() -> i32 budget auto { return 1; }\nop f(a: i64, b: i64) -> i64 budget auto trace when i64_uadd_sat(a, b) > a => forbid helper { return a; }\n".to_string(),
+        ),
+        (
+            "invariant",
+            "unit r4 v1\ntype St = { v: i64 }\nop init_s() -> St budget auto { return St { v: 0x0i64 }; }\nop step_s(s: St) -> St budget auto { return s; }\nprotocol P { state: St init: init_s bound: 2 step: step_s invariant bad: i64_usub_sat(state.v, 0x1i64) >= 0x0i64 }\n".to_string(),
+        ),
+    ];
+    for (label, src) in rule_pos_srcs {
+        let err = check_program(vec![parse_unit(&src).expect("parse pos")])
+            .expect_err(&format!("{label} body-only builtin must fail"));
+        assert!(
+            err.contains("only supported inside op bodies")
+                && (err.contains("i64_uadd_sat") || err.contains("i64_usub_sat")),
+            "{label}: {err}"
+        );
+    }
+
+    // Arity/type diagnostics for sat builtins in body and unsigned cmps in invariant/body.
+    for (label, snippet, needle) in [
+        (
+            "uadd_arity_body",
+            "unit b1 v1\nop f(a: i64) -> i64 budget auto { return i64_uadd_sat(a); }\n",
+            "expected 2 args",
+        ),
+        (
+            "usub_type_body",
+            "unit b2 v1\nop f(a: i32, b: i32) -> i64 budget auto { return i64_usub_sat(a, b); }\n",
+            "expected `I64`, got `I32`",
+        ),
+        (
+            "ult_arity_body",
+            "unit b3 v1\nop f(a: i64) -> bool budget auto { return i64_ult(a); }\n",
+            "expected 2 args",
+        ),
+        (
+            "ult_type_invariant",
+            "unit b4 v1\ntype St = { x: i32 }\nop init_s() -> St budget auto { return St { x: 0x0 }; }\nop step_s(s: St) -> St budget auto { return s; }\nprotocol P { state: St init: init_s bound: 2 step: step_s invariant bad: i64_ult(state.x, state.x) || state.x > 0 }\n",
+            "expected `I64`, got `I32`",
+        ),
+        (
+            "ule_type_rule",
+            "unit b5 v1\nop f(a: i32, b: i32) -> bool budget auto rule when i32_ule(a, 0x1i64) => out == true { return true; }\n",
+            "expected `I32`, got `I64`",
+        ),
+    ] {
+        let err = check_program(vec![parse_unit(snippet).expect("parse err case")])
+            .expect_err(label);
+        assert!(err.contains(needle), "{label}: {err}");
+    }
+
+    // Additional malformed hex literals: bare with suffix and beyond u64::MAX without suffix.
+    for bad in [
+        "0x0g",
+        "0x_i64",
+        "0xffffffffffffffffffff",
+        "0x1_ffff_ffff_ffff_ffffi64",
+    ] {
+        let src = format!("unit hx v1\nop f() -> i32 budget auto {{ return {bad}; }}\n");
+        let err = parse_unit(&src).expect_err("malformed hex must fail");
+        assert!(err.contains("2:"), "expected line:col in {bad}: {err}");
+    }
+}

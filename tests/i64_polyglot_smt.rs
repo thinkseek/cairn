@@ -627,3 +627,129 @@ protocol UnsignedCounter {
         ProofStatus::Valid { .. }
     ));
 }
+
+#[test]
+fn unsigned_i64_exhaustive_sign_corners_and_cmp_qflia_proofs() {
+    let corners: [u64; 7] = [
+        0,
+        1,
+        0x7fff_ffff_ffff_ffff, // i64::MAX
+        0x8000_0000_0000_0000, // i64::MIN bit pattern
+        u64::MAX - 2,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let lit = |v: u64| format!("0x{v:016x}i64");
+    let mut src = String::from(
+        r#"unit u_corners v1
+
+op id_i64(x: i64) -> i64
+  budget auto
+{
+  return x;
+}
+
+op cmp_rel(a: i64, b: i64) -> i32
+  budget auto
+  rule when i64_ult(a, b) => out == 0X1
+  rule when i64_ugt(a, b) => out == 0xFF_FF
+  rule when a == b => out == 0x2
+  rule when i64_ult(a, 0x1i64) => a == 0x0i64 && out >= 0
+  rule when i64_ult(0xffff_ffff_ffff_fffdi64, b) => i64_uge(b, 0xffff_ffff_ffff_fffdi64) && out >= 0
+  rule when i64_ult(a, 0x8000_0000_0000_0000i64) => a >= 0x0i64 && out >= 0
+{
+  if i64_ult(id_i64(a), id_i64(b)) { return 0X1; }
+  if i64_ugt(a, b) { return 0xFF_FF; }
+  return 0x2;
+}
+"#,
+    );
+    for (op_name, body_builtin) in [
+        ("corner_uadd", "i64_uadd_sat"),
+        ("corner_usub", "i64_usub_sat"),
+    ] {
+        src.push_str(&format!(
+            "\nop {op_name}(a: i64, b: i64) -> i64\n  budget auto\n"
+        ));
+        for &x in &corners {
+            for &y in &corners {
+                let expected = if body_builtin == "i64_uadd_sat" {
+                    let (s, over) = x.overflowing_add(y);
+                    if over { u64::MAX } else { s }
+                } else {
+                    let (d, under) = x.overflowing_sub(y);
+                    if under { 0 } else { d }
+                };
+                src.push_str(&format!(
+                    "  rule when a == {} && b == {} => out == {}\n",
+                    lit(x),
+                    lit(y),
+                    lit(expected)
+                ));
+            }
+        }
+        src.push_str(&format!(
+            "{{\n  return {body_builtin}(id_i64(a), id_i64(b));\n}}\n"
+        ));
+    }
+    src.push_str(
+        r#"
+op init_corner() -> i64
+  budget auto
+{
+  return 0xffff_ffff_ffff_fffdi64;
+}
+
+op bump_corner(s: i64, step: i64) -> i64
+  budget auto
+{
+  return i64_uadd_sat(s, i64_usub_sat(step, 0x0i64));
+}
+
+protocol CornerCeiling {
+  state: i64
+  init: init_corner
+  bound: 3
+  step: bump_corner
+  invariant above_ceiling: i64_uge(state, 0xffff_ffff_ffff_fffdi64) && i64_ule(0x0i64, state)
+}
+"#,
+    );
+
+    let unit = parse_unit(&src).expect("parse corner unit");
+    let prog = check_program(vec![unit]).expect("check corner unit");
+    let tmp = TempDir::new("unsigned_corners");
+    fs::write(tmp.path().join("u_corners.ca"), &src).expect("write source artifact");
+    let out_dir = tmp.path().join("out");
+    let targets = EmitTargets {
+        rust: true,
+        go: true,
+        go_package: Some("ucorners".into()),
+        ts: true,
+        py: true,
+        verify_emitted: true,
+    };
+    let report = verify_and_build_with_targets(
+        &prog,
+        &BuildOptions {
+            out_dir: out_dir.clone(),
+            source_digests: vec![("u_corners.ca".into(), sha256_hex(src.as_bytes()))],
+            extern_inputs: Vec::new(),
+        },
+        ExternPolicy::RequireReal,
+        &targets,
+    )
+    .expect("49-pair corner SMT proofs + emit-all verify-emitted must pass");
+    assert!(report.protocols.iter().all(|p| p.inductive));
+    let proof_res = verify_proof_with_policy(
+        &report.proof_path,
+        &out_dir,
+        tmp.path(),
+        ExternPolicy::RequireReal,
+    )
+    .expect("proof verify");
+    assert!(
+        matches!(proof_res, ProofStatus::Valid { .. }),
+        "unexpected proof status: {proof_res:?}"
+    );
+}
