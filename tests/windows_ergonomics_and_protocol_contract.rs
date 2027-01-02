@@ -1903,3 +1903,653 @@ fn typed_const_errors_are_crisp() {
         "{err}"
     );
 }
+
+#[test]
+fn module_consts_fold_across_units_bodies_rules_traces_invariants_and_all_backends() {
+    let dir = TempDir::new("consts_e2e");
+    let limits_src = r#"unit pa.limits v1
+type Mode = Fast | Slow
+
+const MAX_TMPFS_MB: i64 = 8_796_093_022_207i64;
+const SENTINEL_FE: i64 = 0xffff_ffff_ffff_fffei64;
+const SENTINEL_FF: i64 = 0xffff_ffff_ffff_ffffi64;
+const LOW_I32: i32 = -16_500
+const CAP_I32: i32 = 20_000_000;
+const FWD_I32: i32 = BASE_I32 + 10;
+const BASE_I32: i32 = 32;
+const WRAP_ADD32: i32 = 0x7fff_ffff + 1;
+const WRAP_SUB32: i32 = -2147483648 - 1;
+const WRAP_MUL32: i32 = 65_536 * 65_536;
+const DIV_ZERO32: i32 = 42 / 0;
+const REM_ZERO32: i32 = 42 % 0;
+const MIN_DIV_NEG1_32: i32 = -2147483648 / -1;
+const MIN_REM_NEG1_32: i32 = -2147483648 % -1;
+const NEG_MIN32: i32 = -WRAP_ADD32;
+const WRAP_ADD64: i64 = 0x7fff_ffff_ffff_ffffi64 + 1i64;
+const DIV_ZERO64: i64 = 99i64 / 0i64;
+const REM_ZERO64: i64 = 99i64 % 0i64;
+const MIN_DIV_NEG1_64: i64 = WRAP_ADD64 / -1i64;
+const MIN_REM_NEG1_64: i64 = WRAP_ADD64 % -1i64;
+const CAST_W: i64 = i64(LOW_I32);
+const CAST_N: i32 = i32(SENTINEL_FE);
+const FLAG_OK: bool = (FWD_I32 == 42) && (LOW_I32 < CAP_I32) && (SENTINEL_FF == -1i64) && !(WRAP_MUL32 != 0);
+const DEFAULT_MODE: Mode = Mode.Fast;
+
+op helper() -> i32
+  budget auto
+{
+  return BASE_I32;
+}
+"#;
+    let policy_src = r#"unit policy v1
+uses pa.limits
+
+type Cfg = { limit: i64, mode: Mode, tag: i32 }
+
+const LOCAL_BONUS: i32 = 8;
+
+op check_arith(x: i64) -> i64
+  budget auto
+  trace when FLAG_OK => forbid helper
+  rule when i64_ult(x, pa.limits.SENTINEL_FE) && x >= CAST_W && x <= MAX_TMPFS_MB => out == x
+  rule when x < CAST_W => out == CAST_W
+{
+  let m = DEFAULT_MODE;
+  let bonus = match m {
+    Mode.Fast => LOCAL_BONUS,
+    Mode.Slow => LOW_I32,
+  };
+  let adj = if bonus == policy.LOCAL_BONUS {
+    DIV_ZERO64 + REM_ZERO64 + MIN_REM_NEG1_64
+  } else {
+    pa.limits.MIN_DIV_NEG1_64 - WRAP_ADD64
+  };
+  return i64_clamp(x, CAST_W, MAX_TMPFS_MB) + adj;
+}
+
+op check_i32_edges() -> i32
+  budget auto
+  rule when true => out == 48
+{
+  return policy.LOCAL_BONUS + FWD_I32 + DIV_ZERO32 + REM_ZERO32 + MIN_REM_NEG1_32 + CAST_N;
+}
+
+op check_wrap32(pick: i32) -> i32
+  budget auto
+  rule when pick == 0 => out == -2147483648
+  rule when pick == 1 => out == -2147483648
+  rule when pick == 2 => out == -2147483648
+  rule when pick != 0 && pick != 1 && pick != 2 => out == 2147483647
+{
+  if pick == 0 {
+    return WRAP_ADD32;
+  }
+  if pick == 1 {
+    return MIN_DIV_NEG1_32;
+  }
+  if pick == 2 {
+    return NEG_MIN32;
+  }
+  return WRAP_SUB32;
+}
+
+op check_min64(pick: i32) -> i64
+  budget auto
+  rule when pick == 0 => out == -9223372036854775808i64
+  rule when pick != 0 => out == -9223372036854775808i64
+{
+  if pick == 0 {
+    return WRAP_ADD64;
+  }
+  return MIN_DIV_NEG1_64;
+}
+
+op init_cfg() -> Cfg
+  budget auto
+{
+  return Cfg { limit: MAX_TMPFS_MB, mode: DEFAULT_MODE, tag: CAP_I32 };
+}
+
+op step_cfg(c: Cfg) -> Cfg
+  budget auto
+{
+  return Cfg { tag: pa.limits.CAP_I32, ..c };
+}
+
+protocol CfgProto {
+  state: Cfg
+  init: init_cfg
+  bound: 2
+  step: step_cfg
+  invariant limit_ok: i64_ule(state.limit, MAX_TMPFS_MB) && state.mode == DEFAULT_MODE && state.tag == pa.limits.CAP_I32
+}
+"#;
+    fs::write(dir.path().join("pa_limits.ca"), limits_src).unwrap();
+    fs::write(dir.path().join("policy.ca"), policy_src).unwrap();
+
+    let prog = check_program(vec![
+        parse_unit(limits_src).expect("parse pa.limits"),
+        parse_unit(policy_src).expect("parse policy"),
+    ])
+    .expect("check consts program");
+    let solver = find_smt_solver().expect("z3 required");
+    verify_program_smt(&prog, &solver).expect("SMT must pass on folded consts");
+
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "pa_limits.ca",
+            "policy.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build, "consts build --emit-all --fast --verify-emitted");
+    let report = json_of(&build);
+    assert_eq!(report.get("ok"), Some(&Json::Bool(true)));
+
+    let verify = run_cairnc(
+        dir.path(),
+        &[
+            "proof",
+            "verify",
+            "out/cairn.proof.json",
+            "--out",
+            "out",
+            "--json",
+        ],
+    );
+    assert_ok(&verify, "consts proof verify");
+    assert_eq!(json_of(&verify).get("ok"), Some(&Json::Bool(true)));
+
+    let lint = run_cairnc(
+        dir.path(),
+        &["lint", "pa_limits.ca", "policy.ca", "--json"],
+    );
+    assert_ok(&lint, "consts lint");
+    assert_eq!(json_of(&lint).get("ok"), Some(&Json::Bool(true)));
+}
+
+#[test]
+fn module_consts_shadowing_by_params_locals_out_and_state() {
+    let dir = TempDir::new("consts_shadow");
+    let src = r#"unit shadow_c v1
+type St = { v: i32 }
+
+const LIMIT: i64 = 100i64;
+const K: i32 = 5;
+const out: i32 = 77;
+const state: i32 = 99;
+
+op h() -> i32
+  budget auto
+{
+  return 1;
+}
+
+op param_shadow(LIMIT: i64) -> i64
+  budget auto
+  trace when LIMIT == 0i64 => forbid h
+  rule when LIMIT > shadow_c.LIMIT => out == LIMIT
+  rule when LIMIT <= shadow_c.LIMIT => out == shadow_c.LIMIT
+{
+  if LIMIT > shadow_c.LIMIT {
+    return LIMIT;
+  }
+  return shadow_c.LIMIT;
+}
+
+op local_shadow(x: i64) -> i64
+  budget auto
+  rule when x >= -100i64 && x <= 100i64 => out == x + LIMIT + 1i64
+{
+  let LIMIT: i64 = x + LIMIT;
+  return LIMIT + 1i64;
+}
+
+op block_shadow(flag: bool) -> i32
+  budget auto
+  rule when flag => out == 25
+  rule when !flag => out == 5
+{
+  let mut acc: i32 = 0;
+  if flag {
+    let K: i32 = 20;
+    acc = K;
+  }
+  return acc + K;
+}
+
+op out_shadow() -> i32
+  budget auto
+  rule when true => out == 77
+{
+  return out;
+}
+
+op out_rule_shadow(x: i32) -> i32
+  budget auto
+  rule when x != 77 => out == x
+{
+  return x;
+}
+
+op init_st() -> St
+  budget auto
+{
+  return St { v: state };
+}
+
+op step_st(s: St) -> St
+  budget auto
+{
+  return s;
+}
+
+protocol StP {
+  state: St
+  init: init_st
+  bound: 2
+  step: step_st
+  invariant keep: state.v == 99
+}
+"#;
+    fs::write(dir.path().join("shadow_c.ca"), src).unwrap();
+    let prog = check_program(vec![parse_unit(src).expect("parse shadow")]).expect("check shadow");
+    let solver = find_smt_solver().expect("z3 required");
+    verify_program_smt(&prog, &solver).expect("shadow SMT must pass");
+
+    let build = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "shadow_c.ca",
+            "--out",
+            "out",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build, "shadow build --emit-all --fast --verify-emitted");
+}
+
+#[test]
+fn module_consts_contract_injection_equivalence_and_mismatch() {
+    let dir = TempDir::new("consts_contract");
+    let spec_src = r#"unit ctr v1
+type Mode = Ok | Halt
+
+const CAP: i64 = 100i64;
+const STEP: i64 = 50i64 + 50i64;
+const DEF: Mode = Mode.Ok;
+
+op clamp_cap(x: i64) -> i64
+  budget auto
+  rule when x > CAP => out == CAP
+  rule when x >= 0i64 && x <= STEP => out == x;
+
+op init_m() -> Mode
+  budget auto;
+
+op step_m(m: Mode) -> Mode
+  budget auto;
+
+protocol MP {
+  state: Mode
+  init: init_m
+  bound: 2
+  step: step_m
+  invariant ok_only: state == DEF
+}
+"#;
+    let impl_omit_src = r#"unit ctr v1
+type Mode = Ok | Halt
+
+op clamp_cap(x: i64) -> i64
+  budget auto
+{
+  if x > CAP {
+    return CAP;
+  }
+  return x;
+}
+
+op init_m() -> Mode
+  budget auto
+{
+  return DEF;
+}
+
+op step_m(m: Mode) -> Mode
+  budget auto
+{
+  return m;
+}
+"#;
+    let impl_equiv_src = r#"unit ctr v1
+type Mode = Ok | Halt
+
+const CAP: i64 = 25i64 * 4i64;
+const STEP: i64 = 100i64;
+const DEF: Mode = Mode.Ok;
+
+op clamp_cap(x: i64) -> i64
+  budget auto
+  rule when x > 100i64 => out == 100i64
+  rule when x >= 0i64 && x <= 100i64 => out == x
+{
+  return i64_min(x, CAP);
+}
+
+op init_m() -> Mode
+  budget auto
+{
+  return DEF;
+}
+
+op step_m(m: Mode) -> Mode
+  budget auto
+{
+  return m;
+}
+
+protocol MP {
+  state: Mode
+  init: init_m
+  bound: 2
+  step: step_m
+  invariant ok_only: state == Mode.Ok
+}
+"#;
+    let impl_violate_src = r#"unit ctr v1
+type Mode = Ok | Halt
+
+op clamp_cap(x: i64) -> i64
+  budget auto
+{
+  return x;
+}
+
+op init_m() -> Mode
+  budget auto
+{
+  return DEF;
+}
+
+op step_m(m: Mode) -> Mode
+  budget auto
+{
+  return m;
+}
+"#;
+    let impl_bad_val_src = format!(
+        "{}\nconst CAP: i64 = 99i64;\n",
+        impl_omit_src
+    );
+    let impl_bad_ty_src = format!(
+        "{}\nconst CAP: i32 = 100;\n",
+        impl_omit_src
+    );
+    fs::write(dir.path().join("spec.ca"), spec_src).unwrap();
+    fs::write(dir.path().join("impl_omit.ca"), impl_omit_src).unwrap();
+    fs::write(dir.path().join("impl_equiv.ca"), impl_equiv_src).unwrap();
+    fs::write(dir.path().join("impl_violate.ca"), impl_violate_src).unwrap();
+    fs::write(dir.path().join("impl_bad_val.ca"), impl_bad_val_src).unwrap();
+    fs::write(dir.path().join("impl_bad_ty.ca"), impl_bad_ty_src).unwrap();
+
+    // Case G: standalone contract lint.
+    let lint = run_cairnc(dir.path(), &["lint", "--contract", "spec.ca", "--json"]);
+    assert_ok(&lint, "standalone contract lint");
+
+    // Case A: impl omits consts, inherits folded consts + rules + protocol.
+    let build_a = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "impl_omit.ca",
+            "--contract",
+            "spec.ca",
+            "--out",
+            "out_a",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build_a, "contract omit consts build");
+    let pv_a = run_cairnc(
+        dir.path(),
+        &[
+            "proof",
+            "verify",
+            "out_a/cairn.proof.json",
+            "--out",
+            "out_a",
+            "--json",
+        ],
+    );
+    assert_ok(&pv_a, "contract omit consts proof verify");
+
+    // Case B: impl redeclares equivalent folded consts + literal rules/invariants.
+    let build_b = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "impl_equiv.ca",
+            "--contract",
+            "spec.ca",
+            "--out",
+            "out_b",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build_b, "contract equiv consts build");
+
+    // Case C: multi-unit impl where non-contracted `app` uses impl-only const on `base`.
+    let base_spec = r#"unit base v1
+const LIMIT: i64 = 50i64;
+op clamp_b(x: i64) -> i64
+  budget auto
+  rule when x > LIMIT => out == LIMIT;
+"#;
+    let base_impl = r#"unit base v1
+const EXTRA: i64 = 7i64;
+op clamp_b(x: i64) -> i64
+  budget auto
+{
+  return i64_min(x, LIMIT);
+}
+"#;
+    let app_impl = r#"unit app v1
+uses base
+op bonus() -> i64
+  budget auto
+  rule when true => out == 7i64
+{
+  return EXTRA;
+}
+"#;
+    fs::write(dir.path().join("base_spec.ca"), base_spec).unwrap();
+    fs::write(dir.path().join("base.ca"), base_impl).unwrap();
+    fs::write(dir.path().join("app.ca"), app_impl).unwrap();
+    let build_c = run_cairnc(
+        dir.path(),
+        &[
+            "build",
+            "base.ca",
+            "app.ca",
+            "--contract",
+            "base_spec.ca",
+            "--out",
+            "out_c",
+            "--emit-all",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+    );
+    assert_ok(&build_c, "multi-unit contract with impl-only const");
+
+    // Case D: impl violates injected contract rule -> exit code 4.
+    let viol = run_cairnc(
+        dir.path(),
+        &["verify", "impl_violate.ca", "--contract", "spec.ca"],
+    );
+    assert_eq!(
+        viol.status.code(),
+        Some(4),
+        "expected exit 4 on injected rule violation:\n{}",
+        combined(&viol)
+    );
+
+    // Cases E & F: mismatched value or type -> CONTRACT MISMATCH.
+    for file in ["impl_bad_val.ca", "impl_bad_ty.ca"] {
+        let out = run_cairnc(dir.path(), &["verify", file, "--contract", "spec.ca"]);
+        assert!(!out.status.success(), "{file} must fail");
+        let text = combined(&out);
+        assert!(text.contains("CONTRACT MISMATCH"), "{file}: {text}");
+    }
+}
+
+#[test]
+fn module_consts_diagnostics_fail_closed_with_line_col() {
+    let check_src = |units: Vec<&str>| -> Result<(), String> {
+        let parsed = units
+            .into_iter()
+            .map(|s| parse_unit(s).expect("parse fixture"))
+            .collect();
+        check_program(parsed).map(|_| ())
+    };
+
+    for (label, src, needles) in [
+        (
+            "duplicate",
+            "unit d v1\nconst A: i32 = 1;\nconst A: i32 = 2;\n",
+            vec!["3:", "duplicate const `A`"],
+        ),
+        (
+            "dotted_name",
+            "unit d v1\nconst a.b: i32 = 1;\n",
+            vec!["2:", "invalid const name `a.b`"],
+        ),
+        (
+            "builtin_i64",
+            "unit d v1\nconst i64: i32 = 1;\n",
+            vec!["2:", "collides with built-in"],
+        ),
+        (
+            "builtin_true",
+            "unit d v1\nconst true: bool = false;\n",
+            vec!["2:", "collides with built-in"],
+        ),
+        (
+            "variant_collision",
+            "unit d v1\ntype E = Ok | Err\nconst Ok: i32 = 1;\n",
+            vec!["3:", "collides with enum variant"],
+        ),
+        (
+            "struct_const",
+            "unit d v1\ntype P = { x: i32 }\nconst C: P = 1;\n",
+            vec!["3:", "cannot have struct type"],
+        ),
+        (
+            "decl_type_mismatch",
+            "unit d v1\nconst X: i32 = true;\n",
+            vec!["2:", "declared `I32`, got `Bool`"],
+        ),
+        (
+            "binary_type_mismatch",
+            "unit d v1\nconst X: i32 = 1 + 2i64;\n",
+            vec!["2:", "type mismatch"],
+        ),
+        (
+            "self_cycle",
+            "unit d v1\nconst A: i32 = A;\n",
+            vec!["2:", "cyclic const definition: A -> A"],
+        ),
+        (
+            "mutual_cycle",
+            "unit d v1\nconst A: i32 = B;\nconst B: i32 = A;\n",
+            vec!["2:", "cyclic const definition: A -> B -> A"],
+        ),
+        (
+            "non_const_op_call",
+            "unit d v1\nop f() -> i32 budget auto { return 1; }\nconst X: i32 = f();\n",
+            vec!["3:", "non-const", "f"],
+        ),
+        (
+            "non_const_if_expr",
+            "unit d v1\nconst X: i32 = if true { 1 } else { 2 };\n",
+            vec!["2:", "non-const `if`"],
+        ),
+        (
+            "non_const_match_expr",
+            "unit d v1\ntype E = A | B\nconst X: i32 = match E.A { E.A => 1, E.B => 2 };\n",
+            vec!["3:", "non-const `match`"],
+        ),
+        (
+            "non_const_struct_lit",
+            "unit d v1\ntype P = { x: i32 }\nconst X: i32 = P { x: 1 };\n",
+            vec!["3:", "struct lit `P`"],
+        ),
+        (
+            "unknown_ident",
+            "unit d v1\nconst X: i32 = NOPE;\n",
+            vec!["2:", "unknown or non-const `NOPE`"],
+        ),
+    ] {
+        let err = check_src(vec![src]).expect_err(&format!("{label} must fail"));
+        for needle in needles {
+            assert!(err.contains(needle), "{label}: missing {needle:?} in {err}");
+        }
+        assert!(
+            !err.contains("__cairn_if") && !err.contains("__cairn_match"),
+            "{label}: leaked internal intrinsic name: {err}"
+        );
+    }
+
+    // Ambiguous cross-unit const fails with candidate unit names; qualified succeeds.
+    let ua = "unit ua v1\nconst SHARED: i32 = 1;\n";
+    let ub = "unit ub v1\nconst SHARED: i32 = 2;\n";
+    let uc_ambig = "unit uc v1\nuses ua, ub\nop f() -> i32 budget auto { return SHARED; }\n";
+    let ambig_err = check_src(vec![ua, ub, uc_ambig]).expect_err("ambiguous const must fail");
+    assert!(
+        ambig_err.contains("3:")
+            && ambig_err.contains("ambiguous const `SHARED`")
+            && ambig_err.contains("ua")
+            && ambig_err.contains("ub"),
+        "unexpected ambiguous err: {ambig_err}"
+    );
+    let uc_qual = "unit uc v1\nuses ua, ub\nop f() -> i32 budget auto rule when true => out == 3 { return ua.SHARED + ub.SHARED; }\n";
+    check_src(vec![ua, ub, uc_qual]).expect("qualified cross-unit consts must succeed");
+
+    // Non-visible transitive const is rejected.
+    let ta = "unit ta v1\nconst ONLY_A: i32 = 9;\n";
+    let tb = "unit tb v1\nuses ta\n";
+    let tc = "unit tc v1\nuses tb\nop f() -> i32 budget auto { return ta.ONLY_A; }\n";
+    let trans_err = check_src(vec![ta, tb, tc]).expect_err("transitive const must fail");
+    assert!(
+        trans_err.contains("unknown") && trans_err.contains("ta"),
+        "unexpected transitive err: {trans_err}"
+    );
+
+    // Cross-unit nominal enum shadowing soundness: `main.E` shadows `other.E`.
+    let other = "unit other v1\ntype E = X | Y\nconst C: E = E.X;\n";
+    let main_u = "unit main v1\nuses other\ntype E = P | Q\nop f() -> E budget auto { return other.C; }\n";
+    let nom_err = check_src(vec![other, main_u]).expect_err("nominal enum shadowing must fail");
+    assert!(
+        nom_err.contains("4:") && nom_err.contains("not visible"),
+        "unexpected nominal enum err: {nom_err}"
+    );
+}
