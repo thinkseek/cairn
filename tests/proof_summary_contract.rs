@@ -1209,3 +1209,75 @@ fn in_tree_proof_summary_multi_dir_and_fail_closed() {
     assert_eq!(json_str_vec(&jself, "units"), vec!["cairn.kernel"]);
     assert_eq!(jself.get("ops_count").and_then(Json::as_u64), Some(3));
 }
+
+#[test]
+fn proof_summary_manifest_contract_and_mutually_exclusive_flags() {
+    let tmp = TempDir::new("summary_manifest");
+    let root = tmp.path();
+    let spec_dir = root.join("spec");
+    let out_tmp = root.join("tmp_out");
+    fs::create_dir_all(&spec_dir).unwrap();
+    fs::write(
+        spec_dir.join("ok.ca"),
+        "unit msum v1\nop id(x: bool) -> bool budget auto rule when true => out == x { return x; }\n",
+    )
+    .unwrap();
+    let b = run_cairnc(
+        &spec_dir,
+        &[
+            "build",
+            "ok.ca",
+            "--out",
+            out_tmp.to_str().unwrap(),
+            "--emit-rust",
+            "--fast",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(b.status.code(), Some(0), "stderr={}", stderr_str(&b));
+    fs::copy(out_tmp.join("cairn.proof.json"), spec_dir.join("ok.proof.json")).unwrap();
+    fs::copy(out_tmp.join("cairn_verified.rs"), root.join("ok_verified.rs")).unwrap();
+    fs::remove_dir_all(&out_tmp).unwrap();
+
+    fs::write(
+        root.join("cairn.manifest.json"),
+        r#"{"schema":"cairn.manifest.v1","entries":[{"name":"ok","proof":"spec/ok.proof.json","source_root":"spec","rust":"ok_verified.rs","strict_targets":true}]}"#,
+    )
+    .unwrap();
+
+    let sum_json = run_cairnc(
+        root,
+        &["proof", "summary", "--manifest", "cairn.manifest.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(sum_json.status.code(), Some(0), "stderr={}", stderr_str(&sum_json));
+    let j = parse_json(stdout_str(&sum_json).trim()).unwrap();
+    assert_eq!(j.get("schema").and_then(Json::as_str), Some("cairn.manifest.v1"));
+    assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(j.get("total").and_then(Json::as_u64), Some(1));
+    assert_eq!(j.get("verified").and_then(Json::as_u64), Some(1));
+    assert_eq!(j.get("verified_cases").and_then(Json::as_u64), Some(2));
+
+    let sum_human = run_cairnc(
+        root,
+        &["proof", "summary", "--manifest", "cairn.manifest.json"],
+        None,
+        None,
+    );
+    assert_eq!(sum_human.status.code(), Some(0));
+    let h = stdout_str(&sum_human);
+    assert!(h.contains("cairnc proof summary: VALID") && h.contains("[OK] ok"), "{h}");
+
+    // Mutually exclusive flag combinations must fail with exit 2.
+    for bad_args in [
+        &["proof", "summary", "--manifest", "cairn.manifest.json", "--out", "out"][..],
+        &["proof", "verify", "--manifest", "cairn.manifest.json", "--rust", "ok_verified.rs"][..],
+        &["proof", "verify", "spec/ok.proof.json", "--manifest", "cairn.manifest.json"][..],
+    ] {
+        let res = run_cairnc(root, bad_args, None, None);
+        assert_eq!(res.status.code(), Some(2), "args={bad_args:?} stderr={}", stderr_str(&res));
+    }
+}

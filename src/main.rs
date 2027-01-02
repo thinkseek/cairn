@@ -3,8 +3,8 @@
 //!   cairnc check <file.ca...> [--json]
 //!   cairnc build <file.ca...> --out <dir> [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--json]
 //!   cairnc verify <file.ca...> [--out <dir>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
-//!   cairnc proof verify <cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
-//!   cairnc proof summary <cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] [--require-real-externs] [--json]
+//!   cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]
+//!   cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]
 //!   cairnc proof diff <old.proof.json> <new.proof.json> [--json]
 //!   cairnc self-verify [--json]
 //!   cairnc --help | -h
@@ -24,8 +24,9 @@ use cairn::ir::emit_canonical_ir;
 use cairn::json::Json;
 use cairn::parser::parse_contract_unit;
 use cairn::proof::{
-    PROOF_SCHEMA, ProofStatus, ProofSummary, TargetArtifactOverrides, parse_proof, protocols_json,
-    summarize_proof_with_targets, verify_proof_with_targets_chain, verify_self_bootstrap,
+    ManifestVerifyReport, PROOF_SCHEMA, ProofStatus, ProofSummary, TargetArtifactOverrides,
+    parse_proof, protocols_json, summarize_proof_with_options, verify_manifest,
+    verify_proof_with_options, verify_self_bootstrap,
 };
 use cairn::sha256::sha256_hex;
 use cairn::smt::{
@@ -163,6 +164,7 @@ pub enum Command {
         targets: Option<TargetArtifactOverrides>,
         proof_sha256: Option<String>,
         require_real_externs: bool,
+        strict_targets: bool,
         json: bool,
     },
     ProofSummary {
@@ -171,6 +173,14 @@ pub enum Command {
         source_root: PathBuf,
         targets: Option<TargetArtifactOverrides>,
         require_real_externs: bool,
+        strict_targets: bool,
+        json: bool,
+    },
+    ProofManifest {
+        summary: bool,
+        manifest_path: PathBuf,
+        require_real_externs: bool,
+        strict_targets: bool,
         json: bool,
     },
     SelfVerify {
@@ -189,8 +199,10 @@ impl Command {
             Self::Build { .. } => "build",
             Self::Verify { .. } => "verify",
             Self::ProofDiff { .. } => "proof diff",
-            Self::ProofVerify { .. } => "proof verify",
-            Self::ProofSummary { .. } => "proof summary",
+            Self::ProofVerify { .. }
+            | Self::ProofManifest { summary: false, .. } => "proof verify",
+            Self::ProofSummary { .. }
+            | Self::ProofManifest { summary: true, .. } => "proof summary",
             Self::SelfVerify { .. } => "self-verify",
             Self::Help { .. } => "help",
         }
@@ -205,6 +217,7 @@ impl Command {
             | Self::ProofDiff { json, .. }
             | Self::ProofVerify { json, .. }
             | Self::ProofSummary { json, .. }
+            | Self::ProofManifest { json, .. }
             | Self::SelfVerify { json }
             | Self::Help { json } => *json,
         }
@@ -404,6 +417,38 @@ enum ExecOutcome {
     Lint(Vec<LintWarning>),
     ProofDiff(ProofDiffReport),
     ProofSummary(ProofSummary),
+    ProofManifest {
+        report: ManifestVerifyReport,
+        summary: bool,
+    },
+}
+
+fn format_manifest_report_human(report: &ManifestVerifyReport, summary: bool) -> String {
+    let tag = if summary {
+        "cairnc proof summary"
+    } else {
+        "cairnc proof"
+    };
+    let status = if report.ok { "VALID" } else { "FAILED" };
+    let mut out = format!(
+        "{tag}: {status} (schema={}, verified={}/{}, failed={}, cases={})",
+        report.schema, report.verified, report.total, report.failed, report.verified_cases
+    );
+    if summary || !report.ok {
+        for r in &report.results {
+            let mark = if r.ok { "OK" } else { "FAIL" };
+            let ir = r
+                .ir_sha256
+                .as_deref()
+                .map(|s| if s.len() > 12 { &s[..12] } else { s })
+                .unwrap_or("none");
+            out.push_str(&format!(
+                "\n  [{mark}] {} ({}, ir={}): {}",
+                r.name, r.status, ir, r.message
+            ));
+        }
+    }
+    out
 }
 
 fn protocol_status(protocols: &[ProtocolProofRecord]) -> String {
@@ -503,6 +548,20 @@ fn main() -> ExitCode {
                         ExitStatus::Drift.to_exit_code()
                     }
                 }
+                Ok(ExecOutcome::ProofManifest { report, summary }) => {
+                    if json {
+                        println!("{}", report.to_json());
+                    } else if report.ok {
+                        println!("{}", format_manifest_report_human(&report, summary));
+                    } else {
+                        eprintln!("{}", format_manifest_report_human(&report, summary));
+                    }
+                    if report.ok {
+                        ExitStatus::Ok.to_exit_code()
+                    } else {
+                        ExitStatus::Drift.to_exit_code()
+                    }
+                }
                 Err(err) => {
                     emit_error(name, &err, json);
                     err.exit_status().to_exit_code()
@@ -541,6 +600,7 @@ fn is_value_flag(arg: &str) -> bool {
             | "--py"
             | "--header"
             | "--release-ll"
+            | "--manifest"
     )
 }
 
@@ -868,9 +928,11 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
         )));
     };
     i += 1;
-    let (mut proof_path, mut out_dir, mut source_root) = (None, None, None);
+    let (mut proof_path, mut out_dir, mut source_root, mut manifest_path) =
+        (None, None, None, None);
     let mut targets = TargetArtifactOverrides::default();
     let mut require_real_externs = false;
+    let mut strict_targets = false;
     let mut proof_sha256 = None;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -893,6 +955,14 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
             proof_sha256 = Some(pin.to_ascii_lowercase());
         } else if arg == "--require-real-externs" {
             require_real_externs = true;
+        } else if arg == "--strict-targets" {
+            strict_targets = true;
+        } else if let Some(v) = take_or_eq(args, &mut i, "--manifest", "a manifest file path")? {
+            if manifest_path.is_some() {
+                return Err(CliError::usage("duplicate --manifest flag"));
+            }
+            validate_safe_path(&v, "--manifest").map_err(CliError::usage)?;
+            manifest_path = Some(v);
         } else if let Some(v) = take_or_eq(args, &mut i, "--out", "a directory path")? {
             validate_safe_path(&v, "--out").map_err(CliError::usage)?;
             out_dir = Some(v);
@@ -913,6 +983,25 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
             )));
         }
         i += 1;
+    }
+    if let Some(manifest_path) = manifest_path {
+        if proof_path.is_some()
+            || out_dir.is_some()
+            || source_root.is_some()
+            || !targets.is_empty()
+            || proof_sha256.is_some()
+        {
+            return Err(CliError::usage(
+                "--manifest cannot be combined with a positional proof path, --out, --source-root, --proof-sha256, or explicit target flags",
+            ));
+        }
+        return Ok(Command::ProofManifest {
+            summary: subcmd == "summary",
+            manifest_path,
+            require_real_externs,
+            strict_targets,
+            json,
+        });
     }
     let proof_path = proof_path
         .ok_or_else(|| CliError::usage(format!("missing proof file path\n{}", usage())))?;
@@ -941,6 +1030,7 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
             source_root,
             targets,
             require_real_externs,
+            strict_targets,
             json,
         });
     }
@@ -957,6 +1047,7 @@ fn parse_proof_args(args: &[String], mut json: bool) -> Result<Command, CliError
         targets,
         proof_sha256,
         require_real_externs,
+        strict_targets,
         json,
     })
 }
@@ -1883,6 +1974,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             targets,
             proof_sha256,
             require_real_externs,
+            strict_targets,
             ..
         } => {
             let policy = if require_real_externs {
@@ -1890,13 +1982,14 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             } else {
                 ExternPolicy::AllowStubs
             };
-            let (status, chain) = verify_proof_with_targets_chain(
+            let (status, chain) = verify_proof_with_options(
                 &proof_path,
                 out_dir.as_deref(),
                 &source_root,
                 policy,
                 proof_sha256.as_deref(),
                 targets.as_ref(),
+                strict_targets,
             )
             .map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
             let (cases, ir) = classify_proof_status(status)?;
@@ -1916,6 +2009,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             source_root,
             targets,
             require_real_externs,
+            strict_targets,
             ..
         } => {
             let policy = if require_real_externs {
@@ -1923,13 +2017,25 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
             } else {
                 ExternPolicy::AllowStubs
             };
-            Ok(ExecOutcome::ProofSummary(summarize_proof_with_targets(
+            Ok(ExecOutcome::ProofSummary(summarize_proof_with_options(
                 &proof_path,
                 out_dir.as_deref(),
                 &source_root,
                 policy,
                 targets.as_ref(),
+                strict_targets,
             )))
+        }
+        Command::ProofManifest {
+            summary,
+            manifest_path,
+            require_real_externs,
+            strict_targets,
+            ..
+        } => {
+            let report = verify_manifest(&manifest_path, require_real_externs, strict_targets)
+                .map_err(|e| CliError::new(CliErrorKind::Proof, e))?;
+            Ok(ExecOutcome::ProofManifest { report, summary })
         }
         Command::SelfVerify { .. } => {
             let report = verify_self_bootstrap(Path::new("spec/intent"))
@@ -1961,7 +2067,7 @@ fn execute(cmd: Command) -> Result<ExecOutcome, CliError> {
 }
 
 pub fn usage() -> String {
-    "usage:\n  cairnc lint [<file.ca...> | --contract <file.ca>] [--contract <file.ca>] [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc proof verify <cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]\n  cairnc proof summary <cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] [--require-real-externs] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h | --version | -V".to_string()
+    "usage:\n  cairnc lint [<file.ca...> | --contract <file.ca>] [--contract <file.ca>] [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]\n  cairnc check <file.ca...> [--contract <file.ca>] [--json]\n  cairnc build <file.ca...> --out <dir> [--contract <file.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>] [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc verify <file.ca...> [--out <dir>] [--contract <file.ca>] [--only-op <op|unit.op>] [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>] [--require-total-rules] [--require-strong-contracts] [--json]\n  cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>] [--header <file>] [--release-ll <file>]] [--source-root <dir>] | --manifest <file>) [--require-real-externs] [--strict-targets] [--json]\n  cairnc proof diff <old.proof.json> <new.proof.json> [--json]\n  cairnc self-verify [--json]\n  cairnc --help | -h | --version | -V".to_string()
 }
 
 #[cfg(test)]
@@ -2134,6 +2240,7 @@ mod tests {
                 source_root: "src_root".into(),
                 targets: None,
                 require_real_externs: false,
+                strict_targets: false,
                 json: true
             }
         );
@@ -2154,6 +2261,7 @@ mod tests {
                 source_root: ".".into(),
                 targets: None,
                 require_real_externs: true,
+                strict_targets: false,
                 json: false
             }
         );
@@ -2173,6 +2281,7 @@ mod tests {
                 "--header",
                 "inc/cairn.h",
                 "--release-ll=ll/cairn.release.ll",
+                "--strict-targets",
                 "--json"
             ]))
             .unwrap(),
@@ -2190,7 +2299,42 @@ mod tests {
                     release_ll: Some("ll/cairn.release.ll".into()),
                 }),
                 require_real_externs: false,
+                strict_targets: true,
                 json: true
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "proof",
+                "verify",
+                "--manifest",
+                "cairn.manifest.json",
+                "--require-real-externs",
+                "--strict-targets",
+                "--json"
+            ]))
+            .unwrap(),
+            Command::ProofManifest {
+                summary: false,
+                manifest_path: "cairn.manifest.json".into(),
+                require_real_externs: true,
+                strict_targets: true,
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "proof",
+                "summary",
+                "--manifest=cairn.manifest.json"
+            ]))
+            .unwrap(),
+            Command::ProofManifest {
+                summary: true,
+                manifest_path: "cairn.manifest.json".into(),
+                require_real_externs: false,
+                strict_targets: false,
+                json: false,
             }
         );
         for flag in [
@@ -2200,6 +2344,8 @@ mod tests {
             "--py",
             "--header",
             "--release-ll",
+            "--manifest",
+            "--strict-targets",
         ] {
             assert!(usage().contains(flag), "missing {flag} in usage()");
         }
@@ -2240,6 +2386,7 @@ mod tests {
                 source_root: "src_root".into(),
                 targets: None,
                 require_real_externs: true,
+                strict_targets: false,
                 json: true
             }
         );
@@ -2257,6 +2404,7 @@ mod tests {
                 source_root: ".".into(),
                 targets: None,
                 require_real_externs: false,
+                strict_targets: false,
                 json: true
             }
         );
@@ -2268,6 +2416,7 @@ mod tests {
                 source_root: ".".into(),
                 targets: None,
                 require_real_externs: false,
+                strict_targets: false,
                 json: false
             }
         );
@@ -2292,6 +2441,7 @@ mod tests {
                     ..TargetArtifactOverrides::default()
                 }),
                 require_real_externs: false,
+                strict_targets: false,
                 json: true
             }
         );

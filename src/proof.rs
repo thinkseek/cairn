@@ -27,6 +27,7 @@ use crate::verify::nofollow_nonblock_flags;
 
 pub const PROOF_SCHEMA: &str = "cairn.proof.v1";
 pub const PROOF_SUMMARY_SCHEMA: &str = "cairn.proof-summary.v1";
+pub const PROOF_MANIFEST_SCHEMA: &str = "cairn.manifest.v1";
 const VALID_BACKENDS: [&str; 4] = [
     "clang-llvm",
     "zig-cc-llvm",
@@ -172,7 +173,7 @@ impl TargetArtifactOverrides {
 #[derive(Clone, Copy)]
 enum ArtifactScope<'a> {
     OutDir(&'a Path),
-    InTree(&'a TargetArtifactOverrides),
+    InTree(&'a TargetArtifactOverrides, bool),
 }
 
 impl<'a> ArtifactScope<'a> {
@@ -183,7 +184,7 @@ impl<'a> ArtifactScope<'a> {
     ) -> Option<PathBuf> {
         match self {
             Self::OutDir(dir) => Some(dir.join(default_name)),
-            Self::InTree(targets) => override_path(targets).clone(),
+            Self::InTree(targets, _) => override_path(targets).clone(),
         }
     }
 }
@@ -894,6 +895,26 @@ pub fn verify_proof_with_targets_chain(
     proof_sha256: Option<&str>,
     targets: Option<&TargetArtifactOverrides>,
 ) -> Result<(ProofStatus, Option<ProofChain>), String> {
+    verify_proof_with_options(
+        proof_path,
+        out_dir,
+        source_root,
+        policy,
+        proof_sha256,
+        targets,
+        false,
+    )
+}
+
+pub fn verify_proof_with_options(
+    proof_path: &Path,
+    out_dir: Option<&Path>,
+    source_root: &Path,
+    policy: ExternPolicy,
+    proof_sha256: Option<&str>,
+    targets: Option<&TargetArtifactOverrides>,
+    strict_targets: bool,
+) -> Result<(ProofStatus, Option<ProofChain>), String> {
     verify_proof_inner(
         proof_path,
         out_dir,
@@ -901,6 +922,7 @@ pub fn verify_proof_with_targets_chain(
         policy,
         proof_sha256,
         targets,
+        strict_targets,
     )
     .map(|(status, chain, _)| (status, chain))
 }
@@ -912,10 +934,11 @@ fn verify_proof_inner(
     policy: ExternPolicy,
     trusted_sha256: Option<&str>,
     targets: Option<&TargetArtifactOverrides>,
+    strict_targets: bool,
 ) -> Result<(ProofStatus, Option<ProofChain>, Option<ResolvedProgram>), String> {
     let scope = match (out_dir, targets.filter(|t| !t.is_empty())) {
         (Some(dir), None) => ArtifactScope::OutDir(dir),
-        (None, Some(overrides)) => ArtifactScope::InTree(overrides),
+        (None, Some(overrides)) => ArtifactScope::InTree(overrides, strict_targets),
         (Some(_), Some(_)) => {
             return Ok((
                 ProofStatus::Malformed {
@@ -1791,7 +1814,8 @@ fn verify_chain(
                 }
             }
         }
-        ArtifactScope::InTree(targets) => {
+        ArtifactScope::InTree(targets, strict_targets) => {
+            let mut missing_strict = Vec::new();
             for (flag, path, expected, label) in [
                 ("--rust", &targets.rust, &chain.rust_sha256, "rust"),
                 ("--go", &targets.go, &chain.go_sha256, "go"),
@@ -1805,6 +1829,17 @@ fn verify_chain(
                         ),
                     });
                 }
+                if strict_targets && expected.is_some() && path.is_none() {
+                    missing_strict.push(flag);
+                }
+            }
+            if !missing_strict.is_empty() {
+                return Ok(ProofStatus::Malformed {
+                    reason: format!(
+                        "strict target check failed: proof seals emitted target(s) missing explicit flag(s): {}",
+                        missing_strict.join(", ")
+                    ),
+                });
             }
         }
     }
@@ -1987,7 +2022,7 @@ fn verify_chain(
     let require_real_chain = chain.extern_policy == Some(ExternPolicy::RequireReal);
     let (fallback_base, base_desc) = match scope {
         ArtifactScope::OutDir(out_dir) => (out_dir, "out dir"),
-        ArtifactScope::InTree(_) => (
+        ArtifactScope::InTree(_, _) => (
             proof_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -2531,11 +2566,29 @@ pub fn summarize_proof_with_targets(
     policy: ExternPolicy,
     targets: Option<&TargetArtifactOverrides>,
 ) -> ProofSummary {
-    let (verification, chain, prog) =
-        match verify_proof_inner(proof_path, out_dir, source_root, policy, None, targets) {
-            Ok((status, chain, prog)) => (Ok(status), chain, prog),
-            Err(e) => (Err(e), None, None),
-        };
+    summarize_proof_with_options(proof_path, out_dir, source_root, policy, targets, false)
+}
+
+pub fn summarize_proof_with_options(
+    proof_path: &Path,
+    out_dir: Option<&Path>,
+    source_root: &Path,
+    policy: ExternPolicy,
+    targets: Option<&TargetArtifactOverrides>,
+    strict_targets: bool,
+) -> ProofSummary {
+    let (verification, chain, prog) = match verify_proof_inner(
+        proof_path,
+        out_dir,
+        source_root,
+        policy,
+        None,
+        targets,
+        strict_targets,
+    ) {
+        Ok((status, chain, prog)) => (Ok(status), chain, prog),
+        Err(e) => (Err(e), None, None),
+    };
     let (units, ops_count, exhaustive_ops, representative_ops) =
         prog.as_ref().map(summarize_program).unwrap_or_default();
 
@@ -2620,4 +2673,343 @@ pub fn summarize_proof_with_targets(
         error_field,
         error_message,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestEntry {
+    pub name: String,
+    pub proof: PathBuf,
+    pub source_root: PathBuf,
+    pub targets: TargetArtifactOverrides,
+    pub proof_sha256: Option<String>,
+    pub require_real_externs: bool,
+    pub strict_targets: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofManifest {
+    pub entries: Vec<ManifestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestEntryResult {
+    pub name: String,
+    pub ok: bool,
+    pub status: String,
+    pub verified_cases: Option<u64>,
+    pub ir_sha256: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestVerifyReport {
+    pub schema: &'static str,
+    pub ok: bool,
+    pub total: usize,
+    pub verified: usize,
+    pub failed: usize,
+    pub verified_cases: u64,
+    pub results: Vec<ManifestEntryResult>,
+}
+
+fn jnum(n: u64) -> Json {
+    Json::Number(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+impl ManifestVerifyReport {
+    pub fn to_json(&self) -> String {
+        let rows = self
+            .results
+            .iter()
+            .map(|r| {
+                let mut fields = vec![
+                    ("name".to_owned(), Json::String(r.name.clone())),
+                    ("ok".to_owned(), Json::Bool(r.ok)),
+                    ("status".to_owned(), Json::String(r.status.clone())),
+                ];
+                if let Some(cases) = r.verified_cases {
+                    fields.push(("verified_cases".to_owned(), jnum(cases)));
+                }
+                if let Some(ir) = &r.ir_sha256 {
+                    fields.push(("ir_sha256".to_owned(), Json::String(ir.clone())));
+                }
+                fields.push(("message".to_owned(), Json::String(r.message.clone())));
+                Json::Object(fields)
+            })
+            .collect();
+        Json::Object(vec![
+            ("schema".to_owned(), Json::String(self.schema.to_owned())),
+            ("ok".to_owned(), Json::Bool(self.ok)),
+            ("total".to_owned(), jnum(self.total as u64)),
+            ("verified".to_owned(), jnum(self.verified as u64)),
+            ("failed".to_owned(), jnum(self.failed as u64)),
+            ("verified_cases".to_owned(), jnum(self.verified_cases)),
+            ("results".to_owned(), Json::Array(rows)),
+        ])
+        .to_json()
+    }
+}
+
+fn resolve_manifest_path(
+    base_dir: &Path,
+    canon_base: &Path,
+    raw: &str,
+    ctx: &str,
+    allow_dot: bool,
+) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err(format!("manifest {ctx} path must not be empty"));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => normalized.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("unsafe manifest {ctx} path `{raw}`: escapes manifest dir"));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return allow_dot
+            .then(|| base_dir.to_path_buf())
+            .ok_or_else(|| format!("invalid manifest {ctx} path `{raw}`: must name a file"));
+    }
+    let full = base_dir.join(&normalized);
+    match fs::symlink_metadata(&full) {
+        Ok(meta) => {
+            if !allow_dot && meta.file_type().is_symlink() {
+                return Err(format!("manifest {ctx} path `{raw}` refuses symlink"));
+            }
+            let canon = fs::canonicalize(&full)
+                .map_err(|e| format!("resolve manifest {ctx} path `{raw}`: {e}"))?;
+            if !canon.starts_with(canon_base) {
+                return Err(format!("manifest {ctx} path `{raw}` escapes manifest dir"));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut probe = full.parent();
+            while let Some(dir) = probe {
+                if let Ok(canon) = fs::canonicalize(dir) {
+                    if !canon.starts_with(canon_base) {
+                        return Err(format!("manifest {ctx} path `{raw}` escapes manifest dir"));
+                    }
+                    break;
+                }
+                probe = dir.parent();
+            }
+        }
+        Err(e) => return Err(format!("inspect manifest {ctx} path `{raw}`: {e}")),
+    }
+    Ok(full)
+}
+
+fn manifest_opt_str(obj: &Json, key: &str, ctx: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Json::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(format!("manifest {ctx} `{key}` must be a non-empty string")),
+    }
+}
+
+fn manifest_opt_bool(obj: &Json, key: &str, ctx: &str) -> Result<bool, String> {
+    match obj.get(key) {
+        None => Ok(false),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("manifest {ctx} `{key}` must be a boolean")),
+    }
+}
+
+const MANIFEST_ENTRY_KEYS: &[&str] = &[
+    "name",
+    "proof",
+    "source_root",
+    "rust",
+    "go",
+    "ts",
+    "py",
+    "header",
+    "release_ll",
+    "proof_sha256",
+    "require_real_externs",
+    "strict_targets",
+];
+
+pub fn parse_manifest(text: &str, manifest_path: &Path) -> Result<ProofManifest, String> {
+    let root = parse_json(text).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    if !matches!(root, Json::Object(_)) {
+        return Err("manifest root must be a JSON object".to_owned());
+    }
+    let schema = req_str(&root, "schema", "manifest `schema`")?;
+    if schema != PROOF_MANIFEST_SCHEMA {
+        return Err(format!("unsupported manifest schema `{schema}`"));
+    }
+    let Some(Json::Array(raw_entries)) = root.get("entries") else {
+        return Err("manifest missing array field `entries`".to_owned());
+    };
+    if raw_entries.is_empty() {
+        return Err("manifest `entries` must not be empty".to_owned());
+    }
+    let base_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_base = fs::canonicalize(base_dir)
+        .map_err(|e| format!("resolve manifest dir `{}`: {e}", base_dir.display()))?;
+    let mut seen_names = BTreeSet::new();
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for (idx, item) in raw_entries.iter().enumerate() {
+        let ctx = format!("entry #{idx}");
+        let Json::Object(pairs) = item else {
+            return Err(format!("manifest {ctx} must be a JSON object"));
+        };
+        if let Some((bad, _)) = pairs
+            .iter()
+            .find(|(k, _)| !MANIFEST_ENTRY_KEYS.contains(&k.as_str()))
+        {
+            return Err(format!("manifest {ctx} has unknown field `{bad}`"));
+        }
+        let name = req_str(item, "name", &format!("manifest {ctx} `name`"))?;
+        if !seen_names.insert(name.clone()) {
+            return Err(format!("duplicate manifest entry name `{name}`"));
+        }
+        let proof_raw = req_str(item, "proof", &format!("manifest `{name}` `proof`"))?;
+        let proof = resolve_manifest_path(base_dir, &canon_base, &proof_raw, "proof", false)?;
+        let sr = manifest_opt_str(item, "source_root", &name)?.unwrap_or_else(|| ".".to_owned());
+        let source_root = resolve_manifest_path(base_dir, &canon_base, &sr, "source_root", true)?;
+        let resolve_opt = |key: &str| -> Result<Option<PathBuf>, String> {
+            manifest_opt_str(item, key, &name)?
+                .map(|raw| resolve_manifest_path(base_dir, &canon_base, &raw, key, false))
+                .transpose()
+        };
+        let targets = TargetArtifactOverrides {
+            rust: resolve_opt("rust")?,
+            go: resolve_opt("go")?,
+            ts: resolve_opt("ts")?,
+            py: resolve_opt("py")?,
+            header: resolve_opt("header")?,
+            release_ll: resolve_opt("release_ll")?,
+        };
+        if targets.is_empty() {
+            return Err(format!("manifest entry `{name}` needs at least one target artifact"));
+        }
+        let proof_sha256 = manifest_opt_str(item, "proof_sha256", &name)?
+            .map(|pin| {
+                if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("manifest `{name}` invalid `proof_sha256`"));
+                }
+                Ok(pin.to_ascii_lowercase())
+            })
+            .transpose()?;
+        entries.push(ManifestEntry {
+            require_real_externs: manifest_opt_bool(item, "require_real_externs", &name)?,
+            strict_targets: manifest_opt_bool(item, "strict_targets", &name)?,
+            name,
+            proof,
+            source_root,
+            targets,
+            proof_sha256,
+        });
+    }
+    Ok(ProofManifest { entries })
+}
+
+fn manifest_entry_result(
+    name: String,
+    res: Result<(ProofStatus, Option<ProofChain>), String>,
+) -> ManifestEntryResult {
+    match res {
+        Ok((ProofStatus::Valid { verified_cases, canonical_ir_sha256 }, _)) => ManifestEntryResult {
+            name,
+            ok: true,
+            status: "valid".to_owned(),
+            verified_cases: Some(verified_cases),
+            ir_sha256: Some(canonical_ir_sha256),
+            message: format!("valid ({verified_cases} cases)"),
+        },
+        Ok((st, chain)) => {
+            let status = match &st {
+                ProofStatus::MissingArtifact { .. } => "missing_artifact",
+                ProofStatus::DigestMismatch { .. } => "digest_mismatch",
+                ProofStatus::Malformed { .. } => "malformed",
+                ProofStatus::Valid { .. } => unreachable!(),
+            };
+            ManifestEntryResult {
+                name,
+                ok: false,
+                status: status.to_owned(),
+                verified_cases: chain.as_ref().map(|c| c.verified_cases),
+                ir_sha256: chain.map(|c| c.canonical_ir_sha256),
+                message: format_proof_status_error(st, "proof"),
+            }
+        }
+        Err(message) => ManifestEntryResult {
+            name,
+            ok: false,
+            status: "error".to_owned(),
+            verified_cases: None,
+            ir_sha256: None,
+            message,
+        },
+    }
+}
+
+pub fn verify_manifest(
+    manifest_path: &Path,
+    require_real_externs: bool,
+    strict_targets: bool,
+) -> Result<ManifestVerifyReport, String> {
+    let bytes = match read_regular_bytes(manifest_path, MAX_PROOF_INPUT_BYTES)? {
+        Ok(b) => b,
+        Err(status) => return Err(format_proof_status_error(status, "manifest")),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("manifest `{}` is not valid UTF-8: {e}", manifest_path.display()))?;
+    let manifest = parse_manifest(&text, manifest_path)?;
+    let mut results: Vec<ManifestEntryResult> = std::thread::scope(|scope| {
+        let handles: Vec<_> = manifest
+            .entries
+            .iter()
+            .map(|entry| {
+                scope.spawn(move || {
+                    let policy = if require_real_externs || entry.require_real_externs {
+                        ExternPolicy::RequireReal
+                    } else {
+                        ExternPolicy::AllowStubs
+                    };
+                    let res = verify_proof_with_options(
+                        &entry.proof,
+                        None,
+                        &entry.source_root,
+                        policy,
+                        entry.proof_sha256.as_deref(),
+                        Some(&entry.targets),
+                        strict_targets || entry.strict_targets,
+                    );
+                    manifest_entry_result(entry.name.clone(), res)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("manifest verification worker panicked"))
+            .collect()
+    });
+    results.sort_by(|a, b| a.name.cmp(&b.name));
+    let total = results.len();
+    let verified = results.iter().filter(|r| r.ok).count();
+    let verified_cases = results
+        .iter()
+        .filter(|r| r.ok)
+        .filter_map(|r| r.verified_cases)
+        .fold(0u64, u64::saturating_add);
+    Ok(ManifestVerifyReport {
+        schema: PROOF_MANIFEST_SCHEMA,
+        ok: verified == total,
+        total,
+        verified,
+        failed: total - verified,
+        verified_cases,
+        results,
+    })
 }

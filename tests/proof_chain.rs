@@ -1284,3 +1284,216 @@ op call_pos(x: i32) -> i32
     );
     assert_eq!(missing_ext.status.code(), Some(5));
 }
+
+#[test]
+fn proof_verify_manifest_parallel_and_strict_targets_fail_closed() {
+    let tmp = TempDir::new("manifest_strict");
+    let root = tmp.path();
+    let spec_dir = root.join("spec");
+    let rust_dir = root.join("crates");
+    let web_dir = root.join("web");
+    let py_dir = root.join("py");
+    for d in [&spec_dir, &rust_dir, &web_dir, &py_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let dual_ca = r#"unit dual_k v1
+op check_flag(x: bool) -> bool
+  budget auto
+  rule when x => out == true
+  rule when !x => out == false
+{
+  return x;
+}
+"#;
+    let py_ca = r#"unit py_k v1
+op inc1(x: i32) -> i32
+  budget auto
+  rule when x == 0 => out == 1
+{
+  return x + 1;
+}
+"#;
+    fs::write(spec_dir.join("dual.ca"), dual_ca).unwrap();
+    fs::write(spec_dir.join("pyk.ca"), py_ca).unwrap();
+
+    let out_dual = root.join("tmp_dual");
+    let out_py = root.join("tmp_py");
+    let b1 = run_cairnc(
+        &spec_dir,
+        &[
+            "build",
+            "dual.ca",
+            "--out",
+            out_dual.to_str().unwrap(),
+            "--emit-rust",
+            "--emit-ts",
+            "--fast",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(b1.status.code(), Some(0), "b1 failed: {:?}", b1);
+    let b2 = run_cairnc(
+        &spec_dir,
+        &[
+            "build",
+            "pyk.ca",
+            "--out",
+            out_py.to_str().unwrap(),
+            "--emit-py",
+            "--fast",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(b2.status.code(), Some(0), "b2 failed: {:?}", b2);
+
+    fs::copy(out_dual.join("cairn.proof.json"), spec_dir.join("dual.proof.json")).unwrap();
+    fs::copy(out_dual.join("cairn_verified.rs"), rust_dir.join("dual_verified.rs")).unwrap();
+    fs::copy(out_dual.join("cairn_verified.ts"), web_dir.join("dual_verified.ts")).unwrap();
+    fs::copy(out_py.join("cairn.proof.json"), spec_dir.join("pyk.proof.json")).unwrap();
+    fs::copy(out_py.join("cairn_verified.py"), py_dir.join("pyk_verified.py")).unwrap();
+    fs::remove_dir_all(&out_dual).unwrap();
+    fs::remove_dir_all(&out_py).unwrap();
+
+    // 1. Single proof --strict-targets rejects omitting --rust on a dual Rust+TS proof.
+    let half_strict = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "spec/dual.proof.json",
+            "--source-root",
+            "spec",
+            "--ts",
+            "web/dual_verified.ts",
+            "--strict-targets",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(half_strict.status.code(), Some(5));
+    let half_msg = String::from_utf8_lossy(&half_strict.stdout);
+    assert!(
+        half_msg.contains("strict target check failed") && half_msg.contains("--rust"),
+        "expected strict-targets error naming --rust: {half_msg}"
+    );
+
+    // Passing both --rust and --ts passes --strict-targets.
+    let both_strict = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "spec/dual.proof.json",
+            "--source-root",
+            "spec",
+            "--rust",
+            "crates/dual_verified.rs",
+            "--ts",
+            "web/dual_verified.ts",
+            "--strict-targets",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(both_strict.status.code(), Some(0), "both_strict: {:?}", both_strict);
+
+    // 2. Multi-entry manifest passes in parallel with deterministic name-sorted output.
+    let manifest_json = r#"{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {
+      "name": "z_py",
+      "proof": "spec/pyk.proof.json",
+      "source_root": "spec",
+      "py": "py/pyk_verified.py",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "a_dual",
+      "proof": "spec/dual.proof.json",
+      "source_root": "spec",
+      "rust": "crates/dual_verified.rs",
+      "ts": "web/dual_verified.ts",
+      "strict_targets": true,
+      "require_real_externs": true
+    }
+  ]
+}"#;
+    fs::write(root.join("cairn.manifest.json"), manifest_json).unwrap();
+    let ok_manifest = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "--manifest",
+            "cairn.manifest.json",
+            "--strict-targets",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        ok_manifest.status.code(),
+        Some(0),
+        "manifest ok failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_manifest.stdout),
+        String::from_utf8_lossy(&ok_manifest.stderr)
+    );
+    let rep = parse_json(String::from_utf8_lossy(&ok_manifest.stdout).trim()).unwrap();
+    assert_eq!(rep.get("schema").and_then(Json::as_str), Some("cairn.manifest.v1"));
+    assert_eq!(rep.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(rep.get("total").and_then(Json::as_u64), Some(2));
+    assert_eq!(rep.get("verified").and_then(Json::as_u64), Some(2));
+    assert_eq!(rep.get("failed").and_then(Json::as_u64), Some(0));
+    let rows = rep.get("results").and_then(Json::as_array).unwrap();
+    assert_eq!(rows[0].get("name").and_then(Json::as_str), Some("a_dual"));
+    assert_eq!(rows[1].get("name").and_then(Json::as_str), Some("z_py"));
+
+    // 3. Tampering one target fails closed while still reporting the healthy entry.
+    let orig_py = fs::read(py_dir.join("pyk_verified.py")).unwrap();
+    let mut bad_py = orig_py.clone();
+    bad_py.extend_from_slice(b"\n# tamper\n");
+    fs::write(py_dir.join("pyk_verified.py"), &bad_py).unwrap();
+    let tamper_out = run_cairnc(
+        root,
+        &["proof", "verify", "--manifest", "cairn.manifest.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(tamper_out.status.code(), Some(5));
+    let trep = parse_json(String::from_utf8_lossy(&tamper_out.stdout).trim()).unwrap();
+    assert_eq!(trep.get("ok"), Some(&Json::Bool(false)));
+    assert_eq!(trep.get("verified").and_then(Json::as_u64), Some(1));
+    assert_eq!(trep.get("failed").and_then(Json::as_u64), Some(1));
+    fs::write(py_dir.join("pyk_verified.py"), &orig_py).unwrap();
+
+    // 4. Reject duplicate entry names, path traversal (`..`), and symlink escapes.
+    let dup_manifest = r#"{"schema":"cairn.manifest.v1","entries":[{"name":"same","proof":"spec/pyk.proof.json","source_root":"spec","py":"py/pyk_verified.py"},{"name":"same","proof":"spec/pyk.proof.json","source_root":"spec","py":"py/pyk_verified.py"}]}"#;
+    fs::write(root.join("dup.manifest.json"), dup_manifest).unwrap();
+    let dup_res = run_cairnc(root, &["proof", "verify", "--manifest", "dup.manifest.json"], None, None);
+    assert_eq!(dup_res.status.code(), Some(5));
+
+    let esc_manifest = r#"{"schema":"cairn.manifest.v1","entries":[{"name":"esc","proof":"../outside.proof.json","source_root":"spec","py":"py/pyk_verified.py"}]}"#;
+    fs::write(root.join("esc.manifest.json"), esc_manifest).unwrap();
+    let esc_res = run_cairnc(root, &["proof", "verify", "--manifest", "esc.manifest.json"], None, None);
+    assert_eq!(esc_res.status.code(), Some(5));
+
+    #[cfg(unix)]
+    {
+        let link_py = py_dir.join("link.py");
+        std::os::unix::fs::symlink(py_dir.join("pyk_verified.py"), &link_py).unwrap();
+        let sym_manifest = r#"{"schema":"cairn.manifest.v1","entries":[{"name":"sym","proof":"spec/pyk.proof.json","source_root":"spec","py":"py/link.py"}]}"#;
+        fs::write(root.join("sym.manifest.json"), sym_manifest).unwrap();
+        let sym_res = run_cairnc(root, &["proof", "verify", "--manifest", "sym.manifest.json"], None, None);
+        assert_eq!(sym_res.status.code(), Some(5));
+    }
+}
