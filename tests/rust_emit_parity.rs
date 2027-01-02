@@ -1309,3 +1309,216 @@ op needless_bool_nested(a: bool, b: bool) -> bool
         "self-bootstrap rust_sha256 drifted: {self_stdout}"
     );
 }
+
+
+#[test]
+fn rust_emit_clippy_clean_fold_edges_and_comparison_negation() {
+    let tmp = TempDir::new("rust_clippy_fold_edges");
+    fs::write(
+        tmp.path().join("fold_edges.ca"),
+        r#"unit clippy_fold_edges v1
+
+op hot(x: i32) -> i32
+  budget auto
+{
+  return x + 1;
+}
+
+op tail_eq(a: i32, b: i32) -> bool
+  budget auto
+{
+  if a == b {
+    return false;
+  }
+  return true;
+}
+
+op tail_ne(a: i32, b: i32) -> bool
+  budget auto
+{
+  if a != b {
+    return false;
+  }
+  return true;
+}
+
+op tail_lt(a: i32, b: i32) -> bool
+  budget auto
+{
+  if a < b {
+    return true;
+  }
+  return false;
+}
+
+op tail_ge(a: i32, b: i32) -> bool
+  budget auto
+{
+  if a >= b {
+    return false;
+  }
+  return true;
+}
+
+op tail_gt(a: i32, b: i32) -> bool
+  budget auto
+{
+  if a > b {
+    return false;
+  }
+  return true;
+}
+
+op tail_le(a: i32, b: i32) -> bool
+  budget auto
+{
+  if a <= b {
+    return true;
+  }
+  return false;
+}
+
+op early_cmp(guard: bool, a: i32, b: i32, out: bool) -> bool
+  budget auto
+{
+  if guard {
+    if a == b {
+      return false;
+    }
+    return true;
+  }
+  return out;
+}
+
+op nested_or_cmp(a: bool, b: bool, x: i32, y: i32) -> bool
+  budget auto
+{
+  if a {
+    if b || x < y {
+      return false;
+    }
+  }
+  return true;
+}
+
+op nb_call_cond(a: i32) -> bool
+  budget auto
+{
+  if hot(a) > 0 {
+    return false;
+  }
+  return true;
+}
+
+op no_fold_multi(a: bool, x: i32) -> bool
+  budget auto
+{
+  if a {
+    let y: i32 = hot(x);
+    return false;
+  }
+  return true;
+}
+
+op no_fold_else(a: bool, x: i32, out: bool) -> bool
+  budget auto
+{
+  if a {
+    return false;
+  } else {
+    let y: i32 = hot(x);
+    if y > 0 {
+      return true;
+    }
+  }
+  return out;
+}
+"#,
+    )
+    .unwrap();
+    let out = run_cairnc(
+        tmp.path(),
+        &[
+            "build",
+            "fold_edges.ca",
+            "--out",
+            "out",
+            "--emit-rust",
+            "--fast",
+            "--verify-emitted",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_ok(&out, "build fold_edges --emit-rust --fast --verify-emitted");
+    let rust_path = tmp.path().join("out/cairn_verified.rs");
+    let emitted = fs::read_to_string(&rust_path).unwrap();
+
+    let fn_block = |name: &str| -> &str {
+        let start = emitted
+            .find(&format!("pub fn {name}("))
+            .unwrap_or_else(|| panic!("missing fn {name}:\n{emitted}"));
+        let rest = &emitted[start..];
+        let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+        &rest[..end]
+    };
+
+    let tail_eq = fn_block("clippy_fold_edges_tail_eq");
+    assert!(tail_eq.contains("a != b"), "{tail_eq}");
+    assert!(!tail_eq.contains("return "), "{tail_eq}");
+
+    let tail_ne = fn_block("clippy_fold_edges_tail_ne");
+    assert!(tail_ne.contains("a == b"), "{tail_ne}");
+    assert!(!tail_ne.contains("return "), "{tail_ne}");
+
+    let tail_lt = fn_block("clippy_fold_edges_tail_lt");
+    assert!(tail_lt.contains("a < b"), "{tail_lt}");
+
+    let tail_ge = fn_block("clippy_fold_edges_tail_ge");
+    assert!(tail_ge.contains("a < b"), "{tail_ge}");
+    assert!(!tail_ge.contains("!(a >= b)"), "{tail_ge}");
+
+    let tail_gt = fn_block("clippy_fold_edges_tail_gt");
+    assert!(tail_gt.contains("a <= b"), "{tail_gt}");
+
+    let tail_le = fn_block("clippy_fold_edges_tail_le");
+    assert!(tail_le.contains("a <= b"), "{tail_le}");
+
+    let early_cmp = fn_block("clippy_fold_edges_early_cmp");
+    assert!(early_cmp.contains("return a != b;"), "{early_cmp}");
+
+    let nested = fn_block("clippy_fold_edges_nested_or_cmp");
+    assert!(
+        nested.contains("!(a && (b || x < y))"),
+        "collapsed nested if must preserve || precedence:\n{nested}"
+    );
+
+    let call_cond = fn_block("clippy_fold_edges_nb_call_cond");
+    assert!(call_cond.contains("hot(a) <= 0i32"), "{call_cond}");
+
+    let no_fold_multi = fn_block("clippy_fold_edges_no_fold_multi");
+    assert!(
+        no_fold_multi.contains("if a {") && no_fold_multi.contains("return false;"),
+        "multi-statement then body must not fold:\n{no_fold_multi}"
+    );
+
+    let no_fold_else = fn_block("clippy_fold_edges_no_fold_else");
+    assert!(
+        no_fold_else.contains("} else {") && no_fold_else.contains("return true;"),
+        "non-bool else body must not fold:\n{no_fold_else}"
+    );
+
+    compile_rust_both_editions(&rust_path, tmp.path());
+    match Command::new("clippy-driver")
+        .args(["--edition=2024", "--crate-type=lib", "--deny", "warnings"])
+        .arg(&rust_path)
+        .arg("--out-dir")
+        .arg(tmp.path())
+        .output()
+    {
+        Ok(out) => assert_ok(&out, "clippy-driver --deny warnings (fold_edges)"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("failed to run clippy-driver: {e}"),
+    }
+}

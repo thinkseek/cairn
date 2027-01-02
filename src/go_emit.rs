@@ -26,6 +26,81 @@ const PREC_MUL: u8 = 6;
 const PREC_UNARY: u8 = 7;
 const PREC_ATOM: u8 = 8;
 
+/// Go operator precedence in `go/printer`'s `token` scale (1..=5), or `None`
+/// for division/remainder which are lowered to helper calls (atoms in Go).
+fn go_bin_prec(op: BinOp) -> Option<u8> {
+    match op {
+        BinOp::Or => Some(1),
+        BinOp::And => Some(2),
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some(3),
+        BinOp::Add | BinOp::Sub => Some(4),
+        BinOp::Mul => Some(5),
+        BinOp::Div | BinOp::Rem => None,
+    }
+}
+
+/// Mirrors `go/printer`'s `walkBinary` over the binary tree that the emitter
+/// will print: parenthesized children (lower precedence) are excluded.
+fn go_walk_binary(
+    expr: &Expr,
+    prec: u8,
+    has4: &mut bool,
+    has5: &mut bool,
+    max_problem: &mut u8,
+) {
+    if prec == 4 {
+        *has4 = true;
+    } else if prec == 5 {
+        *has5 = true;
+    }
+    let Expr::Binary { op, lhs, rhs } = expr else {
+        return;
+    };
+    if let Expr::Binary { op: lop, .. } = lhs.as_ref()
+        && let Some(lp) = go_bin_prec(*lop)
+        && lp >= prec
+    {
+        go_walk_binary(lhs, lp, has4, has5, max_problem);
+    }
+    match rhs.as_ref() {
+        Expr::Binary { op: rop, .. } => {
+            if let Some(rp) = go_bin_prec(*rop)
+                && rp > prec
+            {
+                go_walk_binary(rhs, rp, has4, has5, max_problem);
+            }
+        }
+        // `a - -b` would lex as `a -- b`: go/printer forces a cutoff of 5.
+        Expr::Unary { op: UnOp::Neg, .. } if *op == BinOp::Sub => {
+            *max_problem = (*max_problem).max(4);
+        }
+        _ => {}
+    }
+}
+
+/// Mirrors `go/printer`'s `cutoff` decision for a binary expression at `depth`
+/// (depth 1 is normal mode; depth > 1 is compact mode).
+fn go_spacing_cutoff(expr: &Expr, op: BinOp, depth: u8) -> u8 {
+    let mut has4 = false;
+    let mut has5 = false;
+    let mut max_problem = 0u8;
+    let prec = go_bin_prec(op).expect("binary operator");
+    go_walk_binary(expr, prec, &mut has4, &mut has5, &mut max_problem);
+    if max_problem > 0 {
+        max_problem + 1
+    } else if has4 && has5 {
+        if depth == 1 { 5 } else { 4 }
+    } else if depth == 1 {
+        6
+    } else {
+        4
+    }
+}
+
+fn reduce_go_depth(depth: u8) -> u8 {
+    depth.saturating_sub(1).max(1)
+}
+
 const GO_KEYWORDS: &[&str] = &[
     "break",
     "case",
@@ -736,7 +811,7 @@ impl GoFnGen<'_> {
                         .resolve_type(self.unit, ty)
                         .expect("checked let type");
                     let init_val = if init_live {
-                        Some(self.emit_expr(expr, locals, PREC_TOP, false, false))
+                        Some(self.emit_expr(expr, locals, PREC_TOP, false, 1))
                     } else {
                         None
                     };
@@ -755,7 +830,7 @@ impl GoFnGen<'_> {
                     if !live {
                         continue;
                     }
-                    let val = self.emit_expr(expr, locals, PREC_TOP, false, false);
+                    let val = self.emit_expr(expr, locals, PREC_TOP, false, 1);
                     let _ = writeln!(out, "{pad}{name} = {val}");
                 }
                 (Stmt::Repeat { count, body, .. }, StmtLiveness::Repeat { body: body_live }) => {
@@ -790,7 +865,7 @@ impl GoFnGen<'_> {
                     let mut cur_else_live = else_block;
                     let mut first = true;
                     loop {
-                        let c = self.emit_expr(cur_cond, locals, PREC_TOP, true, false);
+                        let c = self.emit_expr(cur_cond, locals, PREC_TOP, true, 1);
                         if first {
                             let _ = writeln!(out, "{pad}if {c} {{");
                             first = false;
@@ -855,7 +930,7 @@ impl GoFnGen<'_> {
                     let (enum_unit, enum_name) =
                         crate::check::expr_enum_type(self.prog, self.unit, scrutinee, locals)
                             .expect("checked match scrutinee is enum");
-                    let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false, false);
+                    let sc = self.emit_expr(scrutinee, locals, PREC_TOP, false, 1);
                     let _ = writeln!(out, "{pad}switch {sc} {{");
                     let last_idx = arms.len().saturating_sub(1);
                     for (idx, (arm, arm_live)) in arms.iter().zip(arm_lives).enumerate() {
@@ -895,7 +970,7 @@ impl GoFnGen<'_> {
                     let _ = writeln!(out, "{pad}}}");
                 }
                 (Stmt::Return { expr, .. }, StmtLiveness::Return) => {
-                    let val = self.emit_expr(expr, locals, PREC_TOP, false, false);
+                    let val = self.emit_expr(expr, locals, PREC_TOP, false, 1);
                     let _ = writeln!(out, "{pad}return {val}");
                     break;
                 }
@@ -914,7 +989,7 @@ impl GoFnGen<'_> {
         locals: &BTreeMap<String, ResolvedType>,
         parent_prec: u8,
         in_if_cond: bool,
-        tight_ctx: bool,
+        depth: u8,
     ) -> String {
         if let Some(n) = const_i32(expr) {
             return format!("int32({n})");
@@ -943,9 +1018,10 @@ impl GoFnGen<'_> {
                 expr,
             } => {
                 let wrap = PREC_UNARY < parent_prec;
+                let d = if wrap { reduce_go_depth(depth) } else { depth };
                 let s = format!(
                     "!{}",
-                    self.emit_expr(expr, locals, PREC_ATOM, !wrap && in_if_cond, tight_ctx)
+                    self.emit_expr(expr, locals, PREC_ATOM, !wrap && in_if_cond, d)
                 );
                 if wrap { format!("({s})") } else { s }
             }
@@ -954,14 +1030,12 @@ impl GoFnGen<'_> {
                 expr,
             } => {
                 let wrap = PREC_UNARY < parent_prec;
-                let s = format!(
-                    "-{}",
-                    self.emit_expr(expr, locals, PREC_ATOM, false, tight_ctx)
-                );
+                let d = if wrap { reduce_go_depth(depth) } else { depth };
+                let s = format!("-{}", self.emit_expr(expr, locals, PREC_ATOM, false, d));
                 if wrap { format!("({s})") } else { s }
             }
             Expr::Cast { target, expr } => {
-                let inner = self.emit_expr(expr, locals, PREC_TOP, false, tight_ctx);
+                let inner = self.emit_expr(expr, locals, PREC_TOP, false, depth);
                 match target {
                     CastTarget::I64 => format!("int64({inner})"),
                     CastTarget::I32 => format!("int32({inner})"),
@@ -980,10 +1054,11 @@ impl GoFnGen<'_> {
                     (BinOp::Rem, false) => self.names.helper_name("cairnI32Rem"),
                     _ => unreachable!(),
                 };
+                let call_depth = depth + 1;
                 format!(
                     "{f}({}, {})",
-                    self.emit_expr(lhs, locals, PREC_TOP, false, true),
-                    self.emit_expr(rhs, locals, PREC_TOP, false, true)
+                    self.emit_expr(lhs, locals, PREC_TOP, false, call_depth),
+                    self.emit_expr(rhs, locals, PREC_TOP, false, call_depth)
                 )
             }
             Expr::Binary { op, lhs, rhs } => {
@@ -1003,31 +1078,40 @@ impl GoFnGen<'_> {
                 };
                 let wrap = own < parent_prec;
                 let cc = !wrap && in_if_cond;
-                // gofmt increases depth for calls and higher-precedence operands.
-                // Same-precedence chains and parenthesized sums keep their spacing.
-                let compact = |e: &Expr| {
-                    tight_ctx
-                        || own == PREC_CMP
-                        || matches!(e, Expr::Call { .. } | Expr::Cast { .. })
-                        || (own == PREC_ADD && matches!(e, Expr::Binary { op: BinOp::Mul, .. }))
-                };
-                let lhs_s = self.emit_expr(lhs, locals, lp, cc, compact(lhs));
-                let rhs_s = self.emit_expr(rhs, locals, rp, cc, compact(rhs));
-                let tight = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                    && tight_ctx
-                    && !(sym == "-" && rhs_s.starts_with('-'));
-                let s = if tight {
-                    format!("{lhs_s}{sym}{rhs_s}")
+                // Parentheses made by the emitter are ParenExpr nodes to gofmt,
+                // which undoes one level of depth.
+                let d = if wrap { reduce_go_depth(depth) } else { depth };
+                let go_prec = go_bin_prec(*op).expect("binary operator");
+                let print_blank = go_prec < go_spacing_cutoff(expr, *op, d);
+                // go/printer keeps depth for same-precedence left-assoc children
+                // and bumps it for every other operand.
+                let lhs_depth = if matches!(
+                    lhs.as_ref(),
+                    Expr::Binary { op: lop, .. } if go_bin_prec(*lop) == Some(go_prec)
+                ) {
+                    d
                 } else {
+                    d + 1
+                };
+                let lhs_s = self.emit_expr(lhs, locals, lp, cc, lhs_depth);
+                let rhs_s = self.emit_expr(rhs, locals, rp, cc, d + 1);
+                let s = if print_blank {
                     format!("{lhs_s} {sym} {rhs_s}")
+                } else if sym == "-" && rhs_s.starts_with('-') {
+                    // Tokens `-` and `-` would lex as `--`; gofmt inserts a blank.
+                    format!("{lhs_s}{sym} {rhs_s}")
+                } else {
+                    format!("{lhs_s}{sym}{rhs_s}")
                 };
                 if wrap { format!("({s})") } else { s }
             }
             Expr::Call { callee, args } => {
-                let arg_tight = tight_ctx || args.len() > 1;
+                // go/printer switches call arguments to compact mode when a
+                // call has more than one argument.
+                let call_depth = depth + u8::from(args.len() > 1);
                 let rendered: Vec<String> = args
                     .iter()
-                    .map(|a| self.emit_expr(a, locals, PREC_TOP, false, arg_tight))
+                    .map(|a| self.emit_expr(a, locals, PREC_TOP, false, call_depth))
                     .collect();
                 if self.prog.resolve_callee(self.unit, callee).is_none() {
                     let f = match callee.as_str() {
@@ -1076,7 +1160,7 @@ impl GoFnGen<'_> {
                         format!(
                             "{}: {}",
                             field_names[&fd.name],
-                            self.emit_expr(fe, locals, PREC_TOP, false, false)
+                            self.emit_expr(fe, locals, PREC_TOP, false, 1)
                         )
                     })
                     .collect();
@@ -1104,7 +1188,7 @@ impl GoFnGen<'_> {
                     .unwrap_or_else(|| go_field_name(field));
                 format!(
                     "{}.{}",
-                    self.emit_expr(base, locals, PREC_ATOM, in_if_cond, tight_ctx),
+                    self.emit_expr(base, locals, PREC_ATOM, in_if_cond, depth),
                     fname
                 )
             }

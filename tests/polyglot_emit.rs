@@ -1318,10 +1318,14 @@ op spacing_cases(a: i64, b: i64, c: i64, d: i32, e: i32) -> Pair
   let embedded: i64 = helper1(a + b) + chain;
   let single_call: i64 = helper1(a + b);
   let negated: i64 = -helper1(a + b);
+  let paren_neg: i64 = helper2(-(a + b), a * -b);
+  let minus_compact: i64 = helper2(a - -b * c, a + -b);
+  let nested_call: i64 = helper1(helper2(a + b, c * a));
+  let grouped_call: i64 = helper1((a + b) * c);
   if (a + b) * c == div64 {
-    return Pair { sum: nested + grouped + unary_sub + bool_arg + i64(rem32), prod: negated + embedded + top_grouped + single_call };
+    return Pair { sum: nested + grouped + unary_sub + bool_arg + i64(rem32) + paren_neg + minus_compact + nested_call + grouped_call, prod: negated + embedded + top_grouped + single_call };
   }
-  return Pair { sum: div64 + i64(rem32), prod: nested + grouped + unary_sub + bool_arg + top_grouped + single_call };
+  return Pair { sum: div64 + i64(rem32) + paren_neg + minus_compact + nested_call + grouped_call, prod: nested + grouped + unary_sub + bool_arg + top_grouped + single_call };
 }
 "#;
     let prog = check_program(vec![parse_unit(src).expect("parse")]).expect("check");
@@ -1346,7 +1350,18 @@ op spacing_cases(a: i64, b: i64, c: i64, d: i32, e: i32) -> Pair
         go_src.contains("a == b && c < a"),
         "comparison/logical operators stay spaced:\n{go_src}"
     );
-    for fragment in ["(a+b, c*a)", "(a + b) * c", "a * b * c", "(a+b) + chain"] {
+    for fragment in [
+        "(a+b, c*a)",
+        "(a + b) * c",
+        "a * b * c",
+        "(a+b) + chain",
+        "a+-b",
+        "a*-b",
+        "(-(a + b), a*-b)",
+        "(a- -b*c, a+-b)",
+        "Helper2(a+b, c*a))",
+        "Helper1((a + b) * c)",
+    ] {
         assert!(go_src.contains(fragment), "missing {fragment} in {go_src}");
     }
     if let Ok(mut child) = Command::new("gofmt")
@@ -1360,6 +1375,7 @@ op spacing_cases(a: i64, b: i64, c: i64, d: i32, e: i32) -> Pair
         child.stdin.take().unwrap().write_all(go_src.as_bytes()).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "gofmt failed: {:?}", out);
+        assert!(out.stderr.is_empty(), "gofmt wrote diagnostics: {:?}", out);
         assert!(
             out.stdout.is_empty(),
             "gofmt -d must be empty, got:\n{}\nsource:\n{go_src}",

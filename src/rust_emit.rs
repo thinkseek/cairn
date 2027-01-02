@@ -1151,14 +1151,38 @@ impl<'a> RustFnGen<'a> {
         locals: &BTreeMap<String, ResolvedType>,
     ) -> String {
         if let [single] = conds {
-            if let Expr::Unary {
-                op: UnOp::Not,
-                expr: inner,
-            } = single
-            {
-                self.emit_expr(inner, locals, PREC_TOP, false)
-            } else {
-                format!("!{}", self.emit_expr(single, locals, PREC_UNARY, false))
+            match single {
+                // `!true` / `!false` fold to a literal; clippy flags `!true`.
+                Expr::Bool(b) => (!*b).to_string(),
+                Expr::Unary {
+                    op: UnOp::Not,
+                    expr: inner,
+                } => self.emit_expr(inner, locals, PREC_TOP, false),
+                // Negating a comparison directly avoids `clippy::nonminimal_bool`
+                // on `!(a == b)` (and keeps `!(a && b)` for compound conditions).
+                Expr::Binary { op, lhs, rhs }
+                    if matches!(
+                        op,
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                    ) =>
+                {
+                    let swapped = match op {
+                        BinOp::Eq => BinOp::Ne,
+                        BinOp::Ne => BinOp::Eq,
+                        BinOp::Lt => BinOp::Ge,
+                        BinOp::Le => BinOp::Gt,
+                        BinOp::Gt => BinOp::Le,
+                        BinOp::Ge => BinOp::Lt,
+                        _ => unreachable!("comparison operator"),
+                    };
+                    let negated = Expr::Binary {
+                        op: swapped,
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                    };
+                    self.emit_expr(&negated, locals, PREC_TOP, false)
+                }
+                _ => format!("!{}", self.emit_expr(single, locals, PREC_UNARY, false)),
             }
         } else {
             format!("!({})", self.emit_and_conds(conds, locals, false))
