@@ -1,74 +1,56 @@
-# Cairn Frontier Brief (`Wave 6` 产品价值验收与并发执行基线 · SSOT)
+# Cairn Frontier Brief (`Wave 7` 规划与 `Wave 6` 严苛验收基线 · SSOT)
 
-**核心判断**：`thinkseek/cairn`（`v0.3.1`，`origin/main@e91f720`）已在四大生产仓落地 **24 个真实形式化内核**（`spawn` 17 核 + `spawn-node` 4 路 Go 同源、`graft` 2 核、`pa` 4 规格、`mobile-sandbox` 1 核），离线门禁 `rsi/scenarios/check-cairn.sh` 全绿；但 **Wave 5（`025..028`）出现 100% 纯单测灌水**（`+711` 行 `#[cfg(test)]`，零语言/SMT/代码生成/下游闭环突破），且 M#21 已空转 ~5.5 小时。本简报立即纠偏：自 **Wave 6（`029..032`）** 起彻底禁止纯单测堆砌，四路并行直击生产仓暴露的四处真实编译器与验证断点。
+**核心判断**：`thinkseek/cairn`（`v0.3.1`，`origin/main@b43997b`）已完整交付 **Wave 6（`029..032`）全部 4 项编译器突破**（`defensive_churn_ratio = 0.0`），并已在全司 **6 个生产仓 + `spawn-node`**、全部 **5 大后端（Rust / Go / TS / Python / LLVM-C）** 落地 **31 份真实形式化规格**；经全新滚升的 `cairnc 0.3.1 (b43997b)` 实跑仓内直验（`--rust`/`--go`/`--ts`/`--py`）与零 `clang` `--fast --verify-emitted` 全部一次通过。但大规模实装暴露出四处真实短板，本简报立即派发 **Wave 7（`033..036`，15 文件零重叠并发）**：`0x` 十六进制字面量与无符号 64/32 位比较/饱和原语、`gofmt`/`clippy` 零告警代码发射、完备性/契约强度并行 Z3+Bitwuzla 竞速与单不变量 `k`-归纳回退、以及声明式多证明清单 `proof verify --manifest` + `--strict-targets`。
 
-> 核验基线：`origin/main@e91f720`（`check-cairn.sh` 全绿：`clang 18.1.8` + `Z3 5.5.0` + `Bitwuzla 0.11.1`，自举 `697/697` 不变量通过）。
+> 核验基线：`origin/main@b43997b`（`cairnc 0.3.1` 已原子滚升至 `/data00/spawn-toolchain/bin/cairnc`、`/data01/cairn-bin/cairnc`、`~/.local/bin/cairnc`；自举 `697/697` 不变量通过；Mission #21 已空闲 `>8,145s`）。
 
 ---
 
-## 1. Wave 5 严苛验收与纠偏（反纯单测灌水）
+## 1. Wave 6（`029..032`）严苛验收：4/4 真实突破，零单测灌水
 
-| 提交 / 目标 | 触达文件与体量 | 真实产品增量 | 裁决与纠偏 |
+| 提交 / 目标 | 触达核心源码 | 真实产品增量与实跑验真 | 裁决 |
 | :--- | :--- | :--- | :--- |
-| `f85c933` (task 2168) | `tests/` 4 文件 (`+36/-33`) | 修复 bwrap 沙箱 `/data01/tmp` 不可写导致的测试失败 | **通过**（真实门禁止血） |
-| `34a6b9f` (026, task 2153) | `src/json.rs` (`+246`) | 2 行深度上限检查 + 纯 `#[cfg(test)]` 边界单测 | **单测灌水 · 禁止复制** |
-| `779885a` (028, task 2154) | `src/ts_emit.rs` (`+317`) | 0 生产逻辑改动，纯 `#[cfg(test)]` 标识符单测 | **单测灌水 · 禁止复制** |
-| `f63f2df` (027, task 2152) | `src/sha256.rs` (`+55`) | 0 生产逻辑改动，纯 NIST 向量单测 | **单测灌水 · 禁止复制** |
-| `e91f720` (025, task 2142) | `src/lexer.rs` (`+93`) | 0 生产逻辑改动，纯词法边界单测 | **单测灌水 · 禁止复制** |
+| `5a49f9b` (`029`, task 2267, #37) | `src/lexer.rs`, `src/parser.rs`, `src/check.rs` | 穷举 `match` 表达式、6 个饱和 `i64`/`i32` 原语与数字 `_` 分隔符；已直接支撑 `creator_gates.ca` 与 `sandbox_kernel.ca` 上线 | **通过** |
+| `b95afef` (`030`, task 2279, #38) | `src/smt.rs` | 多阶段协议自动 `k`-归纳（`k=2..=min(bound,4)`）+ 非线性协议 Z3/Bitwuzla 并行取消竞速；`tests/protocol_bmc.rs` 的 mock PID 启动竞态已在派发 Wave 7 前直接合入主线根治，确保 4 路并发从全绿门禁起跑 | **通过** |
+| `2bc0018` (`031`, task 2291, #39) | `src/proof.rs`, `src/main.rs` | 仓内独立产物直验 `--rust`/`--go`/`--ts`/`--py`/`--header`/`--release-ll`；已实跑验通 `creator`/`mobile-sandbox`/`directkv`/`spawn-node`/`graft` 全部 10 份独立证明（免 `--out` 目录，完整重跑 IR） | **通过** |
+| `b43997b` (`032`, task 2293, #40) | `src/diff_oracle.rs`, `src/verify.rs` | 零 `clang` 进程内差分预言机解锁 `--fast --verify-emitted`；实测 `creator_gates.ca --emit-py --fast --verify-emitted` 返回 `backend=inproc-eval-smt`、`25,152` 例与原生构建 `ir_sha256`（`e34d47228417`）及 `py_sha256`（`c97291064892`）完全一致 | **通过** |
 
-**纠偏铁律**：Wave 5 四个目标合计新增 `711` 行单测、生产能力零提升，直接导致集群 `defensive_churn_ratio = 0.6`。从 Wave 6 起，**凡不提升编译器表达力、SMT 证明能力/速度、多后端代码生成/差分验真质量或下游生产仓真实接线的目标，一律不准入列**。
-
----
-
-## 2. 下游四大生产仓真实接入实况与暴露短板
-
-| 生产仓 | 已接线真实规格与规模 | 实跑验真状态 | 暴露的真实 Cairn 工具链短板 |
-| :--- | :--- | :--- | :--- |
-| **`thinkseek/spawn`** (+ `spawn-node`) | **17 个 `.ca` 内核**（`ops_triage`、`cas_gc_fence`、`three_pillar_score`、`baseline_ttl_fence`、`feature_priority`、`l0_budget`、`lease_fence`、`task_recovery_aimd` 等）+ **4 份同源 Go 产物** + 2 处 SQL 常量锚点 | `check-cairn-wiring.py` 全绿（`17/17` 接线、`4` 路 Go 同源、`cairnc lint 21/21`） | 1) 缺 `match` 表达式、饱和算术原语（`i64_add_sat`/`sub_sat`/`abs_sat`）与数字 `_` 分隔符，导致 `three_pillar_score.ca` / `baseline_ttl_fence.ca` 重复手写百余行嵌套 `match` 与溢出样板；2) 只能用 535 行自研 Python 做浅层 SHA-256 核对，无法直接调 `cairnc proof verify` 做源码级 SMT 重验 |
-| **`thinkseek/graft`** | **2 个 `.ca` 内核**（`push_rbac.ca` 76 例、`reconcile_and_gates.ca` 65 例），已接入 `graft-core`/`graft-cp`/`graft-dp`；Wave 9 `006` 排队扩展批执行/Saga 回滚/分叉自愈 4 核 | `cairn.proof.json` 密封完整，零漂移 | 仓内只提交 `.ca` + `.proof.json` + `*_verified.rs`（不提交 `cairn.ir.json`/`verify.ll`/`libcairn.a`），现有 `cairnc proof verify --out <dir>` 强依赖完整临时构建目录，无法在 CI 直接重验仓内产物 |
-| **`thinkseek/mobile-sandbox`** | **1 个 `.ca` 内核**（`sandbox_kernel.ca`，`75,744` 例）发射零依赖 TS `src/generated/cairn_verified.ts` | `scripts/cairn-sync.mjs --check` 绿 | 同样仅做离线 SHA-256 校验，无法单命令重跑 `cairnc proof verify --ts ...` 做语义防篡改；`--fast` 快速构建不支持 `--verify-emitted` 差分验真 |
-| **`thinkseek/pa`** | **4 份 `.ca` 规格**（`approval`/`guard`/`session`/`tools`，`359` 例，3 项 `extern "c"`）经 `pa-cairn/build.rs` 编译 `cairn.release.ll` 静态链接 | `cairn.release.ll` + `cairn.h` 校验正常 | 仅提交 `cairn.release.ll` + `cairn.h` + 清单，缺少按显式产物路径直接重验 `release.ll` / `cairn.h` 的 `proof verify` 入口 |
-| **多步协议 & 快速构建短板** | `examples/spawn-lease-protocol/`、`spawn/spec/cairn/{cas_gc_fence,ops_triage}.ca` | `protocol` 仅支持 1-step 归纳；`--fast --verify-emitted` 实测以退出码 `4` 拒绝 | 1) 多阶段协议（如 2-round GC、延迟武装状态机）1-step 归纳失败即放弃为 `inductive=false`，且非线性 `QF_NIA` 协议未接入 Z3 vs Bitwuzla 并行竞速；2) `src/verify.rs` 因缺少零 `clang` 进程内参考预言机而硬拒绝 `cairnc build --fast --emit-all --verify-emitted`（退出码 `4`，要求构建 `libcairn.a`），导致 `--fast` 快速路径无法做跨语言差分验真 |
-
-> 附注：N252 上 `/data00/spawn-toolchain/bin/cairnc` 仍为 12 月 22 日旧版（而 `~/.local/bin/cairnc` 为 `v0.3.1`），待 Wave 6 落地后应同步滚升集群 `cairnc` 工具链二进制，让下游仓直接受益。
+**反灌水红线持续生效**：Wave 7 继续严格禁止纯 `#[cfg(test)]` 单测灌水，每项 PR 必须提升语言表达力、代码生成合规度、SMT 证明速度/精度或跨仓校验闭环能力，并保持 `net_prod_loc <= +600`、零新增 `#[allow]`、零外部 crate、`#![forbid(unsafe_code)]`。
 
 ---
 
-## 3. Wave 6 文件互斥执行矩阵（`029..032` · 4 路满并发）
+## 2. 全集群 6 仓 + `spawn-node` / 5 后端真实实装基线（Wave 6 `cairnc` 实跑全绿）
 
-> **硬约束**：4 个目标全部 `after: []`，涉及的 15 个文件均为 `docs/feature-map/registry.json` 已登记文件（**0 文件交集 · 0 `registry.json` 冲突 · 0 `spec/intent/*` 冲突**）。单 PR 严守 `check-pr-bloat.py`（净增 `src/` 格式化 LOC `<= +600`、`<= 8` 个生产文件、零新增 `#[allow]`/`#[expect]`/`#[rustfmt::skip]`、零横幅注释、零外部 crate、`#![forbid(unsafe_code)]`），不得修改 `AGENTS.md`、`docs/feature-map/backlog/`、`rsi/scenarios/` 或 `Cargo.toml`。
+| 生产仓 | 后端 | 规格数 | 实跑验真方式与硬计数（2027-01-02 UTC） | 暴露的真实 Cairn 短板（驱动 Wave 7） |
+| :--- | :--- | ---: | :--- | :--- |
+| **`thinkseek/spawn`** | Rust + Go + SQL | **17** | `check-cairn-wiring.py` 全绿（`17/17` 接线、`4` 路 Go 同源、`2` SQL 锚点、`cairnc_lint=21/21`） | 多核仍靠 535 行自研 Python 脚本逐一核对，缺 `--manifest` 聚合验证（`036`） |
+| **`thinkseek/spawn-node`** | Go (`CGO_ENABLED=0`) | **3** | `proof verify --go` 全绿：`usage_fault` `746,496` 例（PR #199 已合入 `7ff4d12`）、`coord_limits` `48,825` 例、`pty_credit` `22,086` 例（`protocols=1, inductive=1/1`） | `go_emit.rs` 调用参数内二元运算符空格不符合 `gofmt`，迫使手拆 `headroom` 绕过（`034`） |
+| **`thinkseek/graft`** | Rust | **2** | `proof verify --rust` 全绿：`push_rbac` `76` 例、`reconcile_and_gates` `487` 例（Wave 9 `006` 已扩充 +4 核） | 多核仓缺少声明式 `--manifest` + `--strict-targets`（`036`） |
+| **`thinkseek/pa`** | LLVM IR / C ABI | **4** | `cairn.proof-manifest.json` 校验全绿（`4` 规格 + `cairn.release.ll`、`359` 例，`3` 项 `extern "c"`） | 与其余仓校验格式割裂，需统一至 `cairn.manifest.v1`（`036`） |
+| **`thinkseek/mobile-sandbox`** | Rust + TS 双发射 | **1** | `proof verify --ts --rust` 全绿（`76,852` 例，PR #46 `df219ef` 消除 Rust/JS TTL 漂移） | 缺 `--strict-targets` 防半校验（如仅验 `--ts` 漏验 `--rust`）（`036`） |
+| **`cklxx/directkv`** | Rust | **3** | `proof verify --rust` 全绿：`swim_crdt` `19,776`、`hlc_lww` `58,114`（PR #39/#41 消死分支）、`l0_cache_policy` `52,988`（PR #40） | 1) 缺 `0x` 十六进制字面量与 `i64_ult/ule/ugt/uge`（含规则/不变量），重复手写大量补码谓词（`033`）；2) `rust_emit.rs` 触发 `redundant_field_names` / `collapsible_if` / `needless_bool`（`034`） |
+| **`thinkseek/creator`** | Python (`--emit-py`) | **1** | `proof verify --py` 全绿（`25,152` 例，PR #17 `28a2474`）；`--fast --verify-emitted` 实测一致 | 同样使用自研 Python 校验脚本，可统一收口至 `--manifest`（`036`） |
+| **汇总** | **5/5 后端在线** | **31** | **全部 31 份规格实跑通过（含 `cairn` 自举 `697` 例）** | — |
+
+---
+
+## 3. Wave 7（`033..036`）并发目标图谱（4 路互斥 · 15 文件零重叠）
 
 ```text
-Spawn Mission #21 Wave 6 并发无冲突分区（4 个真实产品目标 · 15 个已登记文件 · 0 文件交集）
-├── 029 [语言表达力与零样板] ──> 穷举 match 表达式 + 饱和算术内置原语 (i64/i32_add_sat/sub_sat/abs_sat) + 数字下划线分隔符 (1_000_000i64)
-│                                纯前端/检查器脱糖，零后端改动自动全通 LLVM/C99/Rust/Go/TS/Python/SMT
-│                                独占文件: src/lexer.rs, src/parser.rs, src/check.rs,
-│                                          tests/casts_and_match.rs, tests/windows_ergonomics_and_protocol_contract.rs
-├── 030 [SMT 证明深度与提速] ──> 健全自动 k-归纳 (k = 2..=min(bound, 4)) 升级多阶段协议为无界证明 (inductive=true)
-│                                + 非线性 QF_NIA 协议接入 Z3 vs Bitwuzla 并行取消竞速
-│                                独占文件: src/smt.rs, tests/protocol_bmc.rs
-├── 031 [下游生产证明链闭环] ──> cairnc proof verify / proof summary 支持仓内独立产物路径直验
-│                                (--rust / --go / --ts / --py / --header / --release-ll，免临时 --out 目录，完整重算 IR + SMT)
-│                                独占文件: src/proof.rs, src/main.rs,
-│                                          tests/proof_chain.rs, tests/proof_summary_contract.rs
-└── 032 [快速构建跨语言验真] ──> 打通 --fast --verify-emitted：移除硬拒绝并新增零 clang 进程内参考预言机 (verify_emitted_parity_inproc)
-                                 并行差分验真 Rust/Go/TS/Python + 失败清理原子闭环 + 64 位乘除/边界角例扩充
-                                 独占文件: src/diff_oracle.rs, src/verify.rs,
-                                           tests/fast_emit_and_smt_cache.rs, tests/polyglot_emit.rs
+origin/main@b43997b (after: [])
+  ├── 033 [lexer+check]  ──> 0x 十六进制整数字面量 + i64/i32 无符号比较原语（体/规则/不变量全通）+ i64_uadd_sat/usub_sat
+  │                          独占: src/lexer.rs, src/check.rs, tests/i64_polyglot_smt.rs, tests/windows_ergonomics_and_protocol_contract.rs
+  ├── 034 [codegen]      ──> Go gofmt 精确参数空格 + Rust clippy 零告警发射（字段简写/折叠 if/布尔返回化简，保自举零漂移）
+  │                          独占: src/go_emit.rs, src/rust_emit.rs, tests/polyglot_emit.rs, tests/rust_emit_parity.rs
+  ├── 035 [smt]          ──> totality/contract-strength 并行 Z3+Bitwuzla 竞速 + 健全单不变量 k-归纳回退
+  │                          独占: src/smt.rs, tests/protocol_bmc.rs, tests/contract_strength_and_ergonomics.rs
+  └── 036 [proof+cli]    ──> cairnc proof verify/summary --manifest (cairn.manifest.v1) + --strict-targets 防半校验
+                             独占: src/proof.rs, src/main.rs, tests/proof_chain.rs, tests/proof_summary_contract.rs
 ```
 
-### Wave 6 验收硬指标（每项合入前必过）
+### Wave 7 验收硬指标（合入前必过）
 
-- **统一离线门禁**：`sh rsi/scenarios/check-cairn.sh` 与 `python3 scripts/check-pr-bloat.py --base origin/main` 100% 通过，`cargo clippy --offline --all-targets -- -D warnings` 零告警，`cairnc self-verify --json` 零漂移。
-- **029 实证**：嵌套 `match` 表达式（支持 `let` 类型推断、`return`、算术与结构体字面量嵌套）、6 个饱和算术内置原语及 `1_000_000i64` 下划线字面量均通过 Z3 `2^64` SMT 证明，且经 `--emit-all --verify-emitted` 在 LLVM/Rust/Go/TS/Python 五后端位级一致；用户同名 `op` 遮蔽与规则内禁调用诊断全覆盖。
-- **030 实证**：至少两类真实 2-step / 3-step 多阶段协议（含 2-round GC / 延迟武装模型）自动经 `k`-归纳升级为 `inductive: true` 并通过 `cairnc proof verify`；负例验证 `bound + 1` 处违背不变量的协议绝不被误判为 `inductive: true`；非线性 `i64` 协议通过 Z3/Bitwuzla 竞速路径验真。
-- **031 实证**：不提供 `--out` 目录时，`cairnc proof verify` 与 `proof summary` 仅凭 `--source-root` + `--rust`/`--go`/`--ts`/`--py`/`--header`/`--release-ll` 直接重验 `spec/intent/` 及多语言仓内产物（含篡改 `.rs`/`.go`/`.ts`/`.py`/`.proof.json` 与符号链接输入 fail-closed 返回退出码 `5`）；`--out` 旧模式完全兼容。
-- **032 实证**：在无 `libcairn.a`、隐藏 `clang`/`cc`（或 `PATH` 无 C 编译器）的 `--fast` 模式下，`cairnc build --fast --emit-all --verify-emitted` 成功并行完成 Rust/Go/TS/Python 差分验真；注入 1-bit 产物偏差时 fail-closed 拒绝落盘并清理所有半成品。
-
----
-
-## 4. Wave 7 候选前沿（待 Wave 6 落地并滚升集群 `cairnc` 后推进）
-
-1. **下游四大生产仓接入 Wave 6 新能力**：升级 `spawn/scripts/check-cairn-wiring.py`、`graft` CI、`mobile-sandbox/scripts/cairn-sync.mjs` 与 `pa` 校验脚本，从浅层 SHA-256 核对切换为 `cairnc proof verify --rust/--go/--ts/--release-ll` 全语义 SMT 重验，并精简 `spawn/spec/cairn/` 里的重复饱和算术与嵌套 `match` 样板。
-2. **多步协议转移关系不变量 (`transition invariant` / `prev`→`next`)**：支持在 `protocol` 中直接声明单调性与吸收态性质（如 `next.epoch >= prev.epoch`、`prev.phase == Escalated => next.phase == Escalated`），覆盖 `spawn/ops_triage.ca` 与 `graft` 状态机单调不变量。
-3. **无外设 Rust `#[no_std]` 发射与 `const fn` 深化**：面向嵌入式 BMS / 固件与无标准库 Rust 内核，评估纯原生 op 在 `rust_emit.rs` 下的 `no_std` 零摩擦复用。
+- **离线门禁**：全部 4 个目标必过 `sh rsi/scenarios/check-cairn.sh` 与 `python3 -I scripts/check-pr-bloat.py --base origin/main`（`net_prod_loc <= +600`、零新增 `#[allow]`/`#[expect]`/`#[rustfmt::skip]`、零外部 crate）。
+- **自举零漂移（尤其 `034`）**：`cairnc self-verify --json` 必须保持 `rust_sha256 = 555e0cc10884f3157082bf973fbe0d2d68717d6bf0f4628206f08689038c2eae`、`verified_cases = 697` 完全不变。
+- **跨后端真实校验**：`033` 必过 `--emit-all --verify-emitted` + Z3 `2^64`；`034` 当 `gofmt` 在 `PATH` 时实断言 `gofmt -d` 输出严格为空；`035` 必证慢求解器被实时终止且单不变量 `k`-归纳仅依赖自身历史（严禁借用未证兄弟不变量）；`036` 必覆盖路径/软链逃逸拒绝、重复名拒绝与 `--strict-targets` 漏传目标 fail-closed。
+- **特征地图卫生**：`15/15` 文件已登记于 `docs/feature-map/registry.json`，禁止越界改动未列文件。
