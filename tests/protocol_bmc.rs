@@ -1023,3 +1023,60 @@ protocol NlRace {
     let _ = fs::remove_dir_all(&dir4);
     let _ = fs::remove_dir_all(&tmp4);
 }
+
+#[test]
+fn per_invariant_standalone_k_induction_closes_independent_k2_invariant_only() {
+    let src = r#"unit demo.mixed_kind v1
+type State = { armed: bool, fault: bool, step_count: i32 }
+
+op init_mixed() -> State
+  budget auto
+{
+  return State { armed: false, fault: false, step_count: 0 };
+}
+
+op advance_mixed(s: State) -> State
+  budget auto
+{
+  return State {
+    armed: false,
+    fault: s.armed,
+    step_count: s.step_count + 1
+  };
+}
+
+protocol MixedKind {
+  state: State
+  init: init_mixed
+  bound: 3
+  step: advance_mixed
+  invariant no_fault: !state.fault
+  invariant below_limit: state.step_count != 50
+}
+"#;
+    let rec = build_and_verify_proto("mixed_kind", src);
+    assert!(
+        !rec.inductive,
+        "protocol with non-inductive sibling must stay inductive=false: {rec:?}"
+    );
+    let no_fault = rec
+        .invariants
+        .iter()
+        .find(|i| i.name == "no_fault")
+        .expect("no_fault invariant");
+    let below_limit = rec
+        .invariants
+        .iter()
+        .find(|i| i.name == "below_limit")
+        .expect("below_limit invariant");
+    assert_eq!(no_fault.bmc, "unsat");
+    assert_eq!(
+        no_fault.inductive, "unsat",
+        "self-contained 2-inductive invariant must close via standalone k-induction: {rec:?}"
+    );
+    assert_eq!(below_limit.bmc, "unsat");
+    assert_eq!(
+        below_limit.inductive, "sat",
+        "genuinely non-k-inductive invariant must remain sat: {rec:?}"
+    );
+}

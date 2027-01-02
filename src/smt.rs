@@ -614,7 +614,7 @@ fn parse_proto_record_cache(
 }
 
 fn proto_cache_key(script: &str) -> String {
-    format!("kind-v1\0{script}")
+    format!("kind-v2\0{script}")
 }
 
 fn plan_cache_key(solver: &SmtSolver, timeout_ms: u64, plan: &JobPlan) -> String {
@@ -4068,9 +4068,10 @@ fn encode_proto_k_induction(
     proto: &ProtocolDecl,
     solver: &SmtSolver,
     logic: SmtLogic,
-    k: usize,
     timeout_ms: u64,
+    depth: (usize, Option<usize>),
 ) -> Result<String, String> {
+    let (k, target_inv) = depth;
     let (_, steps) = resolve_protocol_parts(prog, unit, proto)?;
     let state_ty = prog.resolve_type(unit, &proto.state_ty).expect("state ty");
     let state_leaves = count_smt_leaves(prog, unit, &state_ty) as u128;
@@ -4137,19 +4138,27 @@ fn encode_proto_k_induction(
     for u in &u_states {
         let mut env = BTreeMap::new();
         env.insert("state".to_string(), u.clone());
-        let mut inv_syms = Vec::with_capacity(proto.invariants.len());
-        for inv in &proto.invariants {
-            inv_syms.push(
-                builder
-                    .eval_expr(unit, &env, &inv.expr)
-                    .as_scalar()
-                    .to_string(),
-            );
-        }
+        let step_sym = if let Some(ii) = target_inv {
+            builder
+                .eval_expr(unit, &env, &proto.invariants[ii].expr)
+                .as_scalar()
+                .to_string()
+        } else {
+            let mut inv_syms = Vec::with_capacity(proto.invariants.len());
+            for inv in &proto.invariants {
+                inv_syms.push(
+                    builder
+                        .eval_expr(unit, &env, &inv.expr)
+                        .as_scalar()
+                        .to_string(),
+                );
+            }
+            conjoin_syms(&inv_syms)
+        };
         if let Some(err) = builder.take_error() {
             return Err(err);
         }
-        all_syms.push(conjoin_syms(&inv_syms));
+        all_syms.push(step_sym);
     }
     let mut script = String::with_capacity(header.len() + builder.decls.len() + 256);
     script.push_str(&header);
@@ -4593,7 +4602,7 @@ fn finish_proto_smt_cancel(
                 return Err("SMT protocol verification cancelled".to_string());
             }
             let Ok(k_script) =
-                encode_proto_k_induction(prog, unit, proto, solver, logic, k, timeout_ms)
+                encode_proto_k_induction(prog, unit, proto, solver, logic, timeout_ms, (k, None))
             else {
                 break;
             };
@@ -4648,6 +4657,49 @@ fn finish_proto_smt_cancel(
         {
             if matches!(status, "sat" | "unsat") {
                 inv.inductive = status.into();
+            }
+        }
+        // Sound per-invariant standalone k-induction fallback when joint
+        // induction left one or more invariants unclosed (only uses the
+        // target invariant's own history; never assumes unproved siblings).
+        if proto.invariants.len() > 1 && proto.bound >= 2 {
+            for (ii, inv) in invariants.iter_mut().enumerate() {
+                if inv.inductive == "unsat" {
+                    continue;
+                }
+                for k in 2..=(proto.bound as usize).min(4) {
+                    if is_cancelled(cancel) {
+                        return Err("SMT protocol verification cancelled".to_string());
+                    }
+                    let Ok(k_script) = encode_proto_k_induction(
+                        prog,
+                        unit,
+                        proto,
+                        solver,
+                        logic,
+                        timeout_ms,
+                        (k, Some(ii)),
+                    ) else {
+                        break;
+                    };
+                    match run_smt_solver_raw_cancel(solver, &k_script, timeout_ms, cancel) {
+                        Ok(raw) => match smt_statuses(&raw).first().map(String::as_str) {
+                            Some("unsat") => {
+                                inv.inductive = "unsat".into();
+                                break;
+                            }
+                            _ if is_cancelled(cancel) => {
+                                return Err("SMT protocol verification cancelled".to_string());
+                            }
+                            Some("sat") => continue,
+                            _ => break,
+                        },
+                        Err(_) if is_cancelled(cancel) => {
+                            return Err("SMT protocol verification cancelled".to_string());
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
         }
     }
@@ -4925,18 +4977,31 @@ fn finish_totality_status(
     }
 }
 
-fn run_totality_plan(
+fn run_totality_plan_cancel(
     prog: &ResolvedProgram,
     solver: &SmtSolver,
     job: &TotalityJob<'_>,
     timeout_ms: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<String>, String> {
-    let raw = run_smt_solver_raw(solver, &job.query, timeout_ms).map_err(|e| {
+    if is_cancelled(cancel) {
+        return Err(format!(
+            "SMT rule totality cancelled (`{}.{}`)",
+            job.unit.name, job.op.name
+        ));
+    }
+    let raw = run_smt_solver_raw_cancel(solver, &job.query, timeout_ms, cancel).map_err(|e| {
         format!(
             "{e} (while checking rule totality of `{}.{}`)",
             job.unit.name, job.op.name
         )
     })?;
+    if is_cancelled(cancel) {
+        return Err(format!(
+            "SMT rule totality cancelled (`{}.{}`)",
+            job.unit.name, job.op.name
+        ));
+    }
     let status = smt_statuses(&raw).into_iter().next();
     finish_totality_status(
         prog,
@@ -4947,13 +5012,29 @@ fn run_totality_plan(
     )
 }
 
-fn run_op_totality_once(
+fn run_totality_plan(
+    prog: &ResolvedProgram,
+    solver: &SmtSolver,
+    job: &TotalityJob<'_>,
+    timeout_ms: u64,
+) -> Result<Option<String>, String> {
+    run_totality_plan_cancel(prog, solver, job, timeout_ms, None)
+}
+
+fn run_op_totality_once_cancel(
     prog: &ResolvedProgram,
     unit: &Unit,
     op: &OpDecl,
     solver: &SmtSolver,
     logic: SmtLogic,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<String>, String> {
+    if is_cancelled(cancel) {
+        return Err(format!(
+            "SMT rule totality cancelled (`{}.{}`)",
+            unit.name, op.name
+        ));
+    }
     let plan = encode_op_totality_smt(prog, unit, op, logic)?;
     let timeout_ms = smt_timeout_ms();
     let query = totality_query(solver, timeout_ms, &plan);
@@ -4967,7 +5048,29 @@ fn run_op_totality_once(
         plan,
         query,
     };
-    run_totality_plan(prog, solver, &job, timeout_ms)
+    run_totality_plan_cancel(prog, solver, &job, timeout_ms, cancel)
+}
+
+fn run_op_totality_once(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    solver: &SmtSolver,
+    logic: SmtLogic,
+) -> Result<Option<String>, String> {
+    run_op_totality_once_cancel(prog, unit, op, solver, logic, None)
+}
+
+fn race_op_totality_nia_bv(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    z3: &SmtSolver,
+    bv: &SmtSolver,
+) -> Result<Option<String>, String> {
+    race_nia_bv(z3, bv, |_| false, |sol, log, cancel| {
+        run_op_totality_once_cancel(prog, unit, op, sol, log, Some(cancel))
+    })
 }
 
 /// Check whether all conditional `rule when` preconditions of `op` cover the
@@ -4984,10 +5087,14 @@ pub fn check_op_rule_totality(
     }
     let mut memo = BTreeMap::new();
     let logic = totality_logic(prog, unit, op, solver, &mut memo);
+    if logic == SmtLogic::Nia
+        && let Some(bv) = find_bv_solver(solver)
+    {
+        return race_op_totality_nia_bv(prog, unit, op, solver, &bv);
+    }
     match run_op_totality_once(prog, unit, op, solver, logic) {
         Err(e) if logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
-            let bv = find_bv_solver(solver);
-            run_op_totality_once(prog, unit, op, bv.as_ref().unwrap_or(solver), SmtLogic::Bv)
+            run_op_totality_once(prog, unit, op, solver, SmtLogic::Bv)
         }
         other => other,
     }
@@ -5068,45 +5175,55 @@ pub fn check_program_rule_totality(
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
+    let bv_solver = find_bv_solver(solver);
+    let mut shard_indices: Vec<usize> = Vec::new();
+    let mut race_indices: Vec<usize> = Vec::new();
+    for (ji, job) in jobs.iter().enumerate() {
+        if job.logic == SmtLogic::Nia && bv_solver.is_some() {
+            race_indices.push(ji);
+        } else {
+            shard_indices.push(ji);
+        }
+    }
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(jobs.len());
-    let mut shards: Vec<Vec<usize>> = vec![Vec::new(); workers.max(1)];
+        .min(shard_indices.len().max(1));
+    let mut shards: Vec<Vec<usize>> = vec![Vec::new(); workers];
     let n_shards = shards.len();
-    for ji in 0..jobs.len() {
-        shards[ji % n_shards].push(ji);
+    for (pos, &ji) in shard_indices.iter().enumerate() {
+        shards[pos % n_shards].push(ji);
     }
-    let results: Vec<Vec<TotalityOutcome>> =
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = shards
-                .iter()
-                .filter(|s| !s.is_empty())
-                .map(|shard| {
-                    let jobs = &jobs;
-                    scope.spawn(move || run_totality_shard(prog, solver, jobs, shard, timeout_ms))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("totality worker thread panicked"))
-                .collect()
-        });
-    let mut ordered: Vec<TotalityOutcome> =
-        results.into_iter().flatten().collect();
+    let results: Vec<Vec<TotalityOutcome>> = std::thread::scope(|scope| {
+        let mut handles: Vec<_> = shards
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|shard| {
+                let jobs = &jobs;
+                scope.spawn(move || run_totality_shard(prog, solver, jobs, shard, timeout_ms))
+            })
+            .collect();
+        if let Some(bv) = bv_solver.as_ref() {
+            for &ji in &race_indices {
+                let jobs = &jobs;
+                handles.push(scope.spawn(move || {
+                    let job = &jobs[ji];
+                    vec![(ji, race_op_totality_nia_bv(prog, job.unit, job.op, solver, bv))]
+                }));
+            }
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("totality worker thread panicked"))
+            .collect()
+    });
+    let mut ordered: Vec<TotalityOutcome> = results.into_iter().flatten().collect();
     ordered.sort_by_key(|(ji, _)| *ji);
     let mut uncovered = Vec::new();
     for (ji, res) in ordered {
         let job = &jobs[ji];
         let res = match res {
-            Err(e) if job.logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
-                let bv = find_bv_solver(solver);
-                run_op_totality_once(
-                    prog,
-                    job.unit,
-                    job.op,
-                    bv.as_ref().unwrap_or(solver),
-                    SmtLogic::Bv,
-                )
+            Err(e) if job.logic == SmtLogic::Nia && bv_solver.is_none() && !is_fatal_op_err(&e) => {
+                run_op_totality_once(prog, job.unit, job.op, solver, SmtLogic::Bv)
             }
             other => other,
         };
@@ -5215,6 +5332,45 @@ fn contract_witness(
     format!("differing outputs: {}\ninput witness:\n{pw}out_a:\n{oa}out_b:\n{ob}", diffs.join(", "))
 }
 
+fn run_contract_strength_once_cancel(
+    prog: &ResolvedProgram,
+    unit: &Unit,
+    op: &OpDecl,
+    sol: &SmtSolver,
+    logic: SmtLogic,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<String>, String> {
+    if is_cancelled(cancel) {
+        return Err(format!("SMT contract strength cancelled (`{}`)", op.name));
+    }
+    let timeout = smt_timeout_ms();
+    let (query, params, la, lb) = encode_contract_query(prog, unit, op, sol, logic, timeout)?;
+    if smt_cache_get(sol, &query).is_some_and(|b| b.is_empty()) {
+        return Ok(None);
+    }
+    let raw = run_smt_solver_raw_cancel(sol, &query, timeout, cancel)
+        .map_err(|e| format!("{e} (contract strength `{}`)", op.name))?;
+    if is_cancelled(cancel) {
+        return Err(format!("SMT contract strength cancelled (`{}`)", op.name));
+    }
+    let status = smt_statuses(&raw).into_iter().next().unwrap_or_default();
+    if status == "unsat" {
+        smt_cache_put(sol, &query, "");
+        return Ok(None);
+    }
+    if status == "sat" {
+        let mut syms: Vec<&str> = params.iter().map(|(_, s, _)| s.as_str()).collect();
+        syms.extend(la.iter().chain(&lb).map(|(_, s, _)| s.as_str()));
+        let q = format!("{query}(get-value ({}))\n", syms.join(" "));
+        let out = run_smt_solver(sol, &q, timeout).unwrap_or_default();
+        return Ok(Some(contract_witness(prog, &out, &params, &la, &lb)));
+    }
+    Err(format!(
+        "SMT solver `{}` returned `{status}` (contract strength)",
+        sol.name
+    ))
+}
+
 /// Check whether `op`'s `rule` clauses uniquely determine every output field
 /// over all inputs covered by its rules. Returns an under-constraint witness
 /// when two distinct outputs satisfy the same rules for one input.
@@ -5227,35 +5383,19 @@ pub fn check_op_contract_strength(
     if op.rules.is_empty() || !op_is_smt_eligible(prog, unit, op) {
         return Ok(None);
     }
-    let bvs = find_bv_solver(solver);
-    let mut sol = solver;
-    let mut logic = op_preferred_logic(prog, unit, op, sol, &mut BTreeMap::new());
-    loop {
-        let timeout = smt_timeout_ms();
-        let (query, params, la, lb) = encode_contract_query(prog, unit, op, sol, logic, timeout)?;
-        if smt_cache_get(sol, &query).is_some_and(|b| b.is_empty()) {
-            return Ok(None);
+    let logic = op_preferred_logic(prog, unit, op, solver, &mut BTreeMap::new());
+    if logic == SmtLogic::Nia
+        && let Some(bv) = find_bv_solver(solver)
+    {
+        return race_nia_bv(solver, &bv, |_| false, |sol, log, cancel| {
+            run_contract_strength_once_cancel(prog, unit, op, sol, log, Some(cancel))
+        });
+    }
+    match run_contract_strength_once_cancel(prog, unit, op, solver, logic, None) {
+        Err(e) if logic == SmtLogic::Nia && !is_fatal_op_err(&e) => {
+            run_contract_strength_once_cancel(prog, unit, op, solver, SmtLogic::Bv, None)
         }
-        let raw = run_smt_solver_raw(sol, &query, timeout)
-            .map_err(|e| format!("{e} (contract strength `{}`)", op.name))?;
-        let status = smt_statuses(&raw).into_iter().next().unwrap_or_default();
-        if status == "unsat" {
-            smt_cache_put(sol, &query, "");
-            return Ok(None);
-        }
-        if status == "sat" {
-            let mut syms: Vec<&str> = params.iter().map(|(_, s, _)| s.as_str()).collect();
-            syms.extend(la.iter().chain(&lb).map(|(_, s, _)| s.as_str()));
-            let q = format!("{query}(get-value ({}))\n", syms.join(" "));
-            let out = run_smt_solver(sol, &q, timeout).unwrap_or_default();
-            return Ok(Some(contract_witness(prog, &out, &params, &la, &lb)));
-        }
-        if logic == SmtLogic::Nia && !is_fatal_op_err(&status) && let Some(bv) = &bvs {
-            sol = bv;
-            logic = SmtLogic::Bv;
-            continue;
-        }
-        return Err(format!("SMT solver `{}` returned `{status}` (contract strength)", sol.name));
+        other => other,
     }
 }
 

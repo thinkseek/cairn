@@ -862,3 +862,141 @@ fn require_strong_contracts_fails_closed_with_exit_4() {
         "unexpected verify require-strong-contracts failure:\n{msg}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn nonlinear_totality_and_contract_strength_race_z3_and_bitwuzla_with_cancellation() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let write_script = |path: &Path, body: &str| {
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    };
+    let assert_pid_terminated = |pid_file: &Path, label: &str| {
+        let raw = fs::read_to_string(pid_file).expect(label);
+        let pid: i32 = raw.trim().parse().expect("valid pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(s) if s.contains(") Z ") => return,
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        panic!("{label} (pid {pid}) was not terminated promptly");
+    };
+    let slow_solver = |name: &str, pid_file: &Path| {
+        format!(
+            "#!/bin/sh\n\
+             if [ \"${{1:-}}\" = \"--version\" ]; then echo \"{name} 1.0\"; exit 0; fi\n\
+             printf '%s\\n' \"$$\" > \"{p}.tmp\" && mv \"{p}.tmp\" \"{p}\"\n\
+             cat > /dev/null\n\
+             sleep 10\n\
+             printf 'unknown\\n'\n",
+            p = pid_file.display()
+        )
+    };
+    let fast_unsat = |name: &str, wait_pid: &Path| {
+        format!(
+            "#!/bin/sh\n\
+             if [ \"${{1:-}}\" = \"--version\" ]; then echo \"{name} 1.0\"; exit 0; fi\n\
+             cat > /dev/null\n\
+             i=0; while [ ! -f \"{p}\" ] && [ \"$i\" -lt 50 ]; do i=$((i + 1)); sleep 0.01; done\n\
+             printf 'unsat\\n'\n",
+            p = wait_pid.display()
+        )
+    };
+
+    let nl_ca = r#"unit nl_race_lint v1
+op prod_rule(a: i64, b: i64) -> i64
+  budget auto
+  rule when a * b >= 0i64 => out == a * b
+  rule when a * b < 0i64 => out == a * b
+{
+  return a * b;
+}
+"#;
+
+    // 1. Slow Z3 vs fast Bitwuzla on --check-total-rules + --check-contract-strength
+    let dir1 = TempDir::new("nl_lint_race_bv");
+    let bin1 = dir1.path().join("bin");
+    let cache1 = dir1.path().join("cache");
+    fs::create_dir_all(&bin1).unwrap();
+    fs::write(dir1.path().join("nl.ca"), nl_ca).unwrap();
+    let z3_pid1 = dir1.path().join("z3.pid");
+    let z3_1 = bin1.join("z3");
+    let bv_1 = dir1.path().join("bitwuzla");
+    write_script(&z3_1, &slow_solver("slow-z3", &z3_pid1));
+    write_script(&bv_1, &fast_unsat("fast-bv", &z3_pid1));
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let t0 = Instant::now();
+    let out1 = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(dir1.path())
+        .env("PATH", format!("{}:{old_path}", bin1.display()))
+        .env("CAIRN_BV_SMT_BIN", &bv_1)
+        .env("CAIRN_SMT_CACHE_DIR", &cache1)
+        .env_remove("CAIRN_SMT_BIN")
+        .env_remove("CAIRN_DISABLE_BITWUZLA")
+        .env_remove("CAIRN_DISABLE_SMT")
+        .args([
+            "lint",
+            "nl.ca",
+            "--check-total-rules",
+            "--check-contract-strength",
+            "--json",
+        ])
+        .output()
+        .expect("spawn cairnc");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "slow Z3 vs fast BV lint race took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(out1.status.code(), Some(0), "{}", combined(&out1));
+    let j1: Json = parse_json(String::from_utf8_lossy(&out1.stdout).trim()).unwrap();
+    assert_eq!(j1.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(j1.get("warnings"), Some(&Json::Array(Vec::new())));
+    assert_pid_terminated(&z3_pid1, "slow z3 in lint race");
+
+    // 2. Fast Z3 vs slow Bitwuzla on --check-total-rules + --check-contract-strength
+    let dir2 = TempDir::new("nl_lint_race_z3");
+    let bin2 = dir2.path().join("bin");
+    let cache2 = dir2.path().join("cache");
+    fs::create_dir_all(&bin2).unwrap();
+    fs::write(dir2.path().join("nl.ca"), nl_ca).unwrap();
+    let bv_pid2 = dir2.path().join("bv.pid");
+    let z3_2 = bin2.join("z3");
+    let bv_2 = dir2.path().join("bitwuzla");
+    write_script(&z3_2, &fast_unsat("fast-z3", &bv_pid2));
+    write_script(&bv_2, &slow_solver("slow-bv", &bv_pid2));
+
+    let t1 = Instant::now();
+    let out2 = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(dir2.path())
+        .env("PATH", format!("{}:{old_path}", bin2.display()))
+        .env("CAIRN_BV_SMT_BIN", &bv_2)
+        .env("CAIRN_SMT_CACHE_DIR", &cache2)
+        .env_remove("CAIRN_SMT_BIN")
+        .env_remove("CAIRN_DISABLE_BITWUZLA")
+        .env_remove("CAIRN_DISABLE_SMT")
+        .args([
+            "lint",
+            "nl.ca",
+            "--check-total-rules",
+            "--check-contract-strength",
+            "--json",
+        ])
+        .output()
+        .expect("spawn cairnc");
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "fast Z3 vs slow BV lint race took {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(out2.status.code(), Some(0), "{}", combined(&out2));
+    assert_pid_terminated(&bv_pid2, "slow bitwuzla in lint race");
+}
