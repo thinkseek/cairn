@@ -614,7 +614,7 @@ fn parse_proto_record_cache(
 }
 
 fn proto_cache_key(script: &str) -> String {
-    format!("kind-v2\0{script}")
+    format!("kind-v3\0{script}")
 }
 
 fn plan_cache_key(solver: &SmtSolver, timeout_ms: u64, plan: &JobPlan) -> String {
@@ -824,6 +824,9 @@ fn run_smt_fallback(
                 Err(_) => verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None),
             }
         }
+        (2, JobKind::Op { unit, op, logic: SmtLogic::Nia }) if bv.is_some() => {
+            race_op_nia_bv(prog, unit, op, solver, bv_solver).map(|()| None)
+        }
         (2, JobKind::Op { unit, op, .. }) => verify_op_smt_with_logic(prog, unit, op, bv_solver, SmtLogic::Bv).map(|()| None),
         (3, JobKind::Proto { unit, proto, .. }) => verify_protocol_smt_with_logic(prog, unit, proto, bv_solver, SmtLogic::Bv).map(Some),
         _ => Err("SMT fallback job mismatch".to_string()),
@@ -918,21 +921,34 @@ fn run_smt_jobs(
     }
     let bv_solver = find_bv_solver(solver);
     let mut proto_races: Vec<usize> = Vec::new();
+    let mut op_races: Vec<usize> = Vec::new();
     let mut shard_jobs: Vec<usize> = Vec::new();
     for (ji, job) in jobs.iter().enumerate() {
-        if bv_solver.is_some()
-            && matches!(
-                job,
+        if bv_solver.is_some() {
+            match job {
                 JobKind::Proto {
                     logic: SmtLogic::Nia,
                     ..
+                } => {
+                    proto_races.push(ji);
+                    continue;
                 }
-            )
-        {
-            proto_races.push(ji);
-        } else {
-            shard_jobs.push(ji);
+                JobKind::Op {
+                    unit,
+                    op,
+                    logic: SmtLogic::Nia,
+                } => {
+                    let use_probe = encode_op_smt(prog, unit, op, SmtLogic::Nia, true, solver.name == "z3")
+                        .is_ok_and(|plan| plan.script.use_probe);
+                    if !use_probe {
+                        op_races.push(ji);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
+        shard_jobs.push(ji);
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let shards: Vec<Vec<usize>> = if shard_jobs.is_empty() {
@@ -951,7 +967,7 @@ fn run_smt_jobs(
         s
     };
     let bv_ref = bv_solver.as_ref();
-    let (shard_results, race_results) = std::thread::scope(|scope| {
+    let (shard_results, race_results, op_race_results) = std::thread::scope(|scope| {
         let mut shard_handles = Vec::with_capacity(shards.len());
         for shard in &shards {
             shard_handles.push(scope.spawn(move || run_smt_shard(prog, solver, jobs, shard)));
@@ -967,6 +983,14 @@ fn run_smt_jobs(
                 }));
             }
         }
+        let mut op_race_handles = Vec::with_capacity(op_races.len());
+        for &ji in &op_races {
+            if let (JobKind::Op { unit, op, .. }, Some(bv)) = (&jobs[ji], bv_ref) {
+                op_race_handles.push(scope.spawn(move || {
+                    (ji, race_op_nia_bv(prog, unit, op, solver, bv).map(|()| None))
+                }));
+            }
+        }
         let sr: Vec<_> = shard_handles
             .into_iter()
             .map(|h| h.join().expect("SMT worker thread panicked"))
@@ -975,7 +999,11 @@ fn run_smt_jobs(
             .into_iter()
             .map(|h| h.join().expect("SMT proto race thread panicked"))
             .collect();
-        (sr, rr)
+        let orr: Vec<_> = op_race_handles
+            .into_iter()
+            .map(|h| h.join().expect("SMT op race thread panicked"))
+            .collect();
+        (sr, rr, orr)
     });
     let mut outcomes: Vec<Option<JobResult>> = (0..jobs.len()).map(|_| None).collect();
     for resc in shard_results {
@@ -983,12 +1011,15 @@ fn run_smt_jobs(
             outcomes[ji] = Some(res);
         }
     }
-    for (ji, res) in race_results {
+    for (ji, res) in race_results.into_iter().chain(op_race_results) {
         outcomes[ji] = Some(res);
     }
     let allow_lia = smt_timeout_ms() >= 5000;
     let mut fbs: Vec<(usize, u8)> = Vec::new();
     for (ji, job) in jobs.iter().enumerate() {
+        if op_races.contains(&ji) {
+            continue;
+        }
         let Some(Err(e)) = outcomes[ji].as_ref() else {
             continue;
         };
@@ -4603,7 +4634,7 @@ fn finish_proto_smt_cancel(
     // Escalate to sound k-induction only when 1-step joint induction returned
     // `sat`; BMC already proved I_all on steps 0..=proto.bound >= 0..=k-1.
     if joint_st == "sat" && proto.bound >= 2 {
-        for k in 2..=(proto.bound as usize).min(4) {
+        for k in 2..=(proto.bound as usize).min(6) {
             if is_cancelled(cancel) {
                 return Err("SMT protocol verification cancelled".to_string());
             }
@@ -4673,7 +4704,7 @@ fn finish_proto_smt_cancel(
                 if inv.inductive == "unsat" {
                     continue;
                 }
-                for k in 2..=(proto.bound as usize).min(4) {
+                for k in 2..=(proto.bound as usize).min(6) {
                     if is_cancelled(cancel) {
                         return Err("SMT protocol verification cancelled".to_string());
                     }
@@ -4707,6 +4738,9 @@ fn finish_proto_smt_cancel(
                     }
                 }
             }
+        }
+        if invariants.iter().all(|inv| inv.inductive == "unsat") {
+            inductive = true;
         }
     }
     Ok(ProtocolProofRecord {

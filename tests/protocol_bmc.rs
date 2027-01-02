@@ -1080,3 +1080,141 @@ protocol MixedKind {
         "genuinely non-k-inductive invariant must remain sat: {rec:?}"
     );
 }
+
+#[test]
+fn k_induction_cap_six_closes_five_stage_pipeline_at_k5() {
+    let solver = find_smt_solver().expect("SMT solver required for k=5 pipeline test");
+    let pipe = |bound: u32, name: &str| {
+        format!(
+            r#"unit demo.pipe5 v1
+type Stage5 = Idle | P1 | P2 | P3 | P4 | Commit
+type Pipe5 = {{ stage: Stage5, token_valid: bool, corrupted: bool }}
+op init_pipe5() -> Pipe5
+  budget auto
+{{
+  return Pipe5 {{ stage: Stage5.Idle, token_valid: false, corrupted: false }};
+}}
+op step_pipe5(s: Pipe5, start: bool) -> Pipe5
+  budget auto
+{{
+  match s.stage {{
+    Stage5.Idle => {{
+      if start {{
+        return Pipe5 {{ stage: Stage5.P1, token_valid: false, corrupted: s.corrupted }};
+      }}
+      return Pipe5 {{ stage: Stage5.Idle, token_valid: false, corrupted: s.corrupted }};
+    }}
+    Stage5.P1 => {{ return Pipe5 {{ stage: Stage5.P2, token_valid: true, corrupted: s.corrupted }}; }}
+    Stage5.P2 => {{ return Pipe5 {{ stage: Stage5.P3, token_valid: s.token_valid, corrupted: s.corrupted }}; }}
+    Stage5.P3 => {{ return Pipe5 {{ stage: Stage5.P4, token_valid: s.token_valid, corrupted: s.corrupted }}; }}
+    Stage5.P4 => {{ return Pipe5 {{ stage: Stage5.Commit, token_valid: s.token_valid, corrupted: s.corrupted }}; }}
+    Stage5.Commit => {{ return Pipe5 {{ stage: Stage5.Idle, token_valid: false, corrupted: s.corrupted || !s.token_valid }}; }}
+  }}
+}}
+protocol {name} {{
+  state: Pipe5
+  init: init_pipe5
+  bound: {bound}
+  step: step_pipe5
+  invariant no_corruption: !state.corrupted
+}}
+"#
+        )
+    };
+    let r4 = verify_program_smt(&check_proto_src(&pipe(4, "Pipe5B4")), &solver).unwrap();
+    assert_eq!(r4.inductive_protocols, 0, "5-stage pipeline must fail k<=4");
+    assert_eq!(r4.protocols[0].invariants[0].inductive, "sat");
+    let r5 = verify_program_smt(&check_proto_src(&pipe(5, "Pipe5B5")), &solver).unwrap();
+    assert_eq!(r5.inductive_protocols, 1, "5-stage pipeline must close at k=5");
+    assert_eq!(r5.protocols[0].invariants[0].inductive, "unsat");
+    let rec = build_and_verify_proto("kind_pipe5", &pipe(6, "Pipe5B6"));
+    assert!(rec.inductive, "bound=6 must retain k=5 induction");
+    assert_eq!(rec.invariants[0].inductive, "unsat");
+}
+
+#[test]
+fn standalone_k_induction_all_unsat_promotes_protocol_inductive() {
+    let solver = find_smt_solver().expect("SMT solver required for standalone promotion test");
+    let src = |bound: u32, name: &str| {
+        format!(
+            r#"unit demo.kind2mix v1
+type KState = {{ armed: bool, error: bool, flag: bool }}
+op init_k() -> KState
+  budget auto
+{{
+  return KState {{ armed: false, error: false, flag: false }};
+}}
+op step_k(s: KState) -> KState
+  budget auto
+{{
+  return KState {{ armed: false, error: s.armed, flag: s.error }};
+}}
+protocol {name} {{
+  state: KState
+  init: init_k
+  bound: {bound}
+  step: step_k
+  invariant no_flag: !state.flag
+  invariant no_error: !state.error
+}}
+"#
+        )
+    };
+    // no_flag is 1-step inductive assuming no_error; no_error needs k >= 2.
+    let r1 = verify_program_smt(&check_proto_src(&src(1, "KindMix1")), &solver).unwrap();
+    assert_eq!(r1.inductive_protocols, 0, "bound=1 cannot run k>=2 induction");
+    let r3 = verify_program_smt(&check_proto_src(&src(3, "KindMix3")), &solver).unwrap();
+    assert_eq!(r3.inductive_protocols, 1, "all-unsat invariants must promote inductive=true");
+    assert!(r3.protocols[0].inductive);
+    assert!(r3.protocols[0].invariants.iter().all(|i| i.bmc == "unsat" && i.inductive == "unsat"));
+    let rec = build_and_verify_proto("kind2_mix", &src(3, "KindMixBuild"));
+    assert!(rec.inductive);
+    assert!(rec.invariants.iter().all(|i| i.inductive == "unsat"));
+}
+
+#[test]
+fn k_induction_soundness_never_proves_step_6_violation_at_bound_5() {
+    let solver = find_smt_solver().expect("SMT solver required for step-6 soundness test");
+    let src = |bound: u32| {
+        format!(
+            r#"unit demo.unsafe_step6 v1
+type Ph6 = S0 | S1 | S2 | S3 | S4 | S5 | Bad
+type St6 = {{ phase: Ph6 }}
+op start6() -> St6
+  budget auto
+{{
+  return St6 {{ phase: Ph6.S0 }};
+}}
+op advance6(s: St6) -> St6
+  budget auto
+{{
+  match s.phase {{
+    Ph6.S0 => {{ return St6 {{ phase: Ph6.S1 }}; }}
+    Ph6.S1 => {{ return St6 {{ phase: Ph6.S2 }}; }}
+    Ph6.S2 => {{ return St6 {{ phase: Ph6.S3 }}; }}
+    Ph6.S3 => {{ return St6 {{ phase: Ph6.S4 }}; }}
+    Ph6.S4 => {{ return St6 {{ phase: Ph6.S5 }}; }}
+    Ph6.S5 => {{ return St6 {{ phase: Ph6.Bad }}; }}
+    Ph6.Bad => {{ return St6 {{ phase: Ph6.Bad }}; }}
+  }}
+}}
+protocol Unsafe6 {{
+  state: St6
+  init: start6
+  bound: {bound}
+  step: advance6
+  invariant safe: state.phase != Ph6.Bad
+}}
+"#
+        )
+    };
+    let r5 = verify_program_smt(&check_proto_src(&src(5)), &solver).unwrap();
+    assert_eq!(r5.inductive_protocols, 0, "bound=5 must never prove step-6 violation");
+    assert_eq!(r5.protocols[0].invariants[0].inductive, "sat");
+    let err = verify_program_smt(&check_proto_src(&src(6)), &solver)
+        .expect_err("bound=6 must catch reachable step-6 violation");
+    assert!(
+        err.contains("PROTOCOL COUNTEREXAMPLE:") && err.contains("violated at step 6"),
+        "expected step-6 counterexample, got:\n{err}"
+    );
+}

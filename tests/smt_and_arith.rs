@@ -990,3 +990,214 @@ op f(x: i64) -> i64
         assert!(err.contains("COUNTEREXAMPLE:"), "{label}: {err}");
     }
 }
+
+fn find_optional_bin(name: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        for rel in [".cargo/bin", ".local/bin"] {
+            let cand = PathBuf::from(&home).join(rel).join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn qf_lia_z3_and_qf_bv_bitwuzla_differential_arithmetic_soundness() {
+    use cairn::smt::{SmtSolver, verify_program_smt};
+    let (Some(z3_path), Some(bv_path)) =
+        (find_optional_bin("z3"), find_optional_bin("bitwuzla"))
+    else {
+        eprintln!("skipping differential QF_LIA/QF_BV suite: z3 or bitwuzla unavailable");
+        return;
+    };
+    let z3 = SmtSolver { name: "z3", path: z3_path };
+    let bv = SmtSolver { name: "bitwuzla", path: bv_path };
+    let mut cases: Vec<(String, String, String)> = Vec::new();
+    let bin_op = |label: &str, ty: &str, lit: &str, rule_expr: &str, body: &str, bad_body: &str| {
+        let valid = format!(
+            "unit diff_{label} v1\nop f(x: {ty}) -> {ty}\n  budget auto\n  rule when true => out == {rule_expr}\n{{\n  return {body};\n}}\n"
+        )
+        .replace("{lit}", lit);
+        let bad = valid.replace(&format!("return {body};"), &format!("return {bad_body};"));
+        (label.to_string(), valid, bad)
+    };
+    for (label, ty, rule_expr, body, bad_body) in [
+        ("mul_lhs_pos_i32", "i32", "3 * x", "3 * x", "4 * x"),
+        ("mul_rhs_pos_i64", "i64", "x * 5i64", "x * 5i64", "x * 6i64"),
+        ("mul_lhs_neg_i32", "i32", "-3 * x", "-3 * x", "-4 * x"),
+        ("mul_rhs_neg_i64", "i64", "x * -5i64", "x * -5i64", "x * -6i64"),
+        ("div_pos_i64", "i64", "x / 3i64", "x / 3i64", "x / 4i64"),
+        ("div_neg_i64", "i64", "x / -3i64", "x / -3i64", "x / -4i64"),
+        ("rem_pos_i64", "i64", "x % 5i64", "x % 5i64", "x % 4i64"),
+        ("rem_neg_i64", "i64", "x % -5i64", "x % -5i64", "x % -4i64"),
+    ] {
+        let (l, v, b) = bin_op(label, ty, "", rule_expr, body, bad_body);
+        cases.push((l, v, b));
+    }
+    let min_lit = "-9223372036854775808i64";
+    let min_div = format!(
+        "unit diff_min_div v1\nop f(x: i64) -> i64\n  budget auto\n  rule when x == {min_lit} => out == {min_lit}\n  rule when x != {min_lit} => out == -x\n{{\n  if x == {min_lit} {{\n    return {min_lit};\n  }}\n  return x / -1i64;\n}}\n"
+    );
+    cases.push((
+        "min_div".into(),
+        min_div.clone(),
+        min_div.replace("return x / -1i64;", "return x / 1i64;"),
+    ));
+    let min_rem = format!(
+        "unit diff_min_rem v1\nop f(x: i64) -> i64\n  budget auto\n  rule when x == {min_lit} => out == 0i64\n  rule when x != {min_lit} => out == 0i64\n{{\n  if x == {min_lit} {{\n    return 0i64;\n  }}\n  return x % -1i64;\n}}\n"
+    );
+    cases.push((
+        "min_rem".into(),
+        min_rem.clone(),
+        min_rem.replace("return x % -1i64;", "return x % 2i64;"),
+    ));
+    for (label, good_cmp, bad_cmp) in [
+        ("i64_ult", "i64_ult", "i64_ule"),
+        ("i64_ule", "i64_ule", "i64_ult"),
+        ("i64_ugt", "i64_ugt", "i64_uge"),
+        ("i64_uge", "i64_uge", "i64_ugt"),
+    ] {
+        let valid = format!(
+            "unit diff_{label} v1\nop f(a: i64, b: i64) -> bool\n  budget auto\n  rule when {good_cmp}(a, b) => out == true\n  rule when !{good_cmp}(a, b) => out == false\n{{\n  return {good_cmp}(a, b);\n}}\n"
+        );
+        let bad = valid.replace(
+            &format!("return {good_cmp}(a, b);"),
+            &format!("return {bad_cmp}(a, b);"),
+        );
+        cases.push((label.into(), valid, bad));
+    }
+    let uadd = "unit diff_uadd_sat v1\nop f(a: i64, b: i64) -> i64\n  budget auto\n  rule when a == -1i64 && b == 1i64 => out == -1i64\n{\n  return i64_uadd_sat(a, b);\n}\n";
+    cases.push((
+        "uadd_sat".into(),
+        uadd.into(),
+        uadd.replace("i64_uadd_sat(a, b)", "i64_add_sat(a, b)"),
+    ));
+    let usub = "unit diff_usub_sat v1\nop f(a: i64, b: i64) -> i64\n  budget auto\n  rule when a == 0i64 && b == 1i64 => out == 0i64\n{\n  return i64_usub_sat(a, b);\n}\n";
+    cases.push((
+        "usub_sat".into(),
+        usub.into(),
+        usub.replace("i64_usub_sat(a, b)", "i64_sub_sat(a, b)"),
+    ));
+    for (label, valid, bad) in cases {
+        let run = |src: &str| {
+            let unit = parse_unit(src).unwrap_or_else(|e| panic!("{label} parse: {e}"));
+            let prog = check_program(vec![unit]).unwrap_or_else(|e| panic!("{label} check: {e}"));
+            (verify_program_smt(&prog, &z3), verify_program_smt(&prog, &bv))
+        };
+        let (zv, bvv) = run(&valid);
+        assert!(zv.is_ok(), "{label} valid Z3 QF_LIA failed: {zv:?}");
+        assert!(bvv.is_ok(), "{label} valid Bitwuzla QF_BV failed: {bvv:?}");
+        let (zb, bvb) = run(&bad);
+        let ze = zb.expect_err(&format!("{label} buggy must fail Z3 QF_LIA"));
+        let be = bvb.expect_err(&format!("{label} buggy must fail Bitwuzla QF_BV"));
+        assert!(ze.contains("COUNTEREXAMPLE:") && ze.contains("QF_LIA"), "{label} z3: {ze}");
+        assert!(be.contains("COUNTEREXAMPLE:") && be.contains("QF_BV"), "{label} bv: {be}");
+    }
+}
+
+#[cfg(unix)]
+fn write_exec_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(pos) = stat.rfind(')') else {
+        return false;
+    };
+    !matches!(
+        stat.as_bytes().get(pos + 2).copied(),
+        Some(b'Z') | Some(b'X')
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn only_op_nonlinear_races_z3_and_bitwuzla_with_prompt_cancellation() {
+    use std::time::{Duration, Instant};
+    let dir = TempDir::new("only_op_race");
+    let bins = dir.path().join("bins");
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&bins).unwrap();
+    let z3 = bins.join("z3");
+    let bv = dir.path().join("bitwuzla");
+    let z3_pid = dir.path().join("z3.pid");
+    let bv_stdin = dir.path().join("bv.smt2");
+    let slow_z3 = format!(
+        "#!/bin/sh\n\
+         if [ \"${{1:-}}\" = \"--version\" ]; then echo \"slow-z3 1.0\"; exit 0; fi\n\
+         printf '%s\\n' \"$$\" > \"{pid}.tmp\" && mv \"{pid}.tmp\" \"{pid}\"\n\
+         cat > /dev/null\n\
+         sleep 10\n\
+         printf 'unknown\\n'\n",
+        pid = z3_pid.display()
+    );
+    let fast_bv = format!(
+        "#!/bin/sh\n\
+         if [ \"${{1:-}}\" = \"--version\" ]; then echo \"fast-bv 1.0\"; exit 0; fi\n\
+         cat > \"{log}\"\n\
+         i=0; while [ ! -f \"{pid}\" ] && [ \"$i\" -lt 100 ]; do i=$((i + 1)); sleep 0.01; done\n\
+         printf 'unsat\\nsat\\nsat\\n'\n",
+        log = bv_stdin.display(),
+        pid = z3_pid.display()
+    );
+    write_exec_script(&z3, &slow_z3);
+    write_exec_script(&bv, &fast_bv);
+    fs::write(
+        dir.path().join("nl.ca"),
+        r#"unit nlop v1
+op mul(a: i64, b: i64) -> i64
+  budget auto
+  rule when out >= 0i64 && a >= 0i64 && b >= 0i64 && a <= 1000i64 && b <= 1000i64 => out == a * b
+{
+  return a * b;
+}
+"#,
+    )
+    .unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let t0 = Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_cairnc"))
+        .current_dir(dir.path())
+        .env("PATH", format!("{}:{old_path}", bins.display()))
+        .env("CAIRN_BV_SMT_BIN", &bv)
+        .env("CAIRN_SMT_CACHE_DIR", &cache)
+        .env_remove("CAIRN_SMT_BIN")
+        .env_remove("CAIRN_DISABLE_BITWUZLA")
+        .env_remove("CAIRN_DISABLE_SMT")
+        .env_remove("CAIRN_SMT_TIMEOUT_MS")
+        .args(["verify", "nl.ca", "--only-op", "mul", "--json"])
+        .output()
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(elapsed < Duration::from_secs(3), "only-op Nia race took {elapsed:?}");
+    assert!(out.status.success(), "only-op race failed: {out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"only_op\":\"nlop.mul\"") || stdout.contains("\"ok\":true"), "{stdout}");
+    assert!(
+        fs::read_to_string(&bv_stdin).unwrap().contains("(set-logic QF_BV)"),
+        "Bitwuzla race leg must encode QF_BV"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let raw_pid = fs::read_to_string(&z3_pid).expect("slow z3 recorded pid");
+    let pid: u32 = raw_pid.trim().parse().expect("parse pid");
+    while pid_alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!pid_alive(pid), "slow z3 process {pid} survived cancellation");
+}
