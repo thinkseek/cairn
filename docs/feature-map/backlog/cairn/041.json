@@ -1,5 +1,6 @@
 {
   "id": 41,
+  "owner_judged": true,
   "title": "Wave 9 041 [frontend+check]: Fold struct/if/match/builtin consts, canonicalize ConstDecl.expr, and support const repeat/protocol bounds",
   "feature": "cap-cairn-compiler",
   "files": [
