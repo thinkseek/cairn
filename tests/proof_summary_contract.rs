@@ -6,7 +6,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::json::{Json, parse as parse_json};
-use cairn::proof::{PROOF_SUMMARY_SCHEMA, ProofSummary, summarize_proof};
+use cairn::proof::{
+    PROOF_SUMMARY_SCHEMA, ProofSummary, TargetArtifactOverrides, summarize_proof,
+    summarize_proof_with_targets,
+};
 use cairn::sha256::sha256_hex;
 use cairn::verify::ExternPolicy;
 
@@ -924,4 +927,285 @@ fn proof_diff_ignores_source_order_and_reports_signed_drift() {
     assert_eq!(bad.status.code(), Some(3));
     let jb = parse_json(stdout_str(&bad).trim()).unwrap();
     assert_eq!(jb.get("kind").and_then(Json::as_str), Some("input"));
+}
+
+#[test]
+fn in_tree_proof_summary_multi_dir_and_fail_closed() {
+    let tmp = TempDir::new("in_tree_summary");
+    let root = tmp.path();
+    let spec_dir = root.join("spec");
+    let build_out = root.join("build_out");
+    let crates_dir = root.join("crates");
+    let go_dir = root.join("sibling-go");
+    let ts_dir = root.join("web/generated");
+    let py_dir = root.join("py");
+    let inc_dir = root.join("inc");
+    let ll_dir = root.join("ll");
+    for d in [
+        &spec_dir,
+        &crates_dir,
+        &go_dir,
+        &ts_dir,
+        &py_dir,
+        &inc_dir,
+        &ll_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(spec_dir.join("zbase.ca"), DOMAIN_BASE_CA).unwrap();
+    fs::write(spec_dir.join("app.ca"), DOMAIN_APP_CA).unwrap();
+
+    let built = run_cairnc(
+        &spec_dir,
+        &[
+            "build",
+            "zbase.ca",
+            "app.ca",
+            "--out",
+            build_out.to_str().unwrap(),
+            "--emit-all",
+            "--go-package",
+            "policy",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_str(&built),
+        stderr_str(&built)
+    );
+
+    let proof_path = spec_dir.join("foo.proof.json");
+    let rust_path = crates_dir.join("foo_verified.rs");
+    let go_path = go_dir.join("foo_verified.go");
+    let ts_path = ts_dir.join("foo.ts");
+    let py_path = py_dir.join("foo.py");
+    let header_path = inc_dir.join("foo.h");
+    let release_ll_path = ll_dir.join("foo.release.ll");
+    for (src, dst) in [
+        ("cairn.proof.json", &proof_path),
+        ("cairn_verified.rs", &rust_path),
+        ("cairn_verified.go", &go_path),
+        ("cairn_verified.ts", &ts_path),
+        ("cairn_verified.py", &py_path),
+        ("cairn.h", &header_path),
+        ("release.ll", &release_ll_path),
+    ] {
+        fs::copy(build_out.join(src), dst).unwrap();
+    }
+    let proof_json = parse_json(&fs::read_to_string(&proof_path).unwrap()).unwrap();
+    fs::remove_dir_all(&build_out).unwrap();
+    assert!(!build_out.exists());
+
+    let ok = run_cairnc(
+        root,
+        &[
+            "proof",
+            "summary",
+            "spec/foo.proof.json",
+            "--source-root",
+            "spec",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--go",
+            "sibling-go/foo_verified.go",
+            "--ts",
+            "web/generated/foo.ts",
+            "--py",
+            "py/foo.py",
+            "--header",
+            "inc/foo.h",
+            "--release-ll",
+            "ll/foo.release.ll",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(ok.status.code(), Some(0), "stderr={}", stderr_str(&ok));
+    let j = parse_summary_json_line(&ok);
+    assert_eq!(j.get("verified_ok"), Some(&Json::Bool(true)));
+    assert_eq!(json_str_vec(&j, "units"), vec!["app", "zbase"]);
+    assert_eq!(j.get("ops_count").and_then(Json::as_u64), Some(4));
+    assert_eq!(j.get("exhaustive_ops").and_then(Json::as_u64), Some(2));
+    assert_eq!(j.get("representative_ops").and_then(Json::as_u64), Some(2));
+    for (summary_key, proof_key) in [
+        ("ir_sha256", "canonical_ir_sha256"),
+        ("header_sha256", "header_sha256"),
+        ("rust_sha256", "rust_sha256"),
+        ("go_sha256", "go_sha256"),
+        ("ts_sha256", "ts_sha256"),
+        ("py_sha256", "py_sha256"),
+    ] {
+        assert_eq!(
+            j.get(summary_key).and_then(Json::as_str),
+            proof_json.get(proof_key).and_then(Json::as_str),
+            "mismatch on {summary_key}"
+        );
+    }
+
+    let api = summarize_proof_with_targets(
+        &proof_path,
+        None,
+        &spec_dir,
+        ExternPolicy::RequireReal,
+        Some(&TargetArtifactOverrides {
+            rust: Some(rust_path.clone()),
+            go: Some(go_path),
+            ts: Some(ts_path),
+            py: Some(py_path),
+            header: Some(header_path),
+            release_ll: Some(release_ll_path.clone()),
+        }),
+    );
+    assert!(api.verified_ok);
+    assert_eq!(api.ops_count, 4);
+    assert_eq!(
+        api.rust_sha256.as_deref(),
+        proof_json.get("rust_sha256").and_then(Json::as_str)
+    );
+
+    // 1-byte edit to rust target => exit 5 digest_mismatch rust_sha256.
+    let orig_rs = fs::read(&rust_path).unwrap();
+    let mut bad_rs = orig_rs.clone();
+    bad_rs[0] ^= 0x01;
+    fs::write(&rust_path, &bad_rs).unwrap();
+    let tampered_rs = run_cairnc(
+        root,
+        &[
+            "proof",
+            "summary",
+            "spec/foo.proof.json",
+            "--source-root",
+            "spec",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    fs::write(&rust_path, &orig_rs).unwrap();
+    assert_eq!(tampered_rs.status.code(), Some(5));
+    let jrs = parse_summary_json_line(&tampered_rs);
+    assert_eq!(jrs.get("verified_ok"), Some(&Json::Bool(false)));
+    assert_eq!(
+        jrs.get("error_kind").and_then(Json::as_str),
+        Some("digest_mismatch")
+    );
+    assert_eq!(
+        jrs.get("error_field").and_then(Json::as_str),
+        Some("rust_sha256")
+    );
+
+    // 1-byte edit to release.ll => exit 5 digest_mismatch release_llvm_ir_sha256.
+    let orig_ll = fs::read(&release_ll_path).unwrap();
+    let mut bad_ll = orig_ll.clone();
+    bad_ll[0] ^= 0x01;
+    fs::write(&release_ll_path, &bad_ll).unwrap();
+    let tampered_ll = run_cairnc(
+        root,
+        &[
+            "proof",
+            "summary",
+            "spec/foo.proof.json",
+            "--source-root",
+            "spec",
+            "--release-ll",
+            "ll/foo.release.ll",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    fs::write(&release_ll_path, &orig_ll).unwrap();
+    assert_eq!(tampered_ll.status.code(), Some(5));
+    let jll = parse_summary_json_line(&tampered_ll);
+    assert_eq!(jll.get("verified_ok"), Some(&Json::Bool(false)));
+    assert_eq!(
+        jll.get("error_kind").and_then(Json::as_str),
+        Some("digest_mismatch")
+    );
+    assert_eq!(
+        jll.get("error_field").and_then(Json::as_str),
+        Some("release_llvm_ir_sha256")
+    );
+
+    // Exit 2 usage checks on proof summary.
+    let mix = run_cairnc(
+        root,
+        &[
+            "proof",
+            "summary",
+            "spec/foo.proof.json",
+            "--out",
+            "build_out",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(mix.status.code(), Some(2));
+    assert!(stderr_str(&mix).is_empty());
+    let jmix = parse_json(stdout_str(&mix).trim()).unwrap();
+    assert_eq!(
+        jmix.get("command").and_then(Json::as_str),
+        Some("proof summary")
+    );
+    assert_eq!(jmix.get("kind").and_then(Json::as_str), Some("usage"));
+
+    let dup = run_cairnc(
+        root,
+        &[
+            "proof",
+            "summary",
+            "spec/foo.proof.json",
+            "--ts",
+            "web/generated/foo.ts",
+            "--ts",
+            "web/generated/foo.ts",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(dup.status.code(), Some(2));
+
+    // Self-bootstrap committed artifacts summary in in-tree mode.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let self_sum = run_cairnc(
+        repo,
+        &[
+            "proof",
+            "summary",
+            "spec/intent/cairn.proof.json",
+            "--source-root",
+            "spec/intent",
+            "--rust",
+            "spec/intent/cairn_verified.rs",
+            "--header",
+            "spec/intent/cairn.h",
+            "--release-ll",
+            "spec/intent/cairn.release.ll",
+            "--require-real-externs",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        self_sum.status.code(),
+        Some(0),
+        "stderr={}",
+        stderr_str(&self_sum)
+    );
+    let jself = parse_summary_json_line(&self_sum);
+    assert_eq!(jself.get("verified_ok"), Some(&Json::Bool(true)));
+    assert_eq!(json_str_vec(&jself, "units"), vec!["cairn.kernel"]);
+    assert_eq!(jself.get("ops_count").and_then(Json::as_u64), Some(3));
 }

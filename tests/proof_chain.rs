@@ -4,10 +4,21 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::check::check_program;
+use cairn::go_emit::emit_go_module;
+use cairn::ir::emit_canonical_ir;
 use cairn::json::{Json, parse as parse_json};
-use cairn::proof::{PROOF_SCHEMA, ProofField, ProofStatus, parse_proof, verify_proof};
+use cairn::llvm::{EmitMode, emit_c_header, emit_llvm_ir};
+use cairn::proof::{
+    PROOF_SCHEMA, ProofField, ProofStatus, TargetArtifactOverrides, parse_proof, verify_proof,
+    verify_proof_with_targets,
+};
+use cairn::py_emit::emit_py_module;
+use cairn::rust_emit::emit_rust_module;
 use cairn::sha256::sha256_hex;
-use cairn::verify::{BuildOptions, BuildReport, load_units_from_paths, verify_and_build};
+use cairn::ts_emit::emit_ts_module;
+use cairn::verify::{
+    BuildOptions, BuildReport, ExternPolicy, load_units_from_paths, verify_and_build,
+};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -641,4 +652,635 @@ fn zero_op_type_only_program_builds_and_roundtrips_proof_verify() {
             ..
         }
     ));
+}
+
+#[test]
+fn in_tree_multi_dir_proof_verify_and_fail_closed_checks() {
+    let tmp = TempDir::new("in_tree_multi");
+    let root = tmp.path();
+    let spec_dir = root.join("spec");
+    let build_out = root.join("build_out");
+    let crates_dir = root.join("crates");
+    let go_dir = root.join("sibling-go");
+    let ts_dir = root.join("web/generated");
+    let py_dir = root.join("py");
+    let inc_dir = root.join("inc");
+    let ll_dir = root.join("ll");
+    for d in [
+        &spec_dir,
+        &crates_dir,
+        &go_dir,
+        &ts_dir,
+        &py_dir,
+        &inc_dir,
+        &ll_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let foo_ca = spec_dir.join("foo.ca");
+    fs::write(&foo_ca, BASE_CA).unwrap();
+
+    let built = run_cairnc(
+        &spec_dir,
+        &[
+            "build",
+            "foo.ca",
+            "--out",
+            build_out.to_str().unwrap(),
+            "--emit-all",
+            "--go-package",
+            "policy",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert!(
+        built.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let proof_path = spec_dir.join("foo.proof.json");
+    let rust_path = crates_dir.join("foo_verified.rs");
+    let go_path = go_dir.join("foo_verified.go");
+    let ts_path = ts_dir.join("foo.ts");
+    let py_path = py_dir.join("foo.py");
+    let header_path = inc_dir.join("foo.h");
+    let release_ll_path = ll_dir.join("foo.release.ll");
+    for (src, dst) in [
+        ("cairn.proof.json", &proof_path),
+        ("cairn_verified.rs", &rust_path),
+        ("cairn_verified.go", &go_path),
+        ("cairn_verified.ts", &ts_path),
+        ("cairn_verified.py", &py_path),
+        ("cairn.h", &header_path),
+        ("release.ll", &release_ll_path),
+    ] {
+        fs::copy(build_out.join(src), dst).unwrap();
+    }
+    let orig_proof = fs::read_to_string(&proof_path).unwrap();
+    fs::remove_dir_all(&build_out).unwrap();
+    assert!(!build_out.exists());
+
+    let fake_bin = root.join("fakebin");
+    let fake_log = root.join("compiler.log");
+    install_failing_compiler_shims(&fake_bin);
+
+    let ok = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "spec/foo.proof.json",
+            "--source-root",
+            "spec",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--go",
+            "sibling-go/foo_verified.go",
+            "--ts",
+            "web/generated/foo.ts",
+            "--py",
+            "py/foo.py",
+            "--json",
+        ],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    let ok_out = String::from_utf8_lossy(&ok.stdout);
+    let ok_err = String::from_utf8_lossy(&ok.stderr);
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stdout={ok_out}\nstderr={ok_err}"
+    );
+    assert!(ok_err.is_empty(), "stderr={ok_err}");
+    let j = parse_json(ok_out.trim()).unwrap();
+    assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(j.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert!(
+        !fake_log.exists() || fs::read_to_string(&fake_log).unwrap().is_empty(),
+        "in-tree proof verify must never spawn clang or ar"
+    );
+
+    let ok_all = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "spec/foo.proof.json",
+            "--source-root",
+            "spec",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--go",
+            "sibling-go/foo_verified.go",
+            "--ts",
+            "web/generated/foo.ts",
+            "--py",
+            "py/foo.py",
+            "--header",
+            "inc/foo.h",
+            "--release-ll",
+            "ll/foo.release.ll",
+            "--json",
+        ],
+        Some(&fake_bin),
+        Some(&fake_log),
+    );
+    assert_eq!(
+        ok_all.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok_all.stdout),
+        String::from_utf8_lossy(&ok_all.stderr)
+    );
+
+    let overrides = TargetArtifactOverrides {
+        rust: Some(rust_path.clone()),
+        go: Some(go_path.clone()),
+        ts: Some(ts_path.clone()),
+        py: Some(py_path.clone()),
+        header: Some(header_path.clone()),
+        release_ll: Some(release_ll_path.clone()),
+    };
+    assert!(matches!(
+        verify_proof_with_targets(
+            &proof_path,
+            None,
+            &spec_dir,
+            ExternPolicy::RequireReal,
+            None,
+            Some(&overrides),
+        )
+        .unwrap(),
+        ProofStatus::Valid { .. }
+    ));
+    assert!(matches!(
+        verify_proof_with_targets(
+            &proof_path,
+            Some(&build_out),
+            &spec_dir,
+            ExternPolicy::RequireReal,
+            None,
+            Some(&overrides),
+        )
+        .unwrap(),
+        ProofStatus::Malformed { .. }
+    ));
+    assert!(matches!(
+        verify_proof_with_targets(
+            &proof_path,
+            None,
+            &spec_dir,
+            ExternPolicy::RequireReal,
+            None,
+            Some(&TargetArtifactOverrides::default()),
+        )
+        .unwrap(),
+        ProofStatus::Malformed { .. }
+    ));
+
+    // Partial target subset passes when all sealed targets regenerate cleanly.
+    let partial = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "spec/foo.proof.json",
+            "--source-root",
+            "spec",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(partial.status.code(), Some(0));
+
+    // Forged digest on an unpassed sealed target (go_sha256) still fails closed.
+    fs::write(
+        &proof_path,
+        with_proof_field(&orig_proof, "go_sha256", Json::String("0".repeat(64))),
+    )
+    .unwrap();
+    let forged_go = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "spec/foo.proof.json",
+            "--source-root",
+            "spec",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(forged_go.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&forged_go.stdout).contains("GoModule"));
+    fs::write(&proof_path, &orig_proof).unwrap();
+
+    // (a) 1-byte edit to each explicit target fails closed with exit 5.
+    for (flag, rel, path, needle) in [
+        ("--rust", "crates/foo_verified.rs", &rust_path, "RustModule"),
+        ("--go", "sibling-go/foo_verified.go", &go_path, "GoModule"),
+        ("--ts", "web/generated/foo.ts", &ts_path, "TsModule"),
+        ("--py", "py/foo.py", &py_path, "PyModule"),
+        ("--header", "inc/foo.h", &header_path, "Header"),
+        (
+            "--release-ll",
+            "ll/foo.release.ll",
+            &release_ll_path,
+            "ReleaseLlvmIr",
+        ),
+    ] {
+        let orig = fs::read(path).unwrap();
+        let mut mutated = orig.clone();
+        mutated[0] ^= 0x01;
+        fs::write(path, &mut mutated).unwrap();
+        let out = run_cairnc(
+            root,
+            &[
+                "proof",
+                "verify",
+                "spec/foo.proof.json",
+                "--source-root",
+                "spec",
+                flag,
+                rel,
+                "--json",
+            ],
+            None,
+            None,
+        );
+        fs::write(path, &orig).unwrap();
+        let body = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(5), "flag={flag} body={body}");
+        assert!(body.contains(needle), "flag={flag} body={body}");
+    }
+
+    // (b) Passing a target flag for an emitter not sealed in proof.json fails closed (exit 5).
+    let rust_only_dir = root.join("rust_only");
+    let rust_only_out = root.join("rust_only_out");
+    fs::create_dir_all(&rust_only_dir).unwrap();
+    fs::write(rust_only_dir.join("foo.ca"), BASE_CA).unwrap();
+    let built_ro = run_cairnc(
+        &rust_only_dir,
+        &[
+            "build",
+            "foo.ca",
+            "--out",
+            rust_only_out.to_str().unwrap(),
+            "--emit-rust",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(built_ro.status.code(), Some(0));
+    fs::copy(
+        rust_only_out.join("cairn.proof.json"),
+        rust_only_dir.join("foo.proof.json"),
+    )
+    .unwrap();
+    fs::copy(
+        rust_only_out.join("cairn_verified.rs"),
+        rust_only_dir.join("foo_verified.rs"),
+    )
+    .unwrap();
+    fs::remove_dir_all(&rust_only_out).unwrap();
+    let unsealed = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "rust_only/foo.proof.json",
+            "--source-root",
+            "rust_only",
+            "--rust",
+            "rust_only/foo_verified.rs",
+            "--go",
+            "sibling-go/foo_verified.go",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(unsealed.status.code(), Some(5));
+    assert!(
+        String::from_utf8_lossy(&unsealed.stdout).contains("does not seal emitted target `go`")
+    );
+
+    // (c) Symlink, directory, and missing target paths fail closed (exit 5).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let orig_rs = fs::read(&rust_path).unwrap();
+        let outside = root.join("outside_verified.rs");
+        fs::write(&outside, &orig_rs).unwrap();
+        fs::remove_file(&rust_path).unwrap();
+        symlink(&outside, &rust_path).unwrap();
+        let sym_out = run_cairnc(
+            root,
+            &[
+                "proof",
+                "verify",
+                "spec/foo.proof.json",
+                "--source-root",
+                "spec",
+                "--rust",
+                "crates/foo_verified.rs",
+                "--json",
+            ],
+            None,
+            None,
+        );
+        fs::remove_file(&rust_path).unwrap();
+        fs::write(&rust_path, &orig_rs).unwrap();
+        let sym_body = String::from_utf8_lossy(&sym_out.stdout);
+        assert_eq!(sym_out.status.code(), Some(5), "body={sym_body}");
+        assert!(sym_body.contains("symlink"), "body={sym_body}");
+    }
+    for bad_path in ["crates", "crates/missing.rs"] {
+        let out = run_cairnc(
+            root,
+            &[
+                "proof",
+                "verify",
+                "spec/foo.proof.json",
+                "--source-root",
+                "spec",
+                "--rust",
+                bad_path,
+                "--json",
+            ],
+            None,
+            None,
+        );
+        assert_eq!(out.status.code(), Some(5), "bad_path={bad_path}");
+    }
+
+    // (d) Forged proof with recomputed digests over a broken rule is caught by SMT.
+    let broken_ca = BASE_CA.replace("return 1;", "return -1;");
+    assert_ne!(broken_ca, BASE_CA);
+    fs::write(&foo_ca, &broken_ca).unwrap();
+    let (units, _) = load_units_from_paths(std::slice::from_ref(&foo_ca)).unwrap();
+    let broken_prog = check_program(units).unwrap();
+    let (_, broken_ir_sha) = emit_canonical_ir(&broken_prog);
+    let broken_verify_ll = emit_llvm_ir(&broken_prog, EmitMode::Verify);
+    let broken_release_ll = emit_llvm_ir(&broken_prog, EmitMode::Release);
+    let broken_header = emit_c_header(&broken_prog);
+    let broken_rust = emit_rust_module(&broken_prog).unwrap();
+    let broken_go = emit_go_module(&broken_prog, "policy").unwrap();
+    let broken_ts = emit_ts_module(&broken_prog).unwrap();
+    let broken_py = emit_py_module(&broken_prog).unwrap();
+    fs::write(&rust_path, &broken_rust).unwrap();
+    fs::write(&go_path, &broken_go).unwrap();
+    fs::write(&ts_path, &broken_ts).unwrap();
+    fs::write(&py_path, &broken_py).unwrap();
+    fs::write(&header_path, &broken_header).unwrap();
+    fs::write(&release_ll_path, &broken_release_ll).unwrap();
+    let mut forged = replace_source_sha(&orig_proof, "foo.ca", &sha256_hex(broken_ca.as_bytes()));
+    for (k, v) in [
+        ("canonical_ir_sha256", broken_ir_sha),
+        (
+            "verify_llvm_ir_sha256",
+            sha256_hex(broken_verify_ll.as_bytes()),
+        ),
+        (
+            "release_llvm_ir_sha256",
+            sha256_hex(broken_release_ll.as_bytes()),
+        ),
+        ("header_sha256", sha256_hex(broken_header.as_bytes())),
+        ("rust_sha256", sha256_hex(broken_rust.as_bytes())),
+        ("go_sha256", sha256_hex(broken_go.as_bytes())),
+        ("ts_sha256", sha256_hex(broken_ts.as_bytes())),
+        ("py_sha256", sha256_hex(broken_py.as_bytes())),
+    ] {
+        forged = with_proof_field(&forged, k, Json::String(v));
+    }
+    fs::write(&proof_path, &forged).unwrap();
+    let forged_out = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "spec/foo.proof.json",
+            "--source-root",
+            "spec",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--go",
+            "sibling-go/foo_verified.go",
+            "--ts",
+            "web/generated/foo.ts",
+            "--py",
+            "py/foo.py",
+            "--header",
+            "inc/foo.h",
+            "--release-ll",
+            "ll/foo.release.ll",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    let forged_body = String::from_utf8_lossy(&forged_out.stdout);
+    assert_eq!(forged_out.status.code(), Some(5), "body={forged_body}");
+    assert!(
+        forged_body.contains("SMT re-verification"),
+        "body={forged_body}"
+    );
+
+    // (e) Exit 2 usage errors.
+    for args in [
+        &[
+            "proof",
+            "verify",
+            "spec/foo.proof.json",
+            "--out",
+            "build_out",
+            "--rust",
+            "crates/foo_verified.rs",
+        ][..],
+        &["proof", "verify", "spec/foo.proof.json"][..],
+        &[
+            "proof",
+            "verify",
+            "spec/foo.proof.json",
+            "--rust",
+            "crates/foo_verified.rs",
+            "--rust",
+            "crates/foo_verified.rs",
+        ][..],
+        &["proof", "verify", "spec/foo.proof.json", "--rust", "-bad.rs"][..],
+    ] {
+        let out = run_cairnc(root, args, None, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn in_tree_proof_verify_self_bootstrap_spec_intent() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let proof_json =
+        parse_json(&fs::read_to_string(repo.join("spec/intent/cairn.proof.json")).unwrap()).unwrap();
+    let expected_ir = proof_json
+        .get("canonical_ir_sha256")
+        .and_then(Json::as_str)
+        .unwrap();
+
+    let out = run_cairnc(
+        repo,
+        &[
+            "proof",
+            "verify",
+            "spec/intent/cairn.proof.json",
+            "--source-root",
+            "spec/intent",
+            "--rust",
+            "spec/intent/cairn_verified.rs",
+            "--header",
+            "spec/intent/cairn.h",
+            "--release-ll",
+            "spec/intent/cairn.release.ll",
+            "--require-real-externs",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stderr.is_empty(), "stderr={stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "stdout={stdout}");
+    let j = parse_json(lines[0]).unwrap();
+    assert_eq!(j.get("ok"), Some(&Json::Bool(true)));
+    assert_eq!(j.get("command").and_then(Json::as_str), Some("proof verify"));
+    assert_eq!(j.get("verified_cases").and_then(Json::as_u64), Some(697));
+    assert_eq!(j.get("ir_sha256").and_then(Json::as_str), Some(expected_ir));
+}
+
+#[test]
+fn in_tree_proof_verify_extern_c_resolves_proof_dir_fallback() {
+    let tmp = TempDir::new("in_tree_extern");
+    let root = tmp.path();
+    let spec_dir = root.join("spec");
+    let proofs_dir = root.join("proofs");
+    let inc_dir = root.join("inc");
+    let ll_dir = root.join("ll");
+    let build_out = root.join("build_out");
+    for d in [&spec_dir, &proofs_dir, &inc_dir, &ll_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let ext_ca = r#"unit extintree v1
+
+op extern "c" ext_pos as "ext_intree_pos"(x: i32) -> i32
+  budget mem <= 16B, steps <= 8
+  rule when true => out >= 0
+
+op call_pos(x: i32) -> i32
+  budget mem <= 64B, steps <= 16
+  rule when true => out >= 0
+{
+  return ext_pos(x);
+}
+"#;
+    let ext_c = "#include <stdint.h>\nint32_t ext_intree_pos(int32_t x) { return x >= 0 ? x : 0; }\n";
+    fs::write(spec_dir.join("ext.ca"), ext_ca).unwrap();
+    fs::write(proofs_dir.join("ext_impl.c"), ext_c).unwrap();
+
+    let built = run_cairnc(
+        &spec_dir,
+        &[
+            "build",
+            "ext.ca",
+            "--out",
+            build_out.to_str().unwrap(),
+            "--extern",
+            proofs_dir.join("ext_impl.c").to_str().unwrap(),
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        built.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&built.stdout),
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for (src, dst) in [
+        ("cairn.proof.json", proofs_dir.join("ext.proof.json")),
+        ("cairn.h", inc_dir.join("cairn.h")),
+        ("release.ll", ll_dir.join("cairn.release.ll")),
+    ] {
+        fs::copy(build_out.join(src), dst).unwrap();
+    }
+    fs::remove_dir_all(&build_out).unwrap();
+
+    let ok = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "proofs/ext.proof.json",
+            "--source-root",
+            "spec",
+            "--header",
+            "inc/cairn.h",
+            "--release-ll",
+            "ll/cairn.release.ll",
+            "--require-real-externs",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    fs::remove_file(proofs_dir.join("ext_impl.c")).unwrap();
+    let missing_ext = run_cairnc(
+        root,
+        &[
+            "proof",
+            "verify",
+            "proofs/ext.proof.json",
+            "--source-root",
+            "spec",
+            "--header",
+            "inc/cairn.h",
+            "--release-ll",
+            "ll/cairn.release.ll",
+            "--require-real-externs",
+            "--json",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(missing_ext.status.code(), Some(5));
 }

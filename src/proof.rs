@@ -147,6 +147,47 @@ pub enum ProofStatus {
     },
 }
 
+/// Explicit paths for verifying committed in-tree artifacts without an `--out` directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetArtifactOverrides {
+    pub rust: Option<PathBuf>,
+    pub go: Option<PathBuf>,
+    pub ts: Option<PathBuf>,
+    pub py: Option<PathBuf>,
+    pub header: Option<PathBuf>,
+    pub release_ll: Option<PathBuf>,
+}
+
+impl TargetArtifactOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.rust.is_none()
+            && self.go.is_none()
+            && self.ts.is_none()
+            && self.py.is_none()
+            && self.header.is_none()
+            && self.release_ll.is_none()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ArtifactScope<'a> {
+    OutDir(&'a Path),
+    InTree(&'a TargetArtifactOverrides),
+}
+
+impl<'a> ArtifactScope<'a> {
+    fn artifact_path(
+        self,
+        default_name: &str,
+        override_path: impl FnOnce(&'a TargetArtifactOverrides) -> &'a Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        match self {
+            Self::OutDir(dir) => Some(dir.join(default_name)),
+            Self::InTree(targets) => override_path(targets).clone(),
+        }
+    }
+}
+
 fn req_str(obj: &Json, key: &str, ctx: &str) -> Result<String, String> {
     match obj.get(key).and_then(Json::as_str) {
         Some(s) if !s.is_empty() => Ok(s.to_owned()),
@@ -816,17 +857,86 @@ pub fn verify_proof_with_pin(
     policy: ExternPolicy,
     trusted_sha256: Option<&str>,
 ) -> Result<(ProofStatus, Option<ProofChain>), String> {
-    verify_proof_inner(proof_path, out_dir, source_root, policy, trusted_sha256)
-        .map(|(status, chain, _)| (status, chain))
+    verify_proof_with_targets_chain(
+        proof_path,
+        Some(out_dir),
+        source_root,
+        policy,
+        trusted_sha256,
+        None,
+    )
+}
+
+pub fn verify_proof_with_targets(
+    proof_path: &Path,
+    out_dir: Option<&Path>,
+    source_root: &Path,
+    policy: ExternPolicy,
+    proof_sha256: Option<&str>,
+    targets: Option<&TargetArtifactOverrides>,
+) -> Result<ProofStatus, String> {
+    verify_proof_with_targets_chain(
+        proof_path,
+        out_dir,
+        source_root,
+        policy,
+        proof_sha256,
+        targets,
+    )
+    .map(|(status, _)| status)
+}
+
+pub fn verify_proof_with_targets_chain(
+    proof_path: &Path,
+    out_dir: Option<&Path>,
+    source_root: &Path,
+    policy: ExternPolicy,
+    proof_sha256: Option<&str>,
+    targets: Option<&TargetArtifactOverrides>,
+) -> Result<(ProofStatus, Option<ProofChain>), String> {
+    verify_proof_inner(
+        proof_path,
+        out_dir,
+        source_root,
+        policy,
+        proof_sha256,
+        targets,
+    )
+    .map(|(status, chain, _)| (status, chain))
 }
 
 fn verify_proof_inner(
     proof_path: &Path,
-    out_dir: &Path,
+    out_dir: Option<&Path>,
     source_root: &Path,
     policy: ExternPolicy,
     trusted_sha256: Option<&str>,
+    targets: Option<&TargetArtifactOverrides>,
 ) -> Result<(ProofStatus, Option<ProofChain>, Option<ResolvedProgram>), String> {
+    let scope = match (out_dir, targets.filter(|t| !t.is_empty())) {
+        (Some(dir), None) => ArtifactScope::OutDir(dir),
+        (None, Some(overrides)) => ArtifactScope::InTree(overrides),
+        (Some(_), Some(_)) => {
+            return Ok((
+                ProofStatus::Malformed {
+                    reason: "cannot combine out_dir with explicit target artifact overrides"
+                        .to_owned(),
+                },
+                None,
+                None,
+            ));
+        }
+        (None, None) => {
+            return Ok((
+                ProofStatus::Malformed {
+                    reason: "either out_dir or at least one explicit target artifact override is required"
+                        .to_owned(),
+                },
+                None,
+                None,
+            ));
+        }
+    };
     let proof_bytes = match read_bytes(proof_path)? {
         Ok(bytes) => bytes,
         Err(missing) => return Ok((missing, None, None)),
@@ -866,7 +976,7 @@ fn verify_proof_inner(
         }
     }
     let prog = check_program(units)?;
-    let status = verify_chain(&chain, &prog, proof_path, out_dir, source_root, policy)?;
+    let status = verify_chain(&chain, &prog, proof_path, scope, source_root, policy)?;
     Ok((status, Some(chain), Some(prog)))
 }
 
@@ -1556,11 +1666,34 @@ pub fn extern_symbol_defined_in_input(bytes: &[u8], sym: &str) -> bool {
     collect_extern_defined_symbols(bytes, &mut defined).is_ok() && defined.contains(sym)
 }
 
+fn verify_emitted_target(
+    expected: Option<&str>,
+    disk_path: Option<PathBuf>,
+    field: ProofField,
+    mismatch_slot: &mut Option<ProofStatus>,
+    emit: impl FnOnce() -> Result<String, String>,
+) -> Result<Option<ProofStatus>, String> {
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
+    let regen = match emit() {
+        Ok(src) => src,
+        Err(reason) => return Ok(Some(ProofStatus::Malformed { reason })),
+    };
+    if let Some(mismatch) = check_digest(field, expected, sha256_hex(regen.as_bytes())) {
+        mismatch_slot.get_or_insert(mismatch);
+    }
+    if let Some(path) = disk_path {
+        return record_file_digest(&path, field, expected, mismatch_slot);
+    }
+    Ok(None)
+}
+
 fn verify_chain(
     chain: &ProofChain,
     prog: &ResolvedProgram,
     proof_path: &Path,
-    out_dir: &Path,
+    scope: ArtifactScope<'_>,
     source_root: &Path,
     policy: ExternPolicy,
 ) -> Result<ProofStatus, String> {
@@ -1608,12 +1741,14 @@ fn verify_chain(
     ) {
         ir_mismatch.get_or_insert(mismatch);
     }
-    if let Some(missing) = record_file_digest(
-        &out_dir.join("cairn.ir.json"),
-        ProofField::CanonicalIr,
-        &chain.canonical_ir_sha256,
-        &mut ir_mismatch,
-    )? {
+    if let ArtifactScope::OutDir(out_dir) = scope
+        && let Some(missing) = record_file_digest(
+            &out_dir.join("cairn.ir.json"),
+            ProofField::CanonicalIr,
+            &chain.canonical_ir_sha256,
+            &mut ir_mismatch,
+        )?
+    {
         return Ok(missing);
     }
 
@@ -1629,132 +1764,108 @@ fn verify_chain(
         header_mismatch.get_or_insert(mismatch);
     }
     let expected_header_disk = chain.header_sha256.as_deref().unwrap_or(&regen_header_sha);
-    if let Some(missing) = record_file_digest(
-        &out_dir.join("cairn.h"),
-        ProofField::Header,
-        expected_header_disk,
-        &mut header_mismatch,
-    )? {
+    if let Some(path) = scope.artifact_path("cairn.h", |t| &t.header)
+        && let Some(missing) =
+            record_file_digest(&path, ProofField::Header, expected_header_disk, &mut header_mismatch)?
+    {
         return Ok(missing);
     }
-    for (file, digest) in [
-        ("cairn_verified.rs", &chain.rust_sha256),
-        ("cairn_verified.go", &chain.go_sha256),
-        ("cairn_verified.ts", &chain.ts_sha256),
-        ("cairn_verified.py", &chain.py_sha256),
-    ] {
-        if digest.is_none() {
-            match fs::symlink_metadata(out_dir.join(file)) {
-                Err(e) if e.kind() == ErrorKind::NotFound => (),
-                Err(e) => return Err(format!("cannot inspect {file}: {e}")),
-                Ok(_) => {
+    match scope {
+        ArtifactScope::OutDir(out_dir) => {
+            for (file, digest) in [
+                ("cairn_verified.rs", &chain.rust_sha256),
+                ("cairn_verified.go", &chain.go_sha256),
+                ("cairn_verified.ts", &chain.ts_sha256),
+                ("cairn_verified.py", &chain.py_sha256),
+            ] {
+                if digest.is_none() {
+                    match fs::symlink_metadata(out_dir.join(file)) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => (),
+                        Err(e) => return Err(format!("cannot inspect {file}: {e}")),
+                        Ok(_) => {
+                            return Ok(ProofStatus::Malformed {
+                                reason: format!("undeclared emitted file `{file}`"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        ArtifactScope::InTree(targets) => {
+            for (flag, path, expected, label) in [
+                ("--rust", &targets.rust, &chain.rust_sha256, "rust"),
+                ("--go", &targets.go, &chain.go_sha256, "go"),
+                ("--ts", &targets.ts, &chain.ts_sha256, "ts"),
+                ("--py", &targets.py, &chain.py_sha256, "py"),
+            ] {
+                if path.is_some() && expected.is_none() {
                     return Ok(ProofStatus::Malformed {
-                        reason: format!("undeclared emitted file `{file}`"),
+                        reason: format!(
+                            "cannot verify `{flag}` target: proof does not seal emitted target `{label}`"
+                        ),
                     });
                 }
             }
         }
     }
-    if let Some(expected_rust) = &chain.rust_sha256 {
-        let regen_rust = match emit_rust_module(prog) {
-            Ok(src) => src,
-            Err(reason) => return Ok(ProofStatus::Malformed { reason }),
-        };
-        if let Some(mismatch) = check_digest(
-            ProofField::RustModule,
-            expected_rust,
-            sha256_hex(regen_rust.as_bytes()),
-        ) {
-            rust_mismatch.get_or_insert(mismatch);
-        }
-        if let Some(missing) = record_file_digest(
-            &out_dir.join("cairn_verified.rs"),
-            ProofField::RustModule,
-            expected_rust,
-            &mut rust_mismatch,
-        )? {
-            return Ok(missing);
-        }
+    if let Some(status) = verify_emitted_target(
+        chain.rust_sha256.as_deref(),
+        scope.artifact_path("cairn_verified.rs", |t| &t.rust),
+        ProofField::RustModule,
+        &mut rust_mismatch,
+        || emit_rust_module(prog),
+    )? {
+        return Ok(status);
     }
-    if let Some(expected_go) = &chain.go_sha256 {
-        let pkg = chain.go_package.as_deref().unwrap_or(DEFAULT_GO_PACKAGE);
-        let regen_go = match emit_go_module(prog, pkg) {
-            Ok(src) => src,
-            Err(reason) => return Ok(ProofStatus::Malformed { reason }),
-        };
-        if let Some(mismatch) = check_digest(
-            ProofField::GoModule,
-            expected_go,
-            sha256_hex(regen_go.as_bytes()),
-        ) {
-            go_mismatch.get_or_insert(mismatch);
-        }
-        if let Some(missing) = record_file_digest(
-            &out_dir.join("cairn_verified.go"),
-            ProofField::GoModule,
-            expected_go,
-            &mut go_mismatch,
-        )? {
-            return Ok(missing);
-        }
+    if let Some(status) = verify_emitted_target(
+        chain.go_sha256.as_deref(),
+        scope.artifact_path("cairn_verified.go", |t| &t.go),
+        ProofField::GoModule,
+        &mut go_mismatch,
+        || {
+            let pkg = chain.go_package.as_deref().unwrap_or(DEFAULT_GO_PACKAGE);
+            emit_go_module(prog, pkg)
+        },
+    )? {
+        return Ok(status);
     }
-    if let Some(expected_ts) = &chain.ts_sha256 {
-        let regen_ts = match emit_ts_module(prog) {
-            Ok(src) => src,
-            Err(reason) => return Ok(ProofStatus::Malformed { reason }),
-        };
-        if let Some(mismatch) = check_digest(
-            ProofField::TsModule,
-            expected_ts,
-            sha256_hex(regen_ts.as_bytes()),
-        ) {
-            ts_mismatch.get_or_insert(mismatch);
-        }
-        if let Some(missing) = record_file_digest(
-            &out_dir.join("cairn_verified.ts"),
-            ProofField::TsModule,
-            expected_ts,
-            &mut ts_mismatch,
-        )? {
-            return Ok(missing);
-        }
+    if let Some(status) = verify_emitted_target(
+        chain.ts_sha256.as_deref(),
+        scope.artifact_path("cairn_verified.ts", |t| &t.ts),
+        ProofField::TsModule,
+        &mut ts_mismatch,
+        || emit_ts_module(prog),
+    )? {
+        return Ok(status);
     }
-    if let Some(expected_py) = &chain.py_sha256 {
-        let regen_py = match emit_py_module(prog) {
-            Ok(src) => src,
-            Err(reason) => return Ok(ProofStatus::Malformed { reason }),
-        };
-        if let Some(mismatch) = check_digest(
-            ProofField::PyModule,
-            expected_py,
-            sha256_hex(regen_py.as_bytes()),
-        ) {
-            py_mismatch.get_or_insert(mismatch);
-        }
-        if let Some(missing) = record_file_digest(
-            &out_dir.join("cairn_verified.py"),
-            ProofField::PyModule,
-            expected_py,
-            &mut py_mismatch,
-        )? {
-            return Ok(missing);
-        }
+    if let Some(status) = verify_emitted_target(
+        chain.py_sha256.as_deref(),
+        scope.artifact_path("cairn_verified.py", |t| &t.py),
+        ProofField::PyModule,
+        &mut py_mismatch,
+        || emit_py_module(prog),
+    )? {
+        return Ok(status);
     }
 
-    if let Some(missing) = record_file_digest(
-        &out_dir.join("verify.ll"),
-        ProofField::VerifyLlvmIr,
-        &chain.verify_llvm_ir_sha256,
-        &mut ir_mismatch,
-    )? {
+    if let ArtifactScope::OutDir(out_dir) = scope
+        && let Some(missing) = record_file_digest(
+            &out_dir.join("verify.ll"),
+            ProofField::VerifyLlvmIr,
+            &chain.verify_llvm_ir_sha256,
+            &mut ir_mismatch,
+        )?
+    {
         return Ok(missing);
     }
-    if let Some(missing) = record_file_digest(
-        &out_dir.join("release.ll"),
-        ProofField::ReleaseLlvmIr,
-        &chain.release_llvm_ir_sha256,
-        &mut ir_mismatch,
-    )? {
+    if let Some(path) = scope.artifact_path("release.ll", |t| &t.release_ll)
+        && let Some(missing) = record_file_digest(
+            &path,
+            ProofField::ReleaseLlvmIr,
+            &chain.release_llvm_ir_sha256,
+            &mut ir_mismatch,
+        )?
+    {
         return Ok(missing);
     }
     for (mode, field, expected) in [
@@ -1774,7 +1885,8 @@ fn verify_chain(
             ir_mismatch.get_or_insert(mismatch);
         }
     }
-    if chain.backend != "inproc-eval-smt"
+    if let ArtifactScope::OutDir(out_dir) = scope
+        && chain.backend != "inproc-eval-smt"
         && let Some(missing) = record_file_digest(
             &out_dir.join("libcairn.a"),
             ProofField::NativeArchive,
@@ -1873,11 +1985,25 @@ fn verify_chain(
     // Bind recorded `extern_inputs` digests to real files when present and
     // fail closed for `--require-real-externs` proofs of `extern "c"` programs.
     let require_real_chain = chain.extern_policy == Some(ExternPolicy::RequireReal);
+    let (fallback_base, base_desc) = match scope {
+        ArtifactScope::OutDir(out_dir) => (out_dir, "out dir"),
+        ArtifactScope::InTree(_) => (
+            proof_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+            "proof dir",
+        ),
+    };
+    let mut extern_bases = vec![source_root];
+    if fallback_base != source_root {
+        extern_bases.push(fallback_base);
+    }
     let mut resolved_inputs: Vec<Vec<u8>> = Vec::new();
     for (name, expected) in &chain.extern_inputs {
         let rel = validate_source_path(name, 0)?;
         let mut found: Option<(PathBuf, PathBuf)> = None;
-        for base in [source_root, out_dir] {
+        for &base in &extern_bases {
             let candidate = base.join(&rel);
             match fs::symlink_metadata(&candidate) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -1913,7 +2039,7 @@ fn verify_chain(
             if require_real_chain && !declared_externs.is_empty() {
                 return Ok(ProofStatus::Malformed {
                     reason: format!(
-                        "require_real proof for `extern \"c\"` ops cannot resolve recorded extern input `{name}` under source root or out dir"
+                        "require_real proof for `extern \"c\"` ops cannot resolve recorded extern input `{name}` under source root or {base_desc}"
                     ),
                 });
             }
@@ -2395,8 +2521,18 @@ pub fn summarize_proof(
     source_root: &Path,
     policy: ExternPolicy,
 ) -> ProofSummary {
+    summarize_proof_with_targets(proof_path, Some(out_dir), source_root, policy, None)
+}
+
+pub fn summarize_proof_with_targets(
+    proof_path: &Path,
+    out_dir: Option<&Path>,
+    source_root: &Path,
+    policy: ExternPolicy,
+    targets: Option<&TargetArtifactOverrides>,
+) -> ProofSummary {
     let (verification, chain, prog) =
-        match verify_proof_inner(proof_path, out_dir, source_root, policy, None) {
+        match verify_proof_inner(proof_path, out_dir, source_root, policy, None, targets) {
             Ok((status, chain, prog)) => (Ok(status), chain, prog),
             Err(e) => (Err(e), None, None),
         };
