@@ -2271,11 +2271,17 @@ impl<'a> SmtBuilder<'a> {
                         };
                         let e = if self.logic == SmtLogic::Lia {
                             let prod = if is_i64 {
-                                let k = const_i64(rhs).or_else(|| const_i64(lhs)).expect("const mul");
-                                format!("(* {l} {})", self.i64_const(k))
-                            } else {
-                                let k = const_i32(rhs).or_else(|| const_i32(lhs)).expect("const mul");
+                                if let Some(k) = const_i64(rhs) {
+                                    format!("(* {l} {})", self.i64_const(k))
+                                } else {
+                                    let k = const_i64(lhs).expect("const mul");
+                                    format!("(* {} {r})", self.i64_const(k))
+                                }
+                            } else if let Some(k) = const_i32(rhs) {
                                 format!("(* {l} {})", self.i32_const(k))
+                            } else {
+                                let k = const_i32(lhs).expect("const mul");
+                                format!("(* {} {r})", self.i32_const(k))
                             };
                             if proven {
                                 prod

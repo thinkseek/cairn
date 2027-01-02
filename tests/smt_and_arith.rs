@@ -931,3 +931,62 @@ op spin(x: i32) -> i32
         "expected clean unroll-cap error, got:\n{err}"
     );
 }
+
+#[test]
+fn smt_qf_lia_lhs_const_mul_uses_rhs_variable_soundly() {
+    let Some(solver) = find_smt_solver() else {
+        eprintln!("skipping SMT test: no z3/bitwuzla installed");
+        return;
+    };
+    let good = r#"
+unit lhs_const_mul v1
+op weighted(f: i64, h: i64, b: i64) -> i64
+  budget auto
+  rule when f == 100i64 && h == 100i64 && b == 100i64 => out == 100i64
+  rule when f == 0i64 && h == 0i64 && b == 0i64 => out == 0i64
+{
+  return (55i64 * f + 30i64 * h + 15i64 * b) / 100i64;
+}
+op scale32(x: i32) -> i32
+  budget auto
+  rule when x >= 0 && x <= 10 => out == x * 7
+{
+  return 7 * x;
+}
+"#;
+    let prog = check_program(vec![parse_unit(good).expect("parse")]).expect("check");
+    cairn::smt::verify_program_smt(&prog, &solver)
+        .expect("QF_LIA lhs-const mul must prove exact weighted score and i32 scale");
+
+    for (label, bad) in [
+        (
+            "i32_const_square_soundness",
+            r#"
+unit bad_lhs32 v1
+op f(x: i32) -> i32
+  budget auto
+  rule when true => out == 25
+{
+  return 5 * x;
+}
+"#,
+        ),
+        (
+            "i64_const_square_soundness",
+            r#"
+unit bad_lhs64 v1
+op f(x: i64) -> i64
+  budget auto
+  rule when true => out == 3025i64
+{
+  return 55i64 * x;
+}
+"#,
+        ),
+    ] {
+        let p = check_program(vec![parse_unit(bad).expect("parse")]).expect("check");
+        let err = cairn::smt::verify_program_smt(&p, &solver)
+            .expect_err(&format!("{label}: must never falsely prove k*x == k*k"));
+        assert!(err.contains("COUNTEREXAMPLE:"), "{label}: {err}");
+    }
+}
