@@ -1,6 +1,6 @@
 # Cairn (`.ca`)
 
-[![Release: v0.3.1](https://img.shields.io/badge/Release-v0.3.1-blue.svg)](https://github.com/thinkseek/cairn/releases/tag/v0.3.1)
+[![Release: v0.4.0](https://img.shields.io/badge/Release-v0.4.0-blue.svg)](https://github.com/thinkseek/cairn/releases/tag/v0.4.0)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-indigo.svg)](LICENSE)
 
 **Write critical state machines, ledgers, and safety interlocks once in 5 primitives — formally prove them over the full `2^32` / `2^64` integer domain in under a second, and emit zero-FFI production code for C99/LLVM, Rust, Go, TypeScript, and Python.**
@@ -31,28 +31,30 @@ flowchart LR
 
 ## 30-Second Quick Start
 
-### Install Prebuilt `v0.3.1` Binary (or Build from Source)
+### Install Prebuilt `v0.4.0` Binary (or Build from Source)
 
-Prebuilt `v0.3.1` binaries (`cairnc-linux-x86_64`, `cairnc-linux-aarch64`, `cairnc-darwin-arm64`, and `cairnc-windows-x86_64.exe` — `x86_64-pc-windows-gnu`, verified on Windows 11) plus static `bitwuzla-0.11.1-linux-x86_64` and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/thinkseek/cairn/releases/tag/v0.3.1):
+Prebuilt `v0.4.0` binaries (`cairnc-linux-x86_64`, `cairnc-linux-aarch64`, `cairnc-darwin-arm64`, and `cairnc-windows-x86_64.exe` — `x86_64-pc-windows-gnu`, verified on Windows 11) plus static `bitwuzla-0.11.1-linux-x86_64` and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/thinkseek/cairn/releases/tag/v0.4.0):
 
 ```sh
-# Option A: Download prebuilt v0.3.1 binary (Linux x86_64 example; verify against SHA256SUMS.txt)
-gh release download v0.3.1 --repo thinkseek/cairn -p cairnc-linux-x86_64 -p SHA256SUMS.txt
+# Option A: Download prebuilt v0.4.0 binary (Linux x86_64 example; verify against SHA256SUMS.txt)
+gh release download v0.4.0 --repo thinkseek/cairn -p cairnc-linux-x86_64 -p SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
 install -m 0755 cairnc-linux-x86_64 ~/.local/bin/cairnc
-# Windows x86_64: gh release download v0.3.1 --repo thinkseek/cairn -p cairnc-windows-x86_64.exe
+# Windows x86_64: gh release download v0.4.0 --repo thinkseek/cairn -p cairnc-windows-x86_64.exe
 
 # Option B: Build from source (zero external crates, works offline)
 cargo build --release --offline --bin cairnc
 ```
 
-### What's New in `v0.3.1`
+### What's New in `v0.4.0`
 
-- **Uninitialized typed locals**: `let [mut] x: T;` zero-initializes deterministically by type (`bool=false`, `i32=0`, `i64=0i64`, first enum variant, field-wise struct zero); untyped `let x;` is rejected.
-- **Built-in min/max/clamp**: `i64_min` / `i64_max` / `i64_clamp` and `i32_min` / `i32_max` / `i32_clamp` inside op bodies (arguments evaluated exactly once, desugared to `if` chains, shadowable by user ops).
-- **External contract protocols**: `--contract <spec.ca>` may declare `protocol` blocks; injected protocols run full BMC + 1-step induction against the implementation, rejecting locally rule-clean implementations with a multi-step `PROTOCOL COUNTEREXAMPLE` trace.
-- **Strict SMT-LIB2 Bitwuzla-only parity**: all emitted `and`/`or` expressions now carry at least two arguments, so `cairnc build --require-total-rules --require-strong-contracts` and `proof verify` pass on Bitwuzla-only hosts without Z3.
-- **Version flag & Windows binary**: `cairnc --version` / `-V` prints `cairnc 0.3.1`; prebuilt `cairnc-windows-x86_64.exe` (`x86_64-pc-windows-gnu`) verified on Windows 11.
+- **Exhaustive `match` expressions & saturating arithmetic**: pure `match` expressions with `|` alternatives, `_` wildcard, unreachable/duplicate arm diagnostics, and closed-enum exhaustiveness; `i64_/i32_ add_sat`/`sub_sat`/`neg_sat` and decimal `_` separators across all backends and SMT.
+- **Hex literals, unsigned comparisons & saturating ops**: `0x`/`0X` literals with `i64` suffix; `i64_/i32_ ult|ule|ugt|uge` in op bodies, rules, traces, and protocol invariants; `i64_uadd_sat`/`i64_usub_sat` in op bodies with zero backend drift.
+- **Typed module-level `const` declarations**: `const NAME: T = <const_expr>;` for `bool`/`i32`/`i64`/enum with cross-unit `uses` resolution (`unit.CONST`), pure frontend/checker folding across op bodies, rules, traces, and protocol invariants, contract `const` injection/compatibility checks, and crisp line:col cycle/ambiguity/type diagnostics.
+- **Declarative manifest workflow**: `cairnc lint --manifest <cairn.manifest.json>` runs full lint (including `--check-total-rules`/`--check-contract-strength`) in parallel across manifest entries with deterministic name-sorted diagnostics; `proof verify/summary --manifest` exposes `protocols_total`/`protocols_inductive` in JSON and human output; in-tree target verification (`--rust`/`--go`/`--ts`/`--py`/`--header`/`--release-ll`) with `--strict-targets`.
+- **Stronger automatic induction & SMT races**: sound automatic `k`-induction extended to `k <= min(bound, 6)` with sound protocol `inductive=true` promotion when every invariant proves `unsat`; non-probe `QF_NIA` ops (including `verify --only-op`) race Z3 `QF_NIA` against Bitwuzla `QF_BV` directly; protocol cache `kind-v3`; `QF_LIA` constant-multiply soundness fix (P0) and differential `QF_LIA`/`QF_BV` arithmetic agreement suite.
+- **Zero-clang differential oracle & clean multi-language emission**: `--fast --verify-emitted` re-verifies every emitted backend through the in-process differential oracle with zero `clang`; Go emission is `gofmt`-exact and Rust emission is free of Rust 1.98 `clippy::needless_late_init` warnings with zero bootstrap drift.
+- **Version flag**: `cairnc --version` / `-V` prints `cairnc 0.4.0`.
 
 ### Compile, Prove, and Emit All 5 Targets
 
