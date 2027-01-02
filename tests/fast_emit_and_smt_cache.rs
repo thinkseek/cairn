@@ -733,3 +733,532 @@ fn smt_cache_is_concurrent_safe_and_reused_without_corruption() {
         fs::read(final_out.path().join("cairn.proof.json")).expect("final proof")
     );
 }
+
+const RICH_FAST_ORACLE_CA: &str = r#"unit fast.oracle v1
+
+type Tier = Low | Mid | High
+
+type Frame = { z_flag: bool, tier: Tier, a_val: i64, m_val: i32 }
+
+op scale_i32(x: i32, d: i32) -> i32
+  budget auto
+{
+  let acc: i32 = x / d;
+  repeat 2 {
+    acc = acc + (x % d);
+  }
+  return acc;
+}
+
+op eval_frame(f: Frame, b: i64, c: i64) -> Frame
+  budget auto
+  rule when f.tier == Tier.Low => out.tier == Tier.Low
+{
+  let qf: i64 = i64_mul_div_floor(f.a_val, b, c);
+  let qc: i64 = i64_mul_div_ceil(f.a_val, b, c);
+  let bonus: i32 = 0;
+  match f.tier {
+    Tier.Low => { bonus = 0; }
+    Tier.Mid => { bonus = scale_i32(f.m_val, 3); }
+    _ => { bonus = scale_i32(f.m_val, -2); }
+  }
+  if f.z_flag {
+    return Frame { a_val: qf, m_val: f.m_val + bonus, ..f };
+  }
+  return Frame { a_val: qc, m_val: f.m_val - bonus, ..f };
+}
+"#;
+
+fn find_tool_opt(name: &str, extras: &[&str]) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for d in extras {
+        let p = Path::new(d).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_real_tool(name: &str, extras: &[&str]) -> PathBuf {
+    find_tool_opt(name, extras).unwrap_or_else(|| panic!("required tool `{name}` not found"))
+}
+
+fn all_emitted_sources(
+    prog: &cairn::check::ResolvedProgram,
+) -> (String, String, String, String) {
+    (
+        cairn::rust_emit::emit_rust_module(prog).expect("emit rust"),
+        cairn::go_emit::emit_go_module(prog, "fastpkg").expect("emit go"),
+        cairn::ts_emit::emit_ts_module(prog).expect("emit ts"),
+        cairn::py_emit::emit_py_module(prog).expect("emit py"),
+    )
+}
+
+#[cfg(unix)]
+fn write_exec_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+#[cfg(unix)]
+fn write_trap_shim(bin: &Path, tool: &str, sentinel: &Path) {
+    write_exec_script(
+        &bin.join(tool),
+        &format!(
+            "#!/bin/sh\necho '{tool}' \"$@\" >> '{}'\nexit 99\n",
+            sentinel.display()
+        ),
+    );
+}
+
+#[cfg(unix)]
+fn write_forward_shim(bin: &Path, tool: &str, real: &Path) {
+    write_exec_script(
+        &bin.join(tool),
+        &format!("#!/bin/sh\nexec '{}' \"$@\"\n", real.display()),
+    );
+}
+
+#[cfg(unix)]
+fn run_cairnc_with_path(cwd: &Path, args: &[&str], path: &Path, envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairnc"));
+    cmd.current_dir(cwd)
+        .args(args)
+        .env("PATH", path)
+        .env_remove("CAIRN_DISABLE_SMT")
+        .env_remove("CAIRN_SMT_CACHE")
+        .env_remove("CAIRN_SMT_CACHE_DIR")
+        .env_remove("CAIRN_REQUIRE_SMT")
+        .env_remove("CAIRN_VERIFY_EMITTED");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn cairnc")
+}
+
+fn extra_tool_dirs() -> [&'static str; 5] {
+    [
+        "/data00/spawn-gate-toolchain/current/bin",
+        "/data00/spawn-toolchain/bin",
+        "/usr/local/go/bin",
+        "/opt/homebrew/bin",
+        "/usr/bin",
+    ]
+}
+
+fn oracle_path_env() -> String {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for extra in extra_tool_dirs() {
+        let p = PathBuf::from(extra);
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    std::env::join_paths(dirs)
+        .expect("join PATH")
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn fast_emit_all_verify_emitted_and_env_var_succeed_and_pass_proof_verify() {
+    let root = TempDir::new("fast_emit_all_oracle");
+    let ca_path = root.path().join("rich.ca");
+    fs::write(&ca_path, RICH_FAST_ORACLE_CA).expect("write rich.ca");
+    let out_flag = TempDir::new("fast_emit_all_flag");
+    let out_env = TempDir::new("fast_emit_all_env");
+    let path_env = oracle_path_env();
+
+    let build_flag = run_cairnc(
+        root.path(),
+        &[
+            "build",
+            "rich.ca",
+            "--out",
+            out_flag.path().to_str().unwrap(),
+            "--fast",
+            "--emit-all",
+            "--go-package=fastpkg",
+            "--verify-emitted",
+            "--json",
+        ],
+        &[("CAIRN_SMT_CACHE", "0"), ("PATH", &path_env)],
+    );
+    assert_ok(&build_flag, "fast --emit-all --verify-emitted");
+    let j_flag = json_of(&build_flag);
+    assert_eq!(
+        j_flag.get("backend").and_then(Json::as_str),
+        Some("inproc-eval-smt")
+    );
+    assert!(!out_flag.path().join("libcairn.a").exists());
+    for (field, file) in [
+        ("rust_sha256", "cairn_verified.rs"),
+        ("go_sha256", "cairn_verified.go"),
+        ("ts_sha256", "cairn_verified.ts"),
+        ("py_sha256", "cairn_verified.py"),
+    ] {
+        let bytes = fs::read(out_flag.path().join(file)).expect("read emitted target");
+        let digest = cairn::sha256::sha256_hex(&bytes);
+        assert_eq!(
+            j_flag.get(field).and_then(Json::as_str),
+            Some(digest.as_str()),
+            "{file} sha256 mismatch"
+        );
+    }
+
+    let proof_path = out_flag.path().join("cairn.proof.json");
+    let pv = run_cairnc(
+        root.path(),
+        &[
+            "proof",
+            "verify",
+            proof_path.to_str().unwrap(),
+            "--out",
+            out_flag.path().to_str().unwrap(),
+            "--source-root",
+            root.path().to_str().unwrap(),
+            "--json",
+        ],
+        &[("CAIRN_SMT_CACHE", "0"), ("PATH", &path_env)],
+    );
+    assert_ok(&pv, "proof verify on fast --emit-all --verify-emitted");
+    assert_eq!(json_of(&pv).get("ok"), Some(&Json::Bool(true)));
+
+    let build_env = run_cairnc(
+        root.path(),
+        &[
+            "build",
+            "rich.ca",
+            "--out",
+            out_env.path().to_str().unwrap(),
+            "--fast",
+            "--emit-all",
+            "--go-package=fastpkg",
+            "--json",
+        ],
+        &[
+            ("CAIRN_SMT_CACHE", "0"),
+            ("CAIRN_VERIFY_EMITTED", "1"),
+            ("PATH", &path_env),
+        ],
+    );
+    assert_ok(&build_env, "fast --emit-all with CAIRN_VERIFY_EMITTED=1");
+    assert!(!out_env.path().join("libcairn.a").exists());
+    assert_eq!(
+        fs::read(&proof_path).expect("flag proof"),
+        fs::read(out_env.path().join("cairn.proof.json")).expect("env proof")
+    );
+}
+
+#[test]
+fn fast_verify_emitted_succeeds_without_c_compilers() {
+    let prog = check_program(vec![parse_unit(RICH_FAST_ORACLE_CA).expect("parse")]).expect("check");
+    let (rs_src, go_src, ts_src, py_src) = all_emitted_sources(&prog);
+    let lib_out = TempDir::new("inproc_lib_only");
+    let saved_path = std::env::var_os("PATH");
+    let full_path = oracle_path_env();
+    // Run direct library parity check using resolved tool dirs without touching libcairn.a.
+    let _ = &saved_path;
+    let _ = &full_path;
+    let report = {
+        #[cfg(unix)]
+        {
+            let root = TempDir::new("inproc_lib_cli");
+            fs::write(root.path().join("rich.ca"), RICH_FAST_ORACLE_CA).expect("write rich.ca");
+            let extras = extra_tool_dirs();
+            let go_real = find_real_tool("go", &extras);
+            let node_real = find_real_tool("node", &extras);
+            let py_real = find_real_tool("python3", &extras);
+            let rustc_real = find_real_tool("rustc", &extras);
+            let z3_opt = find_tool_opt("z3", &extras);
+
+            // 1. Strict zero-C-compiler/archiver PATH for --emit-ts/--emit-py and --emit-go/--emit-ts/--emit-py.
+            let strict_bin = TempDir::new("strict_zero_cc_bin");
+            let strict_sentinel = root.path().join("strict_trap.log");
+            for bad in ["clang", "cc", "gcc", "zig", "ar"] {
+                write_trap_shim(strict_bin.path(), bad, &strict_sentinel);
+            }
+            write_forward_shim(strict_bin.path(), "go", &go_real);
+            write_forward_shim(strict_bin.path(), "node", &node_real);
+            write_forward_shim(strict_bin.path(), "python3", &py_real);
+            if let Some(ref z3) = z3_opt {
+                write_forward_shim(strict_bin.path(), "z3", z3);
+            }
+            for (label, extra_flags, files) in [
+                (
+                    "ts_py",
+                    vec!["--emit-ts", "--emit-py"],
+                    vec!["cairn_verified.ts", "cairn_verified.py"],
+                ),
+                (
+                    "go_ts_py",
+                    vec!["--emit-go", "--go-package=fastpkg", "--emit-ts", "--emit-py"],
+                    vec![
+                        "cairn_verified.go",
+                        "cairn_verified.ts",
+                        "cairn_verified.py",
+                    ],
+                ),
+            ] {
+                let out_dir = TempDir::new(&format!("strict_{label}_out"));
+                let mut args = vec![
+                    "build",
+                    "rich.ca",
+                    "--out",
+                    out_dir.path().to_str().unwrap(),
+                    "--fast",
+                ];
+                args.extend(extra_flags);
+                args.extend(["--verify-emitted", "--json"]);
+                let out = run_cairnc_with_path(
+                    root.path(),
+                    &args,
+                    strict_bin.path(),
+                    &[("CAIRN_SMT_CACHE", "0")],
+                );
+                assert_ok(&out, &format!("strict zero-cc --fast {label}"));
+                assert!(!strict_sentinel.exists(), "C compiler/archiver invoked");
+                assert!(!out_dir.path().join("libcairn.a").exists());
+                for f in files {
+                    assert!(out_dir.path().join(f).is_file(), "missing {f}");
+                }
+            }
+
+            // 2. --emit-all PATH: forbid clang/gcc/zig/ar and forbid cc compiling .c/.ll/.a.
+            let all_bin = TempDir::new("all_zero_cc_bin");
+            let all_sentinel = root.path().join("all_trap.log");
+            for bad in ["clang", "gcc", "zig", "ar"] {
+                write_trap_shim(all_bin.path(), bad, &all_sentinel);
+            }
+            let real_cc = find_real_tool("cc", &["/usr/bin"]);
+            write_exec_script(
+                &all_bin.path().join("cc"),
+                &format!(
+                    "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    *.c|*.ll|*.a|-c|-std=*) echo \"cc-compile $a\" >> '{}'; exit 99 ;;\n  esac\ndone\nexec '{}' \"$@\"\n",
+                    all_sentinel.display(),
+                    real_cc.display()
+                ),
+            );
+            write_forward_shim(all_bin.path(), "rustc", &rustc_real);
+            write_forward_shim(all_bin.path(), "go", &go_real);
+            write_forward_shim(all_bin.path(), "node", &node_real);
+            write_forward_shim(all_bin.path(), "python3", &py_real);
+            if let Some(ref z3) = z3_opt {
+                write_forward_shim(all_bin.path(), "z3", z3);
+            }
+            let all_out = TempDir::new("all_zero_cc_out");
+            let out_all = run_cairnc_with_path(
+                root.path(),
+                &[
+                    "build",
+                    "rich.ca",
+                    "--out",
+                    all_out.path().to_str().unwrap(),
+                    "--fast",
+                    "--emit-all",
+                    "--go-package=fastpkg",
+                    "--verify-emitted",
+                    "--json",
+                ],
+                all_bin.path(),
+                &[("CAIRN_SMT_CACHE", "0")],
+            );
+            assert_ok(&out_all, "zero-cc-compile --fast --emit-all");
+            assert!(!all_sentinel.exists(), "C/LLVM compiler or archiver invoked");
+            assert!(!all_out.path().join("libcairn.a").exists());
+            for f in [
+                "cairn_verified.rs",
+                "cairn_verified.go",
+                "cairn_verified.ts",
+                "cairn_verified.py",
+                "cairn.proof.json",
+            ] {
+                assert!(all_out.path().join(f).is_file(), "missing {f}");
+            }
+        }
+        cairn::diff_oracle::verify_emitted_parity_inproc(
+            &prog,
+            lib_out.path(),
+            &cairn::diff_oracle::EmittedSources {
+                rust: Some(&rs_src),
+                go: Some(("fastpkg", &go_src)),
+                ts: Some(&ts_src),
+                py: Some(&py_src),
+            },
+        )
+        .expect("direct verify_emitted_parity_inproc must pass")
+    };
+    assert!(
+        report.checked_rust && report.checked_go && report.checked_ts && report.checked_py
+    );
+    assert!(report.ops_checked >= 2);
+    assert!(report.vectors_per_backend > 0);
+    assert!(!lib_out.path().join("libcairn.a").exists());
+}
+
+#[test]
+fn fast_verify_emitted_catches_tampering_and_cleans_up_on_failure() {
+    let prog = check_program(vec![parse_unit(RICH_FAST_ORACLE_CA).expect("parse")]).expect("check");
+    let (rs_src, go_src, ts_src, py_src) = all_emitted_sources(&prog);
+    let out_dir = TempDir::new("inproc_tamper_lib");
+
+    let empty_err = cairn::diff_oracle::verify_emitted_parity_inproc(
+        &prog,
+        out_dir.path(),
+        &cairn::diff_oracle::EmittedSources {
+            rust: None,
+            go: None,
+            ts: None,
+            py: None,
+        },
+    )
+    .expect_err("empty sources must fail");
+    assert!(empty_err.contains("requires at least one emitted target"));
+
+    let mut_rs = rs_src.replacen("bonus = 0i32;", "bonus = 1i32;", 1);
+    let mut_go = go_src.replacen("bonus = int32(0)", "bonus = int32(1)", 1);
+    let mut_ts = ts_src.replacen("bonus = 0;", "bonus = 1;", 1);
+    let mut_py = py_src.replacen("bonus = 0", "bonus = 1", 1);
+    assert_ne!(mut_rs, rs_src);
+    assert_ne!(mut_go, go_src);
+    assert_ne!(mut_ts, ts_src);
+    assert_ne!(mut_py, py_src);
+
+    for (backend, sources) in [
+        (
+            "rust",
+            cairn::diff_oracle::EmittedSources {
+                rust: Some(&mut_rs),
+                go: None,
+                ts: None,
+                py: None,
+            },
+        ),
+        (
+            "go",
+            cairn::diff_oracle::EmittedSources {
+                rust: None,
+                go: Some(("fastpkg", &mut_go)),
+                ts: None,
+                py: None,
+            },
+        ),
+        (
+            "ts",
+            cairn::diff_oracle::EmittedSources {
+                rust: None,
+                go: None,
+                ts: Some(&mut_ts),
+                py: None,
+            },
+        ),
+        (
+            "py",
+            cairn::diff_oracle::EmittedSources {
+                rust: None,
+                go: None,
+                ts: None,
+                py: Some(&mut_py),
+            },
+        ),
+    ] {
+        let err = cairn::diff_oracle::verify_emitted_parity_inproc(&prog, out_dir.path(), &sources)
+            .expect_err(&format!("tampered {backend} must fail"));
+        assert!(
+            err.contains("DIFFERENTIAL ORACLE FAILED")
+                && err.contains(&format!("backend: {backend}"))
+                && err.contains("fast.oracle.eval_frame")
+                && err.contains("vector #"),
+            "unexpected {backend} error:\n{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let root = TempDir::new("inproc_tamper_cli");
+        fs::write(root.path().join("rich.ca"), RICH_FAST_ORACLE_CA).expect("write rich.ca");
+        let bad_node_bin = TempDir::new("bad_node_bin");
+        write_exec_script(
+            &bad_node_bin.path().join("node"),
+            "#!/bin/sh\necho '0:0:999999999999'\n",
+        );
+        let cli_out = TempDir::new("inproc_tamper_out");
+        fs::write(cli_out.path().join("cairn.proof.json"), "stale").expect("seed proof");
+        fs::write(cli_out.path().join("cairn_verified.ts"), "stale").expect("seed ts");
+        let bad_out = run_cairnc_with_path(
+            root.path(),
+            &[
+                "build",
+                "rich.ca",
+                "--out",
+                cli_out.path().to_str().unwrap(),
+                "--fast",
+                "--emit-ts",
+                "--verify-emitted",
+            ],
+            bad_node_bin.path(),
+            &[("CAIRN_SMT_CACHE", "0")],
+        );
+        assert_eq!(bad_out.status.code(), Some(4));
+        assert!(payload(&bad_out).contains("DIFFERENTIAL ORACLE FAILED"));
+        for artifact in [
+            "cairn.proof.json",
+            "cairn_verified.rs",
+            "cairn_verified.go",
+            "cairn_verified.ts",
+            "cairn_verified.py",
+            "cairn.ir.json",
+            "verify.ll",
+            "release.ll",
+            "cairn.h",
+            "libcairn.a",
+        ] {
+            assert!(
+                !cli_out.path().join(artifact).exists(),
+                "artifact {artifact} survived failed --fast --verify-emitted"
+            );
+        }
+
+        let fail_node_bin = TempDir::new("fail_node_bin");
+        write_exec_script(&fail_node_bin.path().join("node"), "#!/bin/sh\nexit 1\n");
+        let env_out = run_cairnc_with_path(
+            root.path(),
+            &[
+                "build",
+                "rich.ca",
+                "--out",
+                cli_out.path().to_str().unwrap(),
+                "--fast",
+                "--emit-ts",
+            ],
+            fail_node_bin.path(),
+            &[("CAIRN_SMT_CACHE", "0"), ("CAIRN_VERIFY_EMITTED", "1")],
+        );
+        assert_eq!(env_out.status.code(), Some(4));
+        for artifact in [
+            "cairn.proof.json",
+            "cairn_verified.ts",
+            "cairn.ir.json",
+            "verify.ll",
+            "release.ll",
+            "cairn.h",
+            "libcairn.a",
+        ] {
+            assert!(
+                !cli_out.path().join(artifact).exists(),
+                "artifact {artifact} survived failing CAIRN_VERIFY_EMITTED=1 build"
+            );
+        }
+    }
+}

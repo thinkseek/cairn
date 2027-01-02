@@ -88,9 +88,10 @@ pub struct EmitTargets {
     pub go_package: Option<String>,
     pub ts: bool,
     pub py: bool,
-    /// When true (or `CAIRN_VERIFY_EMITTED=1`), compile and run emitted Rust/Go
-    /// artifacts against native `libcairn.a` across boundary + fuzz vectors
-    /// before sealing any artifact or `cairn.proof.json`.
+    /// When true (or `CAIRN_VERIFY_EMITTED=1`), compile and run emitted
+    /// Rust/Go/TS/Python artifacts against native `libcairn.a` (default build)
+    /// or the zero-`clang` in-process reference interpreter (`--fast`) across
+    /// boundary + fuzz vectors before sealing any artifact or `cairn.proof.json`.
     pub verify_emitted: bool,
 }
 
@@ -639,9 +640,6 @@ fn verify_and_build_with_targets_inner(
         if !(targets.rust || targets.go || targets.ts || targets.py) {
             return Err("--fast/--no-native-lib requires at least one emitted target (--emit-rust|--emit-go|--emit-ts|--emit-py|--emit-all)".to_string());
         }
-        if verify_emitted_requested(targets) {
-            return Err("--fast/--no-native-lib is incompatible with --verify-emitted/CAIRN_VERIFY_EMITTED=1 because no native archive is built".to_string());
-        }
         for u in &prog.units {
             for op in &u.ops {
                 if !matches!(op.body, OpBody::Native(_)) {
@@ -1054,15 +1052,21 @@ fn verify_and_build_with_targets_inner(
             ts: ts_artifact.as_ref().map(|(s, _)| s.as_str()),
             py: py_artifact.as_ref().map(|(s, _)| s.as_str()),
         };
-        let diff_res = crate::diff_oracle::verify_emitted_parity_with_sources(
-            prog,
-            &opts.out_dir,
-            &archive_path,
-            &header_path,
-            &sources,
-        );
+        let diff_res = if fast {
+            crate::diff_oracle::verify_emitted_parity_inproc(prog, &opts.out_dir, &sources)
+        } else {
+            crate::diff_oracle::verify_emitted_parity_with_sources(
+                prog,
+                &opts.out_dir,
+                &archive_path,
+                &header_path,
+                &sources,
+            )
+        };
         if let Err(e) = diff_res {
-            let _ = fs::remove_file(&archive_path);
+            if !fast {
+                let _ = fs::remove_file(&archive_path);
+            }
             return Err(e);
         }
     }

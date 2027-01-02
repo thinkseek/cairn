@@ -1129,3 +1129,152 @@ for v in [-10, -1, 0, 1, 2147483647]:
         "Python emitter output must match native C for reserved `_`/`_cairn_m_1` identifiers"
     );
 }
+
+#[test]
+fn inproc_oracle_matches_native_oracle_across_all_4_backends_on_64bit_corners() {
+    let src = r#"
+unit parity.corners v1
+
+type Kind = Alpha | Beta | Gamma
+type Packet = { z_flag: bool, kind: Kind, amount: i64, code: i32 }
+
+op mul_div_pair(a: i64, b: i64, c: i64) -> Packet
+  budget auto
+{
+  let fl: i64 = i64_mul_div_floor(a, b, c);
+  let cl: i64 = i64_mul_div_ceil(a, b, c);
+  let k: Kind = Kind.Alpha;
+  if fl != cl {
+    k = Kind.Beta;
+  } else {
+    if fl < 0i64 {
+      k = Kind.Gamma;
+    }
+  }
+  return Packet { z_flag: c < 0i64, kind: k, amount: fl + cl, code: i32(a / c) };
+}
+
+op div_rem_i32(x: i32, d: i32) -> i32
+  budget auto
+{
+  let acc: i32 = x / d;
+  repeat 2 {
+    acc = acc + (x % d);
+  }
+  return acc;
+}
+
+op id_kind(k: Kind, p: Packet) -> Packet
+  budget auto
+{
+  let bonus: i64 = 0i64;
+  match k {
+    Kind.Alpha => { bonus = p.amount % 7i64; }
+    Kind.Beta => { bonus = p.amount / -3i64; }
+    _ => { bonus = i64(p.code); }
+  }
+  return Packet { amount: p.amount + bonus, ..p };
+}
+"#;
+    let (tmp, report) = build_all("inproc_vs_native_corners", src);
+    let out_dir = tmp.path().join("out");
+    let prog = check_program(vec![parse_unit(src).expect("parse")]).expect("check");
+    let rs_src = fs::read_to_string(out_dir.join("cairn_verified.rs")).expect("read rs");
+    let go_src = fs::read_to_string(out_dir.join("cairn_verified.go")).expect("read go");
+    let ts_src = fs::read_to_string(out_dir.join("cairn_verified.ts")).expect("read ts");
+    let py_src = fs::read_to_string(out_dir.join("cairn_verified.py")).expect("read py");
+    let sources = cairn::diff_oracle::EmittedSources {
+        rust: Some(&rs_src),
+        go: Some(("policy", &go_src)),
+        ts: Some(&ts_src),
+        py: Some(&py_src),
+    };
+    let native_report = cairn::diff_oracle::verify_emitted_parity_with_sources(
+        &prog,
+        &out_dir,
+        &report.archive_path,
+        &report.header_path,
+        &sources,
+    )
+    .expect("native oracle parity across all 4 backends");
+    let inproc_dir = TempDir::new("inproc_only_corners");
+    let inproc_report =
+        cairn::diff_oracle::verify_emitted_parity_inproc(&prog, inproc_dir.path(), &sources)
+            .expect("inproc oracle parity across all 4 backends");
+    assert_eq!(native_report.ops_checked, inproc_report.ops_checked);
+    assert_eq!(
+        native_report.vectors_per_backend,
+        inproc_report.vectors_per_backend
+    );
+    assert!(
+        inproc_report.checked_rust
+            && inproc_report.checked_go
+            && inproc_report.checked_ts
+            && inproc_report.checked_py
+    );
+
+    // Prove the new i64 and i32 corner anchors are actually exercised.
+    let anchor_src = r#"
+unit anchor.probe v1
+op echo64(x: i64) -> i64
+  budget auto
+{
+  return x;
+}
+op div32(x: i32) -> i32
+  budget auto
+{
+  return x / 1;
+}
+"#;
+    let anchor_prog = check_program(vec![parse_unit(anchor_src).expect("parse")]).expect("check");
+    let anchor_py = emit_py_module(&anchor_prog).expect("emit py");
+    let probe_dir = TempDir::new("anchor_probe");
+    for val in [
+        -2i64,
+        2,
+        i64::MIN / 2,
+        i64::MAX / 2,
+        1_000_000_000i64,
+        -1_000_000_000i64,
+    ] {
+        let mutated = anchor_py.replacen(
+            "return x\n",
+            &format!("return 0 if x == {val} else x\n"),
+            1,
+        );
+        assert_ne!(mutated, anchor_py);
+        let err = cairn::diff_oracle::verify_emitted_parity_inproc(
+            &anchor_prog,
+            probe_dir.path(),
+            &cairn::diff_oracle::EmittedSources {
+                rust: None,
+                go: None,
+                ts: None,
+                py: Some(&mutated),
+            },
+        )
+        .expect_err(&format!("i64 anchor {val} must be tested"));
+        assert!(err.contains("DIFFERENTIAL ORACLE FAILED") && err.contains("backend: py"));
+    }
+    for val in [-2i32, 2, i32::MIN / 2, i32::MAX / 2] {
+        let mutated = anchor_py.replacen(
+            "return _cairn_i32_div(x, 1)",
+            &format!("return 0 if x == {val} else _cairn_i32_div(x, 1)"),
+            1,
+        );
+        assert_ne!(mutated, anchor_py);
+        let err = cairn::diff_oracle::verify_emitted_parity_inproc(
+            &anchor_prog,
+            probe_dir.path(),
+            &cairn::diff_oracle::EmittedSources {
+                rust: None,
+                go: None,
+                ts: None,
+                py: Some(&mutated),
+            },
+        )
+        .expect_err(&format!("i32 anchor {val} must be tested"));
+        assert!(err.contains("DIFFERENTIAL ORACLE FAILED") && err.contains("backend: py"));
+    }
+}

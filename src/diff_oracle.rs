@@ -1,9 +1,10 @@
 //! Cross-backend differential oracle (`--verify-emitted` / `CAIRN_VERIFY_EMITTED=1`).
 //!
-//! Compiles and executes the emitted zero-FFI Rust and Go artifacts against the
-//! verified native `libcairn.a` (LLVM/C) oracle over identical boundary +
-//! AST-literal + deterministic PRNG fuzz vectors, asserting 100% bit-exact
-//! agreement before any artifact or `cairn.proof.json` is sealed.
+//! Compiles and executes the emitted zero-FFI Rust, Go, TypeScript, and Python
+//! artifacts against either the verified native `libcairn.a` (LLVM/C) oracle or
+//! the zero-`clang` in-process reference interpreter (`--fast`) over identical
+//! boundary + AST-literal + deterministic PRNG fuzz vectors, asserting 100%
+//! bit-exact agreement before any artifact or `cairn.proof.json` is sealed.
 
 #![forbid(unsafe_code)]
 
@@ -13,11 +14,13 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::*;
 use crate::check::{CSymbolTable, ResolvedProgram, ResolvedType};
 use crate::go_emit::{GoNameAlloc, build_go_names, go_field_name, go_field_names_in_decl};
 use crate::llvm::c_ident;
+use crate::proof_semantics::{Fuel, Interp, SEMANTIC_FUEL_OVERALL, Semantics, Value};
 use crate::py_emit::{py_ident, py_op_name, py_op_name_map, py_type_name, py_type_name_map};
 use crate::rust_emit::{
     rust_ident, rust_op_name, rust_op_name_map, rust_type_name, rust_type_name_map,
@@ -31,6 +34,31 @@ type GoFieldMaps<'a> = BTreeMap<(&'a str, &'a str), BTreeMap<String, String>>;
 
 const MAX_BOUNDARY_VECTORS_PER_OP: usize = 96;
 const PRNG_VECTORS_PER_OP: usize = 128;
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+enum ReferenceOracle<'a> {
+    NativeC {
+        archive_path: &'a Path,
+        header_path: &'a Path,
+    },
+    Inproc,
+}
+
+impl ReferenceOracle<'_> {
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::NativeC { .. } => "llvm/c",
+            Self::Inproc => "inproc",
+        }
+    }
+
+    const fn description(&self) -> &'static str {
+        match self {
+            Self::NativeC { .. } => "compiled LLVM/C oracle",
+            Self::Inproc => "in-process reference interpreter",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum ConcreteVal {
@@ -106,13 +134,41 @@ pub fn verify_emitted_parity(
     verify_emitted_parity_with_sources(prog, out_dir, archive_path, header_path, &sources)
 }
 
-/// Run bit-exact differential verification for all requested emitted targets.
+/// Run bit-exact differential verification for all requested emitted targets
+/// against the compiled native `libcairn.a` (LLVM/C) oracle.
 pub fn verify_emitted_parity_with_sources(
     prog: &ResolvedProgram,
     out_dir: &Path,
     archive_path: &Path,
     header_path: &Path,
     sources: &EmittedSources<'_>,
+) -> Result<DiffOracleReport, String> {
+    verify_emitted_parity_core(
+        prog,
+        out_dir,
+        sources,
+        ReferenceOracle::NativeC {
+            archive_path,
+            header_path,
+        },
+    )
+}
+
+/// Run bit-exact zero-`clang` differential verification for all requested
+/// emitted targets against Cairn's in-process reference interpreter.
+pub fn verify_emitted_parity_inproc(
+    prog: &ResolvedProgram,
+    out_dir: &Path,
+    sources: &EmittedSources<'_>,
+) -> Result<DiffOracleReport, String> {
+    verify_emitted_parity_core(prog, out_dir, sources, ReferenceOracle::Inproc)
+}
+
+fn verify_emitted_parity_core(
+    prog: &ResolvedProgram,
+    out_dir: &Path,
+    sources: &EmittedSources<'_>,
+    oracle: ReferenceOracle<'_>,
 ) -> Result<DiffOracleReport, String> {
     let (rust_src, go_src, ts_src, py_src) = (sources.rust, sources.go, sources.ts, sources.py);
     if rust_src.is_none() && go_src.is_none() && ts_src.is_none() && py_src.is_none() {
@@ -147,14 +203,20 @@ pub fn verify_emitted_parity_with_sources(
         });
     }
 
-    let scratch = ScratchDir(out_dir.join(format!(".cairn_diff_oracle_{}", std::process::id())));
+    let scratch_id = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scratch = ScratchDir(out_dir.join(format!(
+        ".cairn_diff_oracle_{}_{scratch_id}",
+        std::process::id()
+    )));
     let _ = fs::remove_dir_all(&scratch.0);
     fs::create_dir_all(&scratch.0).map_err(|e| format!("diff-oracle mkdir: {e}"))?;
 
     let op_vecs = &op_vectors;
     let enums_ref = &enums;
     let scratch_dir = &scratch.0;
-    let (c_res, rs_res, go_res, ts_res, py_res) = std::thread::scope(|s| {
+    let oracle_label = oracle.label();
+    let oracle_desc = oracle.description();
+    let (ref_res, rs_res, go_res, ts_res, py_res) = std::thread::scope(|s| {
         let rs_h = rust_src.map(|src| {
             s.spawn(move || run_rust_target(prog, op_vecs, enums_ref, scratch_dir, src))
         });
@@ -165,9 +227,15 @@ pub fn verify_emitted_parity_with_sources(
             .map(|src| s.spawn(move || run_ts_target(prog, op_vecs, enums_ref, scratch_dir, src)));
         let py_h = py_src
             .map(|src| s.spawn(move || run_py_target(prog, op_vecs, enums_ref, scratch_dir, src)));
-        let c_res = run_c_oracle(prog, op_vecs, scratch_dir, archive_path, header_path);
+        let ref_res = match oracle {
+            ReferenceOracle::NativeC {
+                archive_path,
+                header_path,
+            } => run_c_oracle(prog, op_vecs, scratch_dir, archive_path, header_path),
+            ReferenceOracle::Inproc => run_inproc_oracle(prog, op_vecs),
+        };
         (
-            c_res,
+            ref_res,
             rs_h.map(|h| h.join().expect("diff-oracle rust thread panicked")),
             go_h.map(|h| h.join().expect("diff-oracle go thread panicked")),
             ts_h.map(|h| h.join().expect("diff-oracle ts thread panicked")),
@@ -175,7 +243,7 @@ pub fn verify_emitted_parity_with_sources(
         )
     });
 
-    let c_lines = c_res?;
+    let ref_lines = ref_res?;
     for (backend, res) in [
         ("rust", rs_res),
         ("go", go_res),
@@ -183,7 +251,14 @@ pub fn verify_emitted_parity_with_sources(
         ("py", py_res),
     ] {
         if let Some(lines) = res.transpose()? {
-            compare_outputs(backend, &op_vectors, &c_lines, &lines)?;
+            compare_outputs(
+                backend,
+                oracle_label,
+                oracle_desc,
+                &op_vectors,
+                &ref_lines,
+                &lines,
+            )?;
         }
     }
 
@@ -199,13 +274,15 @@ pub fn verify_emitted_parity_with_sources(
 
 fn compare_outputs(
     backend: &str,
+    oracle_label: &str,
+    oracle_desc: &str,
     op_vectors: &[(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)],
     expected: &[String],
     actual: &[String],
 ) -> Result<(), String> {
     if expected.len() != actual.len() {
         return Err(format!(
-            "DIFFERENTIAL ORACLE FAILED (no artifact or proof emitted):\n  backend: {backend}\n  reason: output count mismatch (llvm/c={}, {backend}={})",
+            "DIFFERENTIAL ORACLE FAILED (no artifact or proof emitted):\n  backend: {backend}\n  reason: output count mismatch ({oracle_label}={}, {backend}={})",
             expected.len(),
             actual.len()
         ));
@@ -215,7 +292,7 @@ fn compare_outputs(
         for (vi, args) in vecs.iter().enumerate() {
             if expected[flat_idx] != actual[flat_idx] {
                 return Err(format!(
-                    "DIFFERENTIAL ORACLE FAILED (no artifact or proof emitted):\n  backend: {backend} disagreed with compiled LLVM/C oracle\n  op: {}.{}\n  vector #{vi}: {:?}\n  llvm/c: {}\n  {backend}: {}",
+                    "DIFFERENTIAL ORACLE FAILED (no artifact or proof emitted):\n  backend: {backend} disagreed with {oracle_desc}\n  op: {}.{}\n  vector #{vi}: {:?}\n  {oracle_label}: {}\n  {backend}: {}",
                     u.name, op.name, args, expected[flat_idx], actual[flat_idx]
                 ));
             }
@@ -225,18 +302,101 @@ fn compare_outputs(
     Ok(())
 }
 
+fn expr_uses_mul_div_rem(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(_) | Expr::Int(_) | Expr::Int64(_) | Expr::Ident(_) => false,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+            expr_uses_mul_div_rem(expr)
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            matches!(op, BinOp::Mul | BinOp::Div | BinOp::Rem)
+                || expr_uses_mul_div_rem(lhs)
+                || expr_uses_mul_div_rem(rhs)
+        }
+        Expr::Call { args, .. } => args.iter().any(expr_uses_mul_div_rem),
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_uses_mul_div_rem(e)),
+    }
+}
+
+fn stmts_use_mul_div_rem(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } | Stmt::Return { expr, .. } => {
+            expr_uses_mul_div_rem(expr)
+        }
+        Stmt::Repeat { body, .. } => stmts_use_mul_div_rem(body),
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_uses_mul_div_rem(cond)
+                || stmts_use_mul_div_rem(then_body)
+                || stmts_use_mul_div_rem(else_body)
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_uses_mul_div_rem(scrutinee)
+                || arms.iter().any(|arm| stmts_use_mul_div_rem(&arm.body))
+        }
+    })
+}
+
+fn op_uses_mul_div_rem(prog: &ResolvedProgram, unit: &Unit, op: &OpDecl) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![(unit, op)];
+    while let Some((u, cur)) = stack.pop() {
+        let q = format!("{}.{}", u.name, cur.name);
+        if !visited.insert(q) {
+            continue;
+        }
+        let OpBody::Native(stmts) = &cur.body else {
+            continue;
+        };
+        if stmts_use_mul_div_rem(stmts) {
+            return true;
+        }
+        crate::check::visit_stmt_callees(stmts, &mut |callee| {
+            if let Some(cq) = prog.resolve_callee(u, callee)
+                && let Some((owner_name, _)) = prog.op_index.get(&cq)
+                && let Some(owner) = prog.units.iter().find(|x| &x.name == owner_name)
+                && let Some(cop) = prog.find_op(&cq)
+            {
+                stack.push((owner, cop));
+            }
+        });
+    }
+    false
+}
+
 fn generate_vectors_for_op(
     prog: &ResolvedProgram,
     enums: &EnumVariantMap<'_>,
     unit: &Unit,
     op: &OpDecl,
 ) -> Vec<Vec<ConcreteVal>> {
+    const I32_EXTRA_ANCHORS: [i32; 4] = [-2, 2, i32::MIN / 2, i32::MAX / 2];
     let mut i32_pool: BTreeSet<i32> = [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX]
         .into_iter()
         .collect();
-    let mut i64_pool: BTreeSet<i64> = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX]
-        .into_iter()
-        .collect();
+    let mut i64_pool: BTreeSet<i64> = [
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MIN / 2,
+        -1_000_000_000i64,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        1_000_000_000i64,
+        i64::MAX / 2,
+        i64::MAX - 1,
+        i64::MAX,
+    ]
+    .into_iter()
+    .collect();
     let (i32_lits, i64_lits) = crate::verify::collect_op_int_literals(op);
     for value in i32_lits {
         i32_pool.insert(value);
@@ -248,7 +408,13 @@ fn generate_vectors_for_op(
         i64_pool.insert(value.wrapping_sub(1));
         i64_pool.insert(value.wrapping_add(1));
     }
+    if op_uses_mul_div_rem(prog, unit, op) {
+        i32_pool.extend(I32_EXTRA_ANCHORS);
+    }
+    let mut i32_prng_pool = i32_pool.clone();
+    i32_prng_pool.extend(I32_EXTRA_ANCHORS);
     let i32s: Vec<i32> = i32_pool.into_iter().collect();
+    let i32_prng: Vec<i32> = i32_prng_pool.into_iter().collect();
     let i64s: Vec<i64> = i64_pool.into_iter().collect();
 
     let param_tys: Vec<ResolvedType> = op
@@ -300,7 +466,7 @@ fn generate_vectors_for_op(
     for _ in 0..PRNG_VECTORS_PER_OP {
         let row = param_tys
             .iter()
-            .map(|ty| random_value_for_type(prog, enums, ty, &i32s, &i64s, &mut rng))
+            .map(|ty| random_value_for_type(prog, enums, ty, &i32_prng, &i64s, &mut rng))
             .collect();
         vectors.push(row);
     }
@@ -528,6 +694,101 @@ fn emit_c_print(out: &mut String, expr: &str, ty: &ResolvedType, c_names: &CSymb
             );
         }
     }
+}
+
+fn concrete_to_value(val: &ConcreteVal) -> Value {
+    match val {
+        ConcreteVal::I32(v) => Value::I32(*v),
+        ConcreteVal::I64(v) => Value::I64(*v),
+        ConcreteVal::Bool(b) => Value::Bool(*b),
+        ConcreteVal::Enum { unit, name, idx } => Value::Enum {
+            unit: unit.clone(),
+            name: name.clone(),
+            disc: *idx as i32,
+        },
+        ConcreteVal::Struct { unit, name, fields } => Value::Struct {
+            unit: unit.clone(),
+            name: name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.clone(), concrete_to_value(v)))
+                .collect(),
+        },
+    }
+}
+
+fn format_inproc_value(
+    struct_order: &BTreeMap<(&str, &str), Vec<&str>>,
+    out: &mut String,
+    val: &Value,
+) -> Result<(), String> {
+    match val {
+        Value::I32(v) => {
+            let _ = write!(out, "{v}");
+        }
+        Value::I64(v) => {
+            let _ = write!(out, "{v}");
+        }
+        Value::Bool(b) => out.push(if *b { '1' } else { '0' }),
+        Value::Enum { disc, .. } => {
+            let _ = write!(out, "{disc}");
+        }
+        Value::Struct { unit, name, fields } => {
+            let order = struct_order
+                .get(&(unit.as_str(), name.as_str()))
+                .ok_or_else(|| format!("diff-oracle: unknown struct `{unit}.{name}`"))?;
+            out.push('{');
+            for (i, fname) in order.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let fv = fields.get(*fname).ok_or_else(|| {
+                    format!("diff-oracle: missing field `{fname}` on `{unit}.{name}`")
+                })?;
+                format_inproc_value(struct_order, out, fv)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+fn run_inproc_oracle(
+    prog: &ResolvedProgram,
+    op_vectors: &[(&Unit, &OpDecl, Vec<Vec<ConcreteVal>>)],
+) -> Result<Vec<String>, String> {
+    let struct_order: BTreeMap<(&str, &str), Vec<&str>> = prog
+        .structs
+        .iter()
+        .map(|((u, t), fs)| {
+            (
+                (u.as_str(), t.as_str()),
+                fs.iter().map(|f| f.name.as_str()).collect(),
+            )
+        })
+        .collect();
+    let sem = Semantics::new(prog, &[]);
+    let stubs = BTreeSet::new();
+    let mut fuel = Fuel::new(SEMANTIC_FUEL_OVERALL);
+    let total: usize = op_vectors.iter().map(|(_, _, v)| v.len()).sum();
+    let mut lines = Vec::with_capacity(total);
+    for (oi, (u, op, vecs)) in op_vectors.iter().enumerate() {
+        for (vi, raw_args) in vecs.iter().enumerate() {
+            let args: Vec<Value> = raw_args.iter().map(concrete_to_value).collect();
+            fuel.reset_case();
+            let mut interp = Interp::new(&sem, &stubs, &mut fuel);
+            let result = interp.exec_op(u, op, &args).map_err(|e| {
+                format!(
+                    "diff-oracle inproc interpreter failed on `{}.{}` vector #{vi}: {e}",
+                    u.name, op.name
+                )
+            })?;
+            let mut line = format!("{oi}:{vi}:");
+            format_inproc_value(&struct_order, &mut line, &result)?;
+            lines.push(line);
+        }
+    }
+    Ok(lines)
 }
 
 fn run_c_oracle(
@@ -823,7 +1084,7 @@ fn run_rust_target(
     let rustc = find_tool("rustc", &extras)
         .ok_or_else(|| "diff-oracle: `--verify-emitted` requires `rustc` on PATH".to_string())?;
     let comp = Command::new(&rustc)
-        .args(["--edition=2024", "-O"])
+        .args(["--edition=2024", "-D", "warnings", "-O"])
         .arg(&rs_path)
         .arg("-o")
         .arg(&bin_path)
@@ -1037,9 +1298,24 @@ fn run_go_target(
 
     let go_bin = find_tool("go", &["/opt/homebrew/bin/go", "/usr/local/go/bin/go"])
         .ok_or_else(|| "diff-oracle: `--verify-emitted` requires `go` on PATH".to_string())?;
+    let vet = Command::new(&go_bin)
+        .current_dir(&go_dir)
+        .env("CGO_ENABLED", "0")
+        .env("GOTOOLCHAIN", "local")
+        .args(["vet", "."])
+        .output()
+        .map_err(|e| format!("diff-oracle spawn go vet: {e}"))?;
+    if !vet.status.success() {
+        return Err(format!(
+            "diff-oracle go vet failed ({}):\n{}",
+            format_exit_status(vet.status),
+            String::from_utf8_lossy(&vet.stderr)
+        ));
+    }
     let run = Command::new(&go_bin)
         .current_dir(&go_dir)
         .env("CGO_ENABLED", "0")
+        .env("GOTOOLCHAIN", "local")
         .args(["run", "."])
         .output()
         .map_err(|e| format!("diff-oracle spawn go run: {e}"))?;
