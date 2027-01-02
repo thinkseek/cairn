@@ -1,5 +1,6 @@
 {
   "id": 38,
+  "owner_judged": true,
   "title": "Wave 8 038 [frontend+check]: Module-level typed `const` declarations with cross-unit `uses` resolution and pure constant folding",
   "feature": "cap-cairn-compiler",
   "files": [

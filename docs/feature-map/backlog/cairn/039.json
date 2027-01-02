@@ -1,5 +1,6 @@
 {
   "id": 39,
+  "owner_judged": true,
   "title": "Wave 8 039 [smt]: Direct Z3/Bitwuzla race for non-probe NIA ops, k-induction up to k=6 with sound standalone promotion, and QF_LIA vs QF_BV soundness matrix",
   "feature": "cap-cairn-compiler",
   "files": [

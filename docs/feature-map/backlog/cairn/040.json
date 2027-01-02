@@ -1,5 +1,6 @@
 {
   "id": 40,
+  "owner_judged": true,
   "title": "Wave 8 040 [proof+cli]: Unified `cairnc lint --manifest` and protocol-aware `cairn.manifest.v1` verification reports",
   "feature": "cap-cairn-compiler",
   "files": [
