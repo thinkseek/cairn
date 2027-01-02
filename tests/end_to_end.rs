@@ -926,24 +926,6 @@ fn struct_taking_and_returning_ops_compile_verify_and_link_native() {
 }
 
 #[test]
-fn struct_field_type_mismatch_is_rejected_by_checker() {
-    let src = r#"
-unit struct_bad_e2e v1
-type P = { denied: bool }
-op f() -> P
-  budget mem <= 64B, steps <= 64
-{
-  return P { denied: 1 };
-}
-"#;
-    let units = vec![parse_unit(src).expect("parse mismatch fixture")];
-    let err = check_program(units).expect_err("bool struct field fed an int must be rejected");
-    assert!(err.contains("struct literal"), "got: {err}");
-    assert!(err.contains("`denied`"), "got: {err}");
-    assert!(err.contains("expected `Bool`"), "got: {err}");
-}
-
-#[test]
 fn cairnc_check_rejects_struct_type_mismatch() {
     let dir = fresh_tmp("struct_cli_neg");
     let src = dir.join("bad.ca");

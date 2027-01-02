@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cairn::json::{Json, parse as parse_json};
 use cairn::proof::{
-    PROOF_SUMMARY_SCHEMA, ProofSummary, TargetArtifactOverrides, summarize_proof,
-    summarize_proof_with_targets,
+    PROOF_SUMMARY_SCHEMA, ProofSummary, ProofSummaryOutcome, TargetArtifactOverrides,
+    summarize_proof, summarize_proof_with_targets,
 };
 use cairn::sha256::sha256_hex;
 use cairn::verify::ExternPolicy;
@@ -257,7 +257,7 @@ fn valid_proof_summary_reports_domains_digests_and_omits_nulls() {
         tmp_rust.path(),
         ExternPolicy::RequireReal,
     );
-    assert!(api_summary.verified_ok);
+    assert_eq!(api_summary.outcome, ProofSummaryOutcome::Verified {});
     assert_eq!(api_summary.schema, PROOF_SUMMARY_SCHEMA);
     assert_eq!(
         api_summary.units,
@@ -274,9 +274,6 @@ fn valid_proof_summary_reports_domains_digests_and_omits_nulls() {
         api_summary.rust_sha256.as_deref(),
         Some(expected_rust_sha.as_str())
     );
-    assert!(api_summary.error_kind.is_none());
-    assert!(api_summary.error_field.is_none());
-    assert!(api_summary.error_message.is_none());
     assert!(!api_summary.to_json().contains('\n'));
     assert_no_nulls(
         &parse_json(&api_summary.to_json()).unwrap(),
@@ -876,6 +873,51 @@ fn proof_diff_ignores_source_order_and_reports_signed_drift() {
         assert_eq!(ext_drift.get(field), Some(&Json::Bool(false)));
     }
 
+    // Contract digest drift alone must report sources_changed=true (not identical).
+    let contract_entry = |path: &str, ch: &str| {
+        Json::Object(vec![
+            ("path".into(), Json::String(path.into())),
+            ("sha256".into(), Json::String(ch.repeat(64))),
+        ])
+    };
+    let c_old = with_json_field(
+        &reordered,
+        "contracts",
+        Json::Array(vec![
+            contract_entry("a.contract.ca", "a"),
+            contract_entry("b.contract.ca", "b"),
+        ]),
+    );
+    let c_drifted = with_json_field(
+        &reordered,
+        "contracts",
+        Json::Array(vec![
+            contract_entry("a.contract.ca", "a"),
+            contract_entry("b.contract.ca", "c"),
+        ]),
+    );
+    fs::write(tmp.path().join("c_old.json"), &c_old).unwrap();
+    fs::write(tmp.path().join("c_drift.json"), &c_drifted).unwrap();
+    let diff_contracts = run_cairnc(
+        tmp.path(),
+        &["proof", "diff", "c_old.json", "c_drift.json", "--json"],
+        None,
+        None,
+    );
+    assert_eq!(diff_contracts.status.code(), Some(5));
+    let j_diff_c = parse_json(stdout_str(&diff_contracts).trim()).unwrap();
+    assert_eq!(j_diff_c.get("identical"), Some(&Json::Bool(false)));
+    assert_eq!(j_diff_c.get("sources_changed"), Some(&Json::Bool(true)));
+    for field in [
+        "ir_changed",
+        "backend_changed",
+        "artifacts_changed",
+        "externs_changed",
+        "protocols_changed",
+    ] {
+        assert_eq!(j_diff_c.get(field), Some(&Json::Bool(false)));
+    }
+
     // IR + backend drift => exit 5 with accurate flags.
     let mut drifted = with_json_field(
         &reordered,
@@ -1062,7 +1104,7 @@ fn in_tree_proof_summary_multi_dir_and_fail_closed() {
             release_ll: Some(release_ll_path.clone()),
         }),
     );
-    assert!(api.verified_ok);
+    assert_eq!(api.outcome, ProofSummaryOutcome::Verified {});
     assert_eq!(api.ops_count, 4);
     assert_eq!(
         api.rust_sha256.as_deref(),

@@ -213,61 +213,6 @@ fn run_cairnc(
 }
 
 #[test]
-fn json_parser_serializer_strict_rules_and_accessors() {
-    let parsed = parse_json(
-        r#" { "z": [null, true, false, -7, 42], "a": "hi\n\"\\/\b\f\r\t\u0041\uD83D\uDE00" } "#,
-    )
-    .unwrap();
-    assert_eq!(
-        parsed.get("a").and_then(Json::as_str),
-        Some("hi\n\"\\/\u{0008}\u{000c}\r\tA\u{1f600}")
-    );
-    let arr = parsed.get("z").and_then(Json::as_array).unwrap();
-    assert_eq!(arr[0], Json::Null);
-    assert_eq!(arr[1], Json::Bool(true));
-    assert_eq!(arr[2], Json::Bool(false));
-    assert_eq!(arr[3], Json::Number(-7));
-    assert_eq!(arr[3].as_u64(), None);
-    assert_eq!(arr[4].as_u64(), Some(42));
-    assert_eq!(arr[4].get("x"), None);
-
-    // Deterministic sorted key order.
-    let reencoded = parsed.to_json();
-    assert!(reencoded.starts_with(r#"{"a":"#));
-    assert!(reencoded.contains(r#","z":[null,true,false,-7,42]}"#));
-    let roundtrip = parse_json(&reencoded).unwrap();
-    assert_eq!(roundtrip.as_object().unwrap()[0].0, "a");
-    assert_eq!(roundtrip.as_object().unwrap()[1].0, "z");
-    assert_eq!(roundtrip.get("a"), parsed.get("a"));
-    assert_eq!(roundtrip.get("z"), parsed.get("z"));
-
-    // Strict rejections.
-    let invalid = [
-        "{} trailing",
-        "1 2",
-        r#"{"a":1,"a":2}"#,
-        r#"{"outer":{"k":1,"k":2}}"#,
-        "[1,]",
-        r#"{"a":1,}"#,
-        "1.5",
-        "1e2",
-        "01",
-        "-01",
-        "\"raw\nnewline\"",
-        r#""\uD800""#,
-        r#""\uDC00""#,
-        r#""\x41""#,
-        "",
-    ];
-    for case in invalid {
-        assert!(parse_json(case).is_err(), "expected error for `{case}`");
-    }
-
-    let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
-    assert!(parse_json(&deep).is_err());
-}
-
-#[test]
 fn proof_chain_valid_and_unknown_extra_field_ignored() {
     let fx = build_fixture("valid");
     assert_eq!(

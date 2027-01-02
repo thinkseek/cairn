@@ -24,8 +24,7 @@ use crate::go_emit::{DEFAULT_GO_PACKAGE, emit_go_module};
 use crate::ir::{emit_canonical_ir, esc};
 use crate::json::{Json, parse as parse_json};
 use crate::llvm::{
-    EmitMode, c_ident, c_type_name_with, cairn_type_base, emit_c_header, emit_llvm_ir,
-    has_extern_exec,
+    EmitMode, c_ident, c_type_name_with, emit_c_header, emit_llvm_ir, has_extern_exec,
 };
 use crate::proof::collect_extern_defined_symbols;
 use crate::py_emit::emit_py_module;
@@ -49,11 +48,6 @@ pub fn op_is_io_source(op: &OpDecl) -> bool {
             .any(|t| matches!(t, TraceClause::Forbid { target, .. } if target == "io")),
         OpBody::Native(_) => false,
     }
-}
-
-/// Deterministic C helper name for field-by-field product struct equality.
-pub fn struct_eq_helper_name(unit_name: &str, type_name: &str) -> String {
-    format!("cairn_eq_{}", cairn_type_base(unit_name, type_name))
 }
 
 /// Schema identifier for content-addressed proof lock files.
@@ -552,15 +546,6 @@ pub fn verify_and_build_with_targets_contracts(
 }
 
 /// Zero-`clang`/`ar` pure-target build (`--fast` / `--no-native-lib`).
-pub fn verify_and_build_fast_with_targets(
-    prog: &ResolvedProgram,
-    opts: &BuildOptions,
-    policy: ExternPolicy,
-    targets: &EmitTargets,
-) -> Result<BuildReport, String> {
-    verify_and_build_fast_with_targets_contracts(prog, opts, policy, targets, &[])
-}
-
 pub fn verify_and_build_fast_with_targets_contracts(
     prog: &ResolvedProgram,
     opts: &BuildOptions,
@@ -1117,19 +1102,21 @@ fn verify_and_build_with_targets_inner(
     let proof_json = build_proof_json(
         prog,
         opts,
-        backend,
-        &compiler_version,
-        &ir_sha256,
-        &verify_ll_sha256,
-        &release_ll_sha256,
-        &header_sha256,
-        &emitted,
-        &archive_sha256,
-        verified_cases,
-        &extern_coverage,
-        &extern_input_hashes,
-        &protocols,
-        contracts,
+        &ProofJsonInputs {
+            backend,
+            compiler_version: &compiler_version,
+            ir_sha: &ir_sha256,
+            verify_ll_sha: &verify_ll_sha256,
+            release_ll_sha: &release_ll_sha256,
+            header_sha: &header_sha256,
+            emitted: &emitted,
+            archive_sha: &archive_sha256,
+            verified_cases,
+            extern_coverage: &extern_coverage,
+            extern_inputs: &extern_input_hashes,
+            protocols: &protocols,
+            contracts,
+        },
     );
     fs::write(&proof_path, proof_json).map_err(|e| format!("write cairn.proof.json: {e}"))?;
 
@@ -1412,39 +1399,6 @@ fn run_c(bin: &Path, out_dir: &Path, args: &[String]) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Exit code returned by `cairn_rt_exec` when the child process exceeds
-/// `CAIRN_EXEC_TIMEOUT_MS` and is terminated with `SIGKILL`.
-pub const EXEC_TIMEOUT_EXIT: i32 = -124;
-
-/// Exit code returned by `cairn_rt_exec` when spawning / `execv` fails
-/// (e.g. `ENOENT` or `EACCES`), distinct from a child genuinely exiting `127`.
-pub const EXEC_SPAWN_ERROR_EXIT: i32 = -127;
-
-/// Exit code returned by `cairn_rt_exec` for internal runtime failures
-/// (e.g. `pipe`, `fcntl`, `fork`, or `waitpid` failure).
-pub const EXEC_INTERNAL_ERROR_EXIT: i32 = -1;
-
-/// Typed outcome decoded from the `i32` return value of `cairn_rt_exec`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecOutcome {
-    Exited { code: i32 },
-    Signaled { signal: i32 },
-    TimedOut,
-    SpawnError,
-    InternalError,
-}
-
-/// Decode a raw `cairn_rt_exec` exit code into a typed [`ExecOutcome`].
-pub fn classify_exec_exit(code: i32) -> ExecOutcome {
-    match code {
-        EXEC_TIMEOUT_EXIT => ExecOutcome::TimedOut,
-        EXEC_SPAWN_ERROR_EXIT => ExecOutcome::SpawnError,
-        0..=128 => ExecOutcome::Exited { code },
-        129..=255 => ExecOutcome::Signaled { signal: code - 128 },
-        _ => ExecOutcome::InternalError,
-    }
 }
 
 /// Shell-free POSIX `fork`/`execv`/`waitpid` runtime helper for `extern "exec"`.
@@ -3811,24 +3765,42 @@ fn expr_to_c_typed(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ProofJsonInputs<'a> {
+    backend: CompileBackend,
+    compiler_version: &'a str,
+    ir_sha: &'a str,
+    verify_ll_sha: &'a str,
+    release_ll_sha: &'a str,
+    header_sha: &'a str,
+    emitted: &'a EmittedSourceDigests<'a>,
+    archive_sha: &'a str,
+    verified_cases: u64,
+    extern_coverage: &'a ExternCoverage,
+    extern_inputs: &'a [(String, String)],
+    protocols: &'a [crate::smt::ProtocolProofRecord],
+    contracts: &'a [(String, String)],
+}
+
 fn build_proof_json(
     prog: &ResolvedProgram,
     opts: &BuildOptions,
-    backend: CompileBackend,
-    compiler_version: &str,
-    ir_sha: &str,
-    verify_ll_sha: &str,
-    release_ll_sha: &str,
-    header_sha: &str,
-    emitted: &EmittedSourceDigests<'_>,
-    archive_sha: &str,
-    verified_cases: u64,
-    extern_coverage: &ExternCoverage,
-    extern_inputs: &[(String, String)],
-    protocols: &[crate::smt::ProtocolProofRecord],
-    contracts: &[(String, String)],
+    inputs: &ProofJsonInputs<'_>,
 ) -> String {
+    let ProofJsonInputs {
+        backend,
+        compiler_version,
+        ir_sha,
+        verify_ll_sha,
+        release_ll_sha,
+        header_sha,
+        emitted,
+        archive_sha,
+        verified_cases,
+        extern_coverage,
+        extern_inputs,
+        protocols,
+        contracts,
+    } = *inputs;
     let mut out = String::new();
     out.push_str("{\n  \"schema\": \"cairn.proof.v1\",\n");
     let _ = writeln!(out, "  \"backend\": \"{}\",", backend.as_str());

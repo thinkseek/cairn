@@ -832,36 +832,16 @@ pub fn verify_proof_with_policy(
     source_root: &Path,
     policy: ExternPolicy,
 ) -> Result<ProofStatus, String> {
-    verify_proof_with_chain(proof_path, out_dir, source_root, policy).map(|(status, _)| status)
-}
-
-/// Return the same proof snapshot used for verification to reporting callers.
-pub fn verify_proof_with_chain(
-    proof_path: &Path,
-    out_dir: &Path,
-    source_root: &Path,
-    policy: ExternPolicy,
-) -> Result<(ProofStatus, Option<ProofChain>), String> {
-    verify_proof_with_pin(proof_path, out_dir, source_root, policy, None)
-}
-
-/// Pin the exact manifest bytes to a digest obtained independently of the
-/// bundle. Hash and parse the same read; a second open could verify other bytes.
-pub fn verify_proof_with_pin(
-    proof_path: &Path,
-    out_dir: &Path,
-    source_root: &Path,
-    policy: ExternPolicy,
-    trusted_sha256: Option<&str>,
-) -> Result<(ProofStatus, Option<ProofChain>), String> {
-    verify_proof_with_targets_chain(
+    verify_proof_with_options(
         proof_path,
         Some(out_dir),
         source_root,
         policy,
-        trusted_sha256,
         None,
+        None,
+        false,
     )
+    .map(|(status, _)| status)
 }
 
 pub fn verify_proof_with_targets(
@@ -872,25 +852,6 @@ pub fn verify_proof_with_targets(
     proof_sha256: Option<&str>,
     targets: Option<&TargetArtifactOverrides>,
 ) -> Result<ProofStatus, String> {
-    verify_proof_with_targets_chain(
-        proof_path,
-        out_dir,
-        source_root,
-        policy,
-        proof_sha256,
-        targets,
-    )
-    .map(|(status, _)| status)
-}
-
-pub fn verify_proof_with_targets_chain(
-    proof_path: &Path,
-    out_dir: Option<&Path>,
-    source_root: &Path,
-    policy: ExternPolicy,
-    proof_sha256: Option<&str>,
-    targets: Option<&TargetArtifactOverrides>,
-) -> Result<(ProofStatus, Option<ProofChain>), String> {
     verify_proof_with_options(
         proof_path,
         out_dir,
@@ -900,6 +861,7 @@ pub fn verify_proof_with_targets_chain(
         targets,
         false,
     )
+    .map(|(status, _)| status)
 }
 
 pub fn verify_proof_with_options(
@@ -1204,11 +1166,21 @@ fn c_err<T>(m: &str) -> Result<T, String> {
 /// Unified fail-closed C preprocessor directive scanner shared by the proof
 /// verifier and the semantic C interpreter. Only the four pure standard system
 /// header `#include <...>` directives are accepted; every other directive,
-/// comment-adjacent `#/*...*/include`, `%:` digraph, and backslash line
-/// splice fails closed. Comments, strings, CR/LF endings, form-feed and
-/// vertical tab are handled consistently.
+/// comment-adjacent `#/*...*/include`, C trigraph (`??=`, `??/`, ...), `%:`
+/// digraph, and backslash line splice fails closed. Comments, strings, CR/LF
+/// endings, form-feed and vertical tab are handled consistently.
 pub(crate) fn validate_c_source_preprocessor(text: &str) -> Result<(), String> {
     let b = text.as_bytes();
+    if b.windows(3).any(|w| {
+        w[0] == b'?'
+            && w[1] == b'?'
+            && matches!(
+                w[2],
+                b'=' | b'/' | b'\'' | b'(' | b')' | b'!' | b'<' | b'>' | b'-'
+            )
+    }) {
+        return c_err("C trigraph sequence is not supported");
+    }
     let (mut i, mut ls) = (0usize, true);
     while i < b.len() {
         let c = b[i];
@@ -2410,9 +2382,19 @@ pub fn verify_self_bootstrap(spec_dir: &Path) -> Result<SelfVerifyReport, String
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProofSummaryOutcome {
+    Verified {},
+    Failed {
+        kind: String,
+        field: Option<String>,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofSummary {
     pub schema: &'static str,
-    pub verified_ok: bool,
+    pub outcome: ProofSummaryOutcome,
     pub units: Vec<String>,
     pub ops_count: u64,
     pub exhaustive_ops: u64,
@@ -2428,16 +2410,17 @@ pub struct ProofSummary {
     pub go_sha256: Option<String>,
     pub ts_sha256: Option<String>,
     pub py_sha256: Option<String>,
-    pub error_kind: Option<String>,
-    pub error_field: Option<String>,
-    pub error_message: Option<String>,
 }
 
 impl ProofSummary {
+    pub fn is_verified(&self) -> bool {
+        matches!(self.outcome, ProofSummaryOutcome::Verified {})
+    }
+
     pub fn to_json(&self) -> String {
         let mut entries = vec![
             ("schema".to_owned(), Json::String(self.schema.to_owned())),
-            ("verified_ok".to_owned(), Json::Bool(self.verified_ok)),
+            ("verified_ok".to_owned(), Json::Bool(self.is_verified())),
             (
                 "units".to_owned(),
                 Json::Array(self.units.iter().cloned().map(Json::String).collect()),
@@ -2500,14 +2483,17 @@ impl ProofSummary {
         if let Some(p) = &self.py_sha256 {
             entries.push(("py_sha256".to_owned(), Json::String(p.clone())));
         }
-        if let Some(k) = &self.error_kind {
-            entries.push(("error_kind".to_owned(), Json::String(k.clone())));
-        }
-        if let Some(f) = &self.error_field {
-            entries.push(("error_field".to_owned(), Json::String(f.clone())));
-        }
-        if let Some(m) = &self.error_message {
-            entries.push(("error_message".to_owned(), Json::String(m.clone())));
+        if let ProofSummaryOutcome::Failed {
+            kind,
+            field,
+            message,
+        } = &self.outcome
+        {
+            entries.push(("error_kind".to_owned(), Json::String(kind.clone())));
+            if let Some(f) = field {
+                entries.push(("error_field".to_owned(), Json::String(f.clone())));
+            }
+            entries.push(("error_message".to_owned(), Json::String(message.clone())));
         }
         Json::Object(entries).to_json()
     }
@@ -2590,14 +2576,13 @@ pub fn summarize_proof_with_options(
     let (units, ops_count, exhaustive_ops, representative_ops) =
         prog.as_ref().map(summarize_program).unwrap_or_default();
 
-    let (verified_ok, error_kind, error_field, error_message) = match verification {
-        Ok(ProofStatus::Valid { .. }) => (true, None, None, None),
-        Ok(ProofStatus::MissingArtifact { path }) => (
-            false,
-            Some("missing_artifact".to_owned()),
-            None,
-            Some(format!("proof missing artifact `{path}`")),
-        ),
+    let outcome = match verification {
+        Ok(ProofStatus::Valid { .. }) => ProofSummaryOutcome::Verified {},
+        Ok(ProofStatus::MissingArtifact { path }) => ProofSummaryOutcome::Failed {
+            kind: "missing_artifact".to_owned(),
+            field: None,
+            message: format!("proof missing artifact `{path}`"),
+        },
         Ok(ProofStatus::DigestMismatch {
             field,
             expected,
@@ -2608,27 +2593,24 @@ pub fn summarize_proof_with_options(
             } else {
                 "digest_mismatch"
             };
-            (
-                false,
-                Some(kind.to_owned()),
-                Some(field.as_str().to_owned()),
-                Some(format!(
+            ProofSummaryOutcome::Failed {
+                kind: kind.to_owned(),
+                field: Some(field.as_str().to_owned()),
+                message: format!(
                     "proof digest mismatch on {field}: expected {expected}, actual {actual}"
-                )),
-            )
+                ),
+            }
         }
-        Ok(ProofStatus::Malformed { reason }) => (
-            false,
-            Some("malformed".to_owned()),
-            None,
-            Some(format!("malformed proof: {reason}")),
-        ),
-        Err(reason) => (
-            false,
-            Some("verification_error".to_owned()),
-            None,
-            Some(reason),
-        ),
+        Ok(ProofStatus::Malformed { reason }) => ProofSummaryOutcome::Failed {
+            kind: "malformed".to_owned(),
+            field: None,
+            message: format!("malformed proof: {reason}"),
+        },
+        Err(reason) => ProofSummaryOutcome::Failed {
+            kind: "verification_error".to_owned(),
+            field: None,
+            message: reason,
+        },
     };
 
     let verified_cases = chain.as_ref().map(|c| c.verified_cases);
@@ -2652,7 +2634,7 @@ pub fn summarize_proof_with_options(
     ProofSummary {
         schema: PROOF_SUMMARY_SCHEMA,
         protocols: chain.map(|c| c.protocols).unwrap_or_default(),
-        verified_ok,
+        outcome,
         units,
         ops_count,
         exhaustive_ops,
@@ -2667,9 +2649,6 @@ pub fn summarize_proof_with_options(
         go_sha256,
         ts_sha256,
         py_sha256,
-        error_kind,
-        error_field,
-        error_message,
     }
 }
 

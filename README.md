@@ -50,8 +50,8 @@ cargo build --release --offline --bin cairnc
 
 - **Exhaustive `match` expressions & saturating arithmetic**: pure `match` expressions with `|` alternatives, `_` wildcard, unreachable/duplicate arm diagnostics, and closed-enum exhaustiveness; `i64_/i32_ add_sat`/`sub_sat`/`neg_sat` and decimal `_` separators across all backends and SMT.
 - **Hex literals, unsigned comparisons & saturating ops**: `0x`/`0X` literals with `i64` suffix; `i64_/i32_ ult|ule|ugt|uge` in op bodies, rules, traces, and protocol invariants; `i64_uadd_sat`/`i64_usub_sat` in op bodies with zero backend drift.
-- **Typed module-level `const` declarations**: `const NAME: T = <const_expr>;` for `bool`/`i32`/`i64`/enum with cross-unit `uses` resolution (`unit.CONST`), pure frontend/checker folding across op bodies, rules, traces, and protocol invariants, contract `const` injection/compatibility checks, and crisp line:col cycle/ambiguity/type diagnostics.
-- **Declarative manifest workflow**: `cairnc lint --manifest <cairn.manifest.json>` runs full lint (including `--check-total-rules`/`--check-contract-strength`) in parallel across manifest entries with deterministic name-sorted diagnostics; `proof verify/summary --manifest` exposes `protocols_total`/`protocols_inductive` in JSON and human output; in-tree target verification (`--rust`/`--go`/`--ts`/`--py`/`--header`/`--release-ll`) with `--strict-targets`.
+- **Typed module-level `const` declarations**: `const NAME: T = <const_expr>;` for `bool`/`i32`/`i64`/enum and product structs (struct literals, `..spread`, field projection), `if`/`match`, scalar built-in folding, and `repeat <CONST>` / `protocol bound: <CONST>` constant bounds, with cross-unit `uses` resolution (`unit.CONST`), pure frontend/checker folding across op bodies, rules, traces, and protocol invariants (`ConstDecl.expr` canonicalized), contract `const` injection/compatibility checks, and crisp line:col cycle/ambiguity/type diagnostics.
+- **Declarative manifest workflow**: `cairnc build --manifest <cairn.manifest.json> [--entry <name>...] [--fast] [--verify-emitted]` builds entries in parallel and atomically syncs in-tree targets + `cairn.proof.json` (supporting optional manifest `sources`/`contracts`/`go_package` fields); `cairnc lint --manifest <cairn.manifest.json>` runs full lint (including `--check-total-rules`/`--check-contract-strength`) in parallel with deterministic name-sorted diagnostics; `proof verify/summary --manifest` exposes `protocols_total`/`protocols_inductive` in JSON and human output; in-tree target verification (`--rust`/`--go`/`--ts`/`--py`/`--header`/`--release-ll`) with `--strict-targets`.
 - **Stronger automatic induction & SMT races**: sound automatic `k`-induction extended to `k <= min(bound, 6)` with sound protocol `inductive=true` promotion when every invariant proves `unsat`; non-probe `QF_NIA` ops (including `verify --only-op`) race Z3 `QF_NIA` against Bitwuzla `QF_BV` directly; protocol cache `kind-v3`; `QF_LIA` constant-multiply soundness fix (P0) and differential `QF_LIA`/`QF_BV` arithmetic agreement suite.
 - **Zero-clang differential oracle & clean multi-language emission**: `--fast --verify-emitted` re-verifies every emitted backend through the in-process differential oracle with zero `clang`; Go emission is `gofmt`-exact and Rust emission is free of Rust 1.98 `clippy::needless_late_init` warnings with zero bootstrap drift.
 - **Version flag**: `cairnc --version` / `-V` prints `cairnc 0.4.0`.
@@ -98,7 +98,7 @@ Every example below is compiled, SMT-proved, and executed across **all 5 backend
 | [`examples/fintech-ledger/`](examples/fintech-ledger/) | **FinTech Ledger & Margin Risk** | Exact penny conservation (`fee + net == gross`) up to `i32::MAX` ($21.47M) with zero overflow; ceiling margin rounding; circuit-breaker preemption; absorbing terminal order states | C99/LLVM, Rust, Go, TypeScript, Python |
 | [`examples/safety-bms/`](examples/safety-bms/) | **Embedded EV BMS & Robotics E-Stop** | Hardware E-Stop always opens HV contactors (`0 mA`); fault latch cannot self-clear without authorized stop reset; voltage/thermal/current bounds; `< 0°C` lithium-plating charge lockout; `mem <= 64B, steps <= 64` | C99/LLVM firmware lib, Rust, Go, TypeScript dashboard, Python simulator |
 | [`examples/pa/`](examples/pa/) | **Agent Approval & Policy Guard** | Two-step explicit approval state machine, tool dispatch authorization, and fail-closed `extern "c"` black-box FFI across all 3 SysV struct ABI tiers (`<=8B`, `9–16B`, `>16B sret`) | C, Rust, Python/ctypes, Swift 6 (iOS), Kotlin/JNI (Android) |
-| [`examples/spawn-lease-protocol/`](examples/spawn-lease-protocol/) | **Distributed Leader Lease Protocol** | Stateful `protocol` BMC + 1-step unbounded induction over epoch fencing, grant/renew/expire transitions, and mutual-exclusion invariants | C99/LLVM, Rust, Go, TypeScript, Python |
+| [`examples/spawn-lease-protocol/`](examples/spawn-lease-protocol/) | **Distributed Leader Lease Protocol** | Stateful `protocol` BMC + automatic `k`-induction (`k <= min(bound, 6)`) over epoch fencing, grant/renew/expire transitions, and mutual-exclusion invariants | C99/LLVM, Rust, Go, TypeScript, Python |
 
 ### Run the Full CairnX Exchange Live (`1 Command`)
 
@@ -236,7 +236,7 @@ All authored LOC columns below include `contract.ca + impl.ca` for Cairn arms (t
 3. **`rule`** — Logical contract `when <cond> => <assert>` referencing `out` and parameters (including struct field projection and struct equality). External immutable contracts (`--contract <spec.ca>`) declare bodyless `op ...;` stubs whose types, signatures, budget ceilings, rules, traces, and protocols are enforced and SHA-256 bound into `cairn.proof.json`.
 4. **`trace`** — Effect & ordering constraint (`forbid`, `require`, `a -> b`, conditional `when <cond> => (...)`).
 5. **`budget`** — Monotonic additive resource envelope (`mem <= ..., steps <= ...`, or `budget auto` tight topological DAG inference) checked statically with overflow-safe `u64` algebra across `uses` DAG composition.
-6. **`protocol`** (composed over `type` + `op`) — Stateful multi-step transition verification via SMT bounded model checking (`t = 0..=K`) + 1-step unbounded induction (`t = 0..∞`); external `--contract` files may declare `protocol` blocks whose invariants are injected and verified against the implementation.
+6. **`protocol`** (composed over `type` + `op`) — Stateful multi-step transition verification via SMT bounded model checking (`t = 0..=K`) + automatic `k`-induction (`k <= min(bound, 6)`, `t = 0..∞`); external `--contract` files may declare `protocol` blocks whose invariants are injected and verified against the implementation.
 
 ---
 
@@ -258,17 +258,24 @@ Proofs must list `emitted_targets` (an empty list means no optional sources); ea
 ## CLI Contract & Environment Controls
 
 ```text
-cairnc lint [file.ca...] [--contract <spec.ca>] [--check-total-rules|--smt] [--check-contract-strength] [--json]
+cairnc lint [<file.ca...> | --contract <spec.ca>] [--contract <spec.ca>] [--manifest <cairn.manifest.json>]
+            [--check-total-rules|--require-total-rules|--smt] [--check-contract-strength] [--json]
 cairnc check <file.ca...> [--contract <spec.ca>] [--json]
 cairnc build <file.ca...> --out <dir> [--contract <spec.ca>] [--extern <file.c|file.o>] [--allow-extern-stubs]
              [--lock <cairn.lock.json>] [--emit-rust] [--emit-go] [--go-package <pkg>]
-             [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib]
-             [--require-total-rules] [--require-strong-contracts] [--verify-emitted] [--json]
+             [--emit-ts] [--emit-py] [--emit-all] [--fast|--no-native-lib] [--verify-emitted]
+             [--require-total-rules] [--require-strong-contracts] [--json]
+cairnc build --manifest <cairn.manifest.json> [--entry <name>...] [--fast|--no-native-lib] [--verify-emitted]
+             [--allow-extern-stubs] [--require-total-rules] [--require-strong-contracts] [--json]
 cairnc verify <file.ca...> [--out <dir>] [--contract <spec.ca>] [--only-op <op|unit.op>]
-              [--require-total-rules] [--require-strong-contracts] [--extern <file.c|file.o>]
-              [--allow-extern-stubs] [--lock <cairn.lock.json>] [--json]
-cairnc proof verify <cairn.proof.json> --out <dir> [--source-root <dir>] [--require-real-externs] [--proof-sha256 <hex>] [--json]
-cairnc proof summary <cairn.proof.json> [--out <dir>] [--source-root <dir>] [--require-real-externs] [--json]
+              [--extern <file.c|file.o>] [--allow-extern-stubs] [--lock <cairn.lock.json>]
+              [--require-total-rules] [--require-strong-contracts] [--json]
+cairnc proof verify (<cairn.proof.json> (--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>]
+                     [--header <file>] [--release-ll <file>]) [--source-root <dir>] [--proof-sha256 <hex>]
+                     | --manifest <cairn.manifest.json>) [--require-real-externs] [--strict-targets] [--json]
+cairnc proof summary (<cairn.proof.json> [--out <dir> | [--rust <file>] [--go <file>] [--ts <file>] [--py <file>]
+                      [--header <file>] [--release-ll <file>]] [--source-root <dir>]
+                      | --manifest <cairn.manifest.json>) [--require-real-externs] [--strict-targets] [--json]
 cairnc proof diff <old.proof.json> <new.proof.json> [--json]
 cairnc self-verify [--json]
 cairnc --help | -h

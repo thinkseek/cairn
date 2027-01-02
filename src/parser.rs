@@ -352,11 +352,7 @@ impl Parser {
             self.expect(&TokenKind::RBrace)?;
             return Ok(TypeDecl {
                 name,
-                kind: TypeKind::Struct {
-                    fields: fields.clone(),
-                },
-                // Compatibility mirror for the frozen backend.
-                variants: Vec::new(),
+                kind: TypeKind::Struct { fields },
                 span,
             });
         }
@@ -375,10 +371,7 @@ impl Parser {
         }
         Ok(TypeDecl {
             name,
-            kind: TypeKind::Enum {
-                variants: variants.clone(),
-            },
-            variants,
+            kind: TypeKind::Enum { variants },
             span,
         })
     }
@@ -1265,7 +1258,7 @@ mod struct_parser_tests {
     use super::*;
 
     #[test]
-    fn parses_struct_declaration_into_kind_and_variants_mirror() {
+    fn parses_struct_and_enum_declarations_into_type_kind() {
         let unit = parse_unit(
             r#"
 unit u v1
@@ -1276,8 +1269,6 @@ type E = A | B
         .unwrap();
         let p = &unit.types[0];
         assert_eq!(p.name, "P");
-        assert!(p.is_struct());
-        assert_eq!(p.variants, Vec::<String>::new());
         let fields = p.fields().expect("struct fields");
         assert_eq!(fields.len(), 3);
         assert_eq!(fields[0].name, "b");
@@ -1287,8 +1278,7 @@ type E = A | B
         assert_eq!(fields[2].ty, TypeRef::Named("E".into()));
 
         let e = &unit.types[1];
-        assert!(!e.is_struct());
-        assert_eq!(e.variants, vec!["A", "B"]);
+        assert!(e.fields().is_none());
         assert!(matches!(&e.kind, TypeKind::Enum { variants } if variants == &["A", "B"]));
     }
 
