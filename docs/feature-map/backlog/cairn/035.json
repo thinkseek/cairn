@@ -1,5 +1,6 @@
 {
   "id": 35,
+  "owner_judged": true,
   "title": "Wave 7 035 [smt]: Parallel Z3/Bitwuzla race for totality & contract-strength and sound per-invariant k-induction fallback",
   "feature": "cap-cairn-compiler",
   "files": [

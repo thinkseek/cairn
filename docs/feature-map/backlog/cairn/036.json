@@ -1,5 +1,6 @@
 {
   "id": 36,
+  "owner_judged": true,
   "title": "Wave 7 036 [proof+cli]: Declarative multi-proof manifest verification (--manifest) and --strict-targets coverage enforcement",
   "feature": "cap-cairn-compiler",
   "files": [

@@ -1,5 +1,6 @@
 {
   "id": 34,
+  "owner_judged": true,
   "title": "Wave 7 034 [codegen]: gofmt-exact Go binary spacing and clippy-clean Rust struct/branch emission",
   "feature": "cap-cairn-compiler",
   "files": [
